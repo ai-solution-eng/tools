@@ -31,8 +31,11 @@
 # return the same Docker-Content-Digest, and sha256(response body) equals it — so this is
 # the multi-arch index digest, which is what a tag pin must name.
 #
-# The image reports PYTHON_VERSION=3.14.10 (label: 0.13.9-python3.14-trixie-slim), i.e. the
-# newest 3.14 patch including the three expedited security releases above.
+# Which 3.14 patch this ships is ASSERTED AT BUILD TIME below, not asserted in this
+# comment — a comment cannot fail a build, and the bookworm staleness above is exactly
+# what happens when a base's contents are assumed rather than checked. If the base ever
+# falls behind 3.14.10 (the release that distrusts the compromised eMudhra CA keys), the
+# build stops instead of shipping it quietly.
 #
 # Per-platform children, if a per-arch pin is ever wanted:
 #   linux/amd64  sha256:a5a28632d29063a2b111e4bb172a0bd217ae31137ffc22007510b88e88ebe78c
@@ -78,6 +81,19 @@ RUN uv pip install --system -r docker/requirements.lock
 
 COPY src/ ./src/
 RUN uv pip install --system --no-deps .
+
+# INTERPRETER GATE (build-time): assert the base actually ships the Python we are
+# pinning FOR. Without this, a moving base could quietly regress the patch level and
+# every downstream gate would stay green — the test suite runs on the host venv, not
+# in this image, so NOTHING else validates the shipped interpreter.
+#   3.14.10 is the floor on purpose: it is the release whose `ssl` distrusts the
+#   compromised eMudhra intermediate CA keys (CVE-2026-115557). This gateway is a TLS
+#   client to every upstream model endpoint and MCP server, so that specific fix is
+#   the reason the floor is a patch level and not just "3.14".
+# To move the floor: change the number here in the same commit that moves the digest.
+RUN python -c "import sys; v = sys.version_info; print('python', sys.version.split()[0]); \
+    assert (v[0], v[1]) == (3, 14), 'base image ships %s, expected Python 3.14.x' % sys.version; \
+    assert v[2] >= 10, 'base image ships 3.14.%d, expected >= 3.14.10 (ssl distrusts the compromised eMudhra CA)' % v[2]"
 
 # Sanity gate (build-time, cheap): the local package must import with zero
 # dependency resolution — catches "dep added to pyproject but not to the

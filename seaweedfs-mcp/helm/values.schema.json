@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SeaweedFS for HPE PCAI — values",
+  "type": "object",
+  "required": ["ezua", "filer", "filerGate", "identityPolicy", "master", "mcp", "s3", "volume"],
+  "properties": {
+    "identityPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "existingConfigMap": { "type": "string" },
+        "configMapKey": { "type": "string" },
+        "groups": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "admins": { "type": "array", "items": { "type": "string" } },
+        "readonly": { "type": "array", "items": { "type": "string" } },
+        "deny": { "type": "array", "items": { "type": "string" } },
+        "uiPaths": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "groupKeys": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "existingSecretKey": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

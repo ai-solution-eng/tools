@@ -138,7 +138,22 @@ class ServerSpanMiddleware:
             return
         method = str(scope.get("method") or "")
         path = str(scope.get("path") or "/")
-        span = tracing.start_span(f"{method} {path}", {"http.method": method, "http.target": path})
+        # CROSS-LAYER JOIN (C3): adopt an inbound W3C trace context when the
+        # caller sent one, so a harness's trace continues INTO the gateway
+        # instead of starting a second, unrelated one. No usable header = the
+        # previous behaviour exactly (a fresh trace id), so this is inert for
+        # every caller that does not send one.
+        inbound = tracing.inbound_trace_context(scope.get("headers") or [])
+        span = tracing.start_span(
+            f"{method} {path}",
+            {"http.method": method, "http.target": path},
+            trace_id=inbound.trace_id if inbound else None,
+            parent_span_id=inbound.span_id if inbound else None,
+        )
+        # Publish it for the request's lifetime so outbound calls (MCP servers)
+        # can continue the SAME trace. None for the Noop stand-in, which keeps
+        # the disabled path free of any context switch cost beyond one set().
+        context_token = tracing.set_context(tracing.context_of(span))
         started = time.monotonic()
         status_code = 0
         failed = False
@@ -167,6 +182,10 @@ class ServerSpanMiddleware:
                 },
                 error=failed or status_code >= 500,
             )
+            # Always clear the context, even when the request raised: a leaked
+            # context would make the NEXT request on this task inherit this
+            # one's trace id, which is worse than no propagation at all.
+            tracing.reset_context(context_token)
 
 
 @asynccontextmanager

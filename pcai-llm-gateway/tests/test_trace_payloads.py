@@ -1333,11 +1333,36 @@ def test_agent_eval_report_payload_stats_show_shares_and_timestamps() -> None:
 
 
 def test_agent_eval_report_issues_reads_only() -> None:
-    """THE brief's hard rule: the report is read-only. Every statement it can
-    issue is a SELECT."""
+    """THE brief's hard rule: the report is read-only, and every quality-layer
+    table keeps a reader.
+
+    Deliberately NOT a statement COUNT: a magic number fights every future read
+    instead of pinning the rule. Instead a FLOOR catches a section being
+    deleted wholesale, a REQUIRED-READS check catches a table losing its
+    reader, and a WIRING check catches a read that is defined but never issued.
+    The SELECT-only loop below is the load-bearing assertion: every statement
+    the report can issue is a read, and no write keyword appears in one."""
     module = _load_script("agent_eval_report")
     statements = [value for name, value in vars(module).items() if name.endswith("_SQL") and isinstance(value, str)]
-    assert len(statements) == 4, "one statement per read (counts, total, recent, payload)"
+    assert len(statements) >= 4, (
+        "the report lost a whole section: at least four reads are required "
+        "(deterministic counts/total/recent, judge counts/total/recent, payload health)"
+    )
+    required_tables = ("agent_eval_verdicts", "agent_trace_payloads", "judge_verdicts")
+    joined = " ".join(" ".join(sql.split()) for sql in statements)
+    for table in required_tables:
+        assert table in joined, f"no statement reads {table}: that table's section was dropped or never wired"
+    # A statement that exists but is never issued is a read nobody runs - the
+    # gap a count cannot see (it sees "one more read" either way).
+    import inspect
+
+    body = inspect.getsource(module._run)
+    defined = {name for name, value in vars(module).items() if name.endswith("_SQL") and isinstance(value, str)}
+    issued = set(re.findall(r"\b_[A-Z][A-Z_]*_SQL\b", body))
+    assert issued == defined, (
+        f"reads defined but never issued: {sorted(defined - issued)}; "
+        f"reads issued but not defined: {sorted(issued - defined)}"
+    )
     for sql in statements:
         head = " ".join(sql.split()).upper()
         assert head.startswith("SELECT"), head

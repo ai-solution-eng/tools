@@ -73,7 +73,7 @@ def test_unknown_facts_are_omitted_never_faked():
 
 
 def test_arguments_are_digested_never_exported():
-    secret = "token=sk-live-DO-NOT-LEAK"
+    secret = "token=sk-live-DO-NOT-LEAK"  # secret-scan:allow: fake; asserted never exported
     attrs = tool_span.tool_span_attrs(tool="run_kubectl", status="ok", args={"command": secret})
     assert attrs["pcai.args.bytes"] == len('{"command":"token=sk-live-DO-NOT-LEAK"}')
     assert len(attrs["pcai.args.sha256"]) == 16

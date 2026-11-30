@@ -29,6 +29,14 @@ as an injected callable and the clock passed in as an epoch, so the block
 builder is testable without a gateway, a DB or a network, and every failure
 path answers no-block (FAIL OPEN).
 
+INJECTION OUTCOMES (2026-11-24): the same recall call also takes an INJECTED
+outcome reporter (the relay binds the gateway's metric helper to it), and
+reports exactly one value from INJECTION_OUTCOMES per attempt - injected,
+empty_recall, timeout, error, no_client or no_task. That keeps the
+STDLIB-ONLY invariant intact (this module still imports no pcai_llm) while
+making the feature's outcome countable: an enabled-but-silent injection can
+now be told apart from a store outage, a timeout and an empty store.
+
 EVIDENCE + STALENESS (B6, 2026-11-23): the write half stamps an evidence
 reference (the request id / thread the procedure came from) into the memory
 metadata; the read half surfaces it on the parsed record and WITHHOLDS a
@@ -652,7 +660,60 @@ STALE_MARKER_MAX = 3
 # One injected recall call: (task_signature, k) -> the MCP tool result TEXT.
 RecallPlaybooks = Callable[[str, int], Awaitable[str]]
 
+# --- injection outcomes (the metric's bounded label vocabulary) ------------
+# ONE outcome is reported per recall attempt through the injected on_outcome
+# reporter, so the gateway can count injected vs empty_recall vs timeout vs
+# error WITHOUT this module importing the metrics layer (the stdlib-only
+# invariant above). The strings must match core.metrics.
+# PLAYBOOK_INJECTION_OUTCOMES, which owns the tuple beside the counter; a test
+# pins the two sets equal, so the copy cannot drift.
+#
+# THE OPERATOR QUESTION THIS ANSWERS: injection is enabled and the prompt has
+# no block -- is the store empty, too slow, unreachable, or is there simply no
+# task to recall for? Before this, all four looked identical (a log line at
+# most) and "injection is enabled and yielding nothing" had to be diagnosed by
+# hand (2026-11-23 register, A1: the production timeout was 800ms and every
+# recall timed out invisibly).
+INJECTION_INJECTED = "injected"  # the rendered block reached the system prefix
+INJECTION_EMPTY_RECALL = "empty_recall"  # the store answered, nothing renderable
+INJECTION_TIMEOUT = "timeout"  # the recall exceeded the caller's budget
+INJECTION_ERROR = "error"  # transport/parse fault, or a misconfigured bound
+INJECTION_NO_CLIENT = "no_client"  # no usable memory server (recall is None)
+INJECTION_NO_TASK = "no_task"  # no usable task signature to recall for
+INJECTION_ALREADY_PRESENT = "already_present"  # the turn already carried a block
+INJECTION_OUTCOMES = (
+    INJECTION_INJECTED,
+    INJECTION_EMPTY_RECALL,
+    INJECTION_TIMEOUT,
+    INJECTION_ERROR,
+    INJECTION_NO_CLIENT,
+    INJECTION_NO_TASK,
+    INJECTION_ALREADY_PRESENT,
+)
+
+# One outcome reporter: (outcome) -> None. Injected exactly like the recall
+# call itself, so the module stays I/O-free from its own point of view and a
+# test can count outcomes with no prometheus_client installed.
+InjectionOutcome = Callable[[str], None]
+
 log = logging.getLogger(__name__)
+
+
+def _report_injection(on_outcome: InjectionOutcome | None, outcome: str) -> None:
+    """Report ONE injection outcome; a reporter fault must never fail a turn.
+
+    The reporter is a CALLER-supplied callable (the relay binds the gateway's
+    metric helper), so its faults are not ours to propagate: FAIL OPEN is this
+    section's contract, and observability is not an exception to it. A raising
+    reporter is swallowed at debug — the same best-effort posture as every
+    other observability seam in the gateway.
+    """
+    if on_outcome is None:
+        return
+    try:
+        on_outcome(outcome)
+    except Exception:  # pragma: no cover - a metrics helper must never break a turn
+        log.debug("playbook injection outcome reporter failed", exc_info=True)
 
 
 def derive_task_signature(task_text: str) -> str:
@@ -1005,6 +1066,7 @@ async def recall_playbook_block(
     timeout_ms: int = 800,
     request_id: str = "",
     stale_after_days: int | None = None,
+    on_outcome: InjectionOutcome | None = None,
 ) -> str:
     """The rendered pre-task block for one turn; "" on ANY failure (FAIL OPEN).
 
@@ -1020,6 +1082,12 @@ async def recall_playbook_block(
     expire); it is a PARAMETER, not a settings read, because this module is
     stdlib-only and importable without pcai_llm. The relay binds it from
     settings.playbook_stale_after_days.
+
+    on_outcome (optional) is the OUTCOME REPORTER: exactly one call per
+    invocation with a value from INJECTION_OUTCOMES, so the relay can count
+    injected vs empty_recall vs timeout vs error without this module importing
+    the metrics layer. A reporter fault is swallowed (FAIL OPEN applies to
+    observability too).
     """
     try:
         wanted = int(k)
@@ -1028,12 +1096,22 @@ async def recall_playbook_block(
         floor = float(min_success_rate or 0.0)
         stale_days = 0 if stale_after_days is None else int(stale_after_days)
     except (TypeError, ValueError):
+        # A non-numeric bound is a CONFIGURATION fault, not an empty store: it
+        # is reported as error so a mis-set knob is visible rather than silent.
+        _report_injection(on_outcome, INJECTION_ERROR)
         return ""
-    if recall is None or wanted <= 0 or cap <= 0:
+    if recall is None:
+        _report_injection(on_outcome, INJECTION_NO_CLIENT)
+        return ""
+    if wanted <= 0 or cap <= 0:
+        _report_injection(on_outcome, INJECTION_ERROR)
         return ""
     wanted = min(wanted, RECALL_MAX_K)
     signature = derive_task_signature(task_text)
     if not signature:
+        # No task to recall for (a short ask, a tool notice): the ordinary
+        # outcome for non-task turns, and NOT a fault - hence its own label.
+        _report_injection(on_outcome, INJECTION_NO_TASK)
         return ""
     timeout_s = budget_ms / 1000.0
     try:
@@ -1047,6 +1125,7 @@ async def recall_playbook_block(
             budget_ms,
             request_id or "-",
         )
+        _report_injection(on_outcome, INJECTION_TIMEOUT)
         return ""
     except Exception as exc:
         log.warning(
@@ -1054,6 +1133,14 @@ async def recall_playbook_block(
             type(exc).__name__,
             request_id or "-",
         )
+        _report_injection(on_outcome, INJECTION_ERROR)
         return ""
     records = parse_recall_records(raw, min_success_rate=floor, k=wanted, stale_after_days=stale_days)
-    return render_playbook_block(records, max_chars=cap)
+    block = render_playbook_block(records, max_chars=cap)
+    # ONE report per attempt, on the way out: "injected" means the block is
+    # about to reach the model's system prefix; "empty_recall" means the store
+    # answered but nothing was renderable (empty, filtered by the success-rate
+    # floor, or all stale) - the two are the same "" to the caller but very
+    # different to an operator.
+    _report_injection(on_outcome, INJECTION_INJECTED if block else INJECTION_EMPTY_RECALL)
+    return block

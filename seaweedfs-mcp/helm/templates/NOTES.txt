@@ -1,0 +1,97 @@
+SeaweedFS has been installed for HPE Private Cloud AI.
+
+Components:
+  master  {{ include "seaweedfs.fullname" . }}-master:{{ .Values.master.port }}
+  volume  {{ include "seaweedfs.fullname" . }}-volume:{{ .Values.volume.port }} ({{ .Values.volume.replicas }} replicas)
+  filer   {{ include "seaweedfs.fullname" . }}-filer-client:{{ .Values.filer.port }}
+  s3      {{ include "seaweedfs.fullname" . }}-s3.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.s3.port }}
+{{- if .Values.filerGate.enabled }}
+  gate    {{ include "seaweedfs.fullname" . }}-filer-gate:{{ .Values.filerGate.port }} (authenticated UI proxy)
+{{- end }}
+{{- if .Values.mcp.enabled }}
+  mcp     {{ include "seaweedfs.fullname" . }}-mcp:{{ .Values.mcp.port }} (agent tools, streamable-http at /mcp)
+{{- end }}
+
+{{- if and .Values.filerGate.enabled (not .Values.filerGate.image.registry) }}
+
+WARNING: filerGate.image.registry is empty, so the gate image resolves to the bare
+name {{ .Values.filerGate.image.repository }}:{{ .Values.filerGate.image.tag }} on
+Docker Hub. The chart-side images are published to ghcr.io/ai-solution-eng by default
+and nowhere else, so the gate pod will sit in ImagePullBackOff and the UI host will be
+down (S3 data access is unaffected). Either restore the registry default, or point it
+at your mirror:
+  REGISTRY=172.28.1.64/ezmeral-common ./automation.sh <version>
+{{- end }}
+{{- if and .Values.mcp.enabled (not .Values.mcp.image.registry) }}
+
+WARNING: mcp.image.registry is empty, so the MCP image resolves to
+  {{ .Values.mcp.image.repository }}:{{ .Values.mcp.image.tag }}
+on Docker Hub, where it is not published. Set mcp.image.registry to your mirror.
+{{- end }}
+
+Filer UI:
+  https://{{ .Values.ezua.virtualService.endpoint }}
+{{- if .Values.filerGate.enabled }}
+
+  {{- if eq .Values.filerGate.auth.mode "oidc" }}
+  Sign in with your PCAI SSO account; only members of
+  {{ join ", " .Values.filerGate.auth.oidc.adminGroups }} are admitted.
+  The admin key below still works as break-glass (Authorization: Bearer <key>).
+  {{- else }}
+  The browser will ask for HTTP basic auth: any username, password = the admin key.
+  {{- end }}
+
+  Read the admin key:
+    kubectl get secret {{ include "seaweedfs.filerGateSecretName" . }} -n {{ .Release.Namespace }} \
+      -o jsonpath="{.data.{{ .Values.filerGate.auth.adminKeyKey }}}" | base64 -d
+{{- else }}
+
+  WARNING: filerGate.enabled=false publishes the filer UI with NO authentication.
+{{- end }}
+
+{{- if .Values.ezua.s3VirtualService.enabled }}
+S3 API (PUBLIC - SigV4 auth only, NOT behind SSO):
+  https://{{ .Values.ezua.s3VirtualService.endpoint }}
+
+  Use path-style addressing. From outside the cluster:
+
+  export AWS_ACCESS_KEY_ID=<access key>
+  export AWS_SECRET_ACCESS_KEY=<secret key>
+  aws --endpoint-url https://{{ .Values.ezua.s3VirtualService.endpoint }} s3 mb s3://uploads
+  aws --endpoint-url https://{{ .Values.ezua.s3VirtualService.endpoint }} s3 cp ./file.bin s3://uploads/
+
+  boto3:
+    boto3.client("s3", endpoint_url="https://{{ .Values.ezua.s3VirtualService.endpoint }}",
+                 config=Config(s3={"addressing_style": "path"}),
+                 region_name="us-east-1")
+{{- else }}
+S3 API is cluster-internal only:
+  http://{{ include "seaweedfs.fullname" . }}-s3.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.s3.port }}
+{{- end }}
+
+{{- if .Values.mcp.enabled }}
+MCP server (agents pull bytes to their own disk; nothing is base64'd into context):
+  in-cluster: http://{{ include "seaweedfs.fullname" . }}-mcp.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.mcp.port }}/mcp
+{{- if .Values.mcp.virtualService.enabled }}
+  public:     https://{{ .Values.mcp.virtualService.endpoint }}/mcp
+{{- end }}
+
+  Read the bearer key:
+    kubectl get secret {{ include "seaweedfs.mcpSecretName" . }} -n {{ .Release.Namespace }} \
+      -o jsonpath="{.data.{{ .Values.mcp.apiKey.existingSecretKey }}}" | base64 -d
+
+  Client config: {"url": "<endpoint above>", "headers": {"Authorization": "Bearer <key>"}}
+  Write tools are {{ if .Values.mcp.allowWrite }}ENABLED{{ else }}disabled (mcp.allowWrite=false){{ end }}.
+{{- end }}
+
+Credentials:
+  access key: {{ .Values.s3.auth.accessKey }}
+  secret key: {{ if .Values.s3.auth.secretKey }}from values{{ else }}generated - read it from the Secret below{{ end }}
+
+  kubectl get secret {{ include "seaweedfs.s3SecretName" . }} -n {{ .Release.Namespace }} \
+    -o jsonpath="{.data.seaweedfs_s3_config}" | base64 -d
+
+In-cluster consumers can also be pointed at the PCAI platform s3-proxy: register
+this endpoint as an object store data source (Data Engineering > Data Sources >
+Object Store Data, MinIO tile) to get JWT + OPA auth and the same boto3 pattern as
+external S3. See PORTING.md.

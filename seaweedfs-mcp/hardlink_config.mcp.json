@@ -1,0 +1,7 @@
+{
+    "source": "/home/andrew/Code/HPE/SeaweedFS/mcp/",
+    "dest": "/home/andrew/Code/HPE/pcai-solutions/mcp-servers/seaweedfs-mcp/",
+    "ignore": [],
+    "on_conflict": "overwrite",
+    "dry_run": true
+}

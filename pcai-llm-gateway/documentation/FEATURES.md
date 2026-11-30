@@ -1309,6 +1309,26 @@ stateless streamable-http).
   master-key gated, rotation = paste + Save), by-ref K8s Secret
   (`auth_secret` → env `PCAI_LLM_MCP_KEY__<NAME>`), or open. Per-key
   overrides layer on top (see above).
+- **Operator inspector** (`POST /admin/mcp-servers/{name}/tools/{tool}/invoke`): the
+  console's MCP tab opens a two-pane inspector from the server NAME — the live tool
+  catalog in a filterable scrollable left list, and on the right the tool's
+  description, a form GENERATED from its `inputSchema` (string/number/integer/
+  boolean/enum/array/object, honouring `title`/`required`/`default`/`description`),
+  a raw-JSON escape hatch and an Execute button. This is a NEW privileged capability
+  and is written as one: admin-only with no key-grant path (grants bound what a
+  TENANT may call; this is the operator inspecting a server the deployment itself
+  registered), the tool must be in the server's LIVE catalog so the route is not an
+  arbitrary-name proxy into an in-cluster upstream, every call writes an `mcp.invoke`
+  admin-audit row naming server/tool/outcome/arguments, and the result is NOT
+  screened with `_screen_mcp_result` — that screen exists because tool output
+  re-enters a MODEL, while here the bytes go to the operator's browser, which escapes
+  them; screening would corrupt the very output being debugged. A tool outside the
+  server's allowlist still executes (the operator surface is above tenant policy) and
+  the response reports `admitted: false` so the panel says so. An upstream tool ERROR
+  is a 200 with `ok: false`: the tool ran and refused, which is an answer, not a
+  transport fault. Bounded at 120 s server-side, with a 125 s browser budget — the
+  console's default 20 s would have aborted a legitimately slow tool while the
+  upstream was still working.
 
 ## Argument-level destination policy (arg_policy)
 
@@ -1825,6 +1845,20 @@ one prompt, one taxonomy, one credential path, one place to maintain.
   reads as one color across tabs.
 - **Rollup** (`GET /admin/usage/summary`): totals + per-model split
   (requests, in/out/cached tokens, cache hits, USD).
+- **Time series** (`GET /admin/usage/timeseries`, the Usage tab's `▤ usage over time`
+  button): cache-free input tokens (`prompt_tokens − cached_tokens`, floored at 0 —
+  the work the model actually did) and output tokens, per USER per bucket. Grouped
+  by user, not key, because a rotation mints a new key row for the same person and
+  key grouping splits one human across generations. `bucket=auto` picks hour under
+  48 h, day under 120 d, week beyond; an explicit bucket over 2000 points is a 400
+  rather than 8784 unreadable hours. `routing` (the gateway's own decision turn) and
+  `cache_hit` (a gateway cache hit never reached an upstream, so its prompt tokens
+  are not input a model processed) are excluded — including either would inflate the
+  exact line the chart exists to show. Every series is zero-filled to the axis so
+  the chart has no gaps, and buckets are labelled UTC because the server truncates
+  in UTC (local getters would name the day bucket `2026-11-01` as `10-31` west of
+  Greenwich). Nothing is fetched until the button is pressed: the aggregate is not
+  free, and charting on tab activation pays for a picture nobody looked at.
 - **Self-service** (`GET /v1/usage`): the calling key's budgets (both
   kinds, limit vs fraction-weighted spent), the current-minute rate window
   vs RPM/TPM, and the 20 most recent outcomes — the "why am I 429ing"

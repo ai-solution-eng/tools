@@ -5,6 +5,45 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-11-30 — the inspector layer: usage over time, and MCP tools you can actually run
+
+Two surfaces that existed only as numbers and names now answer the question an operator actually asks:
+*what did this look like over time*, and *what does this tool do if I call it*.
+
+- **Usage over time (Usage tab).** A `▤ usage over time` button beside the page-wide refresh opens a chart
+  for the window the tab is already scoped to — two lines per user, **solid = cache-free input tokens**
+  (`prompt_tokens − cached_tokens`, the work the model actually did) and **dashed = output tokens**, one
+  colour per user, a legend with per-user checkboxes plus `all`/`none`, humanised y ticks, sparse date
+  labels and a crosshair tooltip. Hand-rolled SVG: no chart library, no CDN, nothing to load — the console
+  stays a single offline-capable file. Nothing is fetched until the button is pressed; the aggregate is not
+  free and a console that charts on every tab activation pays for a picture nobody looked at.
+  Backed by `GET /admin/usage/timeseries`, grouped by **user** rather than key (a rotation mints a new key
+  row for the same person, so key grouping splits one human across generations), zero-filled to a gap-free
+  axis, `bucket=auto` = hour under 48 h / day under 120 d / week beyond, and a 2000-point cap that REFUSES
+  rather than rendering 8784 unreadable hours. Two statuses are excluded and both are deliberate: `routing`
+  (the gateway's own decision turn) and `cache_hit` (a gateway cache hit never reached an upstream, so its
+  prompt tokens are not input a model processed — counting them would inflate the exact line the chart
+  exists to show). Buckets are labelled in **UTC** because the server truncates in UTC: local getters would
+  name the day bucket `2026-11-01` as `10-31` for every operator west of Greenwich.
+- **MCP inspector (MCP servers tab).** The server NAME is now the way in. Clicking it opens a two-pane
+  inspector: the live tool catalog in a scrollable, filterable left list; on the right the tool's
+  description (through the same sanitizer the allowlist dialog uses), a form **generated from its
+  `inputSchema`** (string/number/integer/boolean/enum/array/object, honouring `title`/`required`/`default`/
+  `description`), a raw-JSON escape hatch for shapes a form cannot express, and an Execute button. Because
+  the name now opens the inspector, the allowlist editor moved to its own `allowlist` row action — still one
+  click away.
+  Backed by `POST /admin/mcp-servers/{name}/tools/{tool}/invoke`, a NEW privileged capability written as one:
+  admin-only with **no key-grant path** (grants bound what a TENANT may call; this is the operator inspecting
+  a server the deployment registered), the tool must be in the server's LIVE catalog (so the route is not an
+  arbitrary-name proxy into an in-cluster upstream), every call writes an `mcp.invoke` audit row naming
+  server/tool/outcome/arguments, and the result is deliberately **not** screened with `_screen_mcp_result` —
+  that screen exists because tool output re-enters a MODEL, while here the bytes go to the operator's
+  browser, which escapes them; screening would corrupt the very output being debugged. A tool outside the
+  server's allowlist still executes (the operator surface sits above tenant policy) and the response reports
+  `admitted: false` so the panel says so. An upstream tool ERROR is a 200 with `ok: false` — the tool ran and
+  refused, which is an answer, not a transport fault. Bounded at 120 s server-side with a 125 s browser
+  budget: `api()`'s default 20 s would have aborted a legitimately slow tool while the upstream was still
+  working, and reported a failure that never happened.
 ## 2026-11-23 (night) — the destructive-action hole closes, and the judge starts reading
 
 Waves 5–7. The morning built the quality layer and made the controls bind; this one closes the last hole that

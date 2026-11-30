@@ -55,6 +55,26 @@ except ImportError:  # pragma: no cover - exercised via tests' sys.modules shim
 # bucket and make the histogram useless.
 _LLM_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0)
 
+# Pre-task playbook injection OUTCOMES (core.playbook's read half, wired at the
+# relay's with_system_prefix seam). A closed enum, never a task signature, model
+# name or key id: design rule 3 exists precisely so an injection counter cannot
+# become a cardinality bomb or leak tenant text onto the /metrics port.
+#
+# The STRINGS are owned by core.playbook, which classifies each outcome: that
+# module is stdlib-only and importable without pcai_llm, so it cannot import
+# this one. The tuple is repeated here so the vocabulary lives beside the
+# counter it labels, exactly as CASCADE_PICK_REASONS does for its series; a
+# test pins the two vocabularies equal, so this copy cannot drift silently.
+PLAYBOOK_INJECTION_OUTCOMES = (
+    "injected",  # the rendered block reached the system prefix
+    "empty_recall",  # the store answered, nothing was renderable
+    "timeout",  # the recall exceeded playbook_inject_timeout_ms
+    "error",  # transport/parse fault, or a misconfigured bound
+    "no_client",  # no usable memory server (recall is None)
+    "no_task",  # no usable task signature (nothing to recall for)
+    "already_present",  # the turn already carried a block; never injected twice
+)
+
 
 class _NoopMetric:
     """Stand-in with the real metric's method surface; records nothing."""
@@ -378,6 +398,29 @@ if _REAL:
         "later iteration of its turn.",
         ["mode"],
     )
+    # --- pre-task playbook injection (2026-11-24) --------------------------
+    # Injection was only provable through effective_prompts: a timeout, an empty
+    # store and a missing memory server all produced the SAME observable outcome
+    # (no block in the prompt), so "injection is enabled and yielding nothing"
+    # had to be diagnosed from log lines (the 2026-11-23 register records exactly
+    # that: playbookInject.timeoutMs was too low in production and the only
+    # evidence was a WARNING per turn). This series makes the outcome countable.
+    # ONE tick per relay turn whose playbook_inject_enabled flag is on, so the
+    # outcomes partition those turns and outcome=timeout vs empty_recall becomes
+    # a ratio an operator can alert on (raise the timeout) instead of a log grep.
+    PLAYBOOK_INJECTIONS = Counter(
+        "gateway_playbook_injections_total",
+        "Pre-task playbook injection outcomes, one per relay turn with the "
+        "feature enabled. outcome: injected (the block reached the system "
+        "prefix) | empty_recall (the store answered nothing renderable) | "
+        "timeout (recall exceeded playbook_inject_timeout_ms) | error "
+        "(transport/parse fault or a misconfigured bound) | no_client (no "
+        "usable memory server) | no_task (no usable task signature) | "
+        "already_present (the turn already carried a block; never injected "
+        "twice). The enum is PLAYBOOK_INJECTION_OUTCOMES; the label never "
+        "carries a task signature, model or key.",
+        ["outcome"],
+    )
     # set_function, not a periodic set(): prometheus_client calls these at
     # scrape time, so the reading is always current and the steady-state cost
     # is one attribute read per scrape rather than a background task.
@@ -395,6 +438,7 @@ else:
     RESPONSE_CACHE: Any = _NoopMetric()  # type: ignore[no-redef]
     TOOL_COMPRESS: Any = _NoopMetric()  # type: ignore[no-redef]
     TOOL_COMPRESS_CHARS_SAVED: Any = _NoopMetric()  # type: ignore[no-redef]
+    PLAYBOOK_INJECTIONS: Any = _NoopMetric()  # type: ignore[no-redef]
     LATENCY: Any = _NoopMetric()  # type: ignore[no-redef]
     TTFT: Any = _NoopMetric()  # type: ignore[no-redef]
     BUDGET_REJECTIONS: Any = _NoopMetric()  # type: ignore[no-redef]
@@ -469,6 +513,19 @@ def observe_tool_compress(*, mode: str, kind: str, outcome: str, saved: int) -> 
     TOOL_COMPRESS.labels(mode=mode, kind=kind, outcome=outcome).inc()
     if outcome == "compressed":
         TOOL_COMPRESS_CHARS_SAVED.labels(mode=mode).inc(max(0, saved))
+
+
+def observe_playbook_injection(outcome: str) -> None:
+    """One pre-task playbook injection outcome (core.playbook's read half).
+
+    Called ONCE per relay turn whose feature flag is on, from inside the recall
+    (which classifies the outcome) and from the seam's fail-open catch. The
+    caller passes a value from PLAYBOOK_INJECTION_OUTCOMES; this helper records
+    an unknown value verbatim rather than raising — a metrics call must never
+    fail a turn (the no-op-safe posture every helper here shares), and the
+    tests pin the vocabulary instead.
+    """
+    PLAYBOOK_INJECTIONS.labels(outcome=outcome).inc()
 
 
 def observe_url_guard_resolver_saturated() -> None:

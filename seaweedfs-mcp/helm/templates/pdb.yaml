@@ -1,0 +1,101 @@
+{{- $pdb := .Values.podDisruptionBudget -}}
+{{- $fullname := include "seaweedfs.fullname" . -}}
+{{- if and .Values.master.enabled $pdb.master.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-master
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: master
+spec:
+  maxUnavailable: {{ $pdb.master.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: master
+---
+{{- end }}
+{{- if and .Values.volume.enabled $pdb.volume.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-volume
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: volume
+spec:
+  # maxUnavailable rather than minAvailable: safe at any replica count, and with
+  # three volume servers it still means one drain at a time (which is what keeps
+  # 001 placement satisfiable).
+  maxUnavailable: {{ $pdb.volume.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: volume
+---
+{{- end }}
+{{- if and .Values.filer.enabled $pdb.filer.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-filer
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: filer
+spec:
+  maxUnavailable: {{ $pdb.filer.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: filer
+---
+{{- end }}
+{{- if and .Values.s3.enabled $pdb.s3.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-s3
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: s3
+spec:
+  maxUnavailable: {{ $pdb.s3.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: s3
+{{- end }}
+{{- if and .Values.filerGate.enabled (gt (int .Values.filerGate.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-filer-gate
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: filer-gate
+spec:
+  # Only rendered above one replica: a PDB on a single pod blocks every drain.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: filer-gate
+{{- end }}
+{{- if and .Values.mcp.enabled (gt (int .Values.mcp.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-mcp
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: mcp
+{{- end }}

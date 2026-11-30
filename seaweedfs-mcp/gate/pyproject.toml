@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "filer-gate"
+version = "0.1.0"
+description = "Authenticated reverse proxy (admin key or OIDC SSO + group gate) for the SeaweedFS filer web UI, with HPE branding injection."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+authors = [{ name = "HPE AI Solution Engineering" }]
+dependencies = [
+    "starlette>=1.0",      # ASGI app, router and the endpoints in front of the proxy
+    "uvicorn>=0.30",       # ASGI server (the image CMD)
+    "httpx>=0.28",         # upstream client: request AND response bodies stream through it
+    "pyjwt>=2.10",         # RS256 test tokens (the vendored verifier uses cryptography directly)
+    "cryptography>=43",    # RS256 signature verification in oidc_identity.py
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.0",
+    "ruff",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/filer_gate"]
+
+# Ruff config lives in ../ruff.toml (the fleet-shared file, hardlinked into the
+# repo root): ruff resolves the nearest ruff.toml over this pyproject, so a
+# [tool.ruff] block here would be DEAD — edit the shared file, not this one.
+
+[tool.pytest.ini_options]
+# Tests are async (httpx.AsyncClient + ASGITransport); auto mode keeps them
+# plain `async def` without per-test markers.
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"

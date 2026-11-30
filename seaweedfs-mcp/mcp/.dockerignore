@@ -1,0 +1,12 @@
+# Build context: only what the image actually installs and runs.
+**/__pycache__
+**/*.py[cod]
+.venv
+.venvs
+.pytest_cache
+.ruff_cache
+.mypy_cache
+tests/
+README.md
+Dockerfile
+.dockerignore

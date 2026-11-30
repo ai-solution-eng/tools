@@ -1,0 +1,191 @@
+{
+  "sts": {
+    "issuer": "seaweedfs-sts",
+    "signingKey": "<STS_SIGNING_KEY_BASE64_PEM>",
+    "tokenDuration": "1h",
+    "maxSessionLength": "12h",
+    "accountId": "111122223333"
+  },
+
+  "policy": {
+    "defaultEffect": "Deny",
+    "storeType": "memory"
+  },
+
+  "providers": [
+    {
+      "name": "keycloak-ua",
+      "type": "oidc",
+      "enabled": true,
+      "config": {
+        "issuer": "https://<KEYCLOAK_REALM_URL>",
+        "clientId": "<KEYCLOAK_CLIENT_ID>",
+        "clientSecret": "<KEYCLOAK_CLIENT_SECRET>",
+        "jwksUri": "https://<KEYCLOAK_REALM_URL>/protocol/openid-connect/certs",
+        "tlsCaCert": "<CA_CERT_PATH>",
+        "tlsInsecureSkipVerify": false,
+        "roleMapping": {
+          "rules": [
+            { "claim": "groups", "value": "<GROUP_S3_ADMIN>", "role": "S3Admin" },
+            { "claim": "groups", "value": "<GROUP_S3_READWRITE>", "role": "S3ReadWrite" },
+            { "claim": "groups", "value": "<GROUP_S3_READONLY>", "role": "S3ReadOnly" }
+          ],
+          "defaultRole": ""
+        }
+      }
+    }
+  ],
+
+  "policies": [
+    {
+      "name": "S3AdminAllBuckets",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "AllBucketsAllS3Actions",
+            "Effect": "Allow",
+            "Action": [
+              "s3:ListAllMyBuckets",
+              "s3:CreateBucket",
+              "s3:DeleteBucket",
+              "s3:GetBucketLocation",
+              "s3:ListBucket",
+              "s3:ListBucketVersions",
+              "s3:ListBucketMultipartUploads",
+              "s3:GetObject",
+              "s3:GetObjectVersion",
+              "s3:GetObjectAttributes",
+              "s3:GetObjectAcl",
+              "s3:PutObject",
+              "s3:PutObjectAcl",
+              "s3:GetObjectTagging",
+              "s3:PutObjectTagging",
+              "s3:DeleteObjectTagging",
+              "s3:DeleteObject",
+              "s3:DeleteObjectVersion",
+              "s3:AbortMultipartUpload",
+              "s3:ListMultipartUploadParts"
+            ],
+            "Resource": ["arn:aws:s3:::*", "arn:aws:s3:::*/*"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "S3ReadWriteOneBucket",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "BucketLevel",
+            "Effect": "Allow",
+            "Action": [
+              "s3:ListBucket",
+              "s3:ListBucketMultipartUploads",
+              "s3:GetBucketLocation"
+            ],
+            "Resource": ["arn:aws:s3:::<BUCKET>", "arn:aws:s3:::<BUCKET>/*"]
+          },
+          {
+            "Sid": "ObjectLevel",
+            "Effect": "Allow",
+            "Action": [
+              "s3:GetObject",
+              "s3:GetObjectVersion",
+              "s3:GetObjectAttributes",
+              "s3:PutObject",
+              "s3:PutObjectTagging",
+              "s3:DeleteObject",
+              "s3:DeleteObjectVersion",
+              "s3:AbortMultipartUpload",
+              "s3:ListMultipartUploadParts"
+            ],
+            "Resource": ["arn:aws:s3:::<BUCKET>/*"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "S3ReadOnlyOneBucket",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "BucketLevel",
+            "Effect": "Allow",
+            "Action": [
+              "s3:ListBucket",
+              "s3:GetBucketLocation"
+            ],
+            "Resource": ["arn:aws:s3:::<BUCKET>", "arn:aws:s3:::<BUCKET>/*"]
+          },
+          {
+            "Sid": "ObjectLevel",
+            "Effect": "Allow",
+            "Action": [
+              "s3:GetObject",
+              "s3:GetObjectVersion",
+              "s3:GetObjectAttributes"
+            ],
+            "Resource": ["arn:aws:s3:::<BUCKET>/*"]
+          }
+        ]
+      }
+    }
+  ],
+
+  "roles": [
+    {
+      "roleName": "S3Admin",
+      "roleArn": "arn:aws:iam::role/S3Admin",
+      "description": "Full S3 administrator across every bucket on this gateway.",
+      "maxSessionDuration": 43200,
+      "trustPolicy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": { "Federated": "*" },
+            "Action": ["sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"]
+          }
+        ]
+      },
+      "attachedPolicies": ["S3AdminAllBuckets"]
+    },
+    {
+      "roleName": "S3ReadWrite",
+      "roleArn": "arn:aws:iam::role/S3ReadWrite",
+      "description": "Read and write inside <BUCKET> only.",
+      "maxSessionDuration": 14400,
+      "trustPolicy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": { "Federated": "*" },
+            "Action": ["sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"]
+          }
+        ]
+      },
+      "attachedPolicies": ["S3ReadWriteOneBucket"]
+    },
+    {
+      "roleName": "S3ReadOnly",
+      "roleArn": "arn:aws:iam::role/S3ReadOnly",
+      "description": "Read-only inside <BUCKET> only.",
+      "maxSessionDuration": 3600,
+      "trustPolicy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": { "Federated": "*" },
+            "Action": ["sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"]
+          }
+        ]
+      },
+      "attachedPolicies": ["S3ReadOnlyOneBucket"]
+    }
+  ]
+}

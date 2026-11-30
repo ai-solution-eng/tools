@@ -216,9 +216,7 @@ _caller: contextvars.ContextVar[KeyRecord | None] = contextvars.ContextVar("mcp_
 _resolved_target: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
     "mcp_resolved_target", default=None
 )
-_call_request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "mcp_call_request_id", default=None
-)
+_call_request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("mcp_call_request_id", default=None)
 
 
 def _current_key() -> KeyRecord:
@@ -603,6 +601,13 @@ async def _upstream_session(  # noqa: UP047
     park the caller for 600s (the "frozen console/chat" incident).
     """
     eff_timeout = timeout_s if timeout_s is not None else settings.upstream_timeout_s
+    # CROSS-LAYER JOIN (C3): carry this request's W3C trace context to the
+    # upstream MCP server, so the server's own span continues OUR trace instead
+    # of starting an unrelated one. with_traceparent returns the headers
+    # unchanged when tracing is off, the trace is unsampled, or the caller
+    # already set an explicit traceparent — so the disabled path sends exactly
+    # the headers it sent before.
+    headers = tracing.with_traceparent(headers)
     # Same upstream-TLS contract as the model router (config.py): verify=True
     # unconditional; the site CA bundle rides when configured.
     verify: str | bool = settings.upstream_ca_bundle or True

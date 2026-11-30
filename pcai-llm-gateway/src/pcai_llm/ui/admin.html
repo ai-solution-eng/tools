@@ -462,6 +462,13 @@
     border-radius: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.45;
     white-space: normal; box-shadow: 0 8px 24px rgba(0,0,0,.35); display: none; }
   .tip:hover > .tip-bubble, .tip:focus > .tip-bubble, .tip:focus-within > .tip-bubble { display: block; }
+  /* A table-cell value that is a BUTTON (2026-11-30): the MCP server NAME now
+     opens the tool inspector, so it has to be focusable and clickable — a <b>
+     with an onclick would be a mouse-only affordance. It still has to read as
+     a name, not as chrome, hence no border/background and a dotted underline. */
+  .linkish { border: 0; background: none; padding: 0; cursor: pointer; font: inherit;
+    color: var(--accent, currentColor); text-decoration: underline dotted; text-align: left; }
+  .linkish:hover, .linkish:focus-visible { color: var(--accent); }
   /* Any label that wraps a checkbox is a ROW (checkbox as the bullet), never
      a stacked column — the global label rule above is for form fields. */
   label:has(input[type="checkbox"]) { flex-direction: row; align-items: center; gap: 7px; color: var(--text); }
@@ -529,6 +536,99 @@
     .hamburger { display: grid; }
     header input[type=password] { width: 150px; }
   }
+
+  /* ---- usage over time (2026-11-30) ----------------------------------
+     Hand-rolled inline SVG: the console is served from the gateway pod and
+     must work fully offline, so there is no chart library and nothing is
+     fetched to draw this. The card is hidden until the operator asks for it
+     — the series query walks the ledger per bucket and is the most expensive
+     read on the Usage tab, so it is click-generated, never loaded with the
+     tab. */
+  .u-chart-plot { position: relative; width: 100%; min-height: 200px; }
+  .u-chart-plot svg { display: block; width: 100%; height: auto; }
+  .u-chart-axis { stroke: var(--border); stroke-width: 1; }
+  .u-chart-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 4; opacity: .7; }
+  .u-chart-tick { fill: var(--dim); font-size: 10.5px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .u-chart-cross { stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; }
+  .u-chart-tip { position: absolute; top: 6px; left: 0; z-index: 4; pointer-events: none;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 9px; font-size: 12px; line-height: 1.5; max-width: 320px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+  .u-chart-tip .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+    margin-right: 5px; vertical-align: middle; }
+  .u-chart-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; }
+  .u-chart-key { display: flex; flex-direction: row; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--text); font-weight: 400; }
+  /* Both stroke styles ride the swatch: a legend row showing one colour only
+     would leave the dashed line unexplained, and the two lines of a user are
+     different measures, not two users. */
+  .u-chart-sw { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+  .u-chart-sw i { display: inline-block; width: 16px; height: 0; border-top: 2px solid var(--accent); }
+  .u-chart-sw i.dash { border-top-style: dashed; }
+  .u-chart-key.off { opacity: .45; }
+  .u-chart-key input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--ok); }
+
+  /* ---- MCP server inspector (2026-11-30) -----------------------------
+     The tab could test a server and edit its allowlist, but nothing let an
+     operator LOOK at the live tool surface — what a tool takes, what it
+     returns, whether a grant admits it right now. Two panes on purpose: the
+     LEFT tool list keeps its OWN scrollbar so filtering a 60-tool catalog
+     never drags the description away, and the RIGHT pane scrolls itself. */
+  /* Sizing (2026-11-30): this was a fixed 1040x700 box — half of a 2300px
+     monitor sat empty while a long result still scrolled inside it. It now
+     opens RELATIVE to the viewport, the operator can drag the bottom-right
+     corner (native CSS resize), and the header's max button fills the window.
+     `display: flex` is scoped to [open] on purpose: an author-level display
+     rule on a closed <dialog> beats the UA's `dialog:not([open]){display:none}`
+     and would leave the panel on screen before anything opened it. */
+  /* `margin: auto` is restated because the file's own `* { margin: 0 }` reset
+     beats the UA's dialog:modal centering: without it the panel opens flush to
+     the top-left corner of the top layer, which on a wide monitor looks like a
+     rendering bug rather than a dialog. */
+  dialog.mcp-insp { position: fixed; inset: 0; margin: auto; padding: 0;
+    overflow: hidden; resize: both;
+    width: min(96vw, 1560px); height: min(88vh, 900px);
+    min-width: 640px; min-height: 320px;
+    max-width: 96vw; max-height: 92vh; }
+  dialog.mcp-insp[open] { display: flex; flex-direction: column; }
+  dialog.mcp-insp.mi-max { width: 96vw; height: 92vh; }
+  .mcp-insp .mi-head { flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+    padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .mcp-insp .mi-head h2 { margin: 0; font-size: 15px; }
+  /* The tool list takes a SHARE of the panel, not a constant: 280px is a
+     fifth of a 1560px panel and half of a 640px one, so a resized dialog
+     would otherwise hand all the extra room to the form. minmax() keeps it
+     legible at both ends. */
+  .mcp-insp .mi-body { flex: 1 1 auto; display: grid;
+    grid-template-columns: minmax(200px, 22%) minmax(0, 1fr); min-height: 0; }
+  .mcp-insp .mi-left { display: flex; flex-direction: column; min-height: 0;
+    border-right: 1px solid var(--border); padding: 10px; gap: 8px; }
+  .mcp-insp .mi-left input { width: 100%; }
+  .mcp-insp .mi-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .mcp-insp .mi-right { min-width: 0; min-height: 0; overflow-y: auto; padding: 14px 16px; }
+  .mi-item { display: block; width: 100%; text-align: left; background: none; border: 0;
+    border-radius: 6px; color: var(--text); font: inherit; font-size: 12.5px;
+    padding: 5px 8px; cursor: pointer; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .mi-item:hover { background: rgba(255,255,255,.06); }
+  .mi-item.active { background: rgba(1,169,130,.14); color: var(--accent); font-weight: 600; }
+  .mcp-insp .mi-form { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+  .mcp-insp .mi-field { font-size: 12px; }
+  .mcp-insp .mi-label { font-size: 12px; color: var(--dim); }
+  .mcp-insp .mi-req { color: var(--err); margin-left: 3px; }
+  .mcp-insp .mi-pre { white-space: pre-wrap; word-break: break-word; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-top: 8px;
+    max-height: 320px; overflow: auto; font-family: ui-monospace, monospace; font-size: 12px; }
+  .mcp-insp .mi-json { margin-top: 12px; }
+  .mcp-insp .mi-json summary { cursor: pointer; font-size: 12px; color: var(--dim); }
+  .mcp-insp .mi-json textarea { width: 100%; margin-top: 6px;
+    font-family: ui-monospace, monospace; font-size: 12px; }
+  /* renderToolDesc output inside the pane gets the same indent/mono as the
+     Tools dialog: the global * reset strips list padding and code styling,
+     and this pane is NOT inside #dlg-body where the existing rules live. */
+  #mcp-inspect .tools-desc ul { margin: 2px 0 2px 18px; }
+  #mcp-inspect .tools-desc code { font-family: ui-monospace, monospace; font-size: 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
 
 </style>
 </head>
@@ -1014,11 +1114,43 @@
       <!-- Page-wide refresh: sits at the TOP of the tab and reloads EVERYTHING
            below it (rollups, ledger, AND the pricing editor) — not just the
            ledger rows it used to hover over. -->
-      <button class="ghost mini" id="u-reload" title="Reload totals, rollups, prices and the ledger">↻ refresh</button>
+      <!-- Usage over time (2026-11-30): the series is a per-user token chart
+           for the window the By-key table is showing. The button sits with
+           the page-wide refresh because both act on the WHOLE tab; the card
+           itself stays hidden until clicked (see #u-chart-card). -->
+      <span style="display:flex;gap:8px;align-items:center">
+        <button class="ghost mini" id="u-chart-btn" title="Render the per-user token time series for the window selected in the By-key Window control below — generated on click because the query is expensive">▤ usage over time</button>
+        <button class="ghost mini" id="u-reload" title="Reload totals, rollups, prices and the ledger">↻ refresh</button>
+      </span>
     </div>
     <table id="usage-summary"><thead>
       <tr><th>Requests</th><th>Input tokens</th><th>Output tokens</th><th>Cached tokens</th><th title="token-weighted: cached input ÷ total input tokens — upstream prompt-cache hits (vLLM/SGLang) ride OK rows as cached_tokens, so the rate is the honest 'how much did the cache save us' number (embedding-cache full hits stay in the ledger rows below)">Cache hit rate</th><th>Cost (USD)</th><th title="what budgets actually consumed: tokens × the billing fraction in force (off-peak discounts show here, true usage stays in the columns left of it)">Billed tokens</th><th title="cost × billing fraction — the budget-gate view of spend">Billed cost</th></tr>
     </thead><tbody></tbody></table>
+    <!-- Usage over time: hidden by default and NOT fetched until the first
+         click. The query buckets the whole ledger per user; it is the most
+         expensive read on this tab, and the operator asked for on-click
+         generation rather than a chart that costs a query on every visit.
+         The plot is hand-rolled inline SVG — nothing here is fetched. -->
+    <div class="card" id="u-chart-card" hidden>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">Usage over time</h3>
+        <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label style="flex-direction:row;align-items:center;gap:6px;font-size:12px">bucket
+            <select id="u-chart-bucket">
+              <option value="auto" selected>auto</option>
+              <option value="hour">hour</option>
+              <option value="day">day</option>
+              <option value="week">week</option>
+            </select>
+          </label>
+          <button class="ghost mini" type="button" id="u-chart-render" title="Re-query the series for the current window and bucket">↻ render</button>
+          <button class="ghost mini" type="button" id="u-chart-close" title="Close the chart — the next open re-queries">✕ close</button>
+        </span>
+      </div>
+      <div class="u-chart-plot" id="u-chart-plot"><p class="muted">loading…</p></div>
+      <div class="u-chart-legend" id="u-chart-legend"></div>
+      <p class="hint" id="u-chart-caption"></p>
+    </div>
     <h3>By model</h3>
     <table id="usage-by-model"><thead>
       <tr><th data-sort="model">Model</th><th data-sort="requests">Requests</th><th data-sort="input_tokens">Input</th><th data-sort="output_tokens">Output</th><th data-sort="cached_tokens">Cached</th><th data-sort="cache_hit_rate_pct" title="cached input ÷ input tokens (token-weighted)">Cache rate</th><th data-sort="cost_usd">Cost (USD)</th><th data-sort="billable_tokens" title="tokens charged against period budgets: (total − cached × exemption) × off-peak fraction — the SAME number the team envelope&#39;s Spent counts">Billable</th><th data-sort="billed_cost_usd">Billed cost</th></tr>
@@ -1501,6 +1633,31 @@
   <div style="text-align:right;margin-top:12px"><button class="ghost" onclick="document.getElementById('dlg').close()">Close</button></div>
 </dialog>
 
+<!-- MCP server inspector (2026-11-30). Declared here beside #dlg, NOT inside
+     the MCP section: a dialog belongs to the top layer, and keeping it out of
+     a lazily-activated section means the inspector does not inherit that
+     section's display state or its scroll position. The server NAME in the
+     table opens it; the row's allowlist button keeps the old Tools dialog
+     reachable. -->
+<dialog id="mcp-inspect" class="mcp-insp">
+  <div class="mi-head">
+    <h2 id="mi-title">MCP server</h2>
+    <span class="muted" id="mi-count"></span>
+    <span style="margin-left:auto"></span>
+    <button class="ghost mini" type="button" id="mi-max" title="Fill the window — or drag the panel's bottom-right corner to size it">⤢</button>
+    <button class="ghost mini" type="button" id="mi-close" title="Close the inspector">✕ close</button>
+  </div>
+  <div class="mi-body">
+    <aside class="mi-left">
+      <input id="mi-filter" type="search" placeholder="filter tools…" aria-label="Filter the tool list">
+      <div class="mi-list" id="mi-list"><p class="muted">no server selected</p></div>
+    </aside>
+    <div class="mi-right" id="mi-right">
+      <div id="mi-pane"><p class="muted">no server selected</p></div>
+    </div>
+  </div>
+</dialog>
+
 <script>
 (() => {
 const $ = id => document.getElementById(id);
@@ -1699,11 +1856,20 @@ async function api(path, opts = {}) {
   if (!key()) throw new Error('enter the admin key first');
   const t0 = performance.now();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);   // no request hangs unbounded
+  // Budget is per-call since the MCP inspector landed: 20 s bounds every
+  // console request, but the inspector EXECUTES a tool whose server-side
+  // ceiling is 120 s, so a 30 s query would be aborted here while the
+  // upstream was still working — the operator reads a timeout as a failure
+  // that never happened. Callers that need a longer leash pass timeoutMs.
+  const budgetMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 20000;
+  const timer = setTimeout(() => ctrl.abort(), budgetMs);   // no request hangs unbounded
+  // timeoutMs is OUR knob, not a fetch option: leaving it in the spread would
+  // hand an unknown property to fetch (inert today, a trap the day it is not).
+  const { timeoutMs: _timeoutMs, ...fetchOpts } = opts;
   let r;
   try {
     r = await fetch('/admin' + path, {
-      ...opts,
+      ...fetchOpts,
       signal: ctrl.signal,
       headers: { 'Authorization': 'Bearer ' + key(), 'X-API-Key': key(), 'Content-Type': 'application/json',
              // X-API-Key rides along for SSO-chained deployments: behind the
@@ -1717,7 +1883,7 @@ async function api(path, opts = {}) {
     });
   } catch (e) {
     reportError(`[fetch] ${opts.method || 'GET'} ${path} — ` +
-      (e.name === 'AbortError' ? 'TIMED OUT after 20s' : e.message));
+      (e.name === 'AbortError' ? 'TIMED OUT after ' + (budgetMs / 1000) + 's' : e.message));
     throw e;
   } finally { clearTimeout(timer); }
   const ms = Math.round(performance.now() - t0);
@@ -3536,9 +3702,15 @@ window.deleteProfile = (btn, id) => withBtn(btn, async () => {
 function mcpNameCell(sv) {
   const name = esc(sv.name);
   const desc = (sv.description || '').trim();
-  if (!desc) return '<b>' + name + '</b>';
-  return '<b class="tip" tabindex="0">' + name +
-    '<span class="tip-bubble" role="tooltip">' + esc(desc) + '</span></b>';
+  // The name is the way IN to the tool inspector (2026-11-30). It has to be a
+  // real <button>: a <b> with an onclick is mouse-only, and the row's own
+  // buttons are for MUTATING the server, not for looking at it. The
+  // description bubble rides along unchanged — hover/focus still explains the
+  // server, click opens the live tool surface.
+  const open = ' data-name="' + name + '" onclick="inspectMcp(this)"';
+  if (!desc) return '<button type="button" class="linkish"' + open + '>' + name + '</button>';
+  return '<button type="button" class="linkish tip" tabindex="0"' + open + '>' + name +
+    '<span class="tip-bubble" role="tooltip">' + esc(desc) + '</span></button>';
 }
 
 // Place the bubble under its name, kept inside the viewport. Fixed
@@ -3578,6 +3750,11 @@ async function loadMcpServers() {
      <td><div class="rowacts">
            <button class="ghost mini" data-name="${esc(sv.name)}" onclick="testMcp(this)">test</button>
            <button class="ghost mini" data-name="${esc(sv.name)}" onclick="editMcp(this)">edit</button>
+           <!-- The NAME now opens the inspector, so the allowlist editor
+                needs its own way in: without this button the only route to
+                the tool checkboxes would be a successful connection test. -->
+           <button class="ghost mini wide" data-name="${esc(sv.name)}" onclick="viewTools(this)"
+             title="view the live tools and edit this server's allowlist">allowlist</button>
          </div>
          <div class="rowres"><span class="mcp-test" data-server="${esc(sv.name)}"></span></div></td></tr>`).join('')
     || '<tr><td colspan="7" class="muted">none registered</td></tr>';
@@ -3716,6 +3893,412 @@ window.viewTools = async el => {
     }
   } catch (e) { banner(e.message, 'error', 5000); }
 };
+// ---- MCP server inspector (2026-11-30) ---------------------------------
+// The tab could test a server and edit its allowlist, but nothing let an
+// operator LOOK at the live tool surface: what a tool takes, what it returns,
+// whether a grant admits it right now. "The model keeps calling this tool
+// wrong" was answered by reading the MCP server's source.
+//
+// The catalog is fetched ONCE PER OPEN and never cached across opens — the
+// whole point is seeing the surface as it is NOW, and a cached tool list is
+// how an operator ends up editing an allowlist for tools the server no longer
+// has.
+const miState = { server: '', data: null, tools: [], tool: '' };
+
+// inputSchema -> field descriptors. PURE (no DOM) so the node test can drive
+// it directly. The textarea rule is deliberately dumb: a STRING whose
+// description is longer than 80 characters becomes a textarea, because a long
+// description is the tell for a prose/query argument and a one-line input
+// hides the shape of what the operator is writing.
+function miSchemaFields(schema) {
+  const props = (schema && schema.properties) || {};
+  const req = (schema && schema.required) || [];
+  const need = new Set(Array.isArray(req) ? req : []);
+  return Object.keys(props).map(function (key) {
+    const p = props[key] || {};
+    const ty = Array.isArray(p.type)
+      ? p.type.filter(function (x) { return x && x !== 'null'; })[0]
+      : p.type;
+    let kind = 'text';
+    if (Array.isArray(p.enum) && p.enum.length) kind = 'enum';
+    else if (ty === 'boolean') kind = 'bool';
+    else if (ty === 'integer') kind = 'int';
+    else if (ty === 'number') kind = 'num';
+    else if (ty === 'array') kind = 'array';
+    else if (ty === 'object') kind = 'object';
+    else if (ty === 'string' && String(p.description || '').length > 80) kind = 'textarea';
+    return {
+      key: String(key),
+      label: String(p.title || key),
+      kind: kind,
+      required: need.has(key),
+      hint: String(p.description || ''),
+      def: p.default === undefined ? null : p.default,
+      options: Array.isArray(p.enum) ? p.enum.slice() : [],
+    };
+  });
+}
+
+function miFieldHtml(f, i) {
+  const id = 'mi-f' + i;
+  const attrs = 'id="' + id + '" data-mi-key="' + esc(f.key) + '" data-mi-kind="' + esc(f.kind) + '"';
+  const def = f.def == null ? '' : (typeof f.def === 'string' ? f.def : JSON.stringify(f.def));
+  let ctl;
+  if (f.kind === 'bool') {
+    ctl = '<input type="checkbox" ' + attrs + (f.def === true ? ' checked' : '') + '>';
+  } else if (f.kind === 'enum') {
+    ctl = '<select ' + attrs + '><option value="">—</option>' + f.options.map(function (o) {
+      const v = String(o);
+      return '<option value="' + esc(v) + '"' + (String(def) === v ? ' selected' : '') + '>' + esc(v) + '</option>';
+    }).join('') + '</select>';
+  } else if (f.kind === 'array' || f.kind === 'object') {
+    ctl = '<textarea ' + attrs + ' rows="3" spellcheck="false" placeholder="' +
+      (f.kind === 'array' ? '[]' : '{}') + '">' + esc(def) + '</textarea>';
+  } else if (f.kind === 'textarea') {
+    ctl = '<textarea ' + attrs + ' rows="3">' + esc(def) + '</textarea>';
+  } else if (f.kind === 'int' || f.kind === 'num') {
+    ctl = '<input type="number" ' + attrs + ' step="' + (f.kind === 'int' ? '1' : 'any') +
+      '" value="' + esc(def) + '">';
+  } else {
+    ctl = '<input type="text" ' + attrs + ' value="' + esc(def) + '">';
+  }
+  return '<label class="mi-field"><span class="mi-label">' + esc(f.label) +
+    (f.required ? '<span class="mi-req" title="required">*</span>' : '') + '</span>' +
+    ctl + (f.hint ? '<span class="hint">' + esc(f.hint) + '</span>' : '') + '</label>';
+}
+
+function miFormHtml(fields, schema) {
+  if (!fields.length) {
+    // No declared properties: ONE JSON textarea IS the whole arguments object
+    // (the always-present escape hatch below stays available too, and this
+    // box wins because it is the form area).
+    return '<label class="mi-field"><span class="mi-label">Arguments (JSON object) — ' +
+      (schema ? 'this tool declares no properties' : 'this tool declares no inputSchema') +
+      '</span><textarea id="mi-raw" rows="4" spellcheck="false" placeholder="{}"></textarea></label>';
+  }
+  return fields.map(miFieldHtml).join('');
+}
+
+// Field values -> the arguments object. An EMPTY OPTIONAL field is OMITTED,
+// never sent as '': most tools treat a present-but-empty string as a real
+// value, so '' silently means something different from absent. A boolean is
+// always sent — false is a value, not an absence.
+function miArgsFromForm() {
+  const args = {};
+  document.querySelectorAll('#mi-form [data-mi-key]').forEach(el => {
+    const key = el.dataset.miKey;
+    const kind = el.dataset.miKind;
+    if (kind === 'bool') { args[key] = !!el.checked; return; }
+    const raw = el.value;
+    if (raw === '') return;
+    if (kind === 'int' || kind === 'num') {
+      const n = Number(raw);
+      if (isFinite(n)) args[key] = n;
+      return;
+    }
+    if (kind === 'array' || kind === 'object') { args[key] = JSON.parse(raw); return; }
+    args[key] = raw;
+  });
+  return args;
+}
+
+// Whichever source is ACTIVE wins. With generated fields the form wins and a
+// filled escape hatch is called out in the status line — a silently ignored
+// argument box is how someone spends an hour wondering why their hand-built
+// payload did nothing.
+function miArgs() {
+  const fields = document.querySelectorAll('#mi-form [data-mi-key]');
+  const rawBox = $('mi-json');
+  const raw = rawBox ? rawBox.value.trim() : '';
+  if (fields.length) {
+    try {
+      return { ok: true, source: 'form', args: miArgsFromForm(), ignoredRaw: !!raw };
+    } catch (e) {
+      return { ok: false, error: 'a JSON field is not valid JSON: ' + e.message };
+    }
+  }
+  const inline = $('mi-raw');
+  const text = (inline && inline.value.trim()) || raw;
+  if (!text) return { ok: true, source: 'empty', args: {}, ignoredRaw: false };
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    return { ok: false, error: 'arguments are not valid JSON: ' + e.message };
+  }
+  // The invoke body is {"arguments": {...}} and the server types it as an
+  // OBJECT: an array or a bare scalar would come back as a pydantic 422 whose
+  // text is a schema dump. Say the real thing instead.
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'arguments must be a JSON object (not an array or a scalar)' };
+  }
+  return { ok: true, source: 'json', args: parsed, ignoredRaw: false };
+}
+
+function miTool() {
+  const name = miState.tool;
+  return (miState.tools || []).find(function (t) { return String(t.tool || '') === name; }) || null;
+}
+
+function miRenderList() {
+  const box = $('mi-list');
+  if (!box) return;
+  const q = String(($('mi-filter') && $('mi-filter').value) || '').trim().toLowerCase();
+  const rows = (miState.tools || []).filter(function (t) {
+    return !q || String(t.tool || '').toLowerCase().indexOf(q) >= 0;
+  });
+  box.innerHTML = rows.length ? rows.map(function (t) {
+    const name = String(t.tool || '');
+    const on = name === miState.tool;
+    return '<button type="button" class="mi-item' + (on ? ' active' : '') + '" data-mi-tool="' + esc(name) + '">' +
+      esc(name) + (t.allowed === false ? ' <span class="pill off">denied</span>' : '') + '</button>';
+  }).join('') : '<p class="muted">' +
+    ((miState.tools || []).length ? 'no tool matches the filter' : 'this server exposes no tools') + '</p>';
+}
+
+function miSelectTool(name) {
+  miState.tool = String(name || '');
+  miRenderList();
+  miRenderPane();
+}
+
+function miRenderPane() {
+  const pane = $('mi-pane');
+  if (!pane) return;
+  const t = miTool();
+  if (!t) { pane.innerHTML = '<p class="muted">pick a tool on the left</p>'; return; }
+  const policy = (miState.data && miState.data.policy) || 'unknown';
+  const allowed = t.allowed !== false;
+  const ann = t.annotations || {};
+  const badges = [
+    '<span class="pill' + (policy === 'all' ? ' on' : '') + '">policy: ' + esc(policy) + '</span>',
+    '<span class="pill ' + (allowed ? 'on' : 'off') + '">' + (allowed ? 'admitted' : 'not admitted') + '</span>',
+  ];
+  if (ann.readOnlyHint === true) badges.push('<span class="pill on" title="the server annotates this tool as read-only">read-only</span>');
+  if (ann.destructiveHint === true) badges.push('<span class="pill off" title="the server annotates this tool as destructive">destructive</span>');
+  if (ann.idempotentHint === true) badges.push('<span class="pill" title="safe to repeat">idempotent</span>');
+  if (ann.openWorldHint === true) badges.push('<span class="pill warn" title="touches an open world (external systems)">open-world</span>');
+  // renderToolDesc, never innerHTML: descriptions are UPSTREAM semi-trusted
+  // text and a hostile server can put anything in one.
+  const desc = t.description
+    ? '<div class="tools-desc">' + renderToolDesc(t.description) + '</div>'
+    : '<p class="muted">this tool carries no description</p>';
+  const schema = t.inputSchema || null;
+  const fields = miSchemaFields(schema);
+  pane.innerHTML =
+    '<h2 style="margin:0 0 8px">' + esc(String(t.tool || '')) + '</h2>' +
+    '<div>' + badges.join('') + '</div>' +
+    '<div style="margin-top:10px">' + desc + '</div>' +
+    '<div class="mi-form" id="mi-form">' + miFormHtml(fields, schema) + '</div>' +
+    '<div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap">' +
+      '<button class="btn" type="button" id="mi-run">Execute</button>' +
+      '<span class="muted" id="mi-status"></span>' +
+    '</div>' +
+    '<div id="mi-result"></div>' +
+    '<details class="mi-json"><summary>Raw JSON arguments — the escape hatch for a shape the form cannot express</summary>' +
+      '<div class="hint">While the generated form above has fields, the FORM wins and this box is ignored (the status line says so). ' +
+      'It is the whole arguments object only when the tool declares no properties.</div>' +
+      '<textarea id="mi-json" rows="4" spellcheck="false" placeholder="JSON object"></textarea>' +
+    '</details>';
+  $('mi-run').addEventListener('click', miExecute);
+}
+
+function miRenderResult(j, got, wallMs) {
+  const status = $('mi-status');
+  const out = $('mi-result');
+  if (!out) return;
+  const ok = !!(j && j.ok);
+  const isErr = !!(j && j.is_error);
+  const ms = j && typeof j.elapsed_ms === 'number' ? j.elapsed_ms : wallMs;
+  const blocks = (j && Array.isArray(j.content)) ? j.content : [];
+  const text = blocks.filter(function (b) { return b && b.type === 'text' && typeof b.text === 'string'; })
+    .map(function (b) { return b.text; }).join('\n');
+  const other = blocks.filter(function (b) { return !(b && b.type === 'text'); });
+  if (status) {
+    status.innerHTML =
+      '<span class="pill ' + (ok && !isErr ? 'on' : 'off') + '">' +
+        (ok ? (isErr ? 'tool error' : 'ok') : 'not ok') + '</span> ' +
+      '<span class="muted">' + esc(String(ms)) + ' ms · admitted: ' + (j && j.admitted ? 'yes' : 'no') +
+      (got && got.ignoredRaw ? ' · raw JSON ignored (the generated form won)' : '') + '</span>';
+  }
+  // An upstream tool error (ok:false) is an ANSWER, not a silent failure: its
+  // text is the whole point of the call, so it renders in the result body.
+  const human = text || (other.length
+    ? 'this result carries ' + other.length + ' non-text block(s) — see the JSON below'
+    : '(no text content)');
+  out.innerHTML =
+    '<pre class="mi-pre">' + esc(human) + '</pre>' +
+    (other.length ? '<div class="hint">non-text blocks: ' +
+      esc(other.map(function (b) { return String(b && b.type); }).join(', ')) + '</div>' : '') +
+    '<details class="mi-json" style="margin-top:8px"><summary>Full JSON result</summary>' +
+      '<pre class="mi-pre">' + esc(JSON.stringify(j, null, 2)) + '</pre></details>';
+}
+
+async function miExecute() {
+  const btn = $('mi-run');
+  const status = $('mi-status');
+  const out = $('mi-result');
+  const t = miTool();
+  if (!t || (btn && btn.disabled)) return;
+  const got = miArgs();
+  if (!got.ok) {
+    if (status) status.innerHTML = '<span class="st-err">' + esc(got.error) + '</span>';
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (status) status.innerHTML = '<span class="muted">calling…</span>';
+  const t0 = performance.now();
+  try {
+    // BOTH path segments are encodeURIComponent'd: a tool name can carry a
+    // slash ('fs/read') and would otherwise address a different route.
+    const url = '/mcp-servers/' + encodeURIComponent(miState.server) +
+      '/tools/' + encodeURIComponent(String(t.tool || '')) + '/invoke';
+    // 125 s: the route's own upstream ceiling is 120 s, so the browser must not
+    // give up first (api()'s default 20 s would abort a legitimately slow tool).
+    const j = await api(url, { method: 'POST', body: { arguments: got.args }, timeoutMs: 125000 });
+    miRenderResult(j, got, Math.round(performance.now() - t0));
+  } catch (e) {
+    // api() already folds the HTTP status and the detail string into the
+    // message, so a 404/502 says WHY instead of just failing.
+    if (status) status.innerHTML = '<span class="pill off">error</span>';
+    if (out) out.innerHTML = '<p class="st-err">' + esc(e.message) + '</p>';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+window.inspectMcp = async el => {
+  const name = typeof el === 'string' ? el : (el && el.dataset ? el.dataset.name : '');
+  if (!name) return;
+  miState.server = name;
+  miState.data = null;
+  miState.tools = [];
+  miState.tool = '';
+  $('mi-title').textContent = name;
+  $('mi-count').textContent = 'loading…';
+  $('mi-filter').value = '';
+  $('mi-list').innerHTML = '<p class="muted">loading tools…</p>';
+  $('mi-pane').innerHTML = '<p class="muted">loading tools…</p>';
+  const d = $('mcp-inspect');
+  if (d && !d.open) { miRestoreSize(); d.showModal(); }
+  try {
+    const j = await api('/mcp-servers/' + encodeURIComponent(name) + '/tools');
+    // A slow response for a server the operator has already clicked away
+    // from must not paint over the newer selection.
+    if (miState.server !== name) return;
+    miState.data = j || {};
+    miState.tools = Array.isArray(j && j.tools) ? j.tools : [];
+    $('mi-count').textContent = miState.tools.length + ' tool(s) · ' + (miState.data.policy || 'unknown') + ' policy';
+    miRenderList();
+    if (miState.tools.length) miSelectTool(String(miState.tools[0].tool || ''));
+    else $('mi-pane').innerHTML = '<p class="muted">this server exposes no tools</p>';
+  } catch (e) {
+    if (miState.server !== name) return;
+    $('mi-count').textContent = 'unavailable';
+    $('mi-list').innerHTML = '<p class="muted">catalog unavailable</p>';
+    $('mi-pane').innerHTML = '<p class="st-err">the tool catalog could not be loaded: ' + esc(e.message) + '</p>';
+  }
+};
+$('mi-close').addEventListener('click', () => $('mcp-inspect').close());
+
+// ---- inspector sizing + dismissal (2026-11-30) ---------------------------
+// The panel is resizable (CSS `resize: both`), the header button fills the
+// window, and the chosen size is remembered for the SESSION so the second open
+// is already right. Saved on close, not on every pointermove: the native resize
+// drag has no end event worth trusting, and close is the moment the operator
+// has stopped caring about it.
+const MI_SIZE_KEY = 'pcai-admin-mcp-insp-size';
+const MI_MAX_TITLE = "Fill the window — or drag the panel's bottom-right corner to size it";
+
+// The size is captured WHILE the panel is open, never inside the close handler:
+// a closed <dialog> is display:none, so getBoundingClientRect() reads 0x0 there
+// and `open` is already false by the time the event fires — measuring at close
+// silently persisted nothing. A ResizeObserver is also the only signal a native
+// CSS resize drag emits: it has no event of its own.
+let miSizeObserver = null;
+let miLastSize = null;
+let miPersistTimer = null;
+
+function miPersistSize() {
+  const d = $('mcp-inspect');
+  if (!d || !d.open) return;
+  const r = d.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  miLastSize = { w: Math.round(r.width), h: Math.round(r.height) };
+  sessionStore.set(MI_SIZE_KEY, JSON.stringify({
+    w: miLastSize.w, h: miLastSize.h, max: d.classList.contains('mi-max'),
+  }));
+}
+
+function miWatchSize() {
+  const d = $('mcp-inspect');
+  if (!d || miSizeObserver || typeof ResizeObserver === 'undefined') return;
+  miSizeObserver = new ResizeObserver(() => {
+    if (!d.open) return;
+    const r = d.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    miLastSize = { w: Math.round(r.width), h: Math.round(r.height) };
+    // Persisted HERE, debounced, not in a close handler: a closed <dialog> is
+    // display:none, so its box cannot be measured from the close event (which
+    // is queued rather than synchronous anyway), and a tab closed mid-drag
+    // should still come back at the size the operator chose.
+    clearTimeout(miPersistTimer);
+    miPersistTimer = setTimeout(miPersistSize, 120);
+  });
+  miSizeObserver.observe(d);
+  // Second, independent path: a native resize drag ENDS with a mouseup on the
+  // dialog (the handle is the UA's pseudo-element, so the event targets the
+  // element). Observer delivery is a frame late in some engines, and a panel
+  // resized and closed in the same beat would otherwise remember the old size.
+  d.addEventListener('mouseup', () => {
+    if (d.open) { clearTimeout(miPersistTimer); miPersistSize(); }
+  });
+}
+
+function miRestoreSize() {
+  const d = $('mcp-inspect');
+  if (!d) return;
+  let saved = null;
+  try { saved = JSON.parse(sessionStore.get(MI_SIZE_KEY) || 'null'); } catch (e) { saved = null; }
+  const max = !!(saved && saved.max);
+  d.classList.toggle('mi-max', max);
+  // Inline size ONLY for a size the operator dragged. Leaving it unset keeps the
+  // CSS defaults, which are viewport-relative — so the panel opens sensibly on a
+  // different monitor instead of replaying yesterday's pixel box.
+  d.style.width = saved && saved.w && !max ? saved.w + 'px' : '';
+  d.style.height = saved && saved.h && !max ? saved.h + 'px' : '';
+  $('mi-max').title = max ? 'Restore the previous size' : MI_MAX_TITLE;
+}
+
+$('mi-max').addEventListener('click', () => {
+  const d = $('mcp-inspect');
+  if (!d) return;
+  const max = !d.classList.contains('mi-max');
+  d.classList.toggle('mi-max', max);
+  // The class sets the size; an inline size from an earlier drag would win.
+  d.style.width = '';
+  d.style.height = '';
+  $('mi-max').title = max ? 'Restore the previous size' : MI_MAX_TITLE;
+});
+
+// Backdrop click closes. Escape already does (native <dialog>) and the close
+// button is explicit, but the panel is big enough to read as a page — clicking
+// the dimmed area must behave like every other overlay in this console. The
+// RECT test matters: Chrome's native resize handle also targets the dialog
+// element itself, and a panel that vanishes mid-drag is unusable.
+$('mcp-inspect').addEventListener('click', ev => {
+  const d = $('mcp-inspect');
+  if (!d || ev.target !== d) return;
+  const r = d.getBoundingClientRect();
+  if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) d.close();
+});
+miWatchSize();
+$('mi-filter').addEventListener('input', () => miRenderList());
+$('mi-list').addEventListener('click', ev => {
+  const b = ev.target && ev.target.closest ? ev.target.closest('[data-mi-tool]') : null;
+  if (b) miSelectTool(b.getAttribute('data-mi-tool'));
+});
+
 $('m-save').onclick = guarded('m-save', async () => {
   try {
     const editing = editingMcp;
@@ -4211,6 +4794,34 @@ function renderUsageByKey() {
   wireUsageSort('usage-by-key', 'key');
 }
 
+// The Usage tab's ONE window->args helper. The summary/by-key tables AND the
+// usage-over-time chart read the same #usage-window selection through it, so
+// the chart can never plot a span the table above it is not showing — and a
+// second copy of this range math is exactly how the two would drift apart.
+// {ok:false} means a half-typed custom range: the caller says so out loud
+// instead of silently falling back to the Max window.
+function usageWindowArgs() {
+  const winSel = $('usage-window');
+  const winDays = winSel ? winSel.value : '366';
+  if (winDays === 'custom') {
+    const cStart = $('usage-custom-start');
+    const cEnd = $('usage-custom-end');
+    const sv = cStart ? cStart.value : '';
+    const ev = cEnd ? cEnd.value : '';
+    if (!sv || !ev) return { ok: false, isCustom: true, winDays: winDays };
+    // datetime-local values are wall-clock with NO zone suffix: new Date(v)
+    // reads them in the BROWSER's zone and toISOString() bakes that local
+    // offset into the wire value — the server (which 400s tz-naive strings)
+    // sees a real instant, never container-local guesswork.
+    return { ok: true, isCustom: true, winDays: winDays,
+      qs: '?since=' + encodeURIComponent(new Date(sv).toISOString()) +
+          '&until=' + encodeURIComponent(new Date(ev).toISOString()),
+      customMs: new Date(ev).getTime() - new Date(sv).getTime() };
+  }
+  const winSince = new Date(Date.now() - Number(winDays) * 86400000).toISOString();
+  return { ok: true, isCustom: false, winDays: winDays, qs: '?since=' + encodeURIComponent(winSince) };
+}
+
 async function loadUsage() {
   // WINDOW (2026-10-26): the endpoint is bounded to the last 30 days by
   // default, which made a growing lifetime total look like it was DROPPING --
@@ -4249,30 +4860,16 @@ async function loadUsage() {
   const winDays = winSel ? winSel.value : '366';
   const isCustom = winDays === 'custom';
   if (cBox) cBox.style.display = isCustom ? '' : 'none';
-  let sumUrl = '/usage/summary';
-  let customMs = null;
-  if (isCustom) {
-    const sv = cStart ? cStart.value : '';
-    const ev = cEnd ? cEnd.value : '';
-    if (sv && ev) {
-      // datetime-local values are wall-clock with NO zone suffix: new Date(v)
-      // reads them in the BROWSER's zone and toISOString() bakes that local
-      // offset into the wire value — the server (which 400s tz-naive
-      // strings) sees a real instant, never container-local guesswork.
-      sumUrl += '?since=' + encodeURIComponent(new Date(sv).toISOString()) +
-                '&until=' + encodeURIComponent(new Date(ev).toISOString());
-      customMs = new Date(ev).getTime() - new Date(sv).getTime();
-    } else {
-      // Incomplete range: skip the fetch and say so — a half-typed range
-      // must not silently render the Max window as if it were the custom one.
-      const note0 = $('usage-window-note');
-      if (note0) note0.textContent = 'custom range: pick both a start and an end';
-      return;
-    }
-  } else {
-    const winSince = new Date(Date.now() - Number(winDays) * 86400000).toISOString();
-    sumUrl += '?since=' + encodeURIComponent(winSince);
+  const win = usageWindowArgs();
+  if (!win.ok) {
+    // Incomplete range: skip the fetch and say so — a half-typed range must
+    // not silently render the Max window as if it were the custom one.
+    const note0 = $('usage-window-note');
+    if (note0) note0.textContent = 'custom range: pick both a start and an end';
+    return;
   }
+  const sumUrl = '/usage/summary' + win.qs;
+  const customMs = win.customMs || null;
   const sum = await api(sumUrl);
   const winNote = $('usage-window-note');
   const maxDays = sum && sum.window && sum.window.max_days;
@@ -4363,6 +4960,9 @@ async function loadUsage() {
       <td>${fmtUSD(r2.cost_usd)}</td><td>${esc(r2.status)}</td><td>${r2.latency_ms}</td></tr>`).join('')
     || '<tr><td colspan="13" class="muted">no requests recorded yet</td></tr>';
   refreshFilterSelects();
+  // A chart for a different window than the table above it is a lie the
+  // operator cannot see, so an open chart follows every reload of the tab.
+  if (uChartState.open) uChartLoad().catch(e => banner(e.message, 'error', 5000));
 }
 async function loadCostsEditor() {
   await loadModels();
@@ -4411,6 +5011,385 @@ window.deletePrice = async el => {
     await loadCostsEditor();
   } catch (e) { banner(e.message, 'error', 6000); }
 };
+
+// ---------- usage over time (2026-11-30) --------------------------------
+// A per-user token chart for the window the By-key table is showing. WHY a
+// button and not a card that loads with the tab: the series buckets the whole
+// ledger once per user, and on a Max window that is the most expensive read
+// on the page — the operator asked for on-click generation, so the first
+// click pays for it and nothing else does.
+//
+// Hand-rolled inline SVG. The console is served from the gateway pod and must
+// work fully offline: no chart library, no CDN, no fetched image. TWO lines
+// per user share one colour — solid = cache-free input tokens, dashed =
+// output — because input-vs-output is the comparison that explains a bill,
+// and eight colours are about the most a legend can carry before it stops
+// being readable.
+const U_CHART_COLORS = ['#01a982', '#4b8bbe', '#d9a036', '#c76b9b', '#7f6ce0', '#e05252', '#3fa7d6', '#8fb339'];
+const U_CHART_MAX_USERS = 8;
+const U_CHART_PAD = { l: 54, r: 14, t: 12, b: 26 };
+const uChartState = { open: false, data: null, hidden: new Set(), bucket: 'auto', geom: null, lastW: 0 };
+
+// Compact token counts for axis ticks: 1.2k / 3.4M. The page's fmtInt is
+// grouped decimal ('1,234,567') and would overflow a 54px axis gutter.
+function uFmtTok(v) {
+  const n = +v || 0;
+  const a = Math.abs(n);
+  if (a === 0) return '0';
+  if (a < 1000) return a < 10 && !Number.isInteger(n) ? String(+n.toFixed(2)) : String(Math.round(n));
+  if (a < 1e6) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+  if (a < 1e9) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  return (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
+}
+
+// Round the axis ceiling up to 1/2/2.5/5 x a power of ten, so the five ticks
+// land on readable numbers instead of 17,431 / 34,862 / ...
+function uChartNiceMax(v) {
+  if (!(v > 0)) return 1;
+  const exp = Math.pow(10, Math.floor(Math.log10(v)));
+  const f = v / exp;
+  const nice = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+  return nice * exp;
+}
+
+// Default visibility: the top N users by TOTAL tokens. With 40 users on the
+// server the chart would otherwise be 80 lines of noise; the legend's
+// checkboxes are how the rest come back.
+function uChartDefaults(series) {
+  const order = series.map((s, i) => ({ i: i, tot: (+s.total_input_uncached || 0) + (+s.total_output || 0) }))
+    .sort((a, b) => b.tot - a.tot);
+  const keep = new Set(order.slice(0, U_CHART_MAX_USERS).map(o => o.i));
+  uChartState.hidden = new Set(series.map((s, i) => i).filter(i => !keep.has(i)));
+}
+
+function uChartPoly(vals, xAt, yAt, col, dash) {
+  if (!vals.length) return '';
+  const pts = vals.map((v, i) => xAt(i).toFixed(1) + ',' + yAt(v).toFixed(1)).join(' ');
+  return '<polyline fill="none" stroke="' + esc(col) + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"' + dash + ' points="' + pts + '"/>';
+}
+
+// A bucket's LABEL, in UTC.
+//
+// The server truncates with date_trunc(..., ts AT TIME ZONE 'UTC'), so every
+// point on the axis is a UTC boundary. Reading it with the LOCAL getters
+// would label the day bucket 2026-11-01 as '10-31' for every operator west of
+// Greenwich — the axis would name a day the data does not belong to. Same
+// reason the tooltip prints 'UTC' beside it. One helper, so the axis and the
+// tooltip can never disagree.
+function uChartBucketLabel(iso, bucket) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const two = n => String(n).padStart(2, '0');
+  const md = two(d.getUTCMonth() + 1) + '-' + two(d.getUTCDate());
+  if (bucket === 'hour') return md + ' ' + two(d.getUTCHours()) + ':00';
+  if (bucket === 'week') return 'wk ' + md;
+  return md;
+}
+
+// One x label. hour/day/week need different granularity — '2026-11-01' on an
+// hourly series wastes the row, and '14:00' on a weekly one repeats itself.
+function uChartXLabel(iso, x, y, bucket) {
+  const txt = uChartBucketLabel(iso, bucket);
+  if (!txt) return '';
+  return '<text class="u-chart-tick" x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="middle">' + esc(txt) + '</text>';
+}
+
+// Where the DATA starts, not where the WINDOW starts (2026-11-30 operator
+// report: a 366-day window spent nine tenths of its width on empty buckets
+// before the fleet had any usage, squeezing a month of real traffic into the
+// last screen-inch). Leading AND trailing all-zero buckets are dropped.
+//
+// Trimmed on ALL series rather than the visible ones: hiding a user in the
+// legend must not slide the axis under the cursor. An all-zero payload keeps
+// the full window — "nothing happened" is a real answer, and a zero-width
+// axis would hide it.
+function uChartTrim(d) {
+  const t = (d && d.t) || [];
+  const series = (d && d.series) || [];
+  const n = t.length;
+  const filled = new Array(n).fill(false);
+  for (const s of series) {
+    const a = s.input_uncached || [];
+    const b = s.output || [];
+    for (let i = 0; i < n; i++) if (+a[i] > 0 || +b[i] > 0) filled[i] = true;
+  }
+  let i0 = 0;
+  let i1 = n - 1;
+  while (i0 <= i1 && !filled[i0]) i0++;
+  if (i0 > i1) return { i0: 0, i1: Math.max(0, n - 1), trimmed: false, allZero: true };
+  while (i1 > i0 && !filled[i1]) i1--;
+  return { i0: i0, i1: i1, trimmed: i0 > 0 || i1 < n - 1, allZero: false };
+}
+
+function uChartSvg(d, W) {
+  const series = d.series || [];
+  const trim = uChartTrim(d);
+  const t = (d.t || []).slice(trim.i0, trim.i1 + 1);
+  const n = t.length;
+  const H = Math.max(200, Math.min(340, Math.round(W * 0.34)));
+  const plotW = Math.max(40, W - U_CHART_PAD.l - U_CHART_PAD.r);
+  const plotH = Math.max(60, H - U_CHART_PAD.t - U_CHART_PAD.b);
+  const shown = series.map((s, i) => i).filter(i => !uChartState.hidden.has(i));
+  let peak = 0;
+  for (const i of shown) {
+    const s = series[i] || {};
+    for (const arr of [s.input_uncached || [], s.output || []]) {
+      for (const v of arr) if (+v > peak) peak = +v;
+    }
+  }
+  const max = uChartNiceMax(peak);
+  // ONE bucket has no span to interpolate across: centre it, or the single
+  // point lands on the y-axis and reads as a rendering bug.
+  const xAt = i => (n === 1 ? U_CHART_PAD.l + plotW / 2 : U_CHART_PAD.l + (i * plotW) / (n - 1));
+  const yAt = v => U_CHART_PAD.t + plotH - ((+v || 0) / max) * plotH;
+  const out = [];
+  out.push('<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="usage over time">');
+  for (let k = 0; k <= 4; k++) {
+    const v = (max * k) / 4;
+    const y = yAt(v).toFixed(1);
+    out.push('<line class="u-chart-grid" x1="' + U_CHART_PAD.l + '" y1="' + y + '" x2="' + (U_CHART_PAD.l + plotW) + '" y2="' + y + '"/>');
+    out.push('<text class="u-chart-tick" x="' + (U_CHART_PAD.l - 8) + '" y="' + y + '" text-anchor="end" dominant-baseline="middle">' + esc(uFmtTok(v)) + '</text>');
+  }
+  out.push('<line class="u-chart-axis" x1="' + U_CHART_PAD.l + '" y1="' + U_CHART_PAD.t + '" x2="' + U_CHART_PAD.l + '" y2="' + (U_CHART_PAD.t + plotH) + '"/>');
+  out.push('<line class="u-chart-axis" x1="' + U_CHART_PAD.l + '" y1="' + (U_CHART_PAD.t + plotH) + '" x2="' + (U_CHART_PAD.l + plotW) + '" y2="' + (U_CHART_PAD.t + plotH) + '"/>');
+  // x labels: at most 8, and the last bucket always gets one (a series that
+  // stops at the second-to-last tick reads as truncated data).
+  const step = Math.max(1, Math.ceil(n / 8));
+  for (let i = 0; i < n; i += step) out.push(uChartXLabel(t[i], xAt(i), U_CHART_PAD.t + plotH + 16, d.bucket));
+  if ((n - 1) % step !== 0) out.push(uChartXLabel(t[n - 1], xAt(n - 1), U_CHART_PAD.t + plotH + 16, d.bucket));
+  for (const i of shown) {
+    const s = series[i] || {};
+    const col = U_CHART_COLORS[i % U_CHART_COLORS.length];
+    // Sliced to the trimmed axis: a polyline carries one point per x, so the
+    // arrays must be the same length as `t` or the line would be drawn against
+    // a wider axis than the one the labels describe.
+    out.push(uChartPoly((s.input_uncached || []).slice(trim.i0, trim.i1 + 1), xAt, yAt, col, ''));
+    out.push(uChartPoly((s.output || []).slice(trim.i0, trim.i1 + 1), xAt, yAt, col, ' stroke-dasharray="6 4"'));
+  }
+  // crosshair LAST so it paints above every line
+  out.push('<line class="u-chart-cross" id="u-chart-cross" x1="0" y1="' + U_CHART_PAD.t + '" x2="0" y2="' + (U_CHART_PAD.t + plotH) + '" style="display:none"/>');
+  out.push('</svg>');
+  // i0 is the axis→data offset: the hover maps its x index back through it.
+  uChartState.geom = { xs: t.map((_, i) => xAt(i)), W: W, padL: U_CHART_PAD.l, i0: trim.i0 };
+  return out.join('');
+}
+
+function uChartLegendHtml(d) {
+  const series = d.series || [];
+  const ctl = '<span style="display:flex;gap:4px;align-items:center">' +
+    '<button class="ghost mini" type="button" data-u-chart-all="all" title="Show every user">all</button>' +
+    '<button class="ghost mini" type="button" data-u-chart-all="none" title="Hide every user">none</button>' +
+    '</span>';
+  const rows = series.map((s, i) => {
+    const col = U_CHART_COLORS[i % U_CHART_COLORS.length];
+    const on = !uChartState.hidden.has(i);
+    const name = s.user_name || s.user_id || '(unnamed user)';
+    return '<label class="u-chart-key' + (on ? '' : ' off') + '" title="' + esc(name) + ' — solid: cache-free input tokens, dashed: output tokens">' +
+      '<input type="checkbox" data-u-chart-user="' + i + '"' + (on ? ' checked' : '') + '>' +
+      '<span class="u-chart-sw"><i style="border-top-color:' + esc(col) + '"></i>' +
+        '<i class="dash" style="border-top-color:' + esc(col) + '"></i></span>' +
+      '<span>' + esc(name) + '</span>' +
+      '<span class="muted">' + fmtInt(s.total_input_uncached) + ' in · ' + fmtInt(s.total_output) + ' out</span>' +
+      '</label>';
+  }).join('');
+  return ctl + rows;
+}
+
+function uChartCaption(d) {
+  const parts = [];
+  parts.push('bucket: ' + (d.bucket || uChartState.bucket || 'auto'));
+  if (d.window && d.window.since) {
+    const from = new Date(d.window.since).toLocaleString();
+    const to = d.window.until ? new Date(d.window.until).toLocaleString() : 'now';
+    parts.push(from + ' → ' + to);
+  }
+  // The axis is trimmed to the data, so the WINDOW above is no longer what the
+  // x axis spans. Say both, or an operator reads a 366-day window off an axis
+  // showing three weeks and concludes the chart lost data.
+  const trim = uChartTrim(d);
+  if (trim.trimmed) {
+    const empty = (d.t || []).length - (trim.i1 - trim.i0 + 1);
+    parts.push('axis ' + uChartBucketLabel(d.t[trim.i0], d.bucket) + ' → ' +
+      uChartBucketLabel(d.t[trim.i1], d.bucket) + ' UTC (' + empty + ' empty bucket' +
+      (empty === 1 ? '' : 's') + ' trimmed)');
+  } else if (trim.allZero) {
+    parts.push('no non-zero bucket in this window');
+  }
+  parts.push('solid = cache-free input tokens · dashed = output tokens');
+  parts.push('buckets are UTC');
+  const shown = Number(d.users_shown);
+  const total = Number(d.users_total);
+  if (isFinite(total) && isFinite(shown) && total > shown) {
+    // The cap is the server's (50 users per response). Saying 'top N of M'
+    // without naming the cap reads as a client-side bug the operator can fix.
+    parts.push('showing the top ' + shown + ' of ' + total + ' users — the series is capped server-side at 50');
+  }
+  return parts.join(' · ');
+}
+
+function uChartHideTip() {
+  const cross = $('u-chart-cross');
+  if (cross) cross.style.display = 'none';
+  const tip = $('u-chart-tip');
+  if (tip) tip.style.display = 'none';
+}
+
+function uChartHover(ev) {
+  const st = uChartState;
+  const d = st.data;
+  if (!d || !st.geom) return;
+  const r = ev.currentTarget.getBoundingClientRect();
+  if (!r.width) return;
+  // The SVG is drawn in viewBox units and CSS-scaled to the container, so the
+  // pointer has to be mapped back into the units the geometry was built in.
+  const px = (ev.clientX - r.left) * (st.geom.W / r.width);
+  const xs = st.geom.xs;
+  let best = 0;
+  let bd = Infinity;
+  for (let i = 0; i < xs.length; i++) {
+    const dd = Math.abs(xs[i] - px);
+    if (dd < bd) { bd = dd; best = i; }
+  }
+  const cross = $('u-chart-cross');
+  if (cross) {
+    cross.setAttribute('x1', xs[best].toFixed(1));
+    cross.setAttribute('x2', xs[best].toFixed(1));
+    cross.style.display = '';
+  }
+  const tip = $('u-chart-tip');
+  if (!tip) return;
+  // The axis is TRIMMED to the data (see uChartTrim), so an x index is not a
+  // data index: add the offset before reading the arrays, or the tooltip shows
+  // a neighbour bucket's numbers under this bucket's label.
+  const di = (st.geom.i0 || 0) + best;
+  const rows = [];
+  (d.series || []).forEach((s, i) => {
+    if (uChartState.hidden.has(i)) return;
+    const col = U_CHART_COLORS[i % U_CHART_COLORS.length];
+    rows.push('<div><span class="sw" style="background:' + esc(col) + '"></span>' +
+      esc(s.user_name || s.user_id || '(unnamed)') + ': ' +
+      fmtInt((s.input_uncached || [])[di]) + ' in · ' + fmtInt((s.output || [])[di]) + ' out</div>');
+  });
+  const when = uChartBucketLabel((d.t || [])[di], d.bucket) + ' UTC';
+  tip.innerHTML = '<div class="muted">' + esc(when) + '</div>' + (rows.join('') || '<div class="muted">no users selected</div>');
+  tip.style.display = '';
+  const left = Math.min(Math.max(0, (xs[best] / st.geom.W) * r.width + 14), Math.max(0, r.width - 300));
+  tip.style.left = Math.round(left) + 'px';
+}
+
+function uChartRender() {
+  const box = $('u-chart-plot');
+  const d = uChartState.data;
+  if (!box || !d) return;
+  const t = d.t || [];
+  const series = d.series || [];
+  const leg = $('u-chart-legend');
+  const cap = $('u-chart-caption');
+  if (!t.length || !series.length) {
+    // A plain sentence, never a blank box: an empty panel reads as a broken
+    // chart, and 'no usage' is a legitimate answer.
+    box.innerHTML = '<p class="muted">no usage in this window — there is nothing to plot yet.</p>';
+    if (leg) leg.innerHTML = '';
+    if (cap) cap.textContent = 'bucket: ' + (d.bucket || 'auto') + ' — the ledger has no rows in the selected window';
+    uChartState.geom = null;
+    return;
+  }
+  const W = Math.max(320, Math.round(box.clientWidth || 720));
+  uChartState.lastW = W;
+  box.innerHTML = uChartSvg(d, W) + '<div class="u-chart-tip" id="u-chart-tip" style="display:none"></div>';
+  if (leg) leg.innerHTML = uChartLegendHtml(d);
+  if (cap) cap.textContent = uChartCaption(d);
+  const svg = box.querySelector('svg');
+  if (svg) {
+    svg.addEventListener('mousemove', uChartHover);
+    svg.addEventListener('mouseleave', uChartHideTip);
+  }
+}
+
+async function uChartLoad() {
+  const box = $('u-chart-plot');
+  const cap = $('u-chart-caption');
+  const leg = $('u-chart-legend');
+  const win = usageWindowArgs();
+  if (!win.ok) {
+    if (box) box.innerHTML = '<p class="muted">pick both a start and an end for the custom range</p>';
+    if (leg) leg.innerHTML = '';
+    if (cap) cap.textContent = '';
+    return;
+  }
+  const bucket = ($('u-chart-bucket') && $('u-chart-bucket').value) || 'auto';
+  uChartState.bucket = bucket;
+  if (box) box.innerHTML = '<p class="muted">loading the series…</p>';
+  // 'auto' is the SERVER's bucket choice — sending it would be a second guess
+  // at the same thing, and the response echoes whichever bucket it picked.
+  const url = '/usage/timeseries' + win.qs + (bucket === 'auto' ? '' : '&bucket=' + encodeURIComponent(bucket));
+  try {
+    const d = await api(url);
+    uChartState.data = d || {};
+    uChartDefaults(uChartState.data.series || []);
+    uChartRender();
+  } catch (e) {
+    uChartState.data = null;
+    uChartState.geom = null;
+    if (leg) leg.innerHTML = '';
+    if (cap) cap.textContent = '';
+    if (box) box.innerHTML = '<p class="st-err">the series could not be loaded: ' + esc(e.message) + '</p>';
+  }
+}
+
+// Responsive redraw. The observer watches the plot box, but the render REWRITES
+// that box — so the callback only redraws when the measured WIDTH changed.
+// Without that guard a render that changes the box's height re-triggers the
+// observer and the chart loops forever.
+let uChartRo = null;
+function uChartWatch() {
+  const box = $('u-chart-plot');
+  if (!box || uChartRo || typeof ResizeObserver === 'undefined') return;
+  uChartRo = new ResizeObserver(() => {
+    if (!uChartState.data) return;
+    const w = Math.round(box.clientWidth || 0);
+    if (Math.abs(w - uChartState.lastW) < 8) return;
+    uChartRender();
+  });
+  uChartRo.observe(box);
+}
+let uChartResizeT = null;
+window.addEventListener('resize', () => {
+  // Belt and braces: browsers without ResizeObserver, and the case where the
+  // observer has not been attached yet. Debounced — a drag fires per pixel.
+  if (!uChartState.open || !uChartState.data) return;
+  clearTimeout(uChartResizeT);
+  uChartResizeT = setTimeout(uChartRender, 140);
+});
+
+function uChartShow(on) {
+  const card = $('u-chart-card');
+  uChartState.open = !!on;
+  if (card) card.hidden = !uChartState.open;
+  if (!uChartState.open) return;
+  uChartWatch();
+  uChartLoad().catch(e => banner(e.message, 'error', 5000));
+}
+$('u-chart-btn').addEventListener('click', () => uChartShow(!uChartState.open));
+$('u-chart-close').addEventListener('click', () => uChartShow(false));
+$('u-chart-render').addEventListener('click', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
+$('u-chart-bucket').addEventListener('change', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
+$('u-chart-legend').addEventListener('change', ev => {
+  const box = ev.target && ev.target.closest ? ev.target.closest('[data-u-chart-user]') : null;
+  if (!box) return;
+  const i = Number(box.getAttribute('data-u-chart-user'));
+  if (!isFinite(i)) return;
+  if (box.checked) uChartState.hidden.delete(i); else uChartState.hidden.add(i);
+  uChartRender();
+});
+$('u-chart-legend').addEventListener('click', ev => {
+  const b = ev.target && ev.target.closest ? ev.target.closest('[data-u-chart-all]') : null;
+  if (!b) return;
+  const all = b.getAttribute('data-u-chart-all') === 'all';
+  const series = (uChartState.data && uChartState.data.series) || [];
+  uChartState.hidden = all ? new Set() : new Set(series.map((s, i) => i));
+  uChartRender();
+});
 
 // ---------- traces (request-grouped relay timelines) ----------
 function mergeTraceUsers(rows) {

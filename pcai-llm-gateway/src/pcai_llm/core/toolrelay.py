@@ -53,6 +53,12 @@ from .budgets import check_budgets, settle
 from .canonical import thread_key
 from .context_window import text_tokens
 
+# The playbook-injection OUTCOME vocabulary lives in core.playbook (it
+# classifies the recall); the two values this seam adds are imported at module
+# scope so the FAIL-OPEN catch below can report an outcome even when the
+# failure it is handling IS the lazy import inside the try block.
+from .playbook import INJECTION_ALREADY_PRESENT, INJECTION_ERROR
+
 log = logging.getLogger(__name__)
 
 TOOLSEP = "__"
@@ -531,7 +537,12 @@ async def _with_playbook_block(
         from .playbook import contains_playbook_block, recall_playbook_block
 
         if contains_playbook_block(messages):
-            return system_prefix  # never twice in one turn
+            # Never twice in one turn. Counted rather than silent: a turn that
+            # already carries the block means injection did NOT happen HERE, and
+            # a rising rate is the observable signature of a harness handing back
+            # a system prefix that already contains a recalled block.
+            _metrics.observe_playbook_injection(INJECTION_ALREADY_PRESENT)
+            return system_prefix
         # The task is the OPENING ask (decision_routing own scheme, harness
         # preamble stripped), not the last turn: in an agent loop the last user
         # row is often a tool or subagent notice, not the task.
@@ -550,6 +561,10 @@ async def _with_playbook_block(
             # procedure authoritative by putting it in the system preamble. The module
             # is stdlib-only/I/O-free, so the policy is threaded in from here.
             stale_after_days=settings.playbook_stale_after_days,
+            # The metric sink is INJECTED like the recall call itself, so
+            # core.playbook stays stdlib-only and the outcome classification
+            # (timeout vs error vs empty_recall) lives where it is decided.
+            on_outcome=_metrics.observe_playbook_injection,
         )
         if not block:
             return system_prefix
@@ -562,6 +577,10 @@ async def _with_playbook_block(
         return system_prefix + separator + block
     except Exception:
         log.warning("playbook injection failed open (request=%s)", request_id, exc_info=True)
+        # A fault BEFORE the recall (e.g. the memory-server registry read) or
+        # AFTER it never reaches recall_playbook_block's own reporter, so the
+        # turn would otherwise be invisible in the counter.
+        _metrics.observe_playbook_injection(INJECTION_ERROR)
         return system_prefix
 
 

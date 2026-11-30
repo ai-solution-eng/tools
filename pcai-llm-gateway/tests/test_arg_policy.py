@@ -444,6 +444,91 @@ def test_egress_vector_arguments_stay_checked(server: str, tool: str, arguments:
 
 
 # ---------------------------------------------------------------------------
+# EXEC token scan: '=' splits a FLAG, never a URL
+# ---------------------------------------------------------------------------
+
+# The argument refused in the field (2026-11-23 handoff residual): the GHCR
+# anonymous-token URL. Its QUERY carries both '=' and a colon - exactly the
+# pair the exec token scan used to read as "assignment, then scheme".
+_GHCR_TOKEN_URL = "https://ghcr.io/token?scope=repository:astral-sh/uv:pull&service=ghcr.io"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(_GHCR_TOKEN_URL, id="whole-argument"),
+        pytest.param(f"curl -sSfL {_GHCR_TOKEN_URL}", id="whitespace-token"),
+        pytest.param(f'curl -sSfL "{_GHCR_TOKEN_URL}"', id="quoted-token"),
+        pytest.param(f"curl --url={_GHCR_TOKEN_URL}", id="flag-value"),
+        pytest.param(["curl", "-sSfL", _GHCR_TOKEN_URL], id="argv-list"),
+    ],
+)
+def test_exec_scan_allows_a_url_whose_query_carries_a_colon(command: Any) -> None:
+    """REGRESSION (2026-11-23 residual): a legitimate https URL was refused
+    with url-scheme because the exec scan splits a command on '=' (so that
+    "--url=http://x" presents its VALUE as its own token). Applied to a URL
+    whose query carries '=', that split invented the fragment
+    "repository:astral-sh/uv:pull&service", _SCHEME_RE read "repository:" as a
+    scheme and the whole call was refused. A colon inside a URL's query or
+    fragment is part of the URL, not a scheme: once a token IS a URL, its
+    interior is not a token boundary."""
+    assert ap.check_arguments("workbench", "run_command", {"command": command}) == ""
+    # The destination path already agrees - the two paths must not disagree on
+    # one string. (A non-egress server, so _host_reason never resolves a name:
+    # this file runs no network.)
+    assert ap.check_arguments("workbench", "fetch", {"url": _GHCR_TOKEN_URL}) == ""
+
+
+@pytest.mark.parametrize(
+    "scheme_url",
+    [
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:6379/_x",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+    ],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param("{url}", id="whole-argument"),
+        pytest.param("curl {url}", id="whitespace-token"),
+        pytest.param("curl --url={url}", id="flag-value"),
+        pytest.param("curl {url}?a=b", id="query-after-the-scheme"),
+    ],
+)
+def test_exec_scan_still_refuses_a_real_non_http_scheme(scheme_url: str, shape: str) -> None:
+    """The fix must not soften the scheme rule: a scheme at the START of the
+    argument, of a whitespace-separated command token, or of a flag VALUE is
+    still refused - and with REASON_SCHEME, so this pins WHICH rule fired and
+    not merely "refused"."""
+    command = shape.format(url=scheme_url)
+    assert _reason("workbench", "run_command", {"command": command}) == ap.REASON_SCHEME, command
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        # '=' exists so a flag/assignment VALUE is its own token: that value is
+        # what the tool hands to an HTTP client, so it stays classified.
+        ("curl --url=http://169.254.169.254/latest/meta-data", ap.REASON_DESTINATION),
+        ("TOKEN=$(curl --url=http://169.254.169.254/)", ap.REASON_DESTINATION),
+        ("curl --url=file:///etc/passwd", ap.REASON_SCHEME),
+        ("env FOO=gopher://x/ cmd", ap.REASON_SCHEME),
+        # The re-join starts at the fragment that STARTS a URL, so a
+        # destination behind a SECOND '=' is still its own token (the pre-fix
+        # greedy split caught this; the fix must not regress it).
+        ("A=b=http://169.254.169.254/", ap.REASON_DESTINATION),
+    ],
+)
+def test_exec_scan_still_classifies_an_assignment_or_flag_value(command: str, reason: str) -> None:
+    """'=' stays a token boundary where it separates a flag/assignment from its
+    value - the reason the split exists - and the URL re-join never swallows a
+    destination that a later '=' separated."""
+    assert _reason("workbench", "run_command", {"command": command}) == reason, command
+
+
+# ---------------------------------------------------------------------------
 # POSTURE: enforce | warn | off, exemptions, fail-closed
 # ---------------------------------------------------------------------------
 

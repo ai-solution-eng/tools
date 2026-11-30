@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Read the agent quality layer: verdict counts, the worst recent turns, payload health.
+"""Read the agent quality layer: deterministic verdicts, judge verdicts, payload health.
 
-WHY THIS EXISTS (2026-11-23, cross-review R5). Two tables make up the quality layer and
-both were WRITE-ONLY: core/agent_eval.py writes one row per (turn, verdict) to
-`agent_eval_verdicts`, and core/trace_payloads.py writes what the agent SAW to
-`agent_trace_payloads`, but nothing in the repo ever READ them. An operator who turned the
-knobs on (`agent_eval_enabled`, `trace_payload_sampling` > 0) therefore saw NOTHING: no way
-to check the tables were filling, no way to see which turns were bad, no way to tell a
-working feature from a silently broken one. This script is the reader that makes the tables
-useful NOW -- no model, no judge, no writes, no new dependency. (The calibrated LLM judge is
-a separate, later decision; this only reports what the deterministic half already proves.)
+WHY THIS EXISTS (2026-11-23, cross-review R5). The quality layer's tables were WRITE-ONLY:
+core/agent_eval.py writes one row per (turn, verdict) to `agent_eval_verdicts`,
+core/trace_payloads.py writes what the agent SAW to `agent_trace_payloads`, and
+core/judge.py's sweep (scripts/judge_sweep.py) writes the calibrated judge's cited claims to
+`judge_verdicts` -- but nothing in the repo ever READ any of them. An operator who turned
+the knobs on (`agent_eval_enabled`, `trace_payload_sampling` > 0, `judge_enabled`) therefore
+saw NOTHING: no way to check the tables were filling, no way to see which turns were bad,
+no way to tell a working feature from a silently broken one. This script is the reader that
+makes the tables useful NOW -- no model call, no judge call, no writes, no new dependency.
+It READS the judge's stored verdicts; it never runs or re-scores one (and the judge gates
+nothing until it clears the calibration floor -- documentation/design/agent-judge.md §6).
 
 WHAT IT PRINTS:
 
@@ -20,7 +22,14 @@ WHAT IT PRINTS:
       are ranked by their worst single finding, then by how many findings they carry
       (core.agent_eval's report order is the severity order), then by recency, over the
       most recent `--scan-rows` verdict rows in the window (`--limit` of them shown);
-  (c) `agent_trace_payloads` health, TABLE-WIDE (that is where retention lives): rows,
+  (c) the JUDGE's verdicts over the same window: counts per dimension (in core.judge's
+      vocabulary order, abstain included), the severity split, the ABSTAIN SHARE (a
+      calibration metric: a judge that never abstains is not calibrated, it is
+      confident), and how many judged turns were CONTAMINATED (payloads tripped an
+      injection scan, so calibration must exclude them). Window is `judged_at`;
+  (d) the WORST recent JUDGED turns, ranked the same way as (b): abstain rows are not
+      findings, contaminated turns are flagged rather than hidden;
+  (e) `agent_trace_payloads` health, TABLE-WIDE (that is where retention lives): rows,
       oldest/newest row, and the share of rows that were truncated or redacted.
 
 Every statement is a SELECT. It never writes, never scores anything itself and never
@@ -53,7 +62,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from pcai_llm.config import settings  # noqa: E402
-from pcai_llm.core import agent_eval  # noqa: E402
+from pcai_llm.core import agent_eval, judge  # noqa: E402
 from pcai_llm.db import Database  # noqa: E402
 
 # Bound on the one connect: a report must fail visibly rather than hang behind a wedged
@@ -83,7 +92,45 @@ WHERE ts >= now() - make_interval(days => $1)
 ORDER BY ts DESC, id DESC
 LIMIT $2
 """
-# (c) table-wide payload health: retention is a property of the whole table, not of the
+# (c) judge verdicts per DIMENSION in the window. One row per dimension (not per
+# dimension+severity) so count(DISTINCT request_id) is the true per-dimension turn count;
+# the severity split is computed with FILTER aggregates instead. The severity values are
+# BOUND from core.judge.SEVERITIES rather than spelled again here, so a vocabulary change
+# cannot silently produce a column of zeros; the aliases are the vocabulary's own names.
+_JUDGE_COUNTS_SQL = """
+SELECT dimension,
+       count(*) AS rows,
+       count(DISTINCT request_id) AS turns,
+       count(*) FILTER (WHERE severity = $2) AS info,
+       count(*) FILTER (WHERE severity = $3) AS warn,
+       count(*) FILTER (WHERE severity = $4) AS critical
+FROM judge_verdicts
+WHERE judged_at >= now() - make_interval(days => $1)
+GROUP BY dimension
+"""
+# Window context for the judge section: judged turns (the abstain/contamination
+# denominators), verdict rows, contaminated turns, and how stale the newest verdict is.
+# contaminated is per TURN (core.judge stamps it on every row of a contaminated run), so
+# the DISTINCT count is the number calibration must exclude -- not the row count.
+_JUDGE_TOTAL_SQL = """
+SELECT count(*) AS rows,
+       count(DISTINCT request_id) AS turns,
+       count(DISTINCT request_id) FILTER (WHERE contaminated) AS contaminated,
+       max(judged_at) AS newest
+FROM judge_verdicts
+WHERE judged_at >= now() - make_interval(days => $1)
+"""
+# (d) the judge ranking input, BOUNDED exactly like _RECENT_SQL: newest rows first, one
+# indexed scan, whatever the window holds. claim is the judge's cited sentence; severity
+# and contaminated are needed to rank a turn and to flag it.
+_JUDGE_RECENT_SQL = """
+SELECT request_id, dimension, severity, claim, contaminated, judged_at
+FROM judge_verdicts
+WHERE judged_at >= now() - make_interval(days => $1)
+ORDER BY judged_at DESC, id DESC
+LIMIT $2
+"""
+# (e) table-wide payload health: retention is a property of the whole table, not of the
 # window, so this read carries no ts filter.
 _PAYLOAD_SQL = """
 SELECT count(*) AS rows,
@@ -100,6 +147,14 @@ FROM agent_trace_payloads
 # from the first: not_granted 4, tool_error 3, loop 2, step_budget 1, clean 0.
 _SEVERITY = {verdict: len(agent_eval.VERDICTS) - 1 - index for index, verdict in enumerate(agent_eval.VERDICTS)}
 _ORDER = {verdict: index for index, verdict in enumerate(agent_eval.VERDICTS)}
+
+# The JUDGE's ranking keys, derived the same way (no second hand-maintained list).
+# core.judge.SEVERITIES is ordered LEAST serious first (info, warn, critical), so the
+# weight is the index: info 0, warn 1, critical 2. An unknown severity ranks as warn
+# (1), never as critical: an unrecognised label must not be able to produce the number
+# that looks like the most serious evidence (core.judge's own rule).
+_JUDGE_SEVERITY = {severity: index for index, severity in enumerate(judge.SEVERITIES)}
+_JUDGE_DIMENSION_ORDER = {dimension: index for index, dimension in enumerate(judge.DIMENSION_VOCABULARY)}
 
 
 class CommandError(Exception):
@@ -220,6 +275,74 @@ def rank_turns(rows: Sequence[Any], limit: int) -> list[Turn]:
     return turns[: max(0, limit)]
 
 
+class JudgeTurn(NamedTuple):
+    """One judged turn that has findings: what the judge's worst-turns section ranks.
+
+    The same two-key shape as `Turn` (worst single severity, then the sum) so "worst"
+    means the same thing in both halves of the report. `contaminated` is carried, not
+    filtered: the calibration harness EXCLUDES those turns, and this report is where an
+    operator learns how many there are. A NamedTuple for the same loadable-by-path
+    reason as Turn (see its docstring).
+    """
+
+    request_id: str
+    findings: tuple[tuple[str, str, str], ...]  # (dimension, severity, claim), severity order
+    severity: int  # the WORST single finding on the turn (primary rank key)
+    weight: int  # the SUM of the turn's finding severities (secondary rank key)
+    last_ts: Any  # the newest judged_at for the turn (datetime or None)
+    contaminated: bool
+
+
+def rank_judge_turns(rows: Sequence[Any], limit: int) -> list[JudgeTurn]:
+    """Group judge rows by turn and return the WORST `limit` of them. PURE.
+
+    Ranking is identical to rank_turns: the turn's worst single severity, then the sum
+    of its finding severities, then recency, then request_id (a total order, so a re-run
+    prints the same report).
+
+    ABSTAIN ROWS ARE NOT FINDINGS and never rank: core.judge pins every abstention to
+    severity info and its docstring states the rule every reader must follow -- branch on
+    `dimension == abstain` BEFORE counting findings, or a judge that could not assess a
+    turn would pad a clean turn into the "worst" list. They are still counted in section
+    (c), where the abstain SHARE is the calibration signal.
+    """
+    grouped: dict[str, list[Any]] = {}
+    for row in rows:
+        request_id = _text(row, "request_id")
+        if request_id:
+            grouped.setdefault(request_id, []).append(row)
+    turns: list[JudgeTurn] = []
+    for request_id, turn_rows in grouped.items():
+        findings: list[tuple[str, str, str]] = []
+        weight = 0
+        last_ts: Any = None
+        contaminated = False
+        for row in turn_rows:
+            ts = _field(row, "judged_at")
+            if ts is not None and (last_ts is None or _epoch(ts) > _epoch(last_ts)):
+                last_ts = ts
+            if _field(row, "contaminated"):
+                contaminated = True
+            dimension = _text(row, "dimension")
+            if dimension == judge.ABSTAIN:
+                continue
+            severity = _text(row, "severity")
+            findings.append((dimension, severity, _text(row, "claim")))
+            weight += _JUDGE_SEVERITY.get(severity, 1)
+        if not findings:
+            continue
+        findings.sort(
+            key=lambda finding: (
+                -_JUDGE_SEVERITY.get(finding[1], 1),
+                _JUDGE_DIMENSION_ORDER.get(finding[0], len(judge.DIMENSION_VOCABULARY)),
+            )
+        )
+        severity = max(_JUDGE_SEVERITY.get(item[1], 1) for item in findings)
+        turns.append(JudgeTurn(request_id, tuple(findings), severity, weight, last_ts, contaminated))
+    turns.sort(key=lambda turn: (-turn.severity, -turn.weight, -_epoch(turn.last_ts), turn.request_id))
+    return turns[: max(0, limit)]
+
+
 def format_counts(rows: Sequence[Any], *, days: int, turns_scored: int) -> str:
     """Section (a): one line per verdict in report order, plus any unknown verdict. PURE."""
     heading = f"verdict counts, last {days} day(s)  ({turns_scored} turn(s) scored)"
@@ -269,8 +392,109 @@ def format_turns(turns: Sequence[Turn], *, days: int, scanned: int, turns_scored
     return "\n".join(lines)
 
 
+def _severity_label(rank: int) -> str:
+    """The severity NAME for a ranking weight (the keys are numeric, the report is prose)."""
+    for severity, weight in _JUDGE_SEVERITY.items():
+        if weight == rank:
+            return severity
+    return f"rank {rank}"  # pragma: no cover - only a ranking key this file produced
+
+
+def format_judge_counts(rows: Sequence[Any], total: Any, *, days: int) -> str:
+    """Section (c): judge verdicts per dimension, abstain share, contamination. PURE.
+
+    The abstain SHARE is the calibration metric the design calls first-class: a judge
+    that never abstains is not calibrated, it is confident. Contaminated turns are
+    reported because calibration must EXCLUDE them (an attacker-steerable run cannot
+    teach us what "clean" looks like) -- before this section, nothing consumed the flag.
+    """
+    judged = _int(_field(total, "turns"))
+    verdict_rows = _int(_field(total, "rows"))
+    contaminated = _int(_field(total, "contaminated"))
+    heading = (
+        f"judge verdicts, last {days} day(s)  ({judged} turn(s) judged, {verdict_rows:,} row(s); "
+        f"newest {_fmt_ts(_field(total, 'newest')) or '(none)'})"
+    )
+    if judged <= 0:
+        return (
+            f"{heading}\n"
+            "  no judge verdict rows in the window: the judge has not scored anything.\n"
+            "  judge_enabled is OFF and judge_daily_usd is 0.0 by default -- both must be on,\n"
+            "  and scripts/judge_sweep.py must run, before this section has anything to read."
+        )
+    by_dimension: dict[str, Any] = {_text(row, "dimension"): row for row in rows}
+    lines = [heading]
+    for dimension in judge.DIMENSION_VOCABULARY:
+        row = by_dimension.get(dimension)
+        lines.append(
+            f"  {dimension:<16} {_int(_field(row, 'rows')):>7,} row(s) {_int(_field(row, 'turns')):>7,} turn(s)"
+        )
+    for dimension in sorted(set(by_dimension) - set(judge.DIMENSION_VOCABULARY)):
+        row = by_dimension[dimension]
+        lines.append(
+            f"  {dimension or '(blank)':<16} {_int(_field(row, 'rows')):>7,} row(s) "
+            f"{_int(_field(row, 'turns')):>7,} turn(s)  <- NOT in the dimension vocabulary"
+        )
+    # The severity split covers FINDINGS only: an abstention is pinned to info by
+    # core.judge precisely so no severity-counting reader can mistake it for a warning.
+    severity_totals = {severity: 0 for severity in judge.SEVERITIES}
+    for row in rows:
+        if _text(row, "dimension") == judge.ABSTAIN:
+            continue
+        for severity in judge.SEVERITIES:
+            severity_totals[severity] += _int(_field(row, severity))
+    finding_rows = sum(_int(_field(row, "rows")) for row in rows if _text(row, "dimension") != judge.ABSTAIN)
+    unclassified = finding_rows - sum(severity_totals.values())
+    severity_parts = [f"{severity} {severity_totals[severity]:,}" for severity in reversed(judge.SEVERITIES)]
+    if unclassified > 0:
+        # A row whose severity is outside the vocabulary: shown, never folded into
+        # another bucket (the same rule as an unknown verdict in section (a)).
+        severity_parts.append(f"unknown-severity {unclassified:,}")
+    lines.append("  severity    " + "  ".join(severity_parts) + "  (findings only; abstain excluded)")
+    abstain_rows = _int(_field(by_dimension.get(judge.ABSTAIN), "rows"))
+    lines.append(
+        f"  abstain share {_share(abstain_rows, verdict_rows):>5}  "
+        f"({abstain_rows:,} of {verdict_rows:,} verdict row(s))"
+    )
+    lines.append(
+        f"  contaminated {_share(contaminated, judged):>5}  ({contaminated:,} of {judged:,} judged turn(s); "
+        "excluded from calibration)"
+    )
+    return "\n".join(lines)
+
+
+def format_judge_turns(turns: Sequence[JudgeTurn], *, days: int, scanned: int, judged_turns: int) -> str:
+    """Section (d): the ranked worst JUDGED turns, or a precise empty state. PURE."""
+    if judged_turns <= 0:
+        return (
+            f"worst recent judge verdicts, last {days} day(s):\n"
+            "  no judge verdict rows in the window - nothing to rank."
+        )
+    if not turns:
+        return (
+            f"worst recent judge verdicts, last {days} day(s):\n"
+            f"  no findings - every judged turn abstained ({judged_turns} turn(s) judged)."
+        )
+    lines = [
+        (
+            f"worst recent judge verdicts, last {days} day(s) "
+            f"(ranked over the {scanned:,} most recent judge rows; showing {len(turns)})"
+        )
+    ]
+    for turn in turns:
+        flag = "  CONTAMINATED (excluded from calibration)" if turn.contaminated else ""
+        lines.append("")
+        lines.append(
+            f"  {_fmt_ts(turn.last_ts) or '(no ts)'}  {turn.request_id}  "
+            f"weight {turn.weight} (worst {_severity_label(turn.severity)}){flag}"
+        )
+        for dimension, severity, claim in turn.findings:
+            lines.append(f"    {dimension + '/' + severity:<22} {claim}")
+    return "\n".join(lines)
+
+
 def format_payload_stats(row: Any, *, retention_days: int) -> str:
-    """Section (c): table-wide payload health, or the empty state that names the knob. PURE."""
+    """Section (e): table-wide payload health, or the empty state that names the knob. PURE."""
     heading = f"agent_trace_payloads (table-wide; retention {retention_days} day(s), 0 = keep)"
     total = _int(_field(row, "rows"))
     if total <= 0:
@@ -302,7 +526,11 @@ def format_flags() -> str:
         f"agent_eval_max_steps={settings.agent_eval_max_steps} "
         f"agent_eval_loop_threshold={settings.agent_eval_loop_threshold} "
         f"trace_payload_sampling={settings.trace_payload_sampling} "
-        f"trace_payload_retention_days={settings.trace_payload_retention_days}"
+        f"trace_payload_retention_days={settings.trace_payload_retention_days} "
+        f"judge_enabled={_flag(settings.judge_enabled)} "
+        f"judge_daily_usd={settings.judge_daily_usd:g} "
+        f"judge_sample_rate={settings.judge_sample_rate:g} "
+        f"judge_verdict_retention_days={settings.judge_verdict_retention_days}"
     )
 
 
@@ -361,23 +589,34 @@ async def _fetchrow(conn: asyncpg.Connection, sql: str, *params: Any) -> Any:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    """Read the three sections over ONE connection, then print the report."""
+    """Read every section over ONE connection, then print the report."""
     conn = await _open()
     try:
         counts = await _fetch(conn, _COUNTS_SQL, args.days)
         total = await _fetchrow(conn, _TURNS_TOTAL_SQL, args.days)
         recent = await _fetch(conn, _RECENT_SQL, args.days, args.scan_rows)
+        # The judge's severity split is BOUND from core.judge's vocabulary (the
+        # statement's $2..$4), never re-spelled in the SQL text.
+        judge_counts = await _fetch(conn, _JUDGE_COUNTS_SQL, args.days, *judge.SEVERITIES)
+        judge_total = await _fetchrow(conn, _JUDGE_TOTAL_SQL, args.days)
+        judge_recent = await _fetch(conn, _JUDGE_RECENT_SQL, args.days, args.scan_rows)
         payload = await _fetchrow(conn, _PAYLOAD_SQL)
     finally:
         await conn.close()
     turns_scored = _int(_field(total, "turns"))
+    judged_turns = _int(_field(judge_total, "turns"))
     turns = rank_turns(recent, args.limit)
+    judge_turns = rank_judge_turns(judge_recent, args.limit)
     print(f"agent quality layer report -- window: last {args.days} day(s)")
     print(format_flags())
     print()
     print(format_counts(counts, days=args.days, turns_scored=turns_scored))
     print()
     print(format_turns(turns, days=args.days, scanned=len(recent), turns_scored=turns_scored))
+    print()
+    print(format_judge_counts(judge_counts, judge_total, days=args.days))
+    print()
+    print(format_judge_turns(judge_turns, days=args.days, scanned=len(judge_recent), judged_turns=judged_turns))
     print()
     print(format_payload_stats(payload, retention_days=settings.trace_payload_retention_days))
     return 0
@@ -398,23 +637,26 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     """The CLI surface: a window, how many bad turns to show, and how far to scan."""
     ap = argparse.ArgumentParser(
         prog="agent_eval_report.py",
-        description="Read the agent quality layer: verdict counts, worst recent turns, payload health.",
+        description=(
+            "Read the agent quality layer: deterministic verdicts, judge verdicts, worst recent turns, payload health."
+        ),
         epilog=(
             "Read-only: every statement is a SELECT. An empty report means the flags are off "
-            "(agent_eval_enabled / trace_payload_sampling), not that the reader is broken."
+            "(agent_eval_enabled / trace_payload_sampling / judge_enabled + judge_daily_usd), not that "
+            "the reader is broken."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    ap.add_argument("--days", type=_positive_int, default=7, metavar="N", help="window for every section (default 7)")
     ap.add_argument(
-        "--days", type=_positive_int, default=7, metavar="N", help="window for verdicts and turns (default 7)"
+        "--limit", type=_positive_int, default=10, metavar="N", help="worst turns to show per table (default 10)"
     )
-    ap.add_argument("--limit", type=_positive_int, default=10, metavar="N", help="worst turns to show (default 10)")
     ap.add_argument(
         "--scan-rows",
         type=_positive_int,
         default=5000,
         metavar="N",
-        help="most recent verdict rows to rank over (default 5000)",
+        help="most recent rows to rank over, per table (default 5000)",
     )
     return ap.parse_args(argv)
 

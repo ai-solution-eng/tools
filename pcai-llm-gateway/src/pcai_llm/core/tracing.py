@@ -47,10 +47,12 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 from ..config import settings
@@ -126,6 +128,157 @@ def new_trace_id() -> str:
 def new_span_id() -> str:
     """A W3C-shaped span id: 8 random bytes, 16 lowercase hex chars."""
     return secrets.token_hex(8)
+
+
+# ---------------------------------------------------------------------------
+# W3C trace context — the cross-layer join (C3, 2026-11-24)
+# ---------------------------------------------------------------------------
+#
+# WHY this exists: every span in this module nests correctly INSIDE the
+# gateway, but a trace stopped dead at the process boundary. A harness calling
+# the gateway, the gateway calling one of OUR MCP servers, and the MCP server's
+# own work were three unrelated traces in the backend, so "what did this user
+# turn actually do, end to end" could not be answered from one view. This
+# carries the W3C Trace Context across both hops:
+#
+#     harness --traceparent--> gateway --traceparent--> MCP server
+#
+# The header is the W3C format (REC trace-context-1): four dash-separated
+# fields, version "-" trace-id "-" parent-id "-" flags, with a 32-hex
+# LOWERCASE trace id, a 16-hex parent id, and 2 hex flags whose low bit is the
+# sampled flag.
+#
+# WHAT IS DELIBERATELY STRICT ON THE INBOUND SIDE: an all-zero trace id or
+# parent id is invalid by the spec (and is what a broken client sends instead
+# of omitting the header); version ff is reserved and invalid; and a version-00
+# header carrying EXTRA fields is invalid. Accepting any of those would let a
+# malformed header choose our trace id. A FUTURE version (01..fe) is accepted
+# on its known prefix — that is what the spec asks of a receiver — and the
+# fields after it are ignored.
+#
+# SAMPLING STAYS OURS: an adopted trace id goes through should_sample() like
+# any other, so a caller cannot force us to export by claiming sampled=1. When
+# our ratio drops the trace we export nothing AND propagate nothing — a
+# sampled-out hop is silent by design (constraint 3 at the top of this module).
+
+# Version, trace id, parent id, flags, and (for future versions) the rest.
+_TRACEPARENT_RE = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})((?:-[0-9a-f]+)*)$")
+_ZERO_TRACE_ID = "0" * 32
+_ZERO_SPAN_ID = "0" * 16
+_TRACEPARENT_SAMPLED = 0x01
+
+
+class TraceContext(NamedTuple):
+    """One hop's W3C context: the trace it belongs to, the span that is the
+    PARENT of the next hop, and whether that trace is sampled."""
+
+    trace_id: str
+    span_id: str
+    sampled: bool
+
+
+def parse_traceparent(value: str | None) -> TraceContext | None:
+    """Parse an inbound traceparent header. PURE, never raises.
+
+    None means "no usable inbound context" — absent, malformed, or carrying an
+    invalid all-zero id. The caller then behaves exactly as it did before this
+    feature existed, which is the only safe default for a propagation header.
+    """
+    if not value:
+        return None
+    match = _TRACEPARENT_RE.match(value.strip().lower())
+    if not match:
+        return None
+    version, trace_id, span_id, flags, extra = match.groups()
+    if version == "ff":  # the spec reserves ff as invalid
+        return None
+    if version == "00" and extra:  # a v00 header is exactly four fields
+        return None
+    if trace_id == _ZERO_TRACE_ID or span_id == _ZERO_SPAN_ID:
+        return None
+    try:
+        sampled = bool(int(flags, 16) & _TRACEPARENT_SAMPLED)
+    except ValueError:  # pragma: no cover - the regex already fixed 2 hex chars
+        return None
+    return TraceContext(trace_id, span_id, sampled)
+
+
+def format_traceparent(trace_id: str, span_id: str, *, sampled: bool = True) -> str:
+    """The outbound header value for one hop. PURE."""
+    return f"00-{trace_id}-{span_id}-{'01' if sampled else '00'}"
+
+
+# The in-flight request's context. A ContextVar, NOT a module attribute: the
+# value is per-request and per-task, and a global would let two concurrent
+# requests read each other's trace id — exactly the corruption a propagation
+# feature must not introduce.
+_current_context: ContextVar[TraceContext | None] = ContextVar("otel_trace_context", default=None)
+
+
+def current_context() -> TraceContext | None:
+    """The in-flight request's context, or None. Never raises."""
+    return _current_context.get()
+
+
+def set_context(context: TraceContext | None) -> Any:
+    """Publish the in-flight context; returns the token reset_context needs."""
+    return _current_context.set(context)
+
+
+def reset_context(token: Any) -> None:
+    """Undo set_context. Never raises — this runs in a finally block."""
+    try:
+        _current_context.reset(token)
+    except (ValueError, RuntimeError):  # pragma: no cover - a foreign token
+        _current_context.set(None)
+
+
+def context_of(span: Span) -> TraceContext | None:
+    """The context a live span represents, or None for the Noop stand-in.
+
+    Read defensively with getattr: NoopSpan deliberately sets NO attributes
+    (its __init__ is empty so the disabled path allocates nothing), so assuming
+    a Span shape here would raise on every request in the default deployment.
+    """
+    trace_id = getattr(span, "trace_id", None)
+    span_id = getattr(span, "span_id", None)
+    if not trace_id or not span_id:
+        return None
+    return TraceContext(str(trace_id), str(span_id), True)
+
+
+def inbound_trace_context(raw_headers: Iterable[tuple[bytes, bytes]]) -> TraceContext | None:
+    """The inbound context from raw ASGI headers, or None. Never raises.
+
+    ASGI header names are lowercase bytes. The value is decoded latin-1 so one
+    stray non-ASCII byte yields an unusable header rather than a
+    UnicodeDecodeError on the request path.
+    """
+    try:
+        for name, value in raw_headers:
+            if name.lower() == b"traceparent":
+                return parse_traceparent(value.decode("latin-1"))
+    except Exception:  # pragma: no cover - a malformed header container
+        return None
+    return None
+
+
+def with_traceparent(headers: Mapping[str, str]) -> dict[str, str]:
+    """`headers` plus this request's traceparent. PURE.
+
+    An EXPLICIT traceparent already in `headers` WINS: a caller that set one
+    means to continue ITS trace, and overwriting it would be the propagation
+    bug this function exists to avoid. Returns a new dict — never mutates the
+    caller's, which is a shared auth-header dict at the MCP call sites.
+    """
+    out = dict(headers)
+    context = _current_context.get()
+    if context is None:
+        return out
+    if any(name.lower() == "traceparent" for name in out):
+        return out
+    out["traceparent"] = format_traceparent(context.trace_id, context.span_id, sampled=context.sampled)
+    return out
 
 
 # ---------------------------------------------------------------------------

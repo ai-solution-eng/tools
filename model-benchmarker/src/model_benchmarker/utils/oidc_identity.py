@@ -26,9 +26,14 @@ are app-agnostic ``OIDC_*``):
   issuer keeps the resolver inert (fail-closed) and
   :func:`warn_if_misconfigured` — called from each server's HTTP startup —
   screams once.
-* ``OIDC_AUDIENCE``              — default ``"ua"``; validated against
-  the token's ``azp`` (exact match when present) or its ``aud`` (string, or
-  list membership).
+* ``OIDC_AUDIENCE``              — REQUIRED for every multi-tenant
+  deployment; validated against the token's ``azp`` (exact match when
+  present) or its ``aud`` (string, or list membership).  The default
+  ``"ua"`` is the SHARED platform SSO client (P2-2, audit 2026-11-20): with
+  it, a token minted for ANY ua-fronted application authenticates here —
+  set ``OIDC_AUDIENCE`` to THIS deployment's own client id (the OAuth 2.1
+  resource-indicator intent) so foreign-app tokens fail the audience
+  check.  Leaving the default draws a one-shot startup advisory.
 * ``OIDC_IDENTITY_CLAIM``        — default ``"preferred_username"``;
   fallback chain: that claim → ``sub``.  The resulting name must satisfy
   the registry name rules (``admin_registry._NAME_RE`` semantics) after
@@ -57,7 +62,10 @@ Security posture:
 
 * Verification is RS256 ONLY (hardcoded): ``none`` and the ``HS*`` family
   are refused outright — the classic alg-confusion guard (a JWKS public
-  key must never be abused as an HMAC secret).
+  key must never be abused as an HMAC secret).  The RFC 9068 ``typ`` header
+  check sits beside it (P2-2, audit 2026-11-20): only the access-token
+  types (absent, ``JWT``, ``at+jwt`` and their media-type spellings) verify —
+  a token minted under any other JWT profile is refused at the header.
 * Every failure returns ``None`` (fail-closed) and logs a short reason code
   (``signature``, ``issuer``, ``audience``, ``expired``, …) WITHOUT any
   token material; the identity name appears at debug level at most.
@@ -263,15 +271,37 @@ def warn_if_misconfigured(server_label: str) -> bool:
     fail-closed).  Mirrors ``mcp_auth.warn_if_open``: call from the server's
     HTTP-mode startup only (stdio dev use never verifies tokens).
     """
-    if not _flag_set() or _env_str(ISSUER_ENV):
+    if not _flag_set():
         return False
-    line = "=" * 72
-    print(line)
-    print(f"WARNING: {ENABLED_ENV} is set but {ISSUER_ENV} is empty — {server_label} will NOT")
-    print("accept OIDC JWTs (fail-closed). Set the issuer (e.g. a Keycloak realm URL) to")
-    print(f"activate JWT sign-in, or clear {ENABLED_ENV} to silence this warning.")
-    print(line)
-    return True
+    if not _env_str(ISSUER_ENV):
+        line = "=" * 72
+        print(line)
+        print(f"WARNING: {ENABLED_ENV} is set but {ISSUER_ENV} is empty — {server_label} will NOT")
+        print("accept OIDC JWTs (fail-closed). Set the issuer (e.g. a Keycloak realm URL) to")
+        print(f"activate JWT sign-in, or clear {ENABLED_ENV} to silence this warning.")
+        print(line)
+        return True
+    if not _env_str(AUDIENCE_ENV):
+        # P2-2 (audit 2026-11-20): the resolver is USABLE but still on the
+        # DEFAULT audience — the shared platform SSO client id ("ua"), which
+        # every ua-fronted app's tokens carry.  Audience isolation is only
+        # real once the deployment names its own client id.
+        print("=" * 72)
+        print(
+            f"ADVISORY: {AUDIENCE_ENV} is unset — {server_label} accepts tokens for the DEFAULT"
+        )
+        print(
+            'audience "ua" (the shared platform SSO client), so a token minted for ANY'
+        )
+        print(
+            "ua-fronted application authenticates here. Set OIDC_AUDIENCE to this"
+        )
+        print(
+            "deployment's own client id to enforce audience isolation (RFC 8707"
+        )
+        print("resource-indicator intent).")
+        print("=" * 72)
+    return False
 
 
 def oidc_status() -> dict:
@@ -491,6 +521,32 @@ def _verify_rs256(signing_input: bytes, signature: bytes, key: tuple[int, int]) 
     return True
 
 
+# P2-2 (audit 2026-11-20): the RFC 9068 token-type allowlist, checked beside
+# the alg guard.  Accepted: the type ABSENT (Keycloak access tokens and many
+# opaque-to-us IdPs omit it), "JWT", and the RFC 9068 access-token spellings
+# "at+jwt" / "application/at+jwt" / "application/jwt" — compared
+# case-insensitively with any RFC 2045 parameter suffix stripped
+# ("application/at+jwt; charset=UTF-8").  EVERYTHING else is refused at the
+# header, before any signature work: an id_token-style or foreign-profile
+# JWT that declares another type can no longer ride a valid signature into
+# the identity pipeline.
+_ALLOWED_TOKEN_TYPES = frozenset(
+    {"jwt", "at+jwt", "application/jwt", "application/at+jwt"}
+)
+
+
+def _typ_allowed(typ: object) -> bool:
+    """RFC 9068 typ check (P2-2): True for the accepted token-type header
+    values (see _ALLOWED_TOKEN_TYPES).  An absent typ is accepted — the
+    check only ever NARROWS acceptance, never widens it."""
+    if typ is None:
+        return True
+    if not isinstance(typ, str):
+        return False
+    value = typ.strip().split(";", 1)[0].strip().lower()
+    return value in _ALLOWED_TOKEN_TYPES
+
+
 def _audience_matches(claims: dict) -> bool:
     audience = _env_str(AUDIENCE_ENV) or DEFAULT_AUDIENCE
     azp = claims.get("azp")
@@ -529,7 +585,9 @@ def verify_and_decode(token: str) -> dict | None:
     """Verify *token* and return its claims dict, or ``None``.
 
     Pipeline: header decode → alg MUST be ``RS256`` (hardcoded; ``none`` /
-    ``HS*`` rejected — alg-confusion guard) → ``kid`` lookup in the cached
+    ``HS*`` rejected — alg-confusion guard) → ``typ`` must be an RFC 9068
+    access-token type (P2-2: absent/JWT/at+jwt — a foreign-profile token is
+    refused beside the alg guard) → ``kid`` lookup in the cached
     JWKS (one forced refetch on an unknown kid) → RS256 PKCS1v15/SHA256
     signature verification → claim validation (``iss`` equality, ``exp``
     leeway, optional ``nbf``, ``azp``/``aud`` audience).  ANY failure —
@@ -549,6 +607,10 @@ def verify_and_decode(token: str) -> dict | None:
     alg = header_doc.get("alg")
     if alg != "RS256":
         _fail("alg", f"rejected alg {alg!r} (RS256 only — alg-confusion guard)")
+        return None
+    typ = header_doc.get("typ")
+    if not _typ_allowed(typ):
+        _fail("typ", f"rejected typ {typ!r} (RFC 9068 access-token types only — cross-app token guard)")
         return None
     kid = header_doc.get("kid")
     if not isinstance(kid, str) or not kid:

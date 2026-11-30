@@ -1,0 +1,135 @@
+{{- if .Values.s3.enabled }}
+{{- $fullname := include "seaweedfs.fullname" . -}}
+{{- $svc := printf "%s-s3" $fullname -}}
+{{- $client := printf "%s-filer-client" $fullname -}}
+# ClusterIP. Reached three ways: from outside through the S3 VirtualService
+# (virtualservice-s3.yaml), which is deliberately NOT behind the oauth2-proxy
+# AuthorizationPolicy because SigV4 clients cannot follow an OIDC redirect;
+# in-cluster directly; or through a PCAI EzDataSource s3-proxy that adds JWT + OPA
+# auth (see PORTING.md). Every path authenticates against the identity in the
+# s3-config Secret.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: s3
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.s3.port }}
+      targetPort: http
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.s3.metricsPort }}
+      targetPort: metrics
+    {{- end }}
+  selector:
+    {{- include "seaweedfs.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: s3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: s3
+spec:
+  # Omitted when the HPA owns the replica count, so helm upgrade cannot reset it.
+  {{- if not .Values.s3.autoscaling.enabled }}
+  replicas: {{ .Values.s3.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: s3
+  template:
+    metadata:
+      labels:
+        {{- include "seaweedfs.labels" . | nindent 8 }}
+        app.kubernetes.io/component: s3
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.securityContext.enabled }}
+      securityContext:
+        {{- toYaml .Values.securityContext.pod | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: s3
+          image: {{ include "seaweedfs.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.securityContext.enabled }}
+          securityContext:
+            {{- toYaml .Values.securityContext.container | nindent 12 }}
+          {{- end }}
+          # No `command:` override. The image ENTRYPOINT is `weed` and appends these
+          # args, so argv[1] is the subcommand. Confirmed empirically: running
+          # `kubectl run ... -- /usr/bin/weed s3 -h` returned
+          # `weed: unknown subcommand "/usr/bin/weed"`, which proves the entrypoint
+          # (not the args) supplies the `weed` binary.
+          # Flag set re-verified against 4.55: the subcommand now defines -metricsPort,
+          # -domainName, -port.grpc, -iam.config, -iam.readOnly, -externalUrl and more,
+          # so the metrics and IAM blocks below are legal. An unknown flag still aborts
+          # during parsing ("flag provided but not defined") before any socket binds.
+          args:
+            - s3
+            - -port={{ .Values.s3.port }}
+            - -filer={{ $client }}:{{ .Values.filer.port }}
+            - -config=/etc/sw/seaweedfs_s3_config
+            {{- if .Values.metrics.enabled }}
+            - -metricsPort={{ .Values.s3.metricsPort }}
+            {{- end }}
+            {{- if .Values.s3.iam.enabled }}
+            # STS + OIDC federation document (providers/roles/policies). Static
+            # identities in the s3-config Secret keep working alongside it.
+            - -iam.config=/etc/sw-iam/{{ .Values.s3.iam.existingSecretKey }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.s3.port }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.s3.metricsPort }}
+            {{- end }}
+          # Deliberately forgiving: a probe-kill loop destroys the evidence.
+          # The first attempt restart-looped on liveness before the gateway ever
+          # bound 8333, leaving exit code 0 and no logs.
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: {{ .Values.s3.probes.livenessInitialDelaySeconds }}
+            periodSeconds: 20
+            failureThreshold: {{ .Values.s3.probes.livenessFailureThreshold }}
+          volumeMounts:
+            - name: s3-config
+              mountPath: /etc/sw
+              readOnly: true
+            {{- if .Values.s3.iam.enabled }}
+            - name: s3-iam
+              mountPath: /etc/sw-iam
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.s3.resources | nindent 12 }}
+      volumes:
+        - name: s3-config
+          secret:
+            secretName: {{ include "seaweedfs.s3SecretName" . }}
+        {{- if .Values.s3.iam.enabled }}
+        - name: s3-iam
+          secret:
+            secretName: {{ .Values.s3.iam.existingSecret }}
+        {{- end }}
+{{- end }}

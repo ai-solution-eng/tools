@@ -1,0 +1,213 @@
+{{- if and .Values.filer.enabled .Values.filerGate.enabled }}
+{{- $fg := .Values.filerGate -}}
+{{- $fullname := include "seaweedfs.fullname" . -}}
+{{- $svc := printf "%s-filer-gate" $fullname -}}
+{{- $filer := printf "%s-filer-client" $fullname -}}
+{{- $secretName := include "seaweedfs.filerGateSecretName" . -}}
+{{- $sso := $fg.auth.oidc.sso -}}
+{{- $oidcMode := eq $fg.auth.mode "oidc" -}}
+{{- $ssoSecretName := $sso.clientExistingSecret | default $secretName -}}
+{{- if not $fg.auth.existingSecret }}
+{{- $existing := (lookup "v1" "Secret" .Release.Namespace $secretName) -}}
+{{- $adminKey := "" -}}
+{{- $clientSecret := "" -}}
+{{- if and $existing $existing.data }}
+{{- $adminKey = (index $existing.data $fg.auth.adminKeyKey | default "") | b64dec -}}
+{{- $clientSecret = (index $existing.data $sso.clientExistingSecretKey | default "") | b64dec -}}
+{{- end }}
+{{- if not $adminKey }}{{ $adminKey = randAlphaNum 40 }}{{ end }}
+{{- if and $oidcMode (not $sso.clientExistingSecret) (not $clientSecret) }}{{ $clientSecret = randAlphaNum 40 }}{{ end }}
+# Chart-managed because filerGate.auth.existingSecret is empty. lookup() keeps the
+# key stable across upgrades; pass your own Secret to rotate it deliberately.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: filer-gate
+type: Opaque
+stringData:
+  {{ $fg.auth.adminKeyKey }}: {{ $adminKey | quote }}
+  {{- if and $oidcMode (not $sso.clientExistingSecret) }}
+  {{ $sso.clientExistingSecretKey }}: {{ $clientSecret | quote }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: filer-gate
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ $fg.port }}
+      targetPort: http
+  selector:
+    {{- include "seaweedfs.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: filer-gate
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: filer-gate
+spec:
+  replicas: {{ $fg.replicas }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: filer-gate
+  template:
+    metadata:
+      labels:
+        {{- include "seaweedfs.labels" . | nindent 8 }}
+        app.kubernetes.io/component: filer-gate
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.securityContext.enabled }}
+      securityContext:
+        {{- toYaml .Values.securityContext.pod | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: filer-gate
+          image: {{ include "seaweedfs.componentImage" $fg }}
+          imagePullPolicy: {{ $fg.image.pullPolicy }}
+          {{- if .Values.securityContext.enabled }}
+          securityContext:
+            {{- toYaml .Values.securityContext.container | nindent 12 }}
+          {{- end }}
+          # No args: the image CMD owns host/port. The filer stays unauthenticated on
+          # its own Service - only this proxy is reachable from the gateway.
+          env:
+            - name: UPSTREAM_URL
+              value: "http://{{ $filer }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.filer.port }}"
+            - name: GATE_AUTH_MODE
+              value: {{ $fg.auth.mode | quote }}
+            # Read from a file, not the env: kubelet refreshes it in place, so a
+            # rotated Secret reaches a running pod without a restart.
+            - name: GATE_ADMIN_KEY_FILE
+              value: /etc/filer-gate/{{ $fg.auth.adminKeyKey }}
+            {{- if .Values.identityPolicy.enabled }}
+            # One group -> grant document, shared with the MCP server. Read from a
+            # file (not the env) so an edited policy reaches the running gate with
+            # no restart; unset means disabled and adminGroups remains the gate.
+            - name: GATE_IDENTITY_POLICY_FILE
+              value: /etc/seaweedfs-identity/{{ .Values.identityPolicy.configMapKey }}
+            {{- end }}
+            # /__gate/login plants an HttpOnly cookie for this long, so the key is
+            # entered once per session instead of on every browser Basic prompt.
+            - name: GATE_KEY_COOKIE_MAX_AGE
+              value: {{ $fg.auth.sessionMaxAgeSeconds | quote }}
+            # Namespaces the fleet OIDC modules to FILERGATE_OIDC_* / FILERGATE_OIDC_SSO_*.
+            - name: PCAI_OIDC_ENV_PREFIX
+              value: "FILERGATE"
+            - name: FILERGATE_OIDC_ENABLED
+              value: {{ $oidcMode | quote }}
+            {{- if $oidcMode }}
+            - name: FILERGATE_OIDC_ISSUER
+              value: {{ $fg.auth.oidc.issuer | quote }}
+            - name: FILERGATE_OIDC_AUDIENCE
+              value: {{ $fg.auth.oidc.audience | quote }}
+            {{- if $fg.auth.oidc.jwksUrl }}
+            - name: FILERGATE_OIDC_JWKS_URL
+              value: {{ $fg.auth.oidc.jwksUrl | quote }}
+            {{- end }}
+            # The gate's own knobs stay unprefixed (like GATE_AUTH_MODE); the fleet
+            # OIDC modules pick up FILERGATE_OIDC_* through PCAI_OIDC_ENV_PREFIX.
+            - name: GATE_OIDC_GROUPS_CLAIM
+              value: {{ $fg.auth.oidc.groupsClaim | quote }}
+            - name: GATE_OIDC_ADMIN_GROUPS
+              value: {{ join "," $fg.auth.oidc.adminGroups | quote }}
+            - name: FILERGATE_OIDC_SSO_ENABLED
+              value: "true"
+            - name: FILERGATE_OIDC_SSO_CLIENT_ID
+              value: {{ $sso.clientId | quote }}
+            - name: FILERGATE_OIDC_SSO_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ssoSecretName }}
+                  key: {{ $sso.clientExistingSecretKey }}
+            - name: FILERGATE_OIDC_SSO_REDIRECT_URI
+              value: {{ $sso.redirectUri | default (printf "https://%s/oauth/oidc/callback" .Values.ezua.virtualService.endpoint) | quote }}
+            {{- if $sso.providerUrl }}
+            - name: FILERGATE_OIDC_SSO_PROVIDER_URL
+              value: {{ $sso.providerUrl | quote }}
+            {{- end }}
+            - name: FILERGATE_OIDC_SSO_SCOPES
+              value: {{ $sso.scopes | quote }}
+            - name: FILERGATE_OIDC_SSO_COOKIE_NAME
+              value: {{ $sso.cookieName | quote }}
+            - name: FILERGATE_OIDC_SSO_COOKIE_SECURE
+              value: {{ $sso.cookieSecure | quote }}
+            # The vendored oidc_sso module reads ..._COOKIE_MAX_AGE (no _SECONDS suffix).
+            - name: FILERGATE_OIDC_SSO_COOKIE_MAX_AGE
+              value: {{ $sso.cookieMaxAgeSeconds | quote }}
+            {{- end }}
+            - name: GATE_BRANDING_ENABLED
+              value: {{ $fg.branding.enabled | quote }}
+            {{- if $fg.branding.enabled }}
+            - name: GATE_BRANDING_TITLE
+              value: {{ $fg.branding.title | quote }}
+            - name: GATE_BRANDING_SUBTITLE
+              value: {{ $fg.branding.subtitle | quote }}
+            - name: GATE_BRANDING_ACCENT
+              value: {{ $fg.branding.accent | quote }}
+            - name: GATE_BRANDING_FOOTER
+              value: {{ $fg.branding.footer | quote }}
+            - name: GATE_BRANDING_INJECT_MAX_BYTES
+              value: {{ $fg.branding.injectMaxBytes | quote }}
+            - name: GATE_BRANDING_THEME
+              value: {{ $fg.branding.theme | quote }}
+            {{- if $fg.branding.logoUrl }}
+            - name: GATE_BRANDING_LOGO_URL
+              value: {{ $fg.branding.logoUrl | quote }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $fg.port }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 4
+          volumeMounts:
+            - name: gate-secrets
+              mountPath: /etc/filer-gate
+              readOnly: true
+            {{- if .Values.identityPolicy.enabled }}
+            - name: identity-policy
+              mountPath: /etc/seaweedfs-identity
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml $fg.resources | nindent 12 }}
+      volumes:
+        - name: gate-secrets
+          secret:
+            secretName: {{ $secretName }}
+        {{- if .Values.identityPolicy.enabled }}
+        - name: identity-policy
+          configMap:
+            name: {{ .Values.identityPolicy.existingConfigMap | default (printf "%s-identity-policy" $fullname) }}
+        {{- end }}
+{{- end }}
