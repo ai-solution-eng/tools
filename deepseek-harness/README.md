@@ -137,6 +137,8 @@ Entry: `https://<endpoint>` (values: `ezua.virtualService.endpoint`; per-env hos
 
 Since chart **0.3.5** the per-user URL prefix is the sanitized **username** itself (e.g. `/francesco-caliva/`) — usernames are unique in the registry, so the name is a safe identifier. Pre-0.3.5 links of the form `.../u-{12-hex-slug}/...` keep working (legacy bookmark route).
 
+The **Terminals page** (0.4.61) scrolls: each pane has a scrollbar, the mouse wheel, `Shift+PageUp`/`PageDown`, `Shift+Home`/`End` and `Esc` (back to live), all driven by tmux copy mode with tmux's own mouse mode left **off** so select-and-copy keeps working, and full-screen apps (vim, less, the dsh TUI) keep the wheel. The opencode README's *Scrollback* section documents the full behaviour — the page is shared across the three charts.
+
 **Local accounts** are admin-provisioned only (self-registration hidden). **Platform SSO is optional** — `ezua.authorizationPolicy.enabled: false` (as in values-g2) deploys no AuthorizationPolicy and the app is gated by the router's own login. With SSO on (`true`), the host must also be registered with the platform auth layer (as opencode's host is) — that registration lives outside Helm.
 
 ### How dsh web is exposed (the token bridge)
