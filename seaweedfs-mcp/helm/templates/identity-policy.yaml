@@ -1,0 +1,17 @@
+{{- if and .Values.identityPolicy.enabled (not .Values.identityPolicy.existingConfigMap) }}
+{{- $ip := .Values.identityPolicy -}}
+# One document, two enforcement points: the gate admits browser paths and the MCP
+# server admits tool calls by the same group -> bucket/prefix grants. It is mounted
+# as a whole ConfigMap (no subPath) so the kubelet refreshes an edited document in
+# place; both services re-read it on an mtime/size change, with no restart.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "seaweedfs.fullname" . }}-identity-policy
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: identity-policy
+data:
+  {{ $ip.configMapKey }}: |
+    {{- dict "version" 1 "admins" ($ip.admins | default list) "readonly" ($ip.readonly | default list) "deny" ($ip.deny | default list) "groups" ($ip.groups | default dict) "uiPaths" ($ip.uiPaths | default list) | toJson | nindent 4 }}
+{{- end }}

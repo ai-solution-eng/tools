@@ -138,7 +138,22 @@ class ServerSpanMiddleware:
             return
         method = str(scope.get("method") or "")
         path = str(scope.get("path") or "/")
-        span = tracing.start_span(f"{method} {path}", {"http.method": method, "http.target": path})
+        # CROSS-LAYER JOIN (C3): adopt an inbound W3C trace context when the
+        # caller sent one, so a harness's trace continues INTO the gateway
+        # instead of starting a second, unrelated one. No usable header = the
+        # previous behaviour exactly (a fresh trace id), so this is inert for
+        # every caller that does not send one.
+        inbound = tracing.inbound_trace_context(scope.get("headers") or [])
+        span = tracing.start_span(
+            f"{method} {path}",
+            {"http.method": method, "http.target": path},
+            trace_id=inbound.trace_id if inbound else None,
+            parent_span_id=inbound.span_id if inbound else None,
+        )
+        # Publish it for the request's lifetime so outbound calls (MCP servers)
+        # can continue the SAME trace. None for the Noop stand-in, which keeps
+        # the disabled path free of any context switch cost beyond one set().
+        context_token = tracing.set_context(tracing.context_of(span))
         started = time.monotonic()
         status_code = 0
         failed = False
@@ -167,6 +182,10 @@ class ServerSpanMiddleware:
                 },
                 error=failed or status_code >= 500,
             )
+            # Always clear the context, even when the request raised: a leaked
+            # context would make the NEXT request on this task inherit this
+            # one's trace id, which is worse than no propagation at all.
+            tracing.reset_context(context_token)
 
 
 @asynccontextmanager
@@ -184,6 +203,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     warn_short_admin_keys()
     await db.connect()
+    # Tool-definition pins are PERSISTED (2026-11-23): a restart must not re-approve
+    # a rewritten definition. The store's synchronous bridge would pay that one round
+    # trip on the FIRST relay request of the process; awaiting it here pays it at boot
+    # instead. Best-effort by design — a pin-load fault degrades to in-memory pinning
+    # (the store then disables writes so it can never overwrite an approval it could
+    # not read) and must never block startup.
+    try:
+        from .core import toolrelay
+
+        # Module-private on purpose: the pin store is a process-wide singleton and a
+        # second accessor would be a second source of truth for the same approvals.
+        await toolrelay._PIN_STORE.awarm()
+    except Exception:
+        log.warning("tool pin warm-load failed — pins stay in-memory for this process", exc_info=True)
     # router.start() may not exist in every router build — call it only if
     # present so app wiring survives sibling-module evolution.
     if hasattr(model_router, "start"):

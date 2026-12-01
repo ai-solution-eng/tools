@@ -73,8 +73,11 @@ to vet this name" refuses (REASON_RESOLVER_SATURATED), because a model that can
 wedge the pool must not thereby switch the destination check off.
 
 EXEC-class arguments (command/script/code) are TOKEN-SCANNED, not understood.
-A token that is a scheme URL or an address literal (any encoding, percent-
-decoded once) is classified; the scan does NOT see:
+A token is a whitespace-separated word, or the VALUE of a flag/assignment
+("--url=http://x", "FOO=http://x") - never a fragment of a URL: a URL's own
+query '=' and the colons in it belong to the URL (see _exec_tokens). A token
+that is a scheme URL or an address literal (any encoding, percent-decoded
+once) is classified; the scan does NOT see:
   * a destination built at RUN time — "echo <b64> | base64 -d | sh",
     "curl $(cat url.txt)", "X=169.254.169.254; curl http://$X/";
   * a bare HOSTNAME token — never DNS-resolved here (a command line is full of
@@ -445,9 +448,13 @@ _EXEC_MIN_BARE_LITERAL = 7
 # Shell punctuation that can wrap a destination token without being part of
 # it: quotes, command substitution, redirections, list separators.
 _EXEC_TOKEN_STRIP = "\"'`$(){}[]<>,;|&\\"
-# Tokens are split on whitespace AND '=' so "--url=http://x" and "FOO=http://x"
-# present their value as its own token.
-_EXEC_TOKEN_SPLIT_RE = re.compile(r"[\s=]+")
+# WHITESPACE is the only REAL token boundary in a command line: it is the
+# shell's own split. '=' is a heuristic second boundary, applied inside a word
+# by _exec_tokens so "--url=http://x" and "FOO=http://x" present their value as
+# its own token - but it STOPS at the first fragment that starts a URL, because
+# a URL's query carries '=' of its own (see _exec_tokens for the refusal that
+# cost).
+_EXEC_WORD_SPLIT_RE = re.compile(r"\s+")
 # A token is only address-shaped (and therefore worth classifying) when it
 # carries a '.' or a ':'. Bare numbers are EXCLUDED on purpose: "80", "443",
 # "0" and "8080" are ports/counts in ordinary command lines, while the literal
@@ -726,6 +733,46 @@ def _parent_relative(host_run: str) -> bool:
     return ".." in host_run
 
 
+def _exec_tokens(text: str) -> list[str]:
+    """The candidate tokens of one EXEC-class argument, for the destination scan.
+
+    WHITESPACE is the only real argv boundary. '=' is a HEURISTIC one, added so
+    "--url=http://x" and "FOO=http://x" present their VALUE as its own token -
+    the value is what the tool hands to an HTTP client, so it is the thing that
+    must be classified. The heuristic must STOP at a URL: a URL's query string
+    carries '=' of its own, so splitting the field's GHCR token URL at every
+    '=' invented the fragment "repository:astral-sh/uv:pull&service",
+    _SCHEME_RE read "repository:" as a scheme, and the legitimate https call was
+    refused with url-scheme (2026-11-23 residual, reproduced by
+    tests/test_arg_policy.py::test_exec_scan_allows_a_url_whose_query_carries_a_colon).
+    Once a fragment STARTS a URL (it is scheme-prefixed) every later '=' in
+    that word belongs to that URL's query or fragment, so the rest of the word
+    is RE-JOINED and classified as the ONE destination it is - the verdict
+    check_string already gives the same string as a `url` argument.
+
+    Re-joining only ever REMOVES tokens (it never invents one) and the joined
+    token is still scheme- and host-classified, so no destination is hidden by
+    it; a URL fragment is never transmitted anyway (module docstring). The
+    assignment split still fires where it is meant to: the re-join starts at
+    the fragment that starts the URL, so in "A=b=http://denied/" the destination
+    behind the second '=' remains its own token."""
+    tokens: list[str] = []
+    for word in _EXEC_WORD_SPLIT_RE.split(text):
+        if not word:
+            continue
+        fragments = word.split("=")
+        for index, fragment in enumerate(fragments):
+            # Match on the STRIPPED fragment: a quoted URL carries its opening
+            # quote in the same word ('"https://...').
+            if _SCHEME_RE.match(fragment.strip(_EXEC_TOKEN_STRIP)):
+                tokens.extend(fragments[:index])
+                tokens.append("=".join(fragments[index:]))
+                break
+        else:
+            tokens.extend(fragments)
+    return tokens
+
+
 def _exec_reason(server: str, tool: str, text: str) -> str:
     """Deny reason for one EXEC-class argument (a command / script / code), else ''.
 
@@ -737,6 +784,12 @@ def _exec_reason(server: str, tool: str, text: str) -> str:
     classified by the same rules (RULE 2 for an IP literal, RULE 3 for a
     scheme URL). An ordinary command line ("kubectl get pods -n prod",
     "grep -r foo .") carries no such token and stays allowed.
+
+    WHAT IS A TOKEN BOUNDARY (_exec_tokens): whitespace, plus the '=' of a
+    flag/assignment value - NOT the '=' inside a URL's query. A URL is one
+    token whose interior is not a scheme: "...?scope=repository:astral-sh/uv"
+    used to be split at '=' into "repository:astral-sh/uv", read as a
+    "repository:" scheme, and refused (2026-11-23 residual).
 
     BOUNDS ARE A REFUSAL, NOT A TRUNCATION (cross-validation wave 1, P1). The
     scan used to take the first _EXEC_MAX_TOKENS tokens and allow the rest, so
@@ -764,7 +817,7 @@ def _exec_reason(server: str, tool: str, text: str) -> str:
     DOES NOT DO" — this scan raises the cost of the trivial spelling, it does
     not make exec_in_pod safe.
     """
-    tokens = _EXEC_TOKEN_SPLIT_RE.split(text)
+    tokens = _exec_tokens(text)
     if len(tokens) > _EXEC_MAX_TOKENS:
         # FAIL CLOSED: scanning a prefix would let padding hide the destination.
         return REASON_TOO_COMPLEX

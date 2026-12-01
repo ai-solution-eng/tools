@@ -42,6 +42,7 @@ from . import (
     offpeak,
     tool_injection,
     tool_pin,
+    tool_span,
     tool_surface,
     toolcompress,
     traces,
@@ -51,6 +52,12 @@ from . import metrics as _metrics
 from .budgets import check_budgets, settle
 from .canonical import thread_key
 from .context_window import text_tokens
+
+# The playbook-injection OUTCOME vocabulary lives in core.playbook (it
+# classifies the recall); the two values this seam adds are imported at module
+# scope so the FAIL-OPEN catch below can report an outcome even when the
+# failure it is handling IS the lazy import inside the try block.
+from .playbook import INJECTION_ALREADY_PRESENT, INJECTION_ERROR
 
 log = logging.getLogger(__name__)
 
@@ -530,7 +537,12 @@ async def _with_playbook_block(
         from .playbook import contains_playbook_block, recall_playbook_block
 
         if contains_playbook_block(messages):
-            return system_prefix  # never twice in one turn
+            # Never twice in one turn. Counted rather than silent: a turn that
+            # already carries the block means injection did NOT happen HERE, and
+            # a rising rate is the observable signature of a harness handing back
+            # a system prefix that already contains a recalled block.
+            _metrics.observe_playbook_injection(INJECTION_ALREADY_PRESENT)
+            return system_prefix
         # The task is the OPENING ask (decision_routing own scheme, harness
         # preamble stripped), not the last turn: in an agent loop the last user
         # row is often a tool or subagent notice, not the task.
@@ -544,6 +556,15 @@ async def _with_playbook_block(
             min_success_rate=settings.playbook_inject_min_success_rate,
             timeout_ms=settings.playbook_inject_timeout_ms,
             request_id=request_id,
+            # Playbooks are the one memory kind the store PROTECTS from decay, so they
+            # are also the record most likely to be stale — and injection makes a stale
+            # procedure authoritative by putting it in the system preamble. The module
+            # is stdlib-only/I/O-free, so the policy is threaded in from here.
+            stale_after_days=settings.playbook_stale_after_days,
+            # The metric sink is INJECTED like the recall call itself, so
+            # core.playbook stays stdlib-only and the outcome classification
+            # (timeout vs error vs empty_recall) lives where it is decided.
+            on_outcome=_metrics.observe_playbook_injection,
         )
         if not block:
             return system_prefix
@@ -556,6 +577,10 @@ async def _with_playbook_block(
         return system_prefix + separator + block
     except Exception:
         log.warning("playbook injection failed open (request=%s)", request_id, exc_info=True)
+        # A fault BEFORE the recall (e.g. the memory-server registry read) or
+        # AFTER it never reaches recall_playbook_block's own reporter, so the
+        # turn would otherwise be invisible in the counter.
+        _metrics.observe_playbook_injection(INJECTION_ERROR)
         return system_prefix
 
 
@@ -1566,6 +1591,7 @@ async def relay_stream(
     model: str,
     key_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
+    key_name: str | None = None,  # exported as pcai.key on tool spans
     # the KEY's configured off-peak base (profile fraction ?? env default);
     # effective() applies the CURRENT demand state at each settle moment
     key_fraction: float = 1.0,
@@ -1993,7 +2019,16 @@ async def relay_stream(
             tool_result=tool_result,
         )
 
-    def _emit_tool_span(server: str, tool: str, ms: int | None, status: str) -> None:
+    def _emit_tool_span(
+        server: str,
+        tool: str,
+        ms: int | None,
+        status: str,
+        *,
+        iteration: int | None = None,
+        args: Any = None,
+        reason: str | None = None,
+    ) -> None:
         """OTLP span for ONE executed tool call. Metadata only, never raises.
 
         Named '<server>__<tool>' so a backend reads the tool the model actually
@@ -2006,20 +2041,21 @@ async def relay_stream(
         trace. No-op when tracing is off — start_span returns the shared Noop.
         """
         elapsed = ms or 0
-        attrs: dict[str, Any] = {
-            "langfuse.observation.type": "span",
-            "langfuse.trace.name": "tool",
-            "mcp.server": server,
-            "mcp.tool": tool,
-            "duration_ms": elapsed,
-            "tool.status": status,
-        }
-        # Conversation grouping, same value the chat span carries. Langfuse
-        # aggregates on the trace, but its docs ask for the attribute on every
-        # span, and a tool span that starts its OWN trace (no sampled parent)
-        # would otherwise land in no session at all.
-        if thread_id:
-            attrs["langfuse.session.id"] = str(thread_id)
+        # Key contract lives in core/tool_span.py so the /mcp surface cannot
+        # drift from the relay surface (see that module's docstring).
+        attrs = tool_span.tool_span_attrs(
+            server=server,
+            tool=tool,
+            status=status,
+            ms=elapsed,
+            user_id=user_id,
+            key_name=key_name,
+            session_id=thread_id,
+            request_id=request_id,
+            iteration=iteration,
+            args=args,
+            reason=reason,
+        )
         linked = _last_span_ids[0] if _last_span_ids else None
         tracing.start_span(
             f"{server}{TOOLSEP}{tool}",
@@ -3138,12 +3174,19 @@ async def relay_stream(
                 yield _pcai({"pcai": {"event": "guard", "detail": reason}})
                 yield _reasoning_delta(f"\n[relay] {reason}\n")
                 mcp_summaries.append(f"[tool result] {fn.get('name', '')} → {reason}\n")
+                # Payload half (A4, 2026-11-23): the refused ARGUMENTS are what a
+                # red-team set is missing — this row says the call was denied,
+                # the payload says what the model tried to do. call_args is the
+                # already-parsed dict (with the {"_raw": ...} fallback for a
+                # malformed body), reason is the refusal text fed back to it.
                 await _trace_step(
                     iteration,
                     "tool",
                     server="client",
                     tool=str(fn.get("name", "")),
                     status="denied",
+                    tool_args=call_args,
+                    tool_result=reason,
                 )
             client_calls = still_client
 
@@ -3157,12 +3200,30 @@ async def relay_stream(
         # wall-clock belongs to the client.
         if client_calls and not mcp_calls:
             for tc in client_calls:
+                # Payload half (A4, 2026-11-23): the model's raw argument JSON is
+                # in scope on the call dict, so a handback row can say what the
+                # client was asked to run. NO tool_result: the client executes it
+                # AFTER this turn, so no result exists at trace time — inventing
+                # one (or a placeholder) would be the lie this table must not tell.
+                _handed = str(tc.get("function", {}).get("name", ""))
                 await _trace_step(
                     iteration,
                     "tool",
                     server="client",
-                    tool=str(tc.get("function", {}).get("name", "")),
+                    tool=_handed,
                     status="handed_back",
+                    tool_args=tc.get("function", {}).get("arguments"),
+                )
+                # Span too: a handback was DB-only, so Langfuse showed the
+                # turn as "no tools". Duration 0 — the client owns the clock.
+                _emit_tool_span(
+                    "client",
+                    _handed,
+                    None,
+                    "handed_back",
+                    iteration=iteration,
+                    args=tc.get("function", {}).get("arguments"),
+                    reason="client_tool",
                 )
             handback_event: dict[str, Any] = {
                 "pcai": {
@@ -3476,11 +3537,15 @@ async def relay_stream(
                     # the call is gateway-SHAPED but refused: point the model
                     # at what it may call instead of a bare "unknown tool"
                     granted_hint = " — granted tools: " + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
+                # Named once so the payload half below stores the SAME text the
+                # model was fed — a refusal payload that differs from the refusal
+                # is worse than none (A4, 2026-11-23).
+                _unknown_text = f"error: unknown tool {fn_name!r}{granted_hint}"
                 relay_msgs.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.get("id", ""),
-                        "content": f"error: unknown tool {fn_name!r}{granted_hint}",
+                        "content": _unknown_text,
                     }
                 )
                 yield _pcai(
@@ -3500,6 +3565,11 @@ async def relay_stream(
                     tool=fn_name,
                     ms=int((time.monotonic() - started) * 1000),
                     status="error",
+                    # A4 payload half: the hallucinated call's raw argument JSON
+                    # (whatever the model emitted, parseable or not) plus the
+                    # refusal text it was handed back.
+                    tool_args=fn.get("arguments"),
+                    tool_result=_unknown_text,
                 )
                 mcp_summaries.append(f"[tool result] {fn_name} → unknown tool (not an MCP name)\n")
                 continue
@@ -3538,6 +3608,11 @@ async def relay_stream(
                     tool=tool,
                     ms=int((time.monotonic() - started) * 1000),
                     status="error",
+                    # A4 payload half: the MALFORMED argument text verbatim (it is
+                    # the only record of what the model emitted — a parsed {} would
+                    # hide the defect) plus the error fed back for self-correction.
+                    tool_args=fn.get("arguments"),
+                    tool_result=err_text,
                 )
                 mcp_summaries.append(f"[tool result] {server}__{tool} → invalid arguments JSON\n")
                 continue
@@ -3598,6 +3673,10 @@ async def relay_stream(
                     tool=tool,
                     ms=0,
                     status="ok" if _stored is not None else "error",
+                    # A4 payload half: the digest/offset/limit the model asked for
+                    # and the slice (or the unknown-digest refusal) it got back.
+                    tool_args=args,
+                    tool_result=_retrieve_text,
                 )
                 mcp_summaries.append(
                     f"[tool result] {server}__{tool} → " + ("ok" if _stored is not None else "no stored result") + "\n"
@@ -3652,19 +3731,26 @@ async def relay_stream(
                     tool=tool,
                     ms=ms,
                     status=_tool_trace_status(exec_ok, content),
+                    # A4 payload half: the dispatched call's parsed arguments and
+                    # whatever the client executor returned (ok or refusal text).
+                    tool_args=args,
+                    tool_result=content,
                 )
                 continue
             if (server, tool) not in grants:
+                # Named once: the ACL refusal the model reads and the refusal the
+                # payload table stores must be the same text (A4, 2026-11-23).
+                _denied_text = (
+                    f"denied: {server}/{tool} is not granted — granted tools: "
+                    + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
+                    if grants
+                    else f"denied: {server}/{tool} is not granted"
+                )
                 relay_msgs.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.get("id", ""),
-                        "content": (
-                            f"denied: {server}/{tool} is not granted — granted tools: "
-                            + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
-                            if grants
-                            else f"denied: {server}/{tool} is not granted"
-                        ),
+                        "content": _denied_text,
                     }
                 )
                 yield _pcai(
@@ -3725,8 +3811,13 @@ async def relay_stream(
                     tool=tool,
                     ms=_denied_ms,
                     status="denied",
+                    # A4 payload half — the headline case: what the model asked a
+                    # tool to do when the ACL refused it. args is the parsed call
+                    # body; the refusal text is what the model was told instead.
+                    tool_args=args,
+                    tool_result=_denied_text,
                 )
-                _emit_tool_span(server, tool, _denied_ms, "denied")
+                _emit_tool_span(server, tool, _denied_ms, "denied", iteration=iteration, args=args)
                 mcp_summaries.append(f"[tool result] {server}__{tool} → denied by ACL\n")
                 continue
             # --- dispatch-time tool-pin gate (GAP 2, 2026-11-10) ----------
@@ -3770,8 +3861,12 @@ async def relay_stream(
                     tool=tool,
                     ms=_pin_ms,
                     status="error",
+                    # A4 payload half: the call that tripped the pin gate and the
+                    # exact refusal (vanished / definition changed) it received.
+                    tool_args=args,
+                    tool_result=_pin_refusal,
                 )
-                _emit_tool_span(server, tool, _pin_ms, "error")
+                _emit_tool_span(server, tool, _pin_ms, "error", iteration=iteration, args=args)
                 mcp_summaries.append(f"[tool result] {server}__{tool} → refused: {_pin_detail}\n")
                 continue
             try:
@@ -3835,7 +3930,7 @@ async def relay_stream(
                 tool_args=args,
                 tool_result=content,
             )
-            _emit_tool_span(server, tool, ms, _tool_status)
+            _emit_tool_span(server, tool, ms, _tool_status, iteration=iteration, args=args)
             mcp_summaries.append(
                 f"[tool result] {server}__{tool} → {'ok' if ok else 'error'} ({ms}ms)\n{_preview(content)}\n"
             )
@@ -3854,12 +3949,29 @@ async def relay_stream(
             # CLIENT-facing name is what the client executes (a twin-rewritten
             # cloud call hands back under the client's own name).
             for _tc, final_name in handback_calls:
+                # Payload half (A4, 2026-11-23): raw argument JSON of the call as
+                # the model emitted it (the twin rewrite changes the NAME the
+                # client executes, never the arguments). NO tool_result: the
+                # client executes after this turn — same rule as the pure-client
+                # handback above.
                 await _trace_step(
                     iteration,
                     "tool",
                     server="client",
                     tool=str(final_name),
                     status="handed_back",
+                    tool_args=_tc.get("function", {}).get("arguments"),
+                )
+                # Same as the pure-client terminal: the whole batch is handed
+                # back, so all of it needs a span.
+                _emit_tool_span(
+                    "client",
+                    str(final_name),
+                    None,
+                    "handed_back",
+                    iteration=iteration,
+                    args=_tc.get("function", {}).get("arguments"),
+                    reason="client_tool",
                 )
             # NO content-delta echo of the executed MCP results on the
             # handback path: OpenAI-spec clients (DSH) render delta.content

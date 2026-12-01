@@ -82,7 +82,10 @@ CALLER_VIA_MAX_LENGTH = 200
 #: var it derives from (MCP_API_KEYS -> MCP_API_KEYS_FILE). The chart mounts
 #: the key Secret as a directory and points this at one key file; that file is
 #: the only key channel kubelet can refresh inside a running pod, and it WINS
-#: over the env value whenever it reads (see configured_keys).
+#: over the env value whenever the file EXISTS (see configured_keys) — even
+#: when it reads ZERO keys: an existing-but-empty file is an
+#: authoritative-empty key set (P1-15, audit 2026-11-20), never a reason to
+#: fall back to the process-start env snapshot.
 KEY_FILE_SUFFIX = "_FILE"
 
 #: path -> (st_mtime_ns, st_size, keys) for the last SUCCESSFUL read — the
@@ -108,10 +111,12 @@ def _split_keys(raw: str) -> list[str]:
     return keys
 
 
-def _file_keys_failure(path: str, exc: BaseException) -> tuple[str, ...]:
+def _file_keys_failure(path: str, exc: BaseException) -> "tuple[str, ...] | None":
     """A failed read is never fatal: keep the last GOOD keys for the path and
     warn once, so a bad mount cannot take authentication down; with nothing
-    cached the caller falls back to the env value."""
+    cached return None — the caller's signal to fall back to the env
+    value.
+    """
     with _KEY_FILE_LOCK:
         cached = _KEY_FILE_CACHE.get(path)
         first = path not in _KEY_FILE_WARNED
@@ -125,10 +130,10 @@ def _file_keys_failure(path: str, exc: BaseException) -> tuple[str, ...]:
             file=sys.stderr,
             flush=True,
         )
-    return cached[2] if cached else ()
+    return cached[2] if cached else None  # None = fall back to env (P1-15)
 
 
-def _file_keys(path: str) -> tuple[str, ...]:
+def _file_keys(path: str) -> "tuple[str, ...] | None":
     """Keys from the file at the given path, cached on (st_mtime_ns, st_size).
 
     Per-request cost is ONE stat while the file is unchanged; the read happens
@@ -137,13 +142,19 @@ def _file_keys(path: str) -> tuple[str, ...]:
     returns no keys so the caller falls back to env, and drops the cached
     entry so a re-created file is re-read. Any other failure never raises
     either: see _file_keys_failure.
+
+    P1-15 (audit 2026-11-20): the return is tri-state — a tuple of keys when
+    the file EXISTS and reads (authoritative, even when EMPTY: zero keys is
+    the operator's revocation verdict), or None when there are NO
+    authoritative file keys and the caller must fall back to the env value
+    (a gone file, or a failed read with nothing previously cached).
     """
     try:
         st = os.stat(path)
     except FileNotFoundError:
         with _KEY_FILE_LOCK:
             _KEY_FILE_CACHE.pop(path, None)  # removed: no last-good to keep
-        return ()
+        return None
     except OSError as exc:
         return _file_keys_failure(path, exc)
     with _KEY_FILE_LOCK:
@@ -161,19 +172,39 @@ def _file_keys(path: str) -> tuple[str, ...]:
     return keys
 
 
+def _file_channel_authoritative_empty(env_names: Iterable[str]) -> bool:
+    """True when any configured *_FILE channel's file EXISTS and reads ZERO
+    keys — the authoritative-empty state of P1-15 (audit 2026-11-20): the
+    file wins over the env snapshot, so "no keys" there is the operator's
+    revocation verdict, NOT the "no keys configured" dev-mode state.  A GONE
+    or failed read is never this state — the documented env-fallback /
+    last-good-keys semantics apply to those.
+    """
+    for name in env_names:
+        path = (os.environ.get(name + KEY_FILE_SUFFIX) or "").strip()
+        if not path:
+            continue
+        keys = _file_keys(path)
+        if keys is not None and not keys:
+            return True
+    return False
+
+
 def configured_keys(env_names: Iterable[str] = ("MCP_API_KEYS",)) -> list[str]:
     """Union of the API keys configured for the given env names (order kept,
     duplicates dropped).
 
     Each name X resolves to ONE source, in this order:
 
-    * the file named by X + "_FILE", when that var is set and the file reads
-      successfully with at least one key — THE LIVE SOURCE OF TRUTH: kubelet
-      refreshes a mounted Secret in place, so an added key is accepted and a
-      REMOVED key stops working on the next request, with no pod restart;
-    * otherwise the value of X (comma-separated) — the bootstrap/fallback for
-      local dev, a chart without the mount, and the window before the file
-      exists.
+    * the file named by X + "_FILE", when that var is set and the file
+      EXISTS — THE LIVE SOURCE OF TRUTH, even when it reads ZERO keys
+      (P1-15, audit 2026-11-20): kubelet refreshes a mounted Secret in
+      place, so an added key is accepted, a REMOVED key stops working on the
+      next request, and emptying the file revokes EVERY key in it — with no
+      pod restart;
+    * otherwise the value of X (comma-separated) — the bootstrap/fallback
+      for local dev, a chart without the mount, the window before the file
+      exists, and a file that VANISHED (the documented gone-file fallback).
 
     The file is never UNIONED with the env value: os.environ does NOT change
     when a Kubernetes Secret is rotated (it is a snapshot taken at process
@@ -189,8 +220,13 @@ def configured_keys(env_names: Iterable[str] = ("MCP_API_KEYS",)) -> list[str]:
     keys: list[str] = []
     for name in env_names:
         file_path = (os.environ.get(name + KEY_FILE_SUFFIX) or "").strip()
-        from_file: tuple[str, ...] = _file_keys(file_path) if file_path else ()
-        for k in from_file or _split_keys(os.environ.get(name, "")):
+        # P1-15: only a MISSING (or failed-with-nothing-cached) file falls
+        # back to the env snapshot; a file that exists and reads — even to
+        # zero keys — is authoritative (the env value is a process-start
+        # copy a rotation can never revoke through).
+        from_file = _file_keys(file_path) if file_path else None
+        source = from_file if from_file is not None else _split_keys(os.environ.get(name, ""))
+        for k in source:
             if k and k not in keys:
                 keys.append(k)
     return keys
@@ -449,6 +485,18 @@ def capture_caller(
     return Caller(key_fp=key_fp, client=_client_str(scope), name=name, via=via)
 
 
+async def _send_unauthorized(send: Callable[[MutableMapping[str, Any]], Awaitable[None]]) -> None:
+    """The 401 response every protected-path refusal sends (one definition,
+    so the P1-15 deny branch and the no-key-matched branch stay identical)."""
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(UNAUTHORIZED_BODY)).encode("ascii")),
+        (b"www-authenticate", b"Bearer"),
+    ]
+    await send({"type": "http.response.start", "status": 401, "headers": headers})
+    await send({"type": "http.response.body", "body": UNAUTHORIZED_BODY})
+
+
 class ApiKeyAuthMiddleware:
     """Pure-ASGI middleware enforcing an API key on the protected paths.
 
@@ -505,6 +553,13 @@ class ApiKeyAuthMiddleware:
             return
         keys = configured_keys(self._env_names)
         if not keys:
+            if _file_channel_authoritative_empty(self._env_names):
+                # P1-15 (audit 2026-11-20): a key file that EXISTS and reads
+                # ZERO keys is an authoritative revocation, not "auth
+                # disabled" — without this branch the configured_keys fix
+                # alone would turn emptying the file into an OPEN server.
+                await _send_unauthorized(send)
+                return
             await self.app(scope, receive, send)  # auth disabled (dev mode)
             return
         for candidate in presented_keys(scope):
@@ -512,13 +567,7 @@ class ApiKeyAuthMiddleware:
                 if hmac.compare_digest(candidate.encode("utf-8"), valid.encode("utf-8")):
                     await self.app(scope, receive, send)
                     return
-        headers = [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(UNAUTHORIZED_BODY)).encode("ascii")),
-            (b"www-authenticate", b"Bearer"),
-        ]
-        await send({"type": "http.response.start", "status": 401, "headers": headers})
-        await send({"type": "http.response.body", "body": UNAUTHORIZED_BODY})
+        await _send_unauthorized(send)
 
 
 def warn_if_open(server_label: str, env_names: Iterable[str] = ("MCP_API_KEYS",)) -> bool:

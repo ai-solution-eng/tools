@@ -5,6 +5,169 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-11-30 — the inspector layer: usage over time, and MCP tools you can actually run
+
+Two surfaces that existed only as numbers and names now answer the question an operator actually asks:
+*what did this look like over time*, and *what does this tool do if I call it*.
+
+- **Usage over time (Usage tab).** A `▤ usage over time` button beside the page-wide refresh opens a chart
+  for the window the tab is already scoped to — two lines per user, **solid = cache-free input tokens**
+  (`prompt_tokens − cached_tokens`, the work the model actually did) and **dashed = output tokens**, one
+  colour per user, a legend with per-user checkboxes plus `all`/`none`, humanised y ticks, sparse date
+  labels and a crosshair tooltip. Hand-rolled SVG: no chart library, no CDN, nothing to load — the console
+  stays a single offline-capable file. Nothing is fetched until the button is pressed; the aggregate is not
+  free and a console that charts on every tab activation pays for a picture nobody looked at.
+  Backed by `GET /admin/usage/timeseries`, grouped by **user** rather than key (a rotation mints a new key
+  row for the same person, so key grouping splits one human across generations), zero-filled to a gap-free
+  axis, `bucket=auto` = hour under 48 h / day under 120 d / week beyond, and a 2000-point cap that REFUSES
+  rather than rendering 8784 unreadable hours. Two statuses are excluded and both are deliberate: `routing`
+  (the gateway's own decision turn) and `cache_hit` (a gateway cache hit never reached an upstream, so its
+  prompt tokens are not input a model processed — counting them would inflate the exact line the chart
+  exists to show). Buckets are labelled in **UTC** because the server truncates in UTC: local getters would
+  name the day bucket `2026-11-01` as `10-31` for every operator west of Greenwich.
+- **MCP inspector (MCP servers tab).** The server NAME is now the way in. Clicking it opens a two-pane
+  inspector: the live tool catalog in a scrollable, filterable left list; on the right the tool's
+  description (through the same sanitizer the allowlist dialog uses), a form **generated from its
+  `inputSchema`** (string/number/integer/boolean/enum/array/object, honouring `title`/`required`/`default`/
+  `description`), a raw-JSON escape hatch for shapes a form cannot express, and an Execute button. Because
+  the name now opens the inspector, the allowlist editor moved to its own `allowlist` row action — still one
+  click away.
+  Backed by `POST /admin/mcp-servers/{name}/tools/{tool}/invoke`, a NEW privileged capability written as one:
+  admin-only with **no key-grant path** (grants bound what a TENANT may call; this is the operator inspecting
+  a server the deployment registered), the tool must be in the server's LIVE catalog (so the route is not an
+  arbitrary-name proxy into an in-cluster upstream), every call writes an `mcp.invoke` audit row naming
+  server/tool/outcome/arguments, and the result is deliberately **not** screened with `_screen_mcp_result` —
+  that screen exists because tool output re-enters a MODEL, while here the bytes go to the operator's
+  browser, which escapes them; screening would corrupt the very output being debugged. A tool outside the
+  server's allowlist still executes (the operator surface sits above tenant policy) and the response reports
+  `admitted: false` so the panel says so. An upstream tool ERROR is a 200 with `ok: false` — the tool ran and
+  refused, which is an answer, not a transport fault. Bounded at 120 s server-side with a 125 s browser
+  budget: `api()`'s default 20 s would have aborted a legitimately slow tool while the upstream was still
+  working, and reported a failure that never happened.
+## 2026-11-23 (night) — the destructive-action hole closes, and the judge starts reading
+
+Waves 5–7. The morning built the quality layer and made the controls bind; this one closes the last hole that
+mattered (an agent could mutate a cluster on a static grant) and puts the first half of a calibrated judge in place.
+
+- **Destructive-tool approval gate.** `InputRequiredResult` had zero construction sites: `applygate plan_apply`,
+  `workbench run` and `k8s exec_in_pod` ran on a static grant, and the ACL answers "may this key call this tool",
+  never "should this specific call happen". There is now a pre-authorization token model: an operator grants a
+  token for a `(server, tool, args-fingerprint)` with a MANDATORY use count and expiry, and in `enforce` mode a
+  call without one is refused with `detail=approval_required`, naming the request id to grant against.
+  **The gate covers BOTH surfaces** — `_gated_mcp_call` for /mcp and `routes_proxy._relay_executor` for the relay —
+  in the same position: after the loop guard, rate limit, tool policy and argument policy, before credentials are
+  built. It ships `off` by default, and G2 runs **`enforce`**.
+  Two asymmetries are deliberate and commented: approval **fails CLOSED** on a store fault (the opposite of pinning —
+  a broken pinning gate must not break a turn, a broken approval gate must not let a destructive call through), and
+  an unknown mode coerces to `off` (a typo must not start refusing). The refusal text tells the caller — often a
+  MODEL — that retrying will not help, because a bare `error:` reads as transient and a loop-prone agent re-issues
+  the same call, re-records the request, and eventually trips the loop guard.
+- **Operator lever.** `scripts/tool_approval_admin.py list|grant|revoke` and `scripts/tool_pin_admin.py` — durable
+  pinning created a support burden (a legitimate definition change locks a tool out), so there is a supported path
+  instead of hand SQL. `scripts/` is NOT in the image; both say so.
+- **The judge, first half.** `core/judge.py`: a `Verdict` schema over four dimensions, an injectable `judge_fn`
+  (no model call in the module), and THE load-bearing rule — **a claim that cannot cite a `(request_id, iteration)`
+  is DROPPED, not stored at low confidence** — enforced twice: in code, and in the table via
+  `CHECK (jsonb_array_length(evidence_refs) > 0)`, because this table will feed a release gate and a hand-written
+  INSERT must not be able to bypass it. An ABSTENTION is a first-class outcome and cites the turn's own steps; the
+  schema deliberately carries NO citation exemption for it, because a rule with a door in it is not a rule.
+  Tool results are untrusted input, so payloads pass `tool_injection.scan` first and a HIGH finding sets
+  `contaminated` while the verdicts are still returned. `PROMPT_VERSION` is stamped on every row.
+- **The judge, second half (the sweep).** `scripts/judge_sweep.py`: selects turns with no verdicts, applies a
+  10-minute quiet period (a running turn's rows are incomplete), samples PER REQUEST, bounds by `judge_daily_usd`
+  re-read after every turn, and writes `kind='shadow'`. `--dry` shows what it would judge and calls nothing.
+  It gates nothing — calibration comes first, or the judge produces numbers that look like evidence.
+- **Retention** for `tool_approval_requests` (30 d, keyed on `last_seen` so a shape the fleet still calls never
+  ages out) and `judge_verdicts` (90 d), as housekeeping steps 1f/1g. The TOKEN table is never pruned — a grant
+  must not evaporate because its request aged out.
+- **All 24 new knobs are chart-reachable** (`PCAI_LLM_TOOL_APPROVAL_*`, `PCAI_LLM_JUDGE_*`, plus the morning's
+  families). They were env-only, which meant an operator could not set them without editing a Deployment.
+- **Gate 2b/4: mypy.** The fleet's definition of "clean" always included mypy; no gate ever ran it. That gap
+  shipped a real defect — the relay approval wiring returned `decision.message` where the dataclass has `.reason`,
+  an `AttributeError` waiting for the first enforce-mode refusal on the path an agent uses. Dormant in off/warn,
+  live the day the gate is turned on. Fixed, gated, and covered by a guard asserting every
+  `approval_decision.<attr>` read exists on the dataclass.
+- **Suite:** 4235 → 4528 tests, 0 failed; ruff + mypy + SQL↔schema + agent-behaviour gates all green.
+- **Residuals:** the judge is inert until calibrated (40 hand-labelled turns); the sweep's production `judge_fn`
+  has never been exercised against a real model; per-agent identity and egress isolation are unchanged.
+## 2026-11-23 (console) — the usage rollups agree on what "top" means, and the headers sort
+
+- **Reported:** "By model seems to sort by billed cost while by key seems to sort cost. Default for both should
+  be billed. Additionally, can we allow user to click these to choose a sort by increasing/decreasing mode?"
+- **Both rollups default to BILLED cost, descending.** The server folded both by gross `cost_usd` (and
+  `/team_leader/usage`'s two `ORDER BY` clauses said so explicitly) while each console rendered whatever order
+  arrived, so the two chargeback tables ranked the same spend differently and the "top spender" row could differ
+  between them. Billed cost is what budgets actually consumed; gross cost is one click away. `cost_usd` is the
+  tie-break, so an undiscounted deployment keeps its previous, stable order.
+- **Every header sorts; a second click flips the direction.** The order is decided in ONE shared block
+  (`sortUsageRows` / `paintUsageSort` / `wireUsageSort`), byte-identical in `admin.html` and
+  `team_leader.html` and pinned by the two-console drift test. A header stays a real `columnheader` —
+  `aria-sort` IS the visual arrow (drawn in CSS), the header is focusable, and Enter/Space sort without
+  scrolling the page. Sorting re-renders from the CACHED payload (no round trip, no refetch, the window and
+  the ledger below are untouched); the by-key drill-down sorts its per-model children too, falling back to
+  billed cost for columns they do not carry, and the expand/collapse indices are built from the SORTED order
+  so a caret always opens its own key.
+- **NULLs sort LAST in both directions** — a model with no cached input has no cache rate, and a dash floating
+  to the top of an ascending sort reads as the best row.
+- **Tests:** `tests/test_usage_sort.py` extracts the block from the real page and runs it under node (default
+  order, direction flip, text columns, NULL placement, payload never mutated, saved choice restored, junk in
+  the store falls back to billed), pins the header/CSS/keyboard wiring in BOTH consoles, and pins the server
+  order (`_fold_unit_rows` plus every rollup `ORDER BY`). The comparator joined the cross-console drift test.
+- **Verified in a real DOM**, not just by source shape: jsdom drove the page's own markup + renderers (default
+  billed-descending order on both tables, click → gross order with the arrow moving, click again → ascending,
+  keyboard Enter, NULLs last both ways, and the by-key caret still opening its OWN key with its children sorted
+  by the parent column), and a headless-browser render of the same tables confirmed the arrows and the new
+  default ranking.
+- **Suite:** 4442 passed, 0 failed; ruff + ruff-format + mypy clean on the touched modules.
+
+## 2026-11-23 (later) — the controls bind: durable pins, /mcp coverage, and refusals on the record
+
+Waves 2–4, shipped on top of the morning's scorecard cut. The morning wave built the mechanisms; this one makes
+them bind, covers the path that carries the traffic, and puts refusals in the evidence.
+
+- **Tool-definition pins are PERSISTENT** (was in-memory). A `tool_pins` table now backs the store, and a fresh store
+  **loads before its first verdict** — a deferred load would make the first post-restart observation FIRST_SEEN and let
+  a rewritten definition approve itself, which is the entire attack. Writes are coalesced (300 s), faults degrade to
+  in-memory, and a store that could not READ the table **disables writes** so it can never overwrite an approval it
+  never saw. `block` is now a durable control rather than a per-process tripwire.
+- **Pinning and result screening now cover `/mcp`**, not just the relay. The gate reuses the relay's own
+  `pin_catalog_with_verdicts`/`pin_dispatch_refusal` and one process-wide pin store, so a pin recorded on either surface
+  protects both and there is no second implementation to drift. Screening is applied per model-visible field so the JSON
+  envelope stays parseable. `warn`/`off` are byte-identical to before, proven against the pre-change bytes.
+- **Cold listing cache fails CLOSED for a pinned tool** (it used to fail open). A never-pinned tool still dispatches —
+  a first run must work. A pinned tool with no listing to verify against is refused in `block` and warns in `warn`.
+  A pinning *fault* still fails open: that is a different rule and both are documented.
+- **A pin refusal no longer aborts the failover chain.** It is a per-candidate failure like a transport error; the call
+  is refused only when no candidate could serve, and the final error names the pin, not a generic transport fault.
+- **`scripts/tool_pin_admin.py`** — `list` / `clear --server --tool` / `clear --all --yes`. Durable pinning created a
+  support burden (a legitimate definition change locks the tool out), so there is now a supported lever instead of hand
+  SQL. It says plainly that the running gateway keeps the retired digest in memory until restart.
+- **The release gate is keyed on `PROMPT_VERSION`.** Gate 4/4 compares both prompt versions against a committed
+  baseline and fails closed on drift; `--rebaseline` makes a prompt bump a deliberate act. A prompt change can no longer
+  ship silently behind a green suite.
+- **Query-granular tool search.** `pcai_tools` gained a `search` action (BM25 over server/tool/description). Finding
+  "the tool that deletes a dataset" no longer pulls a whole server's catalogue into context. `list`/`describe` are
+  byte-identical; a `<= 0` cap returns an explicit error rather than an empty result the model would read as "no such
+  tool".
+- **Procedural memory got its evidence link and its expiry.** A playbook now carries `evidence_ref` naming the turn that
+  produced it, and a record older than `playbook_stale_after_days` (90) is **withheld and labelled `[stale]`** rather
+  than injected — playbooks are the one memory kind the store protects from decay, so they are the one most likely to
+  drift. `k` bounds only injectable records, so a stale entry cannot displace a fresh one.
+- **Redaction covers the wrapped-credential shape**, and `token: 512` in a config dump is no longer mistaken for a
+  credential (the all-digits guard used to live only in the wrapped pass).
+- **Payload capture now covers the REFUSAL sites** — all 10 tool-phase steps, not 1. ACL denial, pin refusal, unknown
+  tool, malformed arguments, client dispatch, the loop guard, `pcai__retrieve` misses and handbacks all record what the
+  model ASKED FOR. A red-team set built from this table is no longer a log of successes.
+- **`scripts/agent_eval_report.py`** — the reader the quality tables were missing: verdict counts, worst recent turns,
+  payload-table health.
+- **Design docs**: `design/agent-judge.md` (the calibrated judge, including that it is itself a prompt-injection target
+  because it reads untrusted tool results) and `design/tool-approval-gate.md` (approval is out-of-band and fails
+  CLOSED, deliberately the opposite of pinning).
+- **Suite:** 4054 → 4235 tests, 0 failed; ruff + mypy clean; SQL↔schema gate clean; the pin SQL now has a real-Postgres
+  round trip (it had none, and the whole restart-survival guarantee rested on it).
+- **Residuals, stated:** the approval gate is designed but not built (`InputRequiredResult` still has zero construction
+  sites); per-agent identity and egress isolation are unchanged; the judge is designed, not built.
+
 ## 2026-11-23 — the scorecard, enabled: procedures before the task, payloads after it
 
 - **The gap this closes.** The 2026-11-10 assessment ended with four unbuilt items and one

@@ -1,0 +1,223 @@
+{{- if and .Values.s3.enabled .Values.mcp.enabled }}
+{{- $m := .Values.mcp -}}
+{{- $groupKeys := $m.groupKeys | default dict -}}
+{{- $fullname := include "seaweedfs.fullname" . -}}
+{{- $svc := printf "%s-mcp" $fullname -}}
+{{- $s3 := printf "%s-s3" $fullname -}}
+{{- $apiKeySecret := include "seaweedfs.mcpSecretName" . -}}
+{{- $s3Secret := .Values.mcp.s3.existingSecret | default (include "seaweedfs.s3SecretName" .) -}}
+{{- if not $m.apiKey.existingSecret }}
+{{- $existing := (lookup "v1" "Secret" .Release.Namespace $apiKeySecret) -}}
+{{- $keys := "" -}}
+{{- if and $existing $existing.data }}{{ $keys = (index $existing.data $m.apiKey.existingSecretKey | default "") | b64dec }}{{ end }}
+{{- if not $keys }}{{ $keys = randAlphaNum 40 }}{{ end }}
+# Chart-managed because mcp.apiKey.existingSecret is empty. lookup() keeps the key
+# stable across upgrades; pass your own Secret to rotate it deliberately.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $apiKeySecret }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+type: Opaque
+stringData:
+  {{ $m.apiKey.existingSecretKey }}: {{ $keys | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ $m.port }}
+      targetPort: http
+  selector:
+    {{- include "seaweedfs.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+spec:
+  replicas: {{ $m.replicas }}
+  selector:
+    matchLabels:
+      {{- include "seaweedfs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: mcp
+  template:
+    metadata:
+      labels:
+        {{- include "seaweedfs.labels" . | nindent 8 }}
+        app.kubernetes.io/component: mcp
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.securityContext.enabled }}
+      securityContext:
+        {{- toYaml .Values.securityContext.pod | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: mcp
+          image: {{ include "seaweedfs.componentImage" $m }}
+          imagePullPolicy: {{ $m.image.pullPolicy }}
+          {{- if .Values.securityContext.enabled }}
+          securityContext:
+            {{- toYaml .Values.securityContext.container | nindent 12 }}
+          {{- end }}
+          # No args: the image CMD owns transport/host/port (streamable-http on 8080).
+          env:
+            # Both forms are wired: the env is the boot-time fallback, the mounted
+            # FILE is authoritative and re-read per request, so a rotated Secret
+            # takes effect without a restart (fleet convention, mcp_auth.py).
+            - name: MCP_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $apiKeySecret }}
+                  key: {{ $m.apiKey.existingSecretKey }}
+            - name: MCP_API_KEYS_FILE
+              value: /etc/mcp-keys/{{ $m.apiKey.existingSecretKey }}
+            {{- if $groupKeys.existingSecret }}
+            # One "group: key" line per team, from a Secret the operator owns: the
+            # MCP server maps the presented key to its groups, then applies the
+            # identity policy. A file, so a rotation needs no restart.
+            - name: MCP_GROUP_KEYS_FILE
+              value: /etc/mcp-group-keys/{{ $groupKeys.existingSecretKey }}
+            {{- end }}
+            {{- if .Values.identityPolicy.enabled }}
+            # The same policy document the gate reads, mounted read-only. Absent
+            # means disabled: agents keep the global allowedBuckets allowlist.
+            - name: MCP_IDENTITY_POLICY_FILE
+              value: /etc/seaweedfs-identity/{{ .Values.identityPolicy.configMapKey }}
+            {{- end }}
+            - name: S3_ENDPOINT
+              value: "http://{{ $s3 }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.s3.port }}"
+            {{- if .Values.ezua.s3VirtualService.enabled }}
+            - name: S3_PUBLIC_ENDPOINT
+              value: "https://{{ .Values.ezua.s3VirtualService.endpoint }}"
+            {{- end }}
+            - name: S3_REGION
+              value: "us-east-1"
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $s3Secret }}
+                  key: accessKey
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $s3Secret }}
+                  key: secretKey
+            - name: MCP_PRESIGN_ENDPOINT
+              value: {{ $m.presignEndpoint | quote }}
+            - name: MCP_PRESIGN_TTL
+              value: {{ $m.presignTtlSeconds | quote }}
+            - name: MCP_PRESIGN_MAX_TTL
+              value: {{ $m.presignMaxTtlSeconds | quote }}
+            - name: MCP_MAX_READ_BYTES
+              value: {{ $m.maxReadBytes | quote }}
+            - name: MCP_ALLOW_WRITE
+              value: {{ ternary "1" "0" $m.allowWrite | quote }}
+            - name: MCP_ALLOWED_BUCKETS
+              value: {{ join "," $m.allowedBuckets | quote }}
+            # mcp_auth's transport security turns DNS-rebinding protection ON as soon
+            # as EITHER var is set, and then only allows the hosts it is told about.
+            # Both are wired unconditionally: without the extra in-cluster hosts every
+            # service-DNS caller gets 421 while the pod still reports Ready.
+            {{- if $m.virtualService.enabled }}
+            - name: MCP_HOSTNAME
+              value: {{ $m.virtualService.endpoint | quote }}
+            {{- end }}
+            - name: MCP_EXTRA_ALLOWED_HOSTS
+              value: {{ join "," (concat (list (printf "%s-mcp.%s.svc.cluster.local:%d" $fullname .Release.Namespace (int $m.port)) (printf "%s-mcp.%s.svc.cluster.local:*" $fullname .Release.Namespace) (printf "%s-mcp:%d" $fullname (int $m.port)) (printf "%s-mcp:*" $fullname)) ($m.extraAllowedHosts | default list)) | quote }}
+          ports:
+            - name: http
+              containerPort: {{ $m.port }}
+          # Readiness proves S3 is reachable (a static /healthz would report Ready
+          # while every tool fails); liveness stays on /healthz so an S3 blip cannot
+          # restart-loop the pod.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 4
+          volumeMounts:
+            - name: mcp-keys
+              mountPath: /etc/mcp-keys
+              readOnly: true
+            {{- if $groupKeys.existingSecret }}
+            - name: mcp-group-keys
+              mountPath: /etc/mcp-group-keys
+              readOnly: true
+            {{- end }}
+            {{- if .Values.identityPolicy.enabled }}
+            - name: identity-policy
+              mountPath: /etc/seaweedfs-identity
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+      volumes:
+        - name: mcp-keys
+          secret:
+            secretName: {{ $apiKeySecret }}
+        {{- if $groupKeys.existingSecret }}
+        - name: mcp-group-keys
+          secret:
+            secretName: {{ $groupKeys.existingSecret }}
+        {{- end }}
+        {{- if .Values.identityPolicy.enabled }}
+        - name: identity-policy
+          configMap:
+            name: {{ .Values.identityPolicy.existingConfigMap | default (printf "%s-identity-policy" $fullname) }}
+        {{- end }}
+{{- if $m.virtualService.enabled }}
+---
+# Public MCP route. Authentication is the bearer key, not oauth2-proxy: MCP clients
+# cannot follow an OIDC redirect any more than SigV4 clients can.
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "seaweedfs.labels" . | nindent 4 }}
+spec:
+  gateways:
+    - {{ $m.virtualService.istioGateway | required ".Values.mcp.virtualService.istioGateway is required!" }}
+  hosts:
+    - {{ $m.virtualService.endpoint | required ".Values.mcp.virtualService.endpoint is required!" }}
+  http:
+    - match:
+        - uri:
+            prefix: /mcp
+      {{- if $m.virtualService.timeout }}
+      timeout: {{ $m.virtualService.timeout | quote }}
+      {{- end }}
+      route:
+        - destination:
+            host: {{ $svc }}.{{ .Release.Namespace }}.svc.cluster.local
+            port:
+              number: {{ $m.port }}
+{{- end }}
+{{- end }}

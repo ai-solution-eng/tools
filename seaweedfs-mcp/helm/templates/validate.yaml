@@ -1,0 +1,82 @@
+{{- /* Renders nothing. Fails the render when a combination cannot work, so the
+       error appears at helm upgrade instead of as a CrashLoopBackOff. */ -}}
+{{- $mcpGroupKeys := .Values.mcp.groupKeys | default dict }}
+{{- if .Values.securityContext.enabled }}
+{{- $pod := .Values.securityContext.pod | default dict }}
+{{- if and $pod.runAsNonRoot (not $pod.runAsUser) }}
+{{- fail "securityContext.pod.runAsNonRoot is true but runAsUser is empty: the upstream image runs as root, so every container would abort at start. Set securityContext.pod.runAsUser (e.g. 1000), or drop runAsNonRoot." }}
+{{- end }}
+{{- end }}
+{{- if and .Values.metrics.serviceMonitor.enabled (not .Values.metrics.enabled) }}
+{{- fail "metrics.serviceMonitor.enabled requires metrics.enabled: a ServiceMonitor with no metrics Service port scrapes nothing." }}
+{{- end }}
+{{- if .Values.filerGate.enabled }}
+{{- $fg := .Values.filerGate }}
+{{- if not (has $fg.auth.mode (list "key" "oidc")) }}
+{{- fail (printf "filerGate.auth.mode is %q: use \"key\" (admin key only) or \"oidc\" (Keycloak SSO + admin key break-glass)." $fg.auth.mode) }}
+{{- end }}
+{{- if eq $fg.auth.mode "oidc" }}
+{{- if not $fg.auth.oidc.issuer }}
+{{- fail "filerGate.auth.mode=oidc requires filerGate.auth.oidc.issuer (e.g. https://keycloak.<domain>/realms/UA). Without it every token is refused." }}
+{{- end }}
+{{- if and (not $fg.auth.oidc.adminGroups) (not .Values.identityPolicy.enabled) }}
+{{- fail "filerGate.auth.mode=oidc requires filerGate.auth.oidc.adminGroups (or identityPolicy.enabled, which admits users from the policy): with an empty list every authenticated user would be refused, which is a lockout rather than an admin gate." }}
+{{- end }}
+{{- if .Values.ezua.authorizationPolicy.enabled }}
+{{- fail "filerGate.auth.mode=oidc and ezua.authorizationPolicy.enabled are both on: the gateway would redirect to oauth2-proxy before the gate sees the request, so the browser loops between two SSO flows. Disable one of them." }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.identityPolicy.enabled }}
+{{- $ip := .Values.identityPolicy }}
+{{- if and (not .Values.filerGate.enabled) (not .Values.mcp.enabled) }}
+{{- fail "identityPolicy.enabled requires filerGate.enabled or mcp.enabled: neither service is deployed, so the document would be mounted nowhere and nothing would enforce it." }}
+{{- end }}
+{{- if and .Values.filerGate.enabled (ne .Values.filerGate.auth.mode "oidc") }}
+{{- fail (printf "identityPolicy.enabled requires filerGate.auth.mode=oidc, but it is %q: key mode carries no group claim, so the policy could never admit anyone. Set filerGate.auth.mode=oidc (with filerGate.auth.oidc.issuer), disable the gate (mcp.enabled only), or disable identityPolicy." .Values.filerGate.auth.mode) }}
+{{- end }}
+{{- if and (not $ip.existingConfigMap) (not $ip.groups) (not $ip.admins) }}
+{{- fail "identityPolicy.enabled with an empty identityPolicy.existingConfigMap requires at least one entry in identityPolicy.groups or identityPolicy.admins: an empty policy denies every caller (fail closed): the gate answers 403 to every browser request and the MCP server refuses every tool call. Add the groups that should have access." }}
+{{- end }}
+{{- if and .Values.mcp.enabled (not $mcpGroupKeys.existingSecret) }}
+{{- fail "identityPolicy.enabled with mcp.enabled requires mcp.groupKeys.existingSecret: without a group -> key map the MCP server cannot resolve a caller's groups, so agents keep the global mcp.allowedBuckets allowlist instead of the identity policy. Point it at a Secret with one \"group: key\" line per team, or set mcp.enabled=false." }}
+{{- end }}
+{{- end }}
+{{- if and (not .Values.mcp.enabled) $mcpGroupKeys.existingSecret }}
+{{- fail "mcp.groupKeys.existingSecret is set but mcp.enabled is false: the Secret would be mounted nowhere, so no MCP pod would ever read it. Enable the MCP server or clear mcp.groupKeys." }}
+{{- end }}
+{{- if and $mcpGroupKeys.existingSecret (not .Values.identityPolicy.enabled) }}
+{{- fail "mcp.groupKeys.existingSecret requires identityPolicy.enabled: a group key is a STANDALONE credential, so with no policy it authenticates without a scope and every team key gets the deployment-wide access (mcp.allowedBuckets, and writes when mcp.allowWrite is on) instead of its team's grants. Enable identityPolicy (and give each group its grants) or clear mcp.groupKeys." }}
+{{- end }}
+{{- if and .Values.mcp.enabled (not .Values.s3.enabled) }}
+{{- fail "mcp.enabled requires s3.enabled: the MCP server is a client of the S3 gateway, there is nothing for it to talk to." }}
+{{- end }}
+{{- if and .Values.mcp.enabled .Values.s3.existingConfigSecret (not .Values.mcp.s3.existingSecret) }}
+{{- fail "mcp.s3.existingSecret is required when s3.existingConfigSecret is set: the chart does not own the S3 identity Secret, so it cannot publish the accessKey/secretKey the MCP server needs. Point mcp.s3.existingSecret at a Secret carrying accessKey and secretKey." }}
+{{- end }}
+{{- if and .Values.mcp.enabled (eq .Values.mcp.presignEndpoint "public") (not .Values.ezua.s3VirtualService.enabled) }}
+{{- fail "mcp.presignEndpoint=public needs ezua.s3VirtualService.enabled: presigned URLs are signed for a host, and there is no public S3 host to sign for." }}
+{{- end }}
+{{- if and .Values.s3.iam.enabled (not .Values.s3.iam.existingSecret) }}
+{{- fail "s3.iam.enabled requires s3.iam.existingSecret: the IAM document (STS + OIDC providers + roles + policies) is site-specific and must come from a Secret. See documentation/AUTH.md and tests/oidc/iam-keycloak.example.json." }}
+{{- end }}
+{{- if and (not .Values.filer.enabled) .Values.filerGate.enabled }}
+{{- fail "filer.enabled=false with filerGate.enabled=true: the gate proxies to a filer that is not deployed, so the UI route would point at a Service that does not exist. Set filerGate.enabled=false as well." }}
+{{- end }}
+{{- if and .Values.filerGate.enabled (ne (int .Values.filerGate.port) 8080) }}
+{{- fail (printf "filerGate.port is %v but must be 8080: the image CMD binds 8080 and the chart passes no port argument, so any other value ships a pod whose probes and Service target a closed port." .Values.filerGate.port) }}
+{{- end }}
+{{- if and .Values.mcp.enabled (ne (int .Values.mcp.port) 8080) }}
+{{- fail (printf "mcp.port is %v but must be 8080: the image CMD binds 8080 and the chart passes no port argument, so any other value ships a pod whose probes and Service target a closed port." .Values.mcp.port) }}
+{{- end }}
+{{- range .Values.imagePullSecrets }}
+{{- if not (kindIs "map" .) }}
+{{- fail (printf "imagePullSecrets entries must be objects with a name key (e.g. {name: ghcr-pull}), not %v: Kubernetes rejects a bare string in a pod spec, but only at apply time." .) }}
+{{- end }}
+{{- if not .name }}
+{{- fail "every imagePullSecrets entry needs a name: key (e.g. - name: ghcr-pull)." }}
+{{- end }}
+{{- end }}
+{{- if and .Values.ezua.s3VirtualService.allowList.enabled (not .Values.ezua.s3VirtualService.allowList.cidrs) }}
+{{- fail "ezua.s3VirtualService.allowList.enabled requires a non-empty cidrs list: the rendered DENY policy with no remote ranges matches every source, so the public S3 host would answer 403 for everyone." }}
+{{- end }}

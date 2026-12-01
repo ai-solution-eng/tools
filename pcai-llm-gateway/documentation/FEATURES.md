@@ -303,6 +303,20 @@ only — TPM is blind to them.
   tokens per relayed request and made tool SELECTION a 111-way choice.
   `full` re-offers every definition, per site, for a client that cannot
   discover-then-call.
+  The discovery tool (`pcai_tools`) answers three actions: `list` (the server
+  directory), `describe` (one server's full schemas — which also PROMOTES that
+  server so its tools become directly callable for the rest of the turn) and
+  **`search`** (2026-11-23): BM25 over server name, tool name and description,
+  returning the top `tool_search_max_results` candidates (chart:
+  `settings.relay.toolSearchMaxResults`). Search
+  exists because `describe` is keyed by SERVER: finding "the tool that deletes a
+  dataset" used to pull a whole server's catalogue into context. It is pure
+  local ranking — no network, no new dependency, and it does NOT promote, so a
+  search costs a few candidate lines and the model still `describe`s the server
+  it picks. `toolSearchMaxResults` of 0 (or less) disables the action with an
+  explicit error rather than an empty result, because an empty result reads as
+  "no such tool" and sends the model hunting. `list` and `describe` are
+  byte-identical to before.
 - **Rendered call deltas** (`settings.relay.renderDeltas`, default off;
   needs request header `X-PCAI-Relay-Deltas: 1`): each in-cluster tool call
   is re-emitted as a NATIVE OpenAI `tool_call` delta stamped
@@ -329,9 +343,12 @@ the OWASP MCP guidance.
   so the pin covers the whole definition, not just its prose.
 - **When it is observed**: once per relay request, at the catalog → offered-surface
   boundary (`toolrelay.pin_catalog_with_verdicts`). The verdict is
-  FIRST_SEEN / MATCH / CHANGED per `(server, tool)`; pins are in-memory, so a
-  restart re-records them (a persisted pin table is a deliberate non-goal of
-  this cut — it needs a schema migration).
+  FIRST_SEEN / MATCH / CHANGED per `(server, tool)`. **Pins are PERSISTENT**
+  (2026-11-23): they live in the `tool_pins` table, so a pod restart does NOT
+  re-record a definition — an approval survives a restart, and so does a
+  CHANGED verdict. A process that could not READ the table at boot degrades to
+  in-memory pinning for its lifetime and refuses to overwrite what it could not
+  read (writes are disabled rather than risking a silent re-approval).
 - **Modes** (`tool_pin_mode`): `off` inert; `warn` logs the old → new digest
   and keeps offering the tool; `block` drops the changed tool from the
   OFFERED surface **and** refuses the call at dispatch
@@ -349,6 +366,24 @@ the OWASP MCP guidance.
   longer carries is refused at dispatch ("vanished from the listing since this
   grant approved it") and reported during the offer pass. A tool that was
   NEVER pinned still dispatches: the defence must not break a first run.
+- **Re-approving a changed definition** (`scripts/tool_pin_admin.py`,
+  2026-11-23): a DURABLE pin is also a trap — a server that legitimately ships a
+  new description stays refused until an operator re-approves it, and there is
+  deliberately no automatic re-approval (a rewritten definition must never be
+  able to approve itself). The supported lever is a small operator CLI, not a
+  hand-edited row:
+  `python scripts/tool_pin_admin.py list` prints every pin — server, tool,
+  fingerprint, first_seen, last_seen — so the digest being retired is READ
+  before it is retired; `... clear --server S --tool T` deletes ONE row, so the
+  next observation of that tool is FIRST_SEEN and the definition being served is
+  approved; `... clear --all --yes` is the fleet-wide version (irreversible, so
+  it needs the explicit `--yes`). It reuses the store's own SQL constants and
+  refuses to guess a target (a half target or a mixed `--all --server` ask is a
+  usage error), and it FAILS LOUDLY: exit 2 when the database is not
+  configured, exit 1 when it is unreachable or `tool_pins` is missing — never an
+  empty list that reads as "no pins". **Restart the gateway after a clear**: the
+  running process still holds the retired digest in memory, so `block` mode
+  keeps refusing until it reloads.
 - **Fail-open on fault**: a fingerprint error or a missing verdict for an
   unpinned tool dispatches the call. A pinning bug must never break a turn.
 
@@ -412,14 +447,30 @@ can cause in a comment beside it.
   [Tool-definition pinning](#tool-definition-pinning-rug-pull-defence).
   `warn` logs the old → new digest and keeps offering the tool — evidence,
   not prevention. `block` (G2) drops the changed tool from the OFFERED
-  surface AND refuses the call at dispatch. **Pins are in-memory**: a pod
-  restart re-records every definition, so `block` protects a running pod from
-  a change made after first sighting and nothing more — it is not a durable
-  approval. The GRANT is untouched in every mode: a definition change is not
+  surface AND refuses the call at dispatch. **Pins are PERSISTENT**
+  (2026-11-23): the approval outlives the pod, so `block` is a durable control,
+  not a per-process tripwire. The one lever is an operator re-approval, and it
+  has a supported path: `python scripts/tool_pin_admin.py clear` (list first,
+  then restart the gateway) — see
+  [Tool-definition pinning](#tool-definition-pinning-rug-pull-defence). There is
+  deliberately NO automatic re-approval: a rewritten definition must not be able
+  to approve itself. A pod that could not READ the table at boot falls back to
+  **in-memory** pinning for its lifetime and disables writes, so it can never
+  overwrite an approval it never saw — the trade is that its own pins do not
+  survive that restart.
+  **Cold listing cache** (2026-11-23): the offer/dispatch gate needs the current
+  definition to compare. A tool that was NEVER pinned still dispatches — a first
+  run must work. A tool that IS pinned but has no cached listing to verify against
+  is REFUSED in `block` mode (we know what was approved; we cannot prove the live
+  definition still matches it) and dispatches with a WARNING in `warn`. This is a
+  separate rule from fail-open-on-fault: a pinning *fault* still dispatches.
+  The GRANT is untouched in every mode: a definition change is not
   an ACL change. Failure mode of `block`: a server that legitimately ships a
-  new description loses that one tool from every relay turn until a restart
-  re-records the pin (a self-inflicted one-tool outage) — which is why the
-  tracked default is `warn`.
+  new description loses that one tool from every relay turn until an operator
+  re-approves it — a RESTART does not help (the pin is durable; restarting only
+  reloads the same digest), so the lever is
+  `scripts/tool_pin_admin.py clear` followed by a restart. That is a
+  self-inflicted one-tool outage, which is why the tracked default is `warn`.
 - **Tool-result injection screening** (`settings.relay.toolInjectionScreen` →
   `PCAI_LLM_TOOL_INJECTION_SCREEN`): `off` | `warn` | `annotate` | `block`,
   chart default `annotate` (code default `warn`; G2 `annotate`). Detectors and
@@ -431,9 +482,11 @@ can cause in a comment beside it.
   traffic. `block` substitutes a short refusal and is the mode that can lose
   information — a false positive withholds a legitimate document from the
   model. **Coverage, honestly**: screening runs in the relay's tool-result path
-  (`_prepare_tool_content`) and on the compressed-original retrieval path; the
-  federated **`/mcp` surface is not screened yet**, so this knob is not
-  whole-gateway coverage. An unknown value falls back to `warn` (and logs
+  (`_prepare_tool_content`), on the compressed-original retrieval path, AND on
+  the federated **`/mcp` surface** (2026-11-23, applied per model-visible field
+  so the JSON envelope stays parseable). Pinning likewise covers both surfaces
+  and shares one process-wide pin store, so a pin recorded on either protects
+  both. An unknown value falls back to `warn` (and logs
   once) — a typo degrades to detection without mitigation, never to `block`
   (which would refuse legitimate results) or `off`.
 - **Pre-task playbook injection** (`settings.memory.playbookInject.*` →
@@ -480,11 +533,18 @@ can cause in a comment beside it.
   cookies, passwords and DSN userinfo into typed markers — best-effort pattern
   matching that reduces blast radius and is NOT a guarantee; leave it on. Two
   limits worth knowing before relying on it: a credential HARD-WRAPPED across a
-  line break is stored raw (the rules match within one line), and **coverage is
+  line break is caught only in its SHORT-HEAD shape — both fragments become
+  markers without ever re-joining the lines, and a wrap whose head already looks
+  like a complete credential, a continuation starting with punctuation, or a
+  wrap across more than one break still passes through (the block comment above
+  `_WRAP_HEAD_RULES` lists exactly what fires) — and **coverage is
   the server-executed MCP path only** — ACL denials, pin refusals, unknown-tool
   and client-dispatch steps write a trace row with NO payload, so a red-team set
-  built from this table under-samples exactly the refusals. The table is also
-  write-only today: no judge or console reads it yet. Failure mode: sampling on with
+  built from this table under-samples exactly the refusals. The table is READ by
+  `scripts/agent_eval_report.py` (below), which reports its HEALTH — rows,
+  oldest/newest, share truncated, share redacted — and deliberately does not
+  render payload text (the sensitive half; query the row when a specific turn is
+  being investigated). Failure mode: sampling on with
   `redact: false` writes whatever the fleet touched, credentials included,
   into Postgres, and `retentionDays: 0` makes it unbounded. Payloads are DB
   rows, not OTel spans — they are not exported and do not appear in a trace
@@ -511,12 +571,142 @@ can cause in a comment beside it.
   flagging every turn — a zeroed knob must not fail everything. Failure
   mode: this is a SCORER, not a gate — wiring a build gate to verdicts
   before reading real ones turns scorer noise into failed builds.
+- **Reading the quality layer** (`scripts/agent_eval_report.py`, 2026-11-23):
+  both quality tables were WRITE-ONLY — an operator who turned the knobs on saw
+  nothing, so a working feature and a silently broken one looked identical. This
+  reader makes them useful now: READ-ONLY (every statement is a SELECT), no
+  model, no judge, no new dependency. It prints (a) verdict counts per verdict
+  over `--days` (default 7) with the number of turns scored, so "nothing is
+  firing" is distinguishable from "nothing is being recorded"; (b) the WORST
+  recent turns — `request_id`, every non-clean verdict and its reason — ranked
+  by their worst single finding, then by finding count, then by recency, over
+  the newest `--scan-rows` verdict rows (default 5000), `--limit` shown
+  (default 10); and (c) `agent_trace_payloads` health TABLE-WIDE: rows,
+  oldest/newest, share truncated, share redacted (retention is a property of the
+  whole table, so that section is deliberately not windowed). An empty report is
+  a normal ANSWER and names the flags that explain it — `agent_eval_enabled` and
+  `trace_payload_sampling` are both OFF by default. Exit 2 = database not
+  configured, exit 1 = unreachable or the tables do not exist. It never renders
+  payload text and it is not a gate: wiring verdicts into a build gate stays the
+  separate decision the bullet above describes.
 - **Wiring**: `settings.<section>.<key>` in the values document → one
   `PCAI_LLM_*` env var on the gateway container
   (`helm/templates/deployment.yaml`). Validate with `helm template
   pcai-llm-gateway ./helm [-f <site values>]`: a missing `.Values` path
   renders an EMPTY env value silently, which is the phantom-knob class
   `tests/test_values_layout.py` exists to catch.
+
+## Approval gate and calibrated judge (2026-11-23)
+
+Two setting families that existed only in code reach the chart in this wave: the
+destructive-tool **approval gate** (B8) and the **calibrated behaviour judge**
+(B1). Each is a `settings.*` value rendering one `PCAI_LLM_*` env var, each is
+reversible from the values document with no rebuild, and each sits INERT in the
+tracked chart — a tracked default must not change what a deployment DOES. The G2
+site moves exactly one of them off that posture: the approval gate starts its
+observe clock in `warn`, and the judge stays off.
+
+- **Destructive-tool approval gate** (`settings.mcp.toolApproval.*` →
+  `PCAI_LLM_TOOL_APPROVAL_*`): `mode` (chart default **off**, G2 **warn**),
+  `required` (default the destructive set
+  `applygate.*apply*,workbench.run*,k8s-ops.exec_in_pod`), `tokenTtlS` (default
+  **900**) and `tokenMaxUses` (default **1**) as the ceilings a token may not
+  exceed. The hole it closes: `InputRequiredResult` still has zero construction
+  sites, so `applygate plan_apply`, `workbench run` and `k8s exec_in_pod` execute
+  on a static grant — the ACL answers "may this key call this tool", never
+  "should THIS call happen". Approval is **out-of-band, not an interruption**:
+  the gateway never parks a turn on a human (a relay turn has a wall clock and a
+  client that may be a headless agent, so blocking loses the work). An operator
+  issues a pre-authorization token for one `(server, tool)` and one arguments
+  fingerprint (canonical-JSON sha256), with a MANDATORY use count and expiry; a
+  NULL fingerprint (`--any-args`) is the weaker any-arguments shape and is
+  labelled as such wherever the token is shown. What each mode does to a call on
+  a `required` tool:
+  - `off` — inert and byte-identical to pre-B8: the gate returns before any
+    store access, so there is no round trip on the hot path.
+  - `warn` — the call is RECORDED (one indexed upsert into
+    `tool_approval_requests` on key/server/tool/fingerprint, `times_seen`
+    incremented) and then proceeds UNTOUCHED. `applygate`, `workbench run` and
+    `k8s exec_in_pod` run exactly as before; nothing is refused and no token is
+    needed. This is the observe phase, and its table is what says which tools
+    actually need a token and how often.
+  - `enforce` — the same three tools are REFUSED without a live matching token,
+    settled as a `denied` call with `detail=approval_required` and a chained
+    audit row. The refusal text names the recorded request id and the exact
+    command that grants it, because a refusal a model can only retry is a
+    refusal that burns the turn. A live token is CONSUMED (`uses_so_far` + 1)
+    and its id rides the call's audit detail as `approval:<token-id>`, so an
+    approval that is not in the hash chain did not happen. A fingerprint
+    mismatch NEVER matches: a token for `delete ns=test` does not authorize
+    `ns=prod`.
+  The gate sits after the ACL, argument-policy and tool-policy stages and BEFORE
+  credentials are built or an upstream session opens, on BOTH surfaces — the
+  relay (the path an agent actually uses) and `/mcp`. On a failover it is checked
+  per CANDIDATE: a token for one server must never authorize another, and a
+  refusal becomes the call's answer only when no candidate can serve.
+  **The fail-closed asymmetry with pinning is deliberate**: pinning fails OPEN on
+  a store fault (a pinning bug must not break a turn), approval fails CLOSED (a
+  broken approval gate must not let a destructive call through) — different
+  blast radius, different default. An unrecognised `mode` coerces to `off` (and
+  logs once), so a typo degrades to inert and never starts refusing destructive
+  calls fleet-wide.
+  **The grant command** is `scripts/tool_approval_admin.py`: `list` prints the
+  pending requests grouped by server/tool/arguments fingerprint plus the live
+  tokens; `grant --request <id> [--uses N] [--ttl 15m] [--reason TEXT]
+  [--any-args]` issues a token against a RECORDED request (a grant authorizes
+  what actually happened, not a guessed shape); `revoke <token-id>` kills one.
+  **`scripts/` is NOT in the gateway image**, so every one of these runs from a
+  checkout that can reach the database (set the DSN) — never by exec'ing into
+  the pod. Rollout is observe-then-enforce: read the request table, then flip
+  `mode` to `enforce` as a deliberate one-line change. Enforcing before that data
+  exists refuses the fleet's destructive calls until someone grants tokens,
+  which is an outage on the path the agents use.
+- **Calibrated behaviour judge** (`settings.tracing.judge.*` →
+  `PCAI_LLM_JUDGE_*`): `enabled` (default **false**), `model` (default **""** =
+  the gateway's default route), `dailyUsd` (default **0.0**),
+  `maxTurnsPerRun` (default **25**), `sampleRate` (default **0.1**) and
+  `minConfidence` (default **0.0**). This is the second half of the quality
+  layer: the deterministic scorer answers "did the tool calls work"; a judge
+  answers "was the answer RIGHT, and was the path defensible". **It is inert
+  until calibrated**, and `dailyUsd: 0.0` is the REAL switch — no spend is
+  permitted, and the sweep refuses to run at a zero daily budget, so the judge
+  stays inert even if `enabled` is true. Verdicts land in `judge_verdicts` and
+  GATE NOTHING — `shadow` is the rollout PHASE, not a stored column (the table
+  carries `prompt_version` and `contaminated`, not a kind): the sweep scores a
+  sample of turns and writes findings no release gate reads yet. Gating is
+  phase 3 and needs the calibration harness (design commit 3, not part of this
+  cut): at least 40 hand-labelled turns clearing 0.80 agreement per dimension.
+  A judge that is wrong produces a number that LOOKS like evidence, and a
+  release gate reading it would launder a bad change into a green build — which
+  is the whole reason the order is shadow → calibrated → gating.
+  **Its two rules are structural**: (1) a claim that cannot cite evidence is
+  DROPPED before storage — `evidence_refs` is never empty, and a citation must
+  resolve to a step or payload the judge was actually shown, so a fabricated
+  iteration is dropped too; (2) every stored row is stamped with
+  `prompt_version`, so the rubric behind a number is always recoverable — a
+  verdict whose rubric is unknown cannot be compared to a later one. `abstain`
+  is a first-class dimension (a guess is worse), and its RATE is a calibration
+  metric rather than a finding. `sampleRate` is sampled per REQUEST (the same
+  rule as trace payloads) so a judged turn is judged whole; `maxTurnsPerRun`
+  bounds one sweep run, because a 10% sample over a week beats 100% for two days
+  followed by silence when the budget runs out. `minConfidence` only decides what
+  counts toward a gate: a claim whose confidence the judge failed to state is
+  stored as 0.0 and can therefore never clear a positive floor. Two honest
+  limits: the judge reads `agent_trace_payloads`, so it has little to judge
+  unless `settings.tracing.tracePayload.sampling` is on (G2 0.1, chart default
+  off) — it can still abstain, which is the correct answer for an empty
+  evidence set; and it reads untrusted tool output, so payloads are screened for
+  injection first and a turn whose payload tripped HIGH severity is flagged
+  `contaminated` and excluded from calibration.
+- **Wiring and postures**: `settings.<section>.<key>` in the values document →
+  one `PCAI_LLM_*` env var on the gateway container
+  (`helm/templates/deployment.yaml`). Validate with `helm template
+  pcai-llm-gateway ./helm [-f <site values>]`: a missing `.Values` path renders
+  an EMPTY env value silently, which is the phantom-knob class
+  `tests/test_values_layout.py` exists to catch. The tracked chart renders the
+  gate at `off` and the judge disabled; `helm/local/values.g2.yaml` renders the
+  gate at `warn` and the judge disabled, and each posture carries its ROLLBACK
+  value and the failure it can cause in a comment beside the setting.
 
 ## Content guardrails
 
@@ -1119,6 +1309,26 @@ stateless streamable-http).
   master-key gated, rotation = paste + Save), by-ref K8s Secret
   (`auth_secret` → env `PCAI_LLM_MCP_KEY__<NAME>`), or open. Per-key
   overrides layer on top (see above).
+- **Operator inspector** (`POST /admin/mcp-servers/{name}/tools/{tool}/invoke`): the
+  console's MCP tab opens a two-pane inspector from the server NAME — the live tool
+  catalog in a filterable scrollable left list, and on the right the tool's
+  description, a form GENERATED from its `inputSchema` (string/number/integer/
+  boolean/enum/array/object, honouring `title`/`required`/`default`/`description`),
+  a raw-JSON escape hatch and an Execute button. This is a NEW privileged capability
+  and is written as one: admin-only with no key-grant path (grants bound what a
+  TENANT may call; this is the operator inspecting a server the deployment itself
+  registered), the tool must be in the server's LIVE catalog so the route is not an
+  arbitrary-name proxy into an in-cluster upstream, every call writes an `mcp.invoke`
+  admin-audit row naming server/tool/outcome/arguments, and the result is NOT
+  screened with `_screen_mcp_result` — that screen exists because tool output
+  re-enters a MODEL, while here the bytes go to the operator's browser, which escapes
+  them; screening would corrupt the very output being debugged. A tool outside the
+  server's allowlist still executes (the operator surface is above tenant policy) and
+  the response reports `admitted: false` so the panel says so. An upstream tool ERROR
+  is a 200 with `ok: false`: the tool ran and refused, which is an answer, not a
+  transport fault. Bounded at 120 s server-side, with a 125 s browser budget — the
+  console's default 20 s would have aborted a legitimately slow tool while the
+  upstream was still working.
 
 ## Argument-level destination policy (arg_policy)
 
@@ -1635,6 +1845,20 @@ one prompt, one taxonomy, one credential path, one place to maintain.
   reads as one color across tabs.
 - **Rollup** (`GET /admin/usage/summary`): totals + per-model split
   (requests, in/out/cached tokens, cache hits, USD).
+- **Time series** (`GET /admin/usage/timeseries`, the Usage tab's `▤ usage over time`
+  button): cache-free input tokens (`prompt_tokens − cached_tokens`, floored at 0 —
+  the work the model actually did) and output tokens, per USER per bucket. Grouped
+  by user, not key, because a rotation mints a new key row for the same person and
+  key grouping splits one human across generations. `bucket=auto` picks hour under
+  48 h, day under 120 d, week beyond; an explicit bucket over 2000 points is a 400
+  rather than 8784 unreadable hours. `routing` (the gateway's own decision turn) and
+  `cache_hit` (a gateway cache hit never reached an upstream, so its prompt tokens
+  are not input a model processed) are excluded — including either would inflate the
+  exact line the chart exists to show. Every series is zero-filled to the axis so
+  the chart has no gaps, and buckets are labelled UTC because the server truncates
+  in UTC (local getters would name the day bucket `2026-11-01` as `10-31` west of
+  Greenwich). Nothing is fetched until the button is pressed: the aggregate is not
+  free, and charting on tab activation pays for a picture nobody looked at.
 - **Self-service** (`GET /v1/usage`): the calling key's budgets (both
   kinds, limit vs fraction-weighted spent), the current-minute rate window
   vs RPM/TPM, and the 20 most recent outcomes — the "why am I 429ing"

@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seaweedfs-mcp"
+version = "0.1.0"
+description = "SeaweedFS MCP Server — S3-compatible object store tools for agents (metadata + presigned URLs, never bytes in the model context)"
+authors = []
+requires-python = ">=3.12"
+keywords = ["mcp", "seaweedfs", "s3", "object-storage", "model-context-protocol"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+]
+
+dependencies = [
+    # Fleet pin: MCP SDK 2.0 API surface (MCPServer / @mcp.tool /
+    # streamable_http_app / sse_app). 3.x is not adopted fleet-wide yet.
+    "mcp>=2.0.0,<3",
+    "boto3>=1.34.0",
+    "starlette>=0.37.0",
+    "uvicorn>=0.27.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+# Test toolchain (also available as a uv dependency-group below).
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+seaweedfs-mcp = "seaweedfs_mcp.server:main"
+
+[tool.setuptools]
+# The Dockerfile does a NON-editable `pip install --no-deps .` and runs the
+# installed `seaweedfs-mcp` console script (= seaweedfs_mcp.server:main) from
+# site-packages, so every runtime module MUST ship in the wheel:
+#
+#   * seaweedfs_mcp.* — the app package under the src layout;
+#   * mcp_auth — the fleet hardlink at the repo root, imported as a
+#     TOP-LEVEL module (`import mcp_auth`, never relative).
+package-dir = {seaweedfs_mcp = "src/seaweedfs_mcp"}
+packages = ["seaweedfs_mcp"]
+py-modules = ["mcp_auth"]
+
+[tool.pytest.ini_options]
+# "src" makes "from seaweedfs_mcp import ..." resolve (tests import the
+# package absolutely); "." makes the top-level "import mcp_auth" resolve from
+# the app root. Both entries are required when pytest runs from here, and
+# they make `python3 -m pytest -q` work without PYTHONPATH gymnastics.
+pythonpath = ["src", "."]
+# Every async test in this suite is a plain `async def` — no per-test marker
+# bookkeeping (pytest-asyncio >= 1.0 reads asyncio_mode from here).
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

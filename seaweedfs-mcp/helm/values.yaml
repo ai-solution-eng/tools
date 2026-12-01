@@ -1,0 +1,484 @@
+# =============================================================================
+# PCAI (HPE Private Cloud AI) integration block - required by the ezua gateway.
+# ${DOMAIN_NAME} is substituted by PCAI after packaging; keep it verbatim.
+# =============================================================================
+ezua:
+  domainName: "${DOMAIN_NAME}"
+  # Browser-facing endpoint for the SeaweedFS filer UI (not the S3 API).
+  virtualService:
+    endpoint: "seaweedfs.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+    # Empty = no route timeout (Istio's default is disabled). Without this, large
+    # browser uploads and downloads through the gate hit Istio's 15s default and
+    # are cut mid-transfer. Set a real duration (e.g. "3600s") for a hard cap.
+    timeout: ""
+  # Public S3 API endpoint, for uploads from outside the cluster.
+  # IMPORTANT: this host is deliberately NOT covered by the oauth2-proxy
+  # AuthorizationPolicy below. S3 clients authenticate with SigV4 access keys and
+  # cannot follow an OIDC redirect, so putting oauth2 in front of this route would
+  # break boto3/aws-cli/rclone. Auth on this route is the S3 signature only -
+  # see the security notes in PORTING.md before enabling it on a shared gateway.
+  s3VirtualService:
+    enabled: true
+    endpoint: "seaweedfs-s3.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+    # Empty = no route timeout (Istio's default is disabled), which is what large
+    # and multipart uploads need. Do NOT set "0s": Istio rejects any timeout that
+    # is not a valid duration greater than 1ms. Use e.g. "3600s" to cap uploads.
+    timeout: ""
+    # Optional source-IP restriction, implemented as an Istio DENY policy scoped to
+    # the S3 host only (a DENY on one host does not affect the UI host).
+    allowList:
+      enabled: false
+      cidrs: []
+  # Routes browser traffic through PCAI SSO. Applies to the filer UI host ONLY.
+  authorizationPolicy:
+    namespace: "istio-system"
+    providerName: "oauth2-proxy"
+    enabled: true
+
+# =============================================================================
+# SeaweedFS
+# =============================================================================
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Set to the internal mirror (e.g. 172.28.1.64/ezmeral-common) for air-gapped PCAI.
+  registry: ""
+  repository: chrislusf/seaweedfs
+  tag: "4.55"
+  pullPolicy: IfNotPresent
+
+# Pull secrets applied to every pod in the release. The chart-side images are
+# PUBLIC on ghcr.io, so anonymous pulls work and this stays empty. It exists for a
+# mirror that authenticates — a list of LocalObjectReference objects, "name:" required:
+#   imagePullSecrets:
+#     - name: <pull-secret>
+#   kubectl create secret docker-registry <pull-secret> -n <ns> \
+#     --docker-server=<registry> --docker-username=<user> --docker-password=<token>
+imagePullSecrets: []
+
+# =============================================================================
+# Pod security. ON by default: every pod runs as uid/gid 1000 with fsGroup 1000,
+# RuntimeDefault seccomp, no privilege escalation and every capability dropped.
+# Nothing in this chart needs root - the workloads bind only unprivileged ports
+# (9333, 19333, 8080, 18080, 8888, 18888, 8333, 9327).
+#
+# The one dependency is the storage driver applying fsGroup to the claim. If a
+# driver ignores it, the pods start but cannot write /data (Running, never Ready,
+# "permission denied" in the logs): set securityContext.enabled=false and upgrade.
+# PVCs written by an earlier root-owned deployment are root-owned - regenerate
+# them when switching, because fsGroupChangePolicy only re-chowns the volume root.
+# =============================================================================
+securityContext:
+  enabled: true
+  pod:
+    runAsNonRoot: true
+    # Must be set: the image's default user is root, so runAsNonRoot alone would
+    # abort the container at start. The render fails if this is left empty.
+    runAsUser: 1000
+    runAsGroup: 1000
+    # Makes the PVCs writable by runAsUser. Requires a CSI driver that applies
+    # fsGroup to the volume - verify on first deploy.
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  container:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    # Off by default: SeaweedFS may write outside /data (scratch files during
+    # compaction). Turn on only after confirming the pods stay healthy.
+    readOnlyRootFilesystem: false
+
+# =============================================================================
+# Metrics. Every component listens on -metricsPort (the S3 gateway gained one in
+# 4.55); this publishes that port on their Services so something can scrape it.
+# =============================================================================
+metrics:
+  enabled: true
+  # Requires the Prometheus Operator CRDs. Off by default: on a cluster without
+  # them the release would fail to install.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    # Extra labels so an existing Prometheus selects the object.
+    additionalLabels: {}
+    # Namespace for the ServiceMonitor; empty = the release namespace.
+    namespace: ""
+
+# =============================================================================
+# PodDisruptionBudgets. maxUnavailable: 1 keeps a node drain to one pod at a time
+# and is safe at any replica count (a PDB with minAvailable would block drains
+# forever on a single-replica component, which is why master and filer are off).
+# =============================================================================
+podDisruptionBudget:
+  volume:
+    enabled: true
+    maxUnavailable: 1
+  s3:
+    enabled: true
+    maxUnavailable: 1
+  master:
+    enabled: false
+    maxUnavailable: 1
+  filer:
+    enabled: false
+    maxUnavailable: 1
+
+# =============================================================================
+# NetworkPolicy. OFF by default: it only makes sense in a namespace that already
+# enforces default-deny, and enabling it in a permissive namespace adds a failure
+# mode without removing one. When on, it denies all ingress/egress to this
+# release's pods and re-allows only: intra-release traffic, DNS, the ingress
+# gateway (filer UI + S3 API), and whatever you list below.
+# =============================================================================
+networkPolicy:
+  enabled: false
+  # Namespace holding the ezua gateway that fronts the filer UI and the S3 API.
+  ingressGatewayNamespace: "istio-system"
+  # Extra namespaces allowed to reach the S3 API and the filer (e.g. app namespaces).
+  allowFromNamespaces: []
+  # Extra CIDRs allowed to reach the S3 API (e.g. the load balancer's range).
+  allowFromCIDRs: []
+  # Some CNIs (Calico) apply policy to kubelet health probes, which then fail.
+  # List the node subnet here if your probes go unhealthy after enabling this.
+  nodeCIDRs: []
+  # Namespaces allowed to scrape the metrics port (e.g. the Prometheus namespace).
+  allowMetricsFromNamespaces: []
+  # OIDC and STS both fetch keys from the IdP at request time: the gate pulls JWKS
+  # and discovery, the S3 gateway pulls the provider's signing keys. Under the
+  # default-deny below that egress is blocked, so authentication fails. List the
+  # IdP's namespace and/or CIDRs here; TCP 443 and 8080 are allowed to them.
+  allowEgressNamespaces: []
+  allowEgressCIDRs: []
+  dnsNamespace: "kube-system"
+
+# =============================================================================
+# Backup. OFF by default. A CronJob runs rclone against this deployment's own S3
+# API and syncs every bucket to a remote you configure. This is a LOGICAL backup
+# (keys and bytes), not a PVC snapshot: restore is a sync back, and it is the
+# only copy that can be verified with the S3 tooling you already use.
+# =============================================================================
+backup:
+  enabled: false
+  schedule: "0 2 * * *"
+  suspend: false
+  image:
+    repository: rclone/rclone
+    tag: "1.68.1"
+    pullPolicy: IfNotPresent
+  source:
+    # REQUIRED when enabled. A Secret carrying the S3 identity of this release as
+    # two discrete keys: accessKey and secretKey (same pair as the s3-config
+    # Secret, which stores them inside JSON and cannot be referenced directly).
+    existingSecret: ""
+  destination:
+    # REQUIRED when enabled. A Secret holding an rclone config file under the key
+    # rclone.conf, defining the remote named in .remote below.
+    configSecret: ""
+    # e.g. "offsite:seaweedfs-backup" - the remote and bucket/prefix to sync into.
+    remote: ""
+  transfers: 8
+  checksum: true
+  # Keep replaced and deleted objects in <remote>/_versions/<timestamp> instead of
+  # removing them, so a bad sync is recoverable.
+  versioning: true
+  activeDeadlineSeconds: 21600
+  resources: {}
+
+# Storage class used for all component PVCs. gl4f-filesystem is the PCAI default
+# (VAST-backed, ReadWriteOnce); each replica gets its own PVC.
+storageClass: gl4f-filesystem
+
+master:
+  enabled: true
+  # 1 master is a single point of failure. 3 requires the peer set to form a quorum;
+  # the peer list is generated automatically when replicas > 1.
+  replicas: 1
+  port: 9333
+  grpcPort: 19333
+  metricsPort: 9327
+  # 000 = no replication. Digits are x=other data centers, y=other racks,
+  # z=other servers in the SAME rack. For 3 volume servers in one rack use "001"
+  # (one extra copy on another server, 2 copies total). "010" requires a second
+  # RACK and "100" a second DATA CENTER - neither can be placed with one rack.
+  defaultReplication: "000"
+  volumeSizeLimitMB: 1000
+  persistence:
+    size: 5Gi
+  resources: {}
+
+volume:
+  enabled: true
+  replicas: 3
+  port: 8080
+  grpcPort: 18080
+  metricsPort: 9327
+  # 0 = unlimited volumes per server
+  maxVolumes: 0
+  minFreeSpacePercent: 1
+  compactionMBps: 50
+  readMode: "proxy"
+  dataCenter: ""
+  rack: ""
+  persistence:
+    size: 100Gi
+  resources: {}
+
+filer:
+  enabled: true
+  # The filer keeps its metadata in an embedded LevelDB store on the PVC.
+  # Keep at 1 replica unless you move the store to an external backend.
+  replicas: 1
+  port: 8888
+  grpcPort: 18888
+  metricsPort: 9327
+  persistence:
+    size: 10Gi
+  resources: {}
+
+# =============================================================================
+# Filer gate. The filer's own HTTP port has no user model - it is unauthenticated
+# by design, and this proxy is the only thing that decides who may browse it. It
+# fronts the UI VirtualService and leaves the S3 route untouched.
+# =============================================================================
+filerGate:
+  # false restores the pre-0.2.0 route straight to the filer, which is only
+  # authenticated if ezua.authorizationPolicy is on — see the postures in AUTH.md.
+  enabled: true
+  image:
+    registry: "ghcr.io/ai-solution-eng"
+    repository: seaweedfs-filer-gate
+    tag: "v0.3.0"
+    pullPolicy: IfNotPresent
+  # Stateless (session rides an HttpOnly cookie), so more than one is safe.
+  replicas: 1
+  port: 8080
+  # key  = the admin key from the Secret is the only credential; the browser gets
+  #        a basic-auth prompt. This is the pattern the other PCAI apps use.
+  # oidc = browsers sign in through Keycloak and must be in adminGroups; the admin
+  #        key still works as break-glass. Requires the oidc block below.
+  auth:
+    mode: key
+    # Mounted as a FILE, so a Secret rotation reaches the pod without a restart.
+    # Empty = the chart generates one; read it with the kubectl command in NOTES.txt.
+    existingSecret: ""
+    adminKeyKey: admin-key
+    # How long the /__gate/login cookie lasts before the key must be entered again.
+    # The key itself never goes in the cookie - only a session token for it.
+    sessionMaxAgeSeconds: 43200
+    oidc:
+      issuer: ""
+      # Use this deployment's OWN client id where possible: the platform default
+      # "ua" is a shared client, so a token minted for any other ua app would also
+      # authenticate here.
+      audience: "ua"
+      jwksUrl: ""
+      # The claim that carries the caller's group names. A DOTTED PATH is
+      # allowed: a platform that governs access with Keycloak realm roles puts
+      # them at "realm_access.roles", and this knob is the only place that
+      # decision lives (admission, the policy, adminGroups and the bar all read
+      # the same resolved list).
+      groupsClaim: "groups"
+      adminGroups: []
+      sso:
+        clientId: "ua"
+        # Prefer a Secret (key: clientSecret) over the value below.
+        clientExistingSecret: ""
+        clientExistingSecretKey: "clientSecret"
+        # In-cluster discovery URL (plain HTTP). The public issuer is only ever
+        # claim-compared, never fetched.
+        providerUrl: ""
+        redirectUri: ""
+        scopes: "openid profile email"
+        cookieName: "filer-gate-sso"
+        cookieSecure: true
+        cookieMaxAgeSeconds: 43200
+  # A slim bar injected into the filer's HTML. No image fork: the upstream assets
+  # are go:embed'ed, so branding lives at the edge.
+  branding:
+    enabled: true
+    title: "HPE Private Cloud AI"
+    subtitle: "SeaweedFS object storage"
+    logoUrl: ""
+    accent: "#01A982"
+    footer: ""
+    injectMaxBytes: 1048576
+    # Colour scheme for the filer UI, injected at the edge (the upstream assets are
+    # go:embed'ed, so this is the only way to restyle them without a fork).
+    #   off   = no theme payload, no buttons (the plain upstream look)
+    #   auto  = follow the OS/browser preference, with Auto/Light/Dark buttons in the bar
+    #   light / dark = same buttons, that mode as the initial default
+    # The user's own choice persists in localStorage under the key "theme", the same
+    # contract the fleet's other UIs use, so it survives navigation and reloads.
+    theme: auto
+  resources: {}
+
+s3:
+  enabled: true
+  # Stateless gateway; safe to scale. IGNORED when s3.autoscaling.enabled is true -
+  # the Deployment then omits spec.replicas so Helm does not fight the HPA.
+  replicas: 2
+  # Horizontal autoscaling for the S3 GATEWAY ONLY. The volume servers, filer and
+  # master cannot be autoscaled: each volume replica owns a PVC, and the filer's
+  # metadata store is embedded in a single replica. Scaling the gateway raises
+  # ingest concurrency (SigV4 verification and request multiplexing are per-pod
+  # CPU); it does NOT raise the ceiling set by the filer or by volume-server disks.
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    # Percentage of s3.resources.requests.cpu. A CPU target without a CPU REQUEST
+    # cannot compute utilisation, so the render fails rather than shipping an HPA
+    # that reports <unknown> forever.
+    targetCPUUtilizationPercentage: 70
+    # Optional second metric; requires s3.resources.requests.memory. "" = off.
+    targetMemoryUtilizationPercentage: ""
+    # Scale up immediately, scale down slowly, so an ingest burst does not flap.
+    scaleDownStabilizationSeconds: 300
+  port: 8333
+  # The gateway gained a metrics listener in 4.55; published only when metrics.enabled.
+  metricsPort: 9327
+  # NOTE: kept for documentation only - it is NOT passed to the container.
+  # `weed s3` on 4.23 has no -domainName flag. The S3 endpoint is therefore
+  # path-style only, which is what our single-host VirtualService requires anyway.
+  domainName: ""
+  auth:
+    accessKey: "seaweedfs"
+    # Leave empty to generate a random key at install time. SET THIS EXPLICITLY
+    # in any environment you intend to upgrade: an empty value is regenerated on
+    # every helm upgrade and will break existing clients.
+    secretKey: ""
+  # Bring your own Secret containing key `seaweedfs_s3_config` (the S3 identity JSON).
+  existingConfigSecret: ""
+  # Additional identities, rendered as identities[] next to the generated admin
+  # one. Actions are compared as literal strings: "Read:<bucket>" covers every
+  # object in that bucket, a bare verb ("Read") covers EVERY bucket, a prefix needs
+  # a trailing * ("Read:<bucket>/logs*"), and a typo is silently inert.
+  identities: []
+  #  - name: team-a
+  #    accessKey: team-a
+  #    secretKey: ""
+  #    actions: ["Read:team-a", "Write:team-a", "List:team-a"]
+  # Advanced IAM: STS + OIDC federation, so a Keycloak token can be exchanged for
+  # temporary S3 credentials scoped by role. The document is mounted from a Secret
+  # and passed to the gateway as -iam.config; the static identities above remain
+  # the admin fallback. See documentation/AUTH.md for the document schema.
+  iam:
+    enabled: false
+    existingSecret: ""
+    existingSecretKey: "iam.json"
+  # A probe-kill loop hides the real startup error. Keep liveness lenient enough
+  # that a stuck gateway can be inspected with `kubectl logs` before it is killed.
+  probes:
+    livenessInitialDelaySeconds: 120
+    livenessFailureThreshold: 6
+  resources: {}
+
+# =============================================================================
+# MCP server. Gives an agent a safe handle on this store: tools return metadata
+# and presigned URLs, never file content, so bytes are pulled straight to the
+# caller's disk instead of into a model context.
+# =============================================================================
+mcp:
+  # false removes the MCP Deployment, Service and key Secret (3 objects) and needs
+  # no image in the registry; nothing else in the chart references it, and the
+  # mcp.* keys below become inert. The site profiles ship it false.
+  enabled: true
+  image:
+    registry: "ghcr.io/ai-solution-eng"
+    repository: seaweedfs-mcp
+    tag: "v0.3.0"
+    pullPolicy: IfNotPresent
+  replicas: 1
+  # The image binds 8080; the render refuses anything else rather than shipping a
+  # pod whose probes and Service point at a port nothing listens on.
+  port: 8080
+  # Extra Host-header values accepted by the DNS-rebinding guard, on top of the
+  # in-cluster Service names the chart always allows.
+  extraAllowedHosts: []
+  # Bearer keys callers must present (MCP_API_KEYS), mounted as a file so a
+  # rotation reaches the pod without a restart. Empty = the chart generates one.
+  apiKey:
+    existingSecret: ""
+    existingSecretKey: "api-keys"
+  # One "group: key" line per team, read from a file (MCP_GROUP_KEYS_FILE) so a
+  # rotation needs no restart. The operator owns these keys - the chart never
+  # generates them. Required when identityPolicy.enabled and mcp.enabled: the
+  # server resolves a caller's groups from its key, then applies the policy.
+  # Rejected by the render without identityPolicy.enabled: a standalone key with
+  # no policy would get the deployment-wide access instead of a team scope.
+  # AUTHORITATIVE once set: MCP_API_KEYS is not consulted, a presented key that
+  # is not listed here is 401, and an emptied file is 503 (a revocation, not
+  # "disabled"). List the break-glass/deployment key in this Secret too, under
+  # the policy's admins group, or it stops authenticating.
+  groupKeys:
+    existingSecret: ""
+    existingSecretKey: "keys"
+  # The server's own S3 credentials: two discrete keys (accessKey, secretKey).
+  # Empty = the chart reuses s3.auth; required when s3.existingConfigSecret is set,
+  # because then the chart cannot know the keys.
+  s3:
+    existingSecret: ""
+  # Presigned URLs are signed for the host they will be used against - a URL signed
+  # for one endpoint fails with SignatureDoesNotMatch on the other.
+  # cluster = the in-cluster Service (agents inside this cluster);
+  # public  = ezua.s3VirtualService.endpoint (laptops, gateways).
+  presignEndpoint: "cluster"
+  presignTtlSeconds: 900
+  presignMaxTtlSeconds: 3600
+  # Text is returned capped; anything binary must go through presign_get.
+  maxReadBytes: 65536
+  # Registers put_text and delete_object. Off by default: read-only is the safe
+  # posture for an agent surface.
+  allowWrite: false
+  allowedBuckets: []
+  # Public route for MCP clients outside the cluster. The API key is the
+  # authentication here; this route is deliberately NOT behind oauth2-proxy.
+  virtualService:
+    enabled: false
+    endpoint: "seaweedfs-mcp.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+    timeout: ""
+  resources: {}
+
+# =============================================================================
+# Identity policy. ONE document, rendered here and mounted read-only into BOTH
+# the gate and the MCP server, so a person browsing the UI and an agent calling a
+# tool are admitted by the same group -> grant rules. OFF by default: the gate
+# keeps admitting filerGate.auth.oidc.adminGroups and agents keep the global
+# mcp.allowedBuckets allowlist. Render guards: enabled needs filerGate.enabled
+# OR mcp.enabled (an MCP-only release is supported - then no browser is scoped);
+# it needs filerGate.auth.mode: oidc whenever the gate is on (key mode carries no
+# group claim); and it needs mcp.groupKeys.existingSecret whenever the MCP server
+# is on. mcp.groupKeys.existingSecret in turn requires this policy: a group key
+# is a standalone credential, so without a policy it would get the
+# deployment-wide access instead of a team scope. See
+# documentation/IDENTITY.md for the model.
+# =============================================================================
+identityPolicy:
+  enabled: false
+  # Bring your own ConfigMap instead of rendering one from the values below. The
+  # key named by configMapKey must hold the policy JSON. The mount path and the
+  # env var are the same either way, so the services cannot tell them apart.
+  existingConfigMap: ""
+  configMapKey: policy.json
+  # group name (the claim value) -> list of "bucket" or "bucket/prefix" grants.
+  # * ? and [] glob both parts; a bare bucket covers the whole bucket.
+  groups: {}
+  # Groups with full access; they ignore groups and deny.
+  admins: []
+  # Groups that may read but not write.
+  readonly: []
+  # Patterns that win over every grant, matched against the bucket and full path.
+  deny: []
+  # Extra static UI paths every admitted user may fetch, BESIDE the built-ins
+  # (/seaweedfsstatic/, /favicon.ico, /robots.txt). Entries ending in "/" are
+  # prefixes. An entry that covers /buckets or /dir is refused: the static
+  # allowlist is decided before the bucket check, so it must never reach data.
+  uiPaths: []
+

@@ -45,6 +45,7 @@ Shared from pcai_utils (hardlink mesh — identical bytes in every consumer); st
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -130,6 +131,73 @@ _discovery_negative: dict[str, float] = {}
 _DISCOVERY_TTL = 3600.0
 _DISCOVERY_NEGATIVE_TTL = 60.0
 _DISCOVERY_MAX_BYTES = 1_048_576
+
+# ---------------------------------------------------------------------------
+# PKCE S256 (P2-3, audit 2026-11-20): the authorization-code flow carried no
+# Proof Key for Code Exchange, so an authorization code intercepted in flight
+# (referrer, log, browser history on a shared machine) could be exchanged by
+# anyone — the client secret is a public-client-grade credential here.
+# OAuth 2.1 requires PKCE for EVERY code flow.  The verifier is bound to
+# the login attempt (see pkce_verifier below for the derivation and why it
+# cannot ride the state cookie or the authorization URL), and is consumed
+# exactly once at the callback.
+# ---------------------------------------------------------------------------
+
+
+def new_code_verifier() -> str:
+    """A fresh random PKCE code_verifier: 43-char base64url of 32 random
+    bytes — RFC 7636 §4.1 unreserved characters, within the 43..128
+    length rule.  (The RAG flow itself derives the verifier per attempt
+    with pkce_verifier — see there for why.)"""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+def pkce_verifier(state: str) -> str:
+    """The PKCE verifier BOUND to one login attempt's CSRF state (P2-3).
+
+    Design constraint: the login response's Set-Cookie shape (ONE cookie,
+    value state|target) is pinned by the 2026-11-10 P1-3 remediation and
+    its regression tests, so the verifier can neither ride the state
+    cookie as an extra segment nor a second cookie — and it must NEVER
+    ride the authorization URL (the state's own redirect is exactly the
+    channel a code-interception attacker sees, so a verifier there would
+    defeat PKCE).
+
+    The verifier is therefore DERIVED per attempt: HMAC-SHA256 over the
+    attempt's single-use state, keyed by the confidential client secret,
+    base64url (43 chars).  It is high-entropy (RFC 7636's requirement),
+    it is not derivable from anything an interceptor of the code + state
+    redirect holds, and it needs no server-side store — the module stays
+    stateless across replicas.
+    """
+    import hmac as _hmac
+
+    key = _env_str(CLIENT_SECRET_ENV).encode("utf-8")
+    digest = _hmac.new(key, ("pkce:" + state).encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def pkce_challenge(state: str) -> str:
+    """The S256 code_challenge for the attempt bound to *state*."""
+    return code_challenge(pkce_verifier(state))
+
+
+def append_pkce_challenge(url: str, state: str) -> str:
+    """Append the S256 code_challenge parameters to an authorization URL
+    (P2-3).  Applied BY THE CALLER — not inside build_authorization_url —
+    so a deployment (or test) that stubs the URL builder keeps working."""
+    if not url or not state:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}code_challenge={pkce_challenge(state)}&code_challenge_method=S256"
+
+
+def code_challenge(verifier: str) -> str:
+    """The RFC 7636 S256 code_challenge for *verifier* (BASE64URL-ENCODE of
+    SHA256(ASCII(verifier)), no padding)."""
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 # Pre-rename env namespace: READ-ONLY aliases, never written or advertised.
@@ -350,6 +418,12 @@ def provider_config() -> tuple[str, str] | None:
 
     Network/parse failures arm a short negative cache so a down IdP sees at
     most one attempt per window per replica.
+
+    P1-17 (audit 2026-11-20): the network fetch runs OUTSIDE the lock — the
+    lock guards the cache reads/writes only.  It used to be held ACROSS the
+    fetch, so concurrent logins queued on a threading.Lock (serialising even
+    worker threads, and freezing every async frame that touched this from
+    the event loop) behind one slow IdP.
     """
     authz_env, token_env = _env_str(AUTHZ_ENDPOINT_ENV), _env_str(TOKEN_ENDPOINT_ENV)
     if authz_env and token_env:
@@ -362,22 +436,31 @@ def provider_config() -> tuple[str, str] | None:
         cached = _discovery_cache.get(url)
         if cached and (now - cached[0]) < _DISCOVERY_TTL:
             doc = cached[1]
-        else:
-            negative_until = _discovery_negative.get(url)
-            if negative_until and now < negative_until:
-                return None
-            try:
-                doc = _fetch_discovery(url, _env_float(FETCH_TIMEOUT_ENV, 3.0))
-            except Exception as exc:
-                _discovery_negative[url] = time.time() + _DISCOVERY_NEGATIVE_TTL
-                logger.warning(
-                    "OIDC SSO discovery fetch failed (%s: %s) — /oauth/* briefly unavailable",
-                    type(exc).__name__,
-                    exc,
-                )
-                return None
-            _discovery_negative.pop(url, None)
-            _discovery_cache[url] = (time.time(), doc)
+            return (
+                authz_env or str(doc["authorization_endpoint"]),
+                token_env or str(doc["token_endpoint"]),
+            )
+        negative_until = _discovery_negative.get(url)
+        if negative_until and now < negative_until:
+            return None
+    # P1-17: the fetch itself happens OUTSIDE _discovery_lock — concurrent
+    # cold logins may each fetch (bounded by the threadpool, not serialised)
+    # and the first writer wins the cache; a slow IdP can no longer queue
+    # every other login behind a lock while the network call runs.
+    try:
+        doc = _fetch_discovery(url, _env_float(FETCH_TIMEOUT_ENV, 3.0))
+    except Exception as exc:
+        with _discovery_lock:
+            _discovery_negative[url] = time.time() + _DISCOVERY_NEGATIVE_TTL
+        logger.warning(
+            "OIDC SSO discovery fetch failed (%s: %s) — /oauth/* briefly unavailable",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    with _discovery_lock:
+        _discovery_negative.pop(url, None)
+        _discovery_cache[url] = (time.time(), doc)
     return (
         authz_env or str(doc["authorization_endpoint"]),
         token_env or str(doc["token_endpoint"]),
@@ -389,42 +472,56 @@ def provider_config() -> tuple[str, str] | None:
 # ---------------------------------------------------------------------------
 
 
-def build_authorization_url(state: str) -> str | None:
-    """The realm authorization URL for one login attempt (``None`` = inert)."""
+def build_authorization_url(state: str, code_verifier: str | None = None) -> str | None:
+    """The realm authorization URL for one login attempt (None = inert).
+
+    P2-3 (audit 2026-11-20): when code_verifier is provided the request
+    carries the S256 code_challenge + code_challenge_method (RFC 7636) —
+    OAuth 2.1 requires PKCE on every authorization-code flow.  The
+    verifier itself NEVER appears in the URL; it is presented at the token
+    exchange only.
+    """
     cfg = provider_config()
     if not cfg:
         return None
-    params = urllib.parse.urlencode(
-        {
-            "client_id": client_id(),
-            "redirect_uri": redirect_uri(),
-            "response_type": "code",
-            "scope": scopes(),
-            "state": state,
-        }
-    )
-    return f"{cfg[0]}?{params}"
+    params: dict[str, str] = {
+        "client_id": client_id(),
+        "redirect_uri": redirect_uri(),
+        "response_type": "code",
+        "scope": scopes(),
+        "state": state,
+    }
+    if code_verifier:
+        params["code_challenge"] = code_challenge(code_verifier)
+        params["code_challenge_method"] = "S256"
+    return f"{cfg[0]}?{urllib.parse.urlencode(params)}"
 
 
-def exchange_code(code: str) -> dict | None:
+def exchange_code(code: str, code_verifier: str | None = None) -> dict | None:
     """Exchange one authorization code at the token endpoint (form POST).
 
-    Returns the parsed token response (``access_token`` / ``expires_in`` /
-    ``id_token``) or ``None`` on ANY failure (fail closed).  The response is
+    P2-3: code_verifier is the PKCE proof for the attempt that minted the
+    code — sent verbatim per RFC 7636 section 4.6 (the IdP re-derives the
+    S256 challenge).  With no verifier the exchange proceeds exactly as
+    before (only possible for callers that never requested a challenge).
+
+    Returns the parsed token response (access_token / expires_in /
+    id_token) or None on ANY failure (fail closed).  The response is
     never logged.
     """
     cfg = provider_config()
     if not cfg or not code:
         return None
-    data = urllib.parse.urlencode(
-        {
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri(),
-            "client_id": client_id(),
-            "client_secret": _env_str(CLIENT_SECRET_ENV),
-        }
-    ).encode("utf-8")
+    form: dict[str, str] = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri(),
+        "client_id": client_id(),
+        "client_secret": _env_str(CLIENT_SECRET_ENV),
+    }
+    if code_verifier:
+        form["code_verifier"] = code_verifier
+    data = urllib.parse.urlencode(form).encode("utf-8")
     req = urllib.request.Request(
         cfg[1],
         data=data,

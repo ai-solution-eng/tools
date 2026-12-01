@@ -2,7 +2,7 @@
 # The bench engines (benchmark_chat / endpoint_benchmarker) run as subprocesses of
 # the webapp; the image carries the whole package. NOTE: pin the base image by
 # digest for production builds; this tag moves.
-FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:da0f1f04404173d7d2fa158112e09624d5a80262efa86c89882b68389dfd44eb
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

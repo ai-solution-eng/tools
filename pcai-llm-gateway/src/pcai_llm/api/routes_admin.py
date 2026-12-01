@@ -228,7 +228,7 @@ AUDIT_ACTIONS_DOC = (
     "model.upsert model.delete model.fallbacks.set "
     "model_group.create model_group.update model_group.delete "
     "mcp.server.upsert mcp.server.patch mcp.acl.set mcp.acl.server.set mcp.acl.copy "
-    "mcp.creds.set mcp.creds.delete "
+    "mcp.creds.set mcp.creds.delete mcp.invoke "
     "profile.upsert profile.delete profile.limits.propagate profile.grants.propagate "
     "user.profile.set tenant.create tenant.sso_default_profile.set tenant.sso_users.bind "
     "user.create agent.upsert agent.delete "
@@ -2451,9 +2451,7 @@ async def upsert_model(body: ModelUpsert, request: Request, _: AdminDep) -> list
     # consumed by the write, the source lookup and the audit row, so the three
     # can never disagree about which endpoints are moving.
     moved = [
-        ep.api_key_from
-        if ep.api_key is None and ep.api_key_from and ep.api_key_from != ep.base_url
-        else None
+        ep.api_key_from if ep.api_key is None and ep.api_key_from and ep.api_key_from != ep.base_url else None
         for ep in body.endpoints
     ]
     enc_rows = []
@@ -2470,9 +2468,7 @@ async def upsert_model(body: ModelUpsert, request: Request, _: AdminDep) -> list
                     "is not set (deploy the Secret, or use api_key_secret by-ref)",
                 )
             enc = secretbox.encrypt(ep.api_key)
-        enc_rows.append(
-            (body.model_name, ep.base_url, ep.priority, ep.weight, ep.api_key_secret, enc, moved_from)
-        )
+        enc_rows.append((body.model_name, ep.base_url, ep.priority, ep.weight, ep.api_key_secret, enc, moved_from))
     async with db.acquire() as conn, conn.transaction():
         # CREDENTIAL CARRY-OVER (2026-11-18). Resolved INSIDE the write's own
         # transaction: the source row is about to be pruned by the REPLACE
@@ -2485,16 +2481,11 @@ async def upsert_model(body: ModelUpsert, request: Request, _: AdminDep) -> list
         carried: dict[str, str] = {}
         if sources:
             src_rows = await conn.fetch(
-                "SELECT base_url, auth_token_enc FROM model_endpoints "
-                "WHERE model_name = $1 AND base_url = ANY($2)",
+                "SELECT base_url, auth_token_enc FROM model_endpoints WHERE model_name = $1 AND base_url = ANY($2)",
                 body.model_name,
                 sources,
             )
-            carried = {
-                r["base_url"]: r["auth_token_enc"]
-                for r in src_rows
-                if r["auth_token_enc"]
-            }
+            carried = {r["base_url"]: r["auth_token_enc"] for r in src_rows if r["auth_token_enc"]}
             missing = [s for s in sources if s not in carried]
             if missing:
                 # FAIL LOUD: silently writing a credential-less row is exactly
@@ -3685,6 +3676,18 @@ async def list_mcp_servers(_: AdminDep) -> list[dict[str, Any]]:
     return servers
 
 
+class McpInvokeBody(BaseModel):
+    """Arguments for one operator-driven tool invocation (the console's MCP
+    inspector).
+
+    A dict[str, Any], so FastAPI answers a non-object `arguments` with its own
+    422 — that IS the contract. Hand-rolling a 400 here would give this one
+    route a different error shape from every other admin POST for no gain.
+    """
+
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
 class McpServerPatch(BaseModel):
     """Partial update — only provided fields change (console toggles)."""
 
@@ -3938,6 +3941,134 @@ async def list_server_tools(name: str, _: AdminDep) -> dict[str, Any]:
         "policy": policy,
         "allowed_tools": sorted(allowed),
         "tools": [{**t, "allowed": policy == "all" or t["tool"] in allowed} for t in tools],
+    }
+
+
+# The console's inspector drill-in is INTERACTIVE: the operator is watching a
+# spinner, so it is bounded well below the 600 s model-paced upstream timeout
+# (a wedged server must not park a browser tab for ten minutes) and well above
+# the 15 s metadata bound (a real query legitimately takes a while).
+_INSPECT_TIMEOUT_S = 120.0
+
+
+def _audit_arguments_preview(arguments: dict[str, Any], cap: int = 2000) -> str:
+    """JSON preview of operator-supplied tool arguments for the audit row,
+    truncated to `cap` chars.
+
+    details_redact() at the audit writer already collapses credential-shaped
+    keys, so passing raw arguments is safe — but nothing there bounds SIZE, and
+    admin_audit is append-only (never pruned): one call carrying a 10 MB
+    document argument would add 10 MB to the trail forever, per invocation.
+    """
+    text = json.dumps(arguments, default=str, ensure_ascii=False)
+    if len(text) <= cap:
+        return text
+    return text[:cap] + "...[truncated]"
+
+
+@router.post("/mcp-servers/{name}/tools/{tool}/invoke")
+async def invoke_server_tool(
+    name: str, tool: str, body: McpInvokeBody, request: Request, _: AdminDep
+) -> dict[str, Any]:
+    """Execute ONE tool on a registered MCP server with operator-supplied
+    arguments, and return the raw result — the console inspector's drill-in.
+
+    SECURITY POSTURE (this is a NEW privileged capability, so the reasoning is
+    part of the contract):
+
+    - Admin-only (AdminDep) with NO API-key grant path. A tenant key cannot
+      reach this route, and it deliberately does not consult
+      federation.load_grants: grants exist to bound what a TENANT may call,
+      while this is an operator inspecting a server the deployment itself
+      registered. Gating it on a tenant's grant set would make the registry
+      un-inspectable by the people who own it.
+    - NOT screened with _screen_mcp_result. That screen exists because a tool
+      result re-enters a MODEL on the /mcp path (prompt-injection defence).
+      Here the bytes go to the operator's browser, which escapes them for
+      display, and screening would CORRUPT the very output an operator is
+      debugging — the whole point of the panel.
+    - Every call writes an admin_audit row naming server, tool, outcome and
+      the (redacted-at-the-writer, size-capped) arguments: an inspector that
+      can fire a destructive tool must leave a trail.
+
+    The tool must be OFFERED by the server (live list_tools) before the call
+    is attempted — otherwise this endpoint is an arbitrary-name proxy into an
+    in-cluster upstream. That gate is NOT a grant check: a tool outside the
+    server's own allowlist still executes (the operator surface is above the
+    tenant policy) and the response reports admitted=false so the console can
+    say so.
+
+    An upstream result with is_error is a 200 with ok=false: the tool RAN and
+    refused/failed, which is a real answer, not a transport fault (routes_mcp
+    settles the same way). Only a transport/protocol failure is a 502.
+    """
+    from .routes_mcp import _fetch_tools, _upstream_session, build_mcp_headers
+
+    # Same cross-replica freshness call list_server_tools makes: a server
+    # registered on the SIBLING replica must not 404 here right after the
+    # console rendered its row from the shared cache.
+    await registry.ensure_fresh()
+    servers = {sv["name"]: sv for sv in await registry.mcp_servers()}
+    target = servers.get(name)
+    if target is None:
+        raise HTTPException(404, f"MCP server {name!r} is not in the enabled registry")
+    headers = build_mcp_headers(
+        target.get("headers", {}),
+        target.get("auth_secret"),
+        target.get("auth_token_enc"),
+    )
+    try:
+        tools = await _fetch_tools(target["url"], headers, timeout_s=15.0)
+    except Exception:
+        raise HTTPException(502, f"server {name!r} did not answer list_tools") from None
+    if not any(t.get("tool") == tool for t in tools):
+        raise HTTPException(404, f"tool {tool!r} is not offered by {name!r}")
+
+    async def do(session: Any) -> Any:
+        return await session.call_tool(tool, body.arguments)
+
+    started = time.perf_counter()
+    try:
+        result = await _upstream_session(target["url"], headers, do, timeout_s=_INSPECT_TIMEOUT_S)
+    except Exception as exc:
+        # The exception TEXT can carry upstream-controlled material (a URL, a
+        # response body); the TYPE is the operator-facing fact and the log
+        # keeps the detail.
+        log.warning("mcp inspector: upstream %r/%r failed: %s", name, tool, exc)
+        raise HTTPException(502, f"upstream call to {name!r}/{tool!r} failed: {type(exc).__name__}") from None
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    is_error = bool(result.is_error)
+    # Attribute spelling depends on the installed SDK generation (the same trap
+    # _fetch_tools documents for inputSchema): the current mcp_types carries
+    # snake_case with a camelCase alias on the wire only.
+    structured = getattr(result, "structuredContent", None)
+    if structured is None:
+        structured = getattr(result, "structured_content", None)
+    # AUDIT BEFORE THE RESPONSE, not after: the operator sees the result only
+    # once the trail exists, so an inspector call can never be observed
+    # without its row.
+    await _audit(
+        request,
+        action="mcp.invoke",
+        resource_type="mcp_server",
+        resource_id=name,
+        details={
+            "server": name,
+            "tool": tool,
+            "ok": not is_error,
+            "elapsed_ms": elapsed_ms,
+            "arguments": _audit_arguments_preview(body.arguments),
+        },
+    )
+    return {
+        "ok": not is_error,
+        "is_error": is_error,
+        "server": name,
+        "tool": tool,
+        "elapsed_ms": elapsed_ms,
+        "admitted": target.get("tool_policy") == "all" or tool in (target.get("allowed_tools") or []),
+        "content": [block.model_dump(mode="json", exclude_none=True) for block in result.content],
+        "structured": structured,
     }
 
 
@@ -5004,8 +5135,16 @@ def _fold_unit_rows(rows: list[Any], group_cols: tuple[str, ...]) -> list[dict[s
     pre-GROUPING-SETS query computed it; each per-unit subrow contributes one
     key to the total row's `billable_units_by_unit` object ({unit: units}).
     The fold runs AFTER the whole pass (subrows and totals interleave in the
-    SQL ordering) and the folded list is re-sorted by cost, the display
-    order the query used to deliver.
+    SQL ordering) and the folded list is re-sorted, so the API's own order is
+    the one both consoles default to.
+
+    ORDER BY BILLED COST (2026-11-23): the rollups are chargeback views and the
+    consoles now DEFAULT to the billed-cost column, so the server's order must
+    agree with them — sorting by gross cost_usd made by-model and by-key
+    disagree about who the top spender is on any discounted (off-peak) traffic,
+    and a client that trusts the server order inherited the wrong ranking.
+    cost_usd is the tie-break: on an undiscounted deployment the two columns
+    are equal and the previous, stable order is preserved.
     """
     folded: list[dict[str, Any]] = []
     by_unit: dict[tuple[Any, ...], dict[str, float]] = {}
@@ -5034,7 +5173,10 @@ def _fold_unit_rows(rows: list[Any], group_cols: tuple[str, ...]) -> list[dict[s
             by_unit.setdefault(key, {})[str(unit_kind)] = float(unit_units or 0.0)
     for d in folded:
         d["billable_units_by_unit"] = by_unit.get(tuple(d.get(c) for c in group_cols), {})
-    folded.sort(key=lambda d: d.get("cost_usd") or 0.0, reverse=True)
+    folded.sort(
+        key=lambda d: (d.get("billed_cost_usd") or 0.0, d.get("cost_usd") or 0.0),
+        reverse=True,
+    )
     return folded
 
 
@@ -5223,7 +5365,10 @@ async def usage_summary(_: AdminDep, since: str | None = None, until: str | None
         LEFT JOIN users u ON u.id = k.user_id
         {_cond_l}
         GROUP BY k.name, u.name, l.model
-        ORDER BY cost_usd DESC
+        -- Billed cost first: the drill-down opens inside a parent row that is
+        -- ordered by it (2026-11-23), so a child list in gross-cost order read
+        -- as a different ranking than its own header.
+        ORDER BY billed_cost_usd DESC, cost_usd DESC
         """,
         *_win,
     )
@@ -5255,6 +5400,208 @@ async def usage_summary(_: AdminDep, since: str | None = None, until: str | None
             # whole summary. A label is not worth failing the endpoint over.
             "oldest_ts": oldest.isoformat() if hasattr(oldest, "isoformat") else None,
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# usage time series (per-user chart on the Usage tab)
+# ---------------------------------------------------------------------------
+
+_TS_BUCKETS = {"auto", "hour", "day", "week"}
+_TS_STEPS = {"hour": timedelta(hours=1), "day": timedelta(days=1), "week": timedelta(weeks=1)}
+# 'auto' picks the finest bucket that stays readable: 48h of hours is a
+# legible intraday curve, past 120 days a per-day axis is 4k points nobody
+# can read and PostgreSQL cannot answer cheaply.
+_TS_AUTO_HOUR_MAX = timedelta(hours=48)
+_TS_AUTO_DAY_MAX = timedelta(days=120)
+# Hard point cap on the AXIS (an explicit bucket= request can outrun 'auto':
+# hour over the 366-day window is 8784 points). Same spirit as _MAX_WINDOW_DAYS
+# — a query/response cost guard, refused up front with a 400 that names the fix.
+_TS_MAX_POINTS = 2000
+# Series cap: the chart shows the top talkers; every extra series is a full
+# zero-filled array on the wire.
+_TS_MAX_USERS = 200
+
+
+def _bucket_floor(ts: datetime, bucket: str) -> datetime:
+    """The bucket boundary at or before `ts` (UTC), for one bucket name.
+
+    Week floors to MONDAY: PostgreSQL's date_trunc('week') is ISO (Monday),
+    and an axis that disagreed by a day would shift every weekly point off
+    the row it came from.
+    """
+    ts = ts.astimezone(UTC)
+    if bucket == "hour":
+        return ts.replace(minute=0, second=0, microsecond=0)
+    day = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+    if bucket == "day":
+        return day
+    return day - timedelta(days=day.weekday())
+
+
+def _bucket_axis(since: datetime, until: datetime, bucket: str) -> list[datetime]:
+    """The x axis for /usage/timeseries: one entry per bucket boundary,
+    stepping 1h / 1d / 7d from the bucket that CONTAINS `since` through the
+    bucket that contains `until`, inclusive at both ends.
+
+    UTC ONLY, and the start truncates DOWN: for bucket='week' the first entry
+    can therefore precede `since` by up to six days. That is correct, not a
+    rounding bug — the bucket is PARTIALLY covered, and the SQL's
+    date_trunc('week') returns that same partial bucket. Dropping the leading
+    entry (or shifting it forward to `since`) would either lose the tokens
+    that landed in it or draw them at the wrong x.
+
+    Raises 400 when the axis would exceed _TS_MAX_POINTS: 'auto' never
+    produces that, but an explicit bucket=hour over a year is 8784 points and
+    the operator can ask for it.
+    """
+    step = _TS_STEPS[bucket]
+    start = _bucket_floor(since, bucket)
+    end = until.astimezone(UTC)
+    # Counted before building: the refusal must cost nothing, and the point
+    # count is exact for a regular step ((end - start) // step + 1).
+    if (end - start) // step + 1 > _TS_MAX_POINTS:
+        raise HTTPException(
+            400,
+            f"window needs more than {_TS_MAX_POINTS} points at bucket {bucket!r} — pick a coarser bucket",
+        )
+    axis: list[datetime] = []
+    ts = start
+    while ts <= end:
+        axis.append(ts)
+        ts += step
+    return axis
+
+
+@router.get("/usage/timeseries")
+async def usage_timeseries(
+    _: AdminDep,
+    since: str | None = None,
+    until: str | None = None,
+    bucket: str = "auto",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Per-user ledger time series: cache-free input tokens and output tokens
+    per bucket — the two lines the Usage tab's chart draws.
+
+    CACHE-FREE INPUT, not prompt_tokens: cached_tokens is UPSTREAM prompt
+    cache (vLLM/SGLang prefix hits) the model did not have to process, so
+    subtracting it is what makes the line mean "work the model actually did".
+    GREATEST(..., 0) because cached_tokens is upstream-REPORTED — a buggy
+    upstream that reports more cached than prompt would otherwise draw the
+    line through the axis.
+
+    TWO STATUSES ARE EXCLUDED, deliberately:
+    - 'routing' is the gateway's own decision turn, not tenant traffic (the
+      same reason usage_summary leaves it out of its requests count);
+    - 'cache_hit' is a GATEWAY response-cache hit that never reached an
+      upstream, so its prompt_tokens are not input any model processed —
+      counting them would inflate precisely the number this chart exists to
+      show.
+
+    GROUPED BY USER, NOT KEY: POST /keys/{id}/rotate mints a NEW key row for
+    the same person and revokes the old one, so key grouping splits one human
+    across rotation generations (usage_summary records the same lesson for
+    its by_key rollup). A ledger row whose key resolves to no user reports
+    user_id '' — never the string 'None'.
+
+    The sums are cast ::bigint for the trap usage_summary documents: SUM over
+    bigint is numeric, asyncpg decodes numeric as Decimal, the JSON layer
+    stringifies it, and the console does arithmetic on these arrays.
+
+    Buckets line up with date_trunc (see _bucket_axis) and every series is
+    zero-filled to len(t), so the chart's x axis has no gaps. Same window
+    contract as /usage/summary (default 30d, 366-day cap, both bounds
+    ISO-8601 with a UTC offset).
+    """
+    since_dt, until_dt = _bounded_window(since, default_days=30, until=until)
+    # default_days=30 always bounds the pair; the None shape belongs to the
+    # default_days=None callers. Asserted for the type checker, not as a branch.
+    assert since_dt is not None and until_dt is not None
+    if bucket not in _TS_BUCKETS:
+        raise HTTPException(400, f"bucket must be one of {sorted(_TS_BUCKETS)}")
+    span = until_dt - since_dt
+    if bucket == "auto":
+        if span <= _TS_AUTO_HOUR_MAX:
+            bucket = "hour"
+        elif span <= _TS_AUTO_DAY_MAX:
+            bucket = "day"
+        else:
+            bucket = "week"
+    axis = _bucket_axis(since_dt, until_dt, bucket)
+    rows = await db.fetch(
+        """
+        SELECT date_trunc($3, l.ts AT TIME ZONE 'UTC') AS bucket,
+               k.user_id                              AS user_id,
+               COALESCE(u.name, '(no user)')          AS user_name,
+               COALESCE(SUM(GREATEST(l.prompt_tokens - l.cached_tokens, 0)), 0)::bigint AS input_uncached,
+               COALESCE(SUM(l.completion_tokens), 0)::bigint                            AS output
+          FROM usage_ledger l
+          LEFT JOIN api_keys k ON k.id = l.key_id
+          LEFT JOIN users u    ON u.id = k.user_id
+         WHERE l.ts >= $1 AND l.ts <= $2
+           AND l.status NOT IN ('routing', 'cache_hit')
+         GROUP BY 1, 2, 3
+         ORDER BY 1
+        """,
+        since_dt,
+        until_dt,
+        bucket,
+    )
+    index = {ts: i for i, ts in enumerate(axis)}
+    step = _TS_STEPS[bucket]
+    series: dict[Any, dict[str, Any]] = {}
+    for row in rows:
+        d = dict(row)
+        # asyncpg hands date_trunc's `timestamp` back tz-NAIVE while the axis is
+        # aware UTC: a raw dict lookup would miss on EVERY row and the chart
+        # would render all zeros.
+        ts = d["bucket"]
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        idx = index.get(ts)
+        if idx is None:
+            # Off-axis is a programming error, not data. Fold it into the
+            # nearest slot rather than drop the tokens: an under-counted line
+            # is a worse lie than a point that is one bucket early.
+            idx = max(0, min(int((ts - axis[0]) / step), len(axis) - 1))
+        user_key = d["user_id"]
+        entry = series.get(user_key)
+        if entry is None:
+            entry = {
+                "user_id": str(user_key) if user_key is not None else "",
+                "user_name": d["user_name"],
+                "input_uncached": [0] * len(axis),
+                "output": [0] * len(axis),
+                "total_input_uncached": 0,
+                "total_output": 0,
+            }
+            series[user_key] = entry
+        # int() at the boundary: a reverted/mis-cast SUM comes back as Decimal
+        # and leaves as a JSON string. The ::bigint above is the primary fix;
+        # this keeps the wire numeric if that ever regresses.
+        tokens_in = int(d["input_uncached"] or 0)
+        tokens_out = int(d["output"] or 0)
+        entry["input_uncached"][idx] += tokens_in
+        entry["output"][idx] += tokens_out
+        entry["total_input_uncached"] += tokens_in
+        entry["total_output"] += tokens_out
+    ordered = sorted(
+        series.values(),
+        key=lambda s: (-(s["total_input_uncached"] + s["total_output"]), s["user_name"]),
+    )
+    shown = ordered[: max(1, min(limit, _TS_MAX_USERS))]
+    return {
+        "window": {"since": since_dt.isoformat(), "until": until_dt.isoformat()},
+        "bucket": bucket,
+        # '%Y-%m-%dT%H:%M:%SZ' rather than isoformat(): the browser's
+        # new Date() must parse it unambiguously, and isoformat() writes
+        # '+00:00' on some versions and 'Z' on none.
+        "t": [ts.strftime("%Y-%m-%dT%H:%M:%SZ") for ts in axis],
+        "series": shown,
+        "users_total": len(ordered),
+        "users_shown": len(shown),
+        "truncated": len(ordered) - len(shown),
     }
 
 
