@@ -426,6 +426,18 @@ It is always available and gives you **multiple independent terminal tabs**, eac
 - **`✕`** on a tab *destroys* it: the subprocess is terminated and the terminal is freed (it will not reappear on reload).
 - Terminals persist for the lifetime of your running pod (they are not restored across a pod restart).
 
+### Scrollback
+
+Each pane keeps its own scrollback (tmux `history-limit`, 5000 lines) and every way of reaching it is one gesture:
+
+- **Scrollbar** on the right edge of the pane — drag the thumb, or click anywhere on the track to jump there.
+- **Mouse wheel** over the terminal — scrolls the history instead of doing nothing.
+- **`Shift+PageUp` / `Shift+PageDown`** page through it; **`Shift+Home` / `Shift+End`** jump to the oldest line / back to live; **`Esc`** returns to live.
+- **Typing** anything while scrolled back drops you to the live output first, so the next keystroke goes to the shell instead of being eaten by scroll mode.
+- The tab bar shows the position (`1234 / 5000`) with **`⤒` `⌃` `⌄` `⤓`** buttons for the same moves without a keyboard; `⤓` (live) is disabled while you are already at the bottom.
+
+Scrolling is driven by tmux copy mode through the terminal manager's `/terminal/api/sessions/<name>/scroll` endpoint, but **tmux's own mouse mode stays off**: it never steals a drag, so selecting text with the mouse still copies it to the clipboard (ttyd copies on selection), and the scrollbar is a separate element over the pane rather than part of the terminal. A full-screen application (vim, less, the opencode TUI) owns the wheel while it runs — those panes are left alone and the position label reads `app screen`.
+
 ---
 
 ## Data Manager

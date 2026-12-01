@@ -6078,22 +6078,31 @@ data:
     import http from 'node:http'
     import fs from 'node:fs'
     import { execFile } from 'node:child_process'
-    
+
     const PORT = parseInt(process.env.TERMINAL_MANAGER_PORT || '7683', 10)
     const HOST = '0.0.0.0'
     const BASE = '/terminal'
     const SESSION_NAME = /^[a-zA-Z0-9_.-]{1,64}$/
     const USER_SLUG = process.env.PREVIEW_USER_SLUG || ''
-    
+    const TMUX_TIMEOUT = 5000
+    const MAX_BODY_BYTES = 4096
+
+    // One display format carries everything the scrollbar needs: the offset into
+    // the history (empty while the pane is live), the size of that history, the
+    // pane geometry, whether the pane is in copy mode, and whether a full-screen
+    // application owns the alternate screen (which is what makes a pane's history
+    // stop growing). `tmux display` expands it against the session's active pane.
+    const STATE_FORMAT = '#{scroll_position}\t#{history_size}\t#{pane_height}\t#{pane_width}\t#{pane_in_mode}\t#{alternate_on}'
+
     function json(res, code, data) {
-      res.writeHead(code, { 'content-type': 'application/json' })
+      res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' })
       res.end(JSON.stringify(data))
     }
-    
+
     function sendError(res, code, msg) {
       json(res, code, { error: msg })
     }
-    
+
     function loadSpaHtml() {
       try {
         return fs.readFileSync('/opt/preview/terminal_manager.html', 'utf8')
@@ -6101,9 +6110,171 @@ data:
         return '<!DOCTYPE html><html><body><h1>Terminal</h1><p>SPA file not found.</p></body></html>'
       }
     }
-    
+
     let spaHtml = null
-    
+
+    // --- tmux plumbing ---------------------------------------------------------
+    // Every call is bounded: a wedged tmux server must not wedge the HTTP handler.
+    function tmux(args) {
+      return new Promise((resolve) => {
+        execFile('tmux', args, { timeout: TMUX_TIMEOUT }, (err, stdout, stderr) => {
+          resolve({
+            ok: !err,
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: (typeof stderr === 'string' ? stderr : '') + (err && err.message ? err.message : ''),
+          })
+        })
+      })
+    }
+
+    // One scroll operation per session at a time: the client fires bursts of
+    // wheel events and interleaved read/modify/write on the same pane would let
+    // two "to" requests both compute their delta from the same stale position.
+    const sessionChains = new Map()
+
+    function withSession(name, fn) {
+      const previous = sessionChains.get(name) || Promise.resolve()
+      const next = previous.then(fn, fn)
+      sessionChains.set(name, next.catch(() => {}))
+      return next
+    }
+
+    function toInt(value) {
+      const n = parseInt(value, 10)
+      return Number.isFinite(n) ? n : 0
+    }
+
+    // Returns null when the session is gone; tmux prints the format unexpanded for
+    // a missing target, which is why the shape is validated instead of trusted.
+    async function readState(name) {
+      const alive = await tmux(['has-session', '-t', name])
+      if (!alive.ok) return null
+      const shown = await tmux(['display', '-p', '-t', name, STATE_FORMAT])
+      if (!shown.ok) return null
+      const parts = shown.stdout.replace(/\n+$/, '').split('\t')
+      if (parts.length < 6 || parts[0] === STATE_FORMAT) return null
+      return {
+        position: toInt(parts[0]),
+        history: toInt(parts[1]),
+        height: toInt(parts[2]),
+        width: toInt(parts[3]),
+        inMode: parts[4] === '1',
+        alternate: parts[5] === '1',
+      }
+    }
+
+    function scrollState(name, state) {
+      return {
+        ok: true,
+        session: name,
+        position: state.position,
+        history: state.history,
+        height: state.height,
+        width: state.width,
+        inMode: state.inMode,
+        alternate: state.alternate,
+        atBottom: state.position === 0,
+        // A full-screen application owns the alternate screen: tmux still holds the
+        // history from before it started, but the wheel and the scrollbar belong to
+        // the application there, so the page leaves the pane alone.
+        canScroll: state.history > 0 && !state.alternate,
+      }
+    }
+
+    // Move the pane's view to an absolute history offset. 0 is the live bottom and
+    // is expressed by leaving copy mode entirely, so new output keeps arriving.
+    async function gotoOffset(name, state, target) {
+      const history = state.history
+      const clamped = Math.max(0, Math.min(history, target))
+      if (history === 0) return state
+      // Already live at the bottom: entering copy mode only to leave it again
+      // would flash the pane and burn two tmux calls.
+      if (clamped === 0 && !state.inMode) return state
+      if (!state.inMode) {
+        const entered = await tmux(['copy-mode', '-t', name])
+        if (!entered.ok) return state
+        state = { ...state, inMode: true, position: 0 }
+      }
+      if (clamped > state.position) {
+        await tmux(['send-keys', '-t', name, '-X', '-N', String(clamped - state.position), 'scroll-up'])
+      } else if (clamped < state.position) {
+        await tmux(['send-keys', '-t', name, '-X', '-N', String(state.position - clamped), 'scroll-down'])
+      }
+      if (clamped === 0 && state.inMode) {
+        await tmux(['send-keys', '-t', name, '-X', 'cancel'])
+      }
+      return state
+    }
+
+    const PAGE_OVERLAP = 2
+
+    function resolveTarget(state, body) {
+      const history = state.history
+      const page = Math.max(1, state.height - PAGE_OVERLAP)
+      const action = typeof body.action === 'string' ? body.action : ''
+      const amount = Math.max(0, Math.min(history || 0, toInt(body.lines)))
+      switch (action) {
+        case 'to':
+          return toInt(body.position)
+        case 'up':
+          return state.position + (amount || 1)
+        case 'down':
+          return state.position - (amount || 1)
+        case 'page-up':
+          return state.position + page * Math.max(1, Math.min(100, toInt(body.pages) || 1))
+        case 'page-down':
+          return state.position - page * Math.max(1, Math.min(100, toInt(body.pages) || 1))
+        case 'top':
+          return history
+        case 'bottom':
+          return 0
+        default:
+          return null
+      }
+    }
+
+    async function applyScroll(name, body) {
+      return withSession(name, async () => {
+        const state = await readState(name)
+        if (!state) return null
+        if (body.action === 'bottom' && state.inMode) {
+          await tmux(['send-keys', '-t', name, '-X', 'cancel'])
+          return readState(name)
+        }
+        const target = resolveTarget(state, body)
+        if (target === null) return state
+        await gotoOffset(name, state, target)
+        return readState(name)
+      })
+    }
+
+    function readBody(req) {
+      return new Promise((resolve) => {
+        let size = 0
+        const chunks = []
+        req.on('data', (chunk) => {
+          size += chunk.length
+          if (size > MAX_BODY_BYTES) {
+            resolve({})
+            req.destroy()
+            return
+          }
+          chunks.push(chunk)
+        })
+        req.on('end', () => {
+          if (!chunks.length) return resolve({})
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            resolve(parsed && typeof parsed === 'object' ? parsed : {})
+          } catch {
+            resolve({})
+          }
+        })
+        req.on('error', () => resolve({}))
+      })
+    }
+
+    // --- sessions --------------------------------------------------------------
     function listSessions() {
       return new Promise((resolve) => {
         execFile('tmux', ['list-sessions', '-F', '#{session_name}'], { timeout: 5000 }, (err, stdout) => {
@@ -6121,7 +6292,7 @@ data:
         })
       })
     }
-    
+
     function killSession(name) {
       return new Promise((resolve) => {
         execFile('tmux', ['kill-session', '-t', name], { timeout: 5000 }, (err) => {
@@ -6133,23 +6304,23 @@ data:
         })
       })
     }
-    
+
     async function handleRequest(req, res) {
       const url = new URL(req.url, 'http://internal')
       const pathname = url.pathname
-    
+
       if (!pathname.startsWith(BASE)) {
         sendError(res, 404, 'Not found')
         return
       }
-    
+
       const subPath = pathname.slice(BASE.length)
-    
+
       if (subPath === '' || subPath === '/') {
         if (!spaHtml) {
           spaHtml = loadSpaHtml()
             .replaceAll('__PREVIEW_USER_SLUG__', USER_SLUG)
-            .replace('__OPENCODE_HOME__', USER_SLUG ? `/${USER_SLUG}/` : '/')
+            .replace('__APP_HOME__', USER_SLUG ? `/${USER_SLUG}/` : '/')
         }
         // Never cache the SPA: it is a subPath mount that only changes when the
         // unit re-stamps, and a heuristically-cached copy makes a chart upgrade
@@ -6158,12 +6329,12 @@ data:
         res.end(spaHtml)
         return
       }
-    
+
       if (subPath === '/api/healthz') {
         json(res, 200, { ok: true })
         return
       }
-    
+
       if (subPath === '/api/sessions' && req.method === 'GET') {
         const sessions = await listSessions()
         if (Array.isArray(sessions)) {
@@ -6173,7 +6344,33 @@ data:
         }
         return
       }
-    
+
+      const scrollMatch = /^\/api\/sessions\/([^/]+)\/scroll$/.exec(subPath)
+      if (scrollMatch && (req.method === 'GET' || req.method === 'POST')) {
+        const name = decodeURIComponent(scrollMatch[1])
+        if (!SESSION_NAME.test(name)) {
+          sendError(res, 400, 'Invalid session name')
+          return
+        }
+        if (req.method === 'GET') {
+          const state = await readState(name)
+          if (!state) {
+            sendError(res, 404, 'No such session')
+            return
+          }
+          json(res, 200, scrollState(name, state))
+          return
+        }
+        const body = await readBody(req)
+        const state = await applyScroll(name, body)
+        if (!state) {
+          sendError(res, 404, 'No such session')
+          return
+        }
+        json(res, 200, scrollState(name, state))
+        return
+      }
+
       if (subPath.startsWith('/api/sessions/') && req.method === 'DELETE') {
         const name = decodeURIComponent(subPath.slice('/api/sessions/'.length))
         if (!SESSION_NAME.test(name)) {
@@ -6184,10 +6381,10 @@ data:
         json(res, result.ok ? 200 : 404, result)
         return
       }
-    
+
       sendError(res, 404, 'Not found: ' + subPath)
     }
-    
+
     const server = http.createServer(handleRequest)
     server.listen(PORT, HOST, () => {
       console.log('[terminal_manager] listening on ' + HOST + ':' + PORT)
@@ -6215,6 +6412,8 @@ data:
       --accent: #01a982; --accent-hover: #02c99a;
       --green: #059669; --red: #dc2626; --radius: 6px;
       --accent-soft: rgba(1, 169, 130, 0.08);
+      --scroll-track: rgba(107, 114, 128, 0.20);
+      --scroll-thumb: rgba(107, 114, 128, 0.55);
     }
     [data-theme="dark"] {
       --bg: #0b0e14; --surface: #161a24; --surface-2: #1e2432;
@@ -6222,6 +6421,8 @@ data:
       --accent: #01a982; --accent-hover: #02c99a;
       --green: #34d399; --red: #f87171;
       --accent-soft: rgba(1, 169, 130, 0.14);
+      --scroll-track: rgba(136, 145, 168, 0.22);
+      --scroll-thumb: rgba(136, 145, 168, 0.55);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -6279,7 +6480,7 @@ data:
     .switch-thumb { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--text); transition: transform 0.2s ease, background 0.2s ease; }
     .theme-switch input:checked + .switch-track { background: var(--accent); border-color: var(--accent); }
     .theme-switch input:checked + .switch-track .switch-thumb { transform: translateX(20px); background: var(--surface); }
-    
+
     /* Tab bar */
     .tabbar-row {
       display: flex;
@@ -6352,17 +6553,88 @@ data:
       font-weight: 600;
     }
     .add:hover { background: var(--surface-2); border-color: var(--accent); color: var(--accent); }
-    #panes { flex: 1 1 auto; position: relative; }
-    .pane { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: none; }
-    .pane.active { display: block; }
-    
+
+    /* Scrollback controls */
+    .scrollctl { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+    .scrollpos {
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-muted);
+      min-width: 84px;
+      padding: 0 6px;
+      text-align: right;
+      white-space: nowrap;
+    }
+    .scrollpos.scrolled { color: var(--accent); font-weight: 600; }
+    .sbtn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--text);
+      cursor: pointer;
+      font-size: 14px;
+      font-family: inherit;
+      line-height: 1;
+    }
+    .sbtn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    .sbtn:disabled { opacity: 0.35; cursor: default; }
+
+    /* Panes + scrollbar */
+    #panes { flex: 1 1 auto; position: relative; min-height: 0; }
+    .pane-wrap { position: absolute; inset: 0; display: none; }
+    .pane-wrap.active { display: block; }
+    /* The scrollbar owns its strip: the terminal is inset by exactly its width, so
+       the last column and tmux's own status line stay readable underneath it.
+       width MUST be explicit — an <iframe> is a replaced element, so width:auto
+       falls back to its intrinsic 300x150 and ignores the right/bottom offsets. */
+    .pane { position: absolute; top: 0; left: 0; width: calc(100% - 14px); height: 100%; border: 0; display: block; }
+    .sb {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 14px;
+      padding: 2px 3px;
+      cursor: pointer;
+      touch-action: none;
+      z-index: 2;
+    }
+    .sb-track {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 999px;
+      background: transparent;
+      transition: background 0.12s ease;
+    }
+    .sb:hover .sb-track, .sb.dragging .sb-track { background: var(--scroll-track); }
+    .sb-thumb {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      border-radius: 999px;
+      background: var(--scroll-thumb);
+      transition: background 0.12s ease;
+    }
+    .sb:hover .sb-thumb { background: var(--accent); }
+    .sb.dragging .sb-thumb { background: var(--accent); }
+    .sb.idle { cursor: default; }
+    .sb.idle .sb-thumb { display: none; }
+    .sb.idle:hover .sb-track { background: transparent; }
+
     /* Footer */
     .hpe-footer { margin-top: 0; padding-top: 0; border-top: none; font-size: .78rem; color: var(--text-muted); text-align: center; }
     .app-footer { padding: 6px 16px; border-top: 1px solid var(--border); flex-shrink: 0; }
     </style>
     </head>
     <body>
-    
+
     <header class="hpe-header">
       <div class="hpe-header-left">
         <svg xmlns="http://www.w3.org/2000/svg" width="210" height="140" viewBox="0 0 432 288" style="flex-shrink:0">
@@ -6385,45 +6657,305 @@ data:
         <button class="theme-emoji-btn" id="themeDark" aria-label="Dark mode">🌙</button>
       </div>
       <a class="btn" href="/" target="_blank">To Login</a>
-      <a class="btn" href="__OPENCODE_HOME__" target="_blank">OpenCode</a>
+      <a class="btn" href="__APP_HOME__" target="_blank">OpenCode</a>
       <a class="btn" href="/data-manager" target="_blank">Data Manager</a>
     </header>
-    
+
     <div class="tabbar-row">
       <h1>Terminal</h1>
       <div id="tabbar"></div>
+      <div class="scrollctl">
+        <span class="scrollpos" id="scrollpos" title="Lines above the live output">no history</span>
+        <button class="sbtn" id="scroll-top" title="Oldest line (Shift+Home)" aria-label="Scroll to the oldest line">⤒</button>
+        <button class="sbtn" id="scroll-pageup" title="Page up (Shift+PageUp)" aria-label="Page up">⌃</button>
+        <button class="sbtn" id="scroll-pagedown" title="Page down (Shift+PageDown)" aria-label="Page down">⌄</button>
+        <button class="sbtn" id="scroll-bottom" title="Back to the live output (Esc)" aria-label="Back to the live output">⤓</button>
+      </div>
       <button class="add" id="add-btn" title="New terminal tab">+</button>
     </div>
     <main id="panes"></main>
     <script>
     const API = '/terminal/api';
     const TERM_PATH = '/term/';
+    const PAGE_OVERLAP = 2;
+    const FLUSH_DELAY = 40;
+    const POLL_TICK = 400;
+    const POLL_LIVE = 2500;
+    const POLL_SCROLLED = 800;
+
     const tabbar = document.getElementById('tabbar');
     const panes = document.getElementById('panes');
     const addBtn = document.getElementById('add-btn');
-    
+    const posLabel = document.getElementById('scrollpos');
+    const btnTop = document.getElementById('scroll-top');
+    const btnPageUp = document.getElementById('scroll-pageup');
+    const btnPageDown = document.getElementById('scroll-pagedown');
+    const btnLive = document.getElementById('scroll-bottom');
+
+    function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
     function newName() {
       return 't-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     }
-    
+
     let active = null;
-    const tabs = new Map(); // name -> { li, iframe }
-    
+    const tabs = new Map(); // name -> tab
+
+    function sessionUrl(tab, suffix) {
+      return API + '/sessions/' + encodeURIComponent(tab.name) + suffix;
+    }
+
+    async function getState(tab) {
+      try {
+        const resp = await fetch(sessionUrl(tab, '/scroll'), { cache: 'no-store' });
+        if (!resp.ok) return null;
+        return await resp.json();
+      } catch (e) {
+        return null;
+      }
+    }
+
+    async function postState(tab, body) {
+      try {
+        const resp = await fetch(sessionUrl(tab, '/scroll'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          cache: 'no-store',
+        });
+        if (!resp.ok) return null;
+        return await resp.json();
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function adoptState(tab, data) {
+      if (!data || typeof data !== 'object') return;
+      tab.state = {
+        position: data.position | 0,
+        history: data.history | 0,
+        height: data.height | 0,
+        width: data.width | 0,
+        inMode: !!data.inMode,
+        alternate: !!data.alternate,
+      };
+      if (!tab.dirty && !tab.inFlight) tab.desired = tab.state.position;
+      render(tab);
+    }
+
+    // A full-screen application owns the alternate screen: the wheel belongs to
+    // it (vim, less, the agent TUI), and tmux has no history to walk there anyway.
+    function scrollable(tab) {
+      const st = tab.state;
+      return st.history > 0 && !st.alternate;
+    }
+
+    function render(tab) {
+      const st = tab.state;
+      const pos = (tab.dirty || tab.inFlight) ? tab.desired : st.position;
+      const hist = st.history;
+      const trackH = tab.sbTrack.clientHeight;
+      if (!scrollable(tab) || trackH <= 0) {
+        tab.sb.classList.add('idle');
+        tab.sbThumb.style.height = '0px';
+        tab.sbThumb.style.transform = 'translateY(0px)';
+      } else {
+        tab.sb.classList.remove('idle');
+        const frac = st.height > 0 ? st.height / (st.height + hist) : 0.25;
+        const thumbH = Math.max(24, Math.round(trackH * frac));
+        const maxTop = Math.max(0, trackH - thumbH);
+        const ratio = hist > 0 ? clamp(pos / hist, 0, 1) : 0;
+        tab.sbThumb.style.height = thumbH + 'px';
+        tab.sbThumb.style.transform = 'translateY(' + Math.round(maxTop * (1 - ratio)) + 'px)';
+      }
+      if (tab.name === active) renderControls(tab, pos);
+    }
+
+    function renderControls(tab, pos) {
+      const st = tab.state;
+      const can = scrollable(tab);
+      const text = can ? (pos > 0 ? pos + ' / ' + st.history : 'live') : (st.alternate ? 'app screen' : 'no history');
+      posLabel.textContent = text;
+      posLabel.classList.toggle('scrolled', can && pos > 0);
+      btnTop.disabled = !can;
+      btnPageUp.disabled = !can;
+      btnPageDown.disabled = !can;
+      btnLive.disabled = !can || pos === 0;
+    }
+
+    function scheduleFlush(tab) {
+      if (tab.flushTimer || tab.inFlight) return;
+      tab.flushTimer = setTimeout(function () { tab.flushTimer = null; void flush(tab); }, FLUSH_DELAY);
+    }
+
+    async function flush(tab) {
+      if (tab.inFlight || !tab.dirty) return;
+      const target = tab.desired;
+      tab.dirty = false;
+      tab.inFlight = true;
+      const data = await postState(tab, { action: 'to', position: target });
+      tab.inFlight = false;
+      if (data) {
+        tab.state = {
+          position: data.position | 0,
+          history: data.history | 0,
+          height: data.height | 0,
+          width: data.width | 0,
+          inMode: !!data.inMode,
+          alternate: !!data.alternate,
+        };
+        if (!tab.dirty) tab.desired = tab.state.position;
+      }
+      if (tab.dirty) scheduleFlush(tab);
+      render(tab);
+    }
+
+    function queue(tab, target, immediate) {
+      const hist = Math.max(0, tab.state.history);
+      tab.desired = clamp(Math.round(target), 0, hist);
+      tab.dirty = true;
+      render(tab);
+      if (immediate) {
+        if (tab.flushTimer) { clearTimeout(tab.flushTimer); tab.flushTimer = null; }
+        void flush(tab);
+      } else {
+        scheduleFlush(tab);
+      }
+    }
+
+    function cellHeight(tab) {
+      try {
+        const doc = tab.frame.contentDocument;
+        if (doc && tab.state.height > 0) {
+          const screen = doc.querySelector('.xterm-screen');
+          if (screen) {
+            const h = screen.getBoundingClientRect().height;
+            if (h > 0) return h / tab.state.height;
+          }
+        }
+      } catch (e) {}
+      return 18;
+    }
+
+    function onWheel(tab, ev) {
+      const st = tab.state;
+      if (!scrollable(tab) || ev.ctrlKey) return;   // nothing to scroll: leave the terminal alone
+      ev.preventDefault();
+      ev.stopPropagation();
+      let lines;
+      if (ev.deltaMode === 1) {
+        lines = ev.deltaY;
+      } else if (ev.deltaMode === 2) {
+        lines = ev.deltaY * Math.max(1, st.height - PAGE_OVERLAP);
+      } else {
+        tab.wheelAcc += ev.deltaY / Math.max(6, cellHeight(tab));
+        const whole = tab.wheelAcc < 0 ? Math.ceil(tab.wheelAcc) : Math.floor(tab.wheelAcc);
+        tab.wheelAcc -= whole;
+        lines = whole;
+      }
+      if (!lines) return;
+      queue(tab, tab.desired - lines);
+    }
+
+    function scrolled(tab) {
+      return tab.desired > 0 || tab.state.position > 0;
+    }
+
+    function onKeyDown(tab, ev) {
+      if (ev.defaultPrevented) return;
+      const st = tab.state;
+      const page = Math.max(1, st.height - PAGE_OVERLAP);
+      if (ev.key === 'Escape' && scrolled(tab) && scrollable(tab)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        queue(tab, 0, true);
+        return;
+      }
+      if (ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey && scrollable(tab)) {
+        if (ev.key === 'PageUp') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          queue(tab, tab.desired + page);
+          return;
+        }
+        if (ev.key === 'PageDown') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          queue(tab, tab.desired - page);
+          return;
+        }
+        if (ev.key === 'Home') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          queue(tab, st.history, true);
+          return;
+        }
+        if (ev.key === 'End') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          queue(tab, 0, true);
+          return;
+        }
+      }
+      // Typing while scrolled back: copy mode would swallow the keystroke, so drop
+      // back to the live output at once and let the following keys through.
+      if (!scrolled(tab)) return;
+      if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      const typing = ev.key.length === 1 || ev.key === 'Enter' || ev.key === 'Backspace' || ev.key === 'Tab' || ev.key === 'Delete';
+      if (typing) queue(tab, 0, true);
+    }
+
+    function positionFromPointer(tab, clientY) {
+      const rect = tab.sbTrack.getBoundingClientRect();
+      const thumbH = tab.sbThumb.getBoundingClientRect().height;
+      const maxTop = Math.max(1, rect.height - thumbH);
+      const y = clientY - rect.top - thumbH / 2;
+      const f = clamp(y / maxTop, 0, 1);
+      return Math.round((1 - f) * tab.state.history);
+    }
+
+    function attachTerm(tab) {
+      let doc = null;
+      try { doc = tab.frame.contentDocument; } catch (e) { return; }
+      if (!doc) return;
+      if (doc.__scrollBound) return;
+      doc.__scrollBound = true;
+      doc.addEventListener('wheel', function (ev) { onWheel(tab, ev); }, { capture: true, passive: false });
+      doc.addEventListener('keydown', function (ev) { onKeyDown(tab, ev); }, true);
+      void getState(tab).then(function (data) { if (data) adoptState(tab, data); });
+    }
+
+    function focusTerm(tab) {
+      try {
+        const doc = tab.frame.contentDocument;
+        const field = doc && doc.querySelector('.xterm-helper-textarea');
+        if (field) { field.focus(); return; }
+        tab.frame.contentWindow.focus();
+      } catch (e) {}
+    }
+
     function select(name) {
       active = name;
       for (const [n, t] of tabs) {
         const on = n === name;
         t.li.classList.toggle('active', on);
-        t.iframe.classList.toggle('active', on);
+        t.wrap.classList.toggle('active', on);
+      }
+      const tab = tabs.get(name);
+      if (tab) {
+        render(tab);
+        attachTerm(tab);
+        void getState(tab).then(function (data) { if (data) adoptState(tab, data); });
       }
     }
-    
+
     function ensurePanes() {
       if (tabs.size === 0) {
         createTab(newName());
       }
     }
-    
+
     function addDom(name) {
       if (tabs.has(name)) return;
       const li = document.createElement('div');
@@ -6435,24 +6967,93 @@ data:
       const close = document.createElement('span');
       close.className = 'close';
       close.textContent = '✕';
-      close.addEventListener('click', (ev) => {
+      close.addEventListener('click', function (ev) {
         ev.stopPropagation();
         destroyTab(name);
       });
       li.appendChild(span);
       li.appendChild(close);
-      li.addEventListener('click', () => select(name));
-    
+      li.addEventListener('click', function () { select(name); });
+
+      const wrap = document.createElement('div');
+      wrap.className = 'pane-wrap';
+
       const frame = document.createElement('iframe');
       frame.className = 'pane';
       frame.src = TERM_PATH + '?arg=' + encodeURIComponent(name);
-    
+
+      const sb = document.createElement('div');
+      sb.className = 'sb idle';
+      sb.setAttribute('role', 'scrollbar');
+      sb.setAttribute('aria-orientation', 'vertical');
+      sb.setAttribute('aria-label', 'Terminal scrollback');
+      const sbTrack = document.createElement('div');
+      sbTrack.className = 'sb-track';
+      const sbThumb = document.createElement('div');
+      sbThumb.className = 'sb-thumb';
+      sbTrack.appendChild(sbThumb);
+      sb.appendChild(sbTrack);
+
+      const tab = {
+        name: name,
+        li: li,
+        wrap: wrap,
+        frame: frame,
+        sb: sb,
+        sbTrack: sbTrack,
+        sbThumb: sbThumb,
+        state: { position: 0, history: 0, height: 0, width: 0, inMode: false, alternate: false },
+        desired: 0,
+        dirty: false,
+        inFlight: false,
+        flushTimer: null,
+        lastPoll: 0,
+        dragging: false,
+        wheelAcc: 0,
+      };
+
+      frame.addEventListener('load', function () { attachTerm(tab); });
+
+      sb.addEventListener('pointerdown', function (ev) {
+        if (!scrollable(tab)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        tab.dragging = true;
+        sb.classList.add('dragging');
+        try { sb.setPointerCapture(ev.pointerId); } catch (e) {}
+        queue(tab, positionFromPointer(tab, ev.clientY), true);
+      });
+      sb.addEventListener('pointermove', function (ev) {
+        if (!tab.dragging) return;
+        ev.preventDefault();
+        queue(tab, positionFromPointer(tab, ev.clientY));
+      });
+      function endDrag(ev) {
+        if (!tab.dragging) return;
+        tab.dragging = false;
+        sb.classList.remove('dragging');
+        try { sb.releasePointerCapture(ev.pointerId); } catch (e) {}
+        void flush(tab);
+      }
+      sb.addEventListener('pointerup', endDrag);
+      sb.addEventListener('pointercancel', endDrag);
+      sb.addEventListener('wheel', function (ev) {
+        if (!scrollable(tab)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const step = ev.deltaMode === 1 ? ev.deltaY : (ev.deltaY / Math.max(6, cellHeight(tab)));
+        const lines = step < 0 ? Math.ceil(step) : Math.floor(step);
+        if (lines) queue(tab, tab.desired - lines);
+      }, { passive: false });
+
       tabbar.appendChild(li);
-      panes.appendChild(frame);
-      tabs.set(name, { li, iframe: frame });
+      wrap.appendChild(frame);
+      wrap.appendChild(sb);
+      panes.appendChild(wrap);
+      tabs.set(name, tab);
       select(name);
     }
-    
+
     async function destroyTab(name) {
       const t = tabs.get(name);
       if (!t) return;
@@ -6461,9 +7062,10 @@ data:
       } catch (e) {
         // ignore network errors; still remove the tab below
       }
-      t.iframe.src = 'about:blank';
+      if (t.flushTimer) clearTimeout(t.flushTimer);
+      t.frame.src = 'about:blank';
       t.li.remove();
-      t.iframe.remove();
+      t.wrap.remove();
       tabs.delete(name);
       if (active === name) {
         const remaining = Array.from(tabs.keys());
@@ -6471,11 +7073,50 @@ data:
         else ensurePanes();
       }
     }
-    
+
     function createTab(name) {
       addDom(name);
     }
-    
+
+    function activeTab() {
+      return active ? tabs.get(active) : null;
+    }
+
+    function withActive(fn) {
+      const tab = activeTab();
+      if (!tab) return;
+      fn(tab);
+      focusTerm(tab);
+    }
+
+    btnTop.addEventListener('click', function () {
+      withActive(function (tab) { queue(tab, tab.state.history, true); });
+    });
+    btnPageUp.addEventListener('click', function () {
+      withActive(function (tab) { queue(tab, tab.desired + Math.max(1, tab.state.height - PAGE_OVERLAP)); });
+    });
+    btnPageDown.addEventListener('click', function () {
+      withActive(function (tab) { queue(tab, tab.desired - Math.max(1, tab.state.height - PAGE_OVERLAP)); });
+    });
+    btnLive.addEventListener('click', function () {
+      withActive(function (tab) { queue(tab, 0, true); });
+    });
+
+    setInterval(function () {
+      if (document.hidden) return;
+      const tab = activeTab();
+      if (!tab || tab.inFlight || tab.dirty) return;
+      const tick = tab.state.position > 0 ? POLL_SCROLLED : POLL_LIVE;
+      const now = Date.now();
+      if (now - tab.lastPoll < tick) return;
+      tab.lastPoll = now;
+      void getState(tab).then(function (data) { if (data) adoptState(tab, data); });
+    }, POLL_TICK);
+
+    window.addEventListener('resize', function () {
+      for (const [, tab] of tabs) render(tab);
+    });
+
     (async function init() {
       let sessions = [];
       try {
@@ -6493,8 +7134,8 @@ data:
       }
       ensurePanes();
     })();
-    
-    addBtn.addEventListener('click', () => createTab(newName()));
+
+    addBtn.addEventListener('click', function () { createTab(newName()); });
     </script>
     <footer class="hpe-footer app-footer">Powered by HPE Private Cloud AI</footer>
     <script>
