@@ -178,7 +178,13 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 37 }}'
+    // r40 (RUNTIME_REV): the Terminals page scrolls. Every pane now carries a
+    // draggable scrollbar plus wheel, Shift+PageUp/PageDown, Shift+Home/End and
+    // Escape, driven by tmux copy mode through terminal_manager's /scroll API.
+    // Mouse reporting stays OFF, so selecting text with the mouse still copies
+    // (ttyd copies on selection) and the scrollbar never steals a drag. A
+    // re-stamp, because terminal_manager.{js,html} are ConfigMap subPath mounts.
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 40 }}'
     const userTemplateVersion = `terminal-tab-v22-openwork-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenWorkServerVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------
