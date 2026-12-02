@@ -178,13 +178,20 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
-    // r40 (RUNTIME_REV): the Terminals page scrolls. Every pane now carries a
-    // draggable scrollbar plus wheel, Shift+PageUp/PageDown, Shift+Home/End and
-    // Escape, driven by tmux copy mode through terminal_manager's /scroll API.
-    // Mouse reporting stays OFF, so selecting text with the mouse still copies
-    // (ttyd copies on selection) and the scrollbar never steals a drag. A
-    // re-stamp, because terminal_manager.{js,html} are ConfigMap subPath mounts.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 40 }}'
+    // r43 (RUNTIME_REV): closing a terminal tab asks before it kills anything
+    // (ttyd runs with disableLeaveAlert=true; the page confirms first).
+    // r42 (RUNTIME_REV): fixes the native terminal replay (a "skip partial escape"
+    // heuristic in termd.py returned an EMPTY ring, so a reloaded tab lost its
+    // history) and the page title (__APP_TITLE__ was never substituted).
+    // r41 (RUNTIME_REV): the Terminals page can run on termd.py instead of tmux
+    // (terminal.mode: native). termd owns the pty in the unit, so a tab still
+    // survives the browser closing, but the terminal is a raw byte stream:
+    // xterm keeps the scrollback, the wheel and the scrollbar are local, and
+    // nothing re-renders behind them. tmux stays one command away for users who
+    // want it. mode: ttyd keeps the r40 copy-mode scrollbar stack unchanged.
+    // A re-stamp, because termd.py / term_attach.py / terminal_manager.{js,html}
+    // are ConfigMap subPath mounts.
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 43 }}'
     const userTemplateVersion = `terminal-tab-v22-openwork-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenWorkServerVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------
@@ -1957,7 +1964,7 @@ data:
         // the platform unix identity, byte-identical to a Kubeflow notebook.
         // Without identity (classic local units) it runs as root, exactly as
         // before.
-        "printf '#!/bin/bash\nset -e\nexport DEBIAN_FRONTEND=noninteractive\nexport PATH=\"/var/openwork/bin:$PATH\"\nmissing=0\nfor cmd in bash curl git script tmux; do\n  command -v \"$cmd\" >/dev/null 2>&1 || missing=1\ndone\nif [ \"$missing\" = \"1\" ]; then\n  apt-get update -qq || true\n  apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || {\n    echo \"WARNING: toolchain apt install failed; retrying once in 15s\" >&2\n    sleep 15\n    apt-get update -qq || true\n    apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || echo \"WARNING: continuing with degraded toolchain; full install retries on next restart\" >&2\n  }\n  rm -rf /var/lib/apt/lists/* || true\nfi\nrm -f /usr/lib/python*/EXTERNALLY-MANAGED\nln -sf /usr/bin/vi /usr/local/bin/vim 2>/dev/null || true\nln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true\nln -sf /usr/bin/python3 /usr/local/bin/python 2>/dev/null || true\nln -sf /usr/bin/pip3 /usr/local/bin/pip 2>/dev/null || true\nif ! command -v xdg-open >/dev/null 2>&1; then\n  printf \"#!/bin/sh\\nexit 0\\n\" > /usr/local/bin/xdg-open\n  chmod 0755 /usr/local/bin/xdg-open\nfi\nln -sf /var/openwork/bin/uv /usr/local/bin/uv 2>/dev/null || true\nln -sf /var/openwork/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\n# Guarded symlinks: /var/openwork is the state PVC (shadows image content) —\n# recreate the baked tool entries on the PVC if missing (sibling-chart pattern).\n[ -e /var/openwork/bin/ttyd ] || ln -sf /opt/openwork/bin/ttyd /var/openwork/bin/ttyd 2>/dev/null || true\n[ -e /var/openwork/bin/uv ]   || ln -sf /usr/local/bin/uv /var/openwork/bin/uv 2>/dev/null || true\n[ -e /var/openwork/bin/uvx ]  || ln -sf /usr/local/bin/uvx /var/openwork/bin/uvx 2>/dev/null || true\nstart_services() {\n  /var/openwork/bin/ttyd -p 7681 -i 0.0.0.0 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed=\"OpenWork Terminal\" -t fontSize=14 -t fontFamily=\"menlo,consolas,dejavu sans mono,monospace\" bash /opt/preview/tty-attach-session.sh &\n  node /opt/preview/port_watcher.mjs &\n  node /opt/preview/data_manager.mjs &\n  node /opt/preview/terminal_manager.js &\n  exec node /opt/preview/opencode_supervisor.mjs\n}\nif [ -n \"$USER_INFO_UID\" ] && [ \"$USER_INFO_UID\" != \"0\" ] && command -v setpriv >/dev/null 2>&1; then\n  getent group \"$USER_INFO_GID\" >/dev/null 2>&1 || groupadd -g \"$USER_INFO_GID\" \"${USER_INFO_GROUP:-openworkuser}\" || true\n  getent passwd \"$USER_INFO_UID\" >/dev/null 2>&1 || useradd -M -u \"$USER_INFO_UID\" -g \"$USER_INFO_GID\" -d \"${USER_INFO_HOMEDIR:-/var/openwork/home}\" -s /bin/bash \"${USER_INFO_USERNAME:-openworkuser}\" || true\n  export -f start_services\n  exec setpriv --init-groups --reuid=\"$USER_INFO_UID\" --regid=\"$USER_INFO_GID\" /bin/bash -c \"start_services\"\nfi\nstart_services\n' > /var/openwork/bin/openwork-startup.sh",
+        "printf '#!/bin/bash\nset -e\nexport DEBIAN_FRONTEND=noninteractive\nexport PATH=\"/var/openwork/bin:$PATH\"\nmissing=0\nfor cmd in bash curl git script tmux; do\n  command -v \"$cmd\" >/dev/null 2>&1 || missing=1\ndone\nif [ \"$missing\" = \"1\" ]; then\n  apt-get update -qq || true\n  apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || {\n    echo \"WARNING: toolchain apt install failed; retrying once in 15s\" >&2\n    sleep 15\n    apt-get update -qq || true\n    apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || echo \"WARNING: continuing with degraded toolchain; full install retries on next restart\" >&2\n  }\n  rm -rf /var/lib/apt/lists/* || true\nfi\nrm -f /usr/lib/python*/EXTERNALLY-MANAGED\nln -sf /usr/bin/vi /usr/local/bin/vim 2>/dev/null || true\nln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true\nln -sf /usr/bin/python3 /usr/local/bin/python 2>/dev/null || true\nln -sf /usr/bin/pip3 /usr/local/bin/pip 2>/dev/null || true\nif ! command -v xdg-open >/dev/null 2>&1; then\n  printf \"#!/bin/sh\\nexit 0\\n\" > /usr/local/bin/xdg-open\n  chmod 0755 /usr/local/bin/xdg-open\nfi\nln -sf /var/openwork/bin/uv /usr/local/bin/uv 2>/dev/null || true\nln -sf /var/openwork/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\n# Guarded symlinks: /var/openwork is the state PVC (shadows image content) —\n# recreate the baked tool entries on the PVC if missing (sibling-chart pattern).\n[ -e /var/openwork/bin/ttyd ] || ln -sf /opt/openwork/bin/ttyd /var/openwork/bin/ttyd 2>/dev/null || true\n[ -e /var/openwork/bin/uv ]   || ln -sf /usr/local/bin/uv /var/openwork/bin/uv 2>/dev/null || true\n[ -e /var/openwork/bin/uvx ]  || ln -sf /usr/local/bin/uvx /var/openwork/bin/uvx 2>/dev/null || true\nstart_services() {\n  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)\n  if [ \"$TERMINAL_MODE\" = \"native\" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi\n  /var/openwork/bin/ttyd -p 7681 -i 0.0.0.0 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed=\"OpenWork Terminal\" -t fontSize=14 -t fontFamily=\"menlo,consolas,dejavu sans mono,monospace\" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &\n  node /opt/preview/port_watcher.mjs &\n  node /opt/preview/data_manager.mjs &\n  node /opt/preview/terminal_manager.js &\n  exec node /opt/preview/opencode_supervisor.mjs\n}\nif [ -n \"$USER_INFO_UID\" ] && [ \"$USER_INFO_UID\" != \"0\" ] && command -v setpriv >/dev/null 2>&1; then\n  getent group \"$USER_INFO_GID\" >/dev/null 2>&1 || groupadd -g \"$USER_INFO_GID\" \"${USER_INFO_GROUP:-openworkuser}\" || true\n  getent passwd \"$USER_INFO_UID\" >/dev/null 2>&1 || useradd -M -u \"$USER_INFO_UID\" -g \"$USER_INFO_GID\" -d \"${USER_INFO_HOMEDIR:-/var/openwork/home}\" -s /bin/bash \"${USER_INFO_USERNAME:-openworkuser}\" || true\n  export -f start_services\n  exec setpriv --init-groups --reuid=\"$USER_INFO_UID\" --regid=\"$USER_INFO_GID\" /bin/bash -c \"start_services\"\nfi\nstart_services\n' > /var/openwork/bin/openwork-startup.sh",
         "chmod 0755 /var/openwork/bin/openwork-startup.sh",
       ]
       const initCommand = initCommandParts.join(' && ')
@@ -2080,6 +2087,12 @@ data:
                     { name: 'LANG', value: 'C.UTF-8' },
                     { name: 'LC_ALL', value: 'C.UTF-8' },
                     { name: 'LC_CTYPE', value: 'C.UTF-8' },
+                    // Terminals page runtime. 'native' = termd.py owns the ptys
+                    // (raw byte stream, xterm scrollback); 'ttyd' = tmux stack.
+                    { name: 'TERMINAL_MODE', value: '{{ .Values.terminal.mode | default "ttyd" }}' },
+                    { name: 'TERMINAL_SCROLLBACK', value: '{{ .Values.terminal.scrollback | default 100000 }}' },
+                    { name: 'TERMINAL_RING_MB', value: '{{ .Values.terminal.ringMb | default 16 }}' },
+                    { name: 'TERMINAL_MAX_SESSIONS', value: '{{ .Values.terminal.maxSessions | default 6 }}' },
                     { name: 'XDG_DATA_HOME', value: '/var/openwork/data' },
                     { name: 'XDG_CONFIG_HOME', value: '/var/openwork/home/.config' },
                     { name: 'XDG_STATE_HOME', value: '/var/openwork/state' },
@@ -2229,6 +2242,8 @@ data:
                     { name: 'preview-config', mountPath: '/opt/preview/terminal_manager.js', subPath: 'terminal_manager.js' },
                     { name: 'preview-config', mountPath: '/opt/preview/terminal_manager.html', subPath: 'terminal_manager.html' },
                     { name: 'preview-config', mountPath: '/opt/preview/tty-attach-session.sh', subPath: 'tty-attach-session.sh' },
+                    { name: 'preview-config', mountPath: '/opt/preview/termd.py', subPath: 'termd.py' },
+                    { name: 'preview-config', mountPath: '/opt/preview/term_attach.py', subPath: 'term_attach.py' },
                     ...platformVolumeMounts,
                     {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
                     {{- range .Values.certificatesPolicy.volumeMounts }}

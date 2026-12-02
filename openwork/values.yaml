@@ -162,7 +162,29 @@ openwork:
 # v10: webBootstrapToken=true (browser gets the injected client token; welcome-screen strand fix)
 # r25: workspace convergence — the supervisor converges server.json to the chart's workspaces
 #      (personal + shared, plus platform-shared/platform-user on mounted SSO units).
-RUNTIME_REV: 40
+RUNTIME_REV: 43
+
+# Terminals page (/terminal).
+#   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
+#                  because tmux owns the pty, but tmux re-renders every frame
+#                  and owns the alternate screen, so xterm keeps no scrollback
+#                  and every scroll is a round trip into tmux copy mode.
+#   mode: native - the pty is owned by termd.py inside the unit. A tab still
+#                  survives the browser closing, but the terminal is a raw byte
+#                  stream: xterm keeps the scrollback (native wheel, native
+#                  scrollbar, native select-and-copy) and nothing re-renders
+#                  behind it. `tmux` is still available by typing it.
+terminal:
+  mode: ttyd
+  # Lines of scrollback xterm keeps per tab. This is BROWSER memory and xterm
+  # grows the buffer on demand, so a large cap costs nothing until it is used
+  # (~1-3 KB per line at 120 columns once it fills).
+  scrollback: 100000
+  # Raw output replayed when a page reattaches to a live session. Keep it in
+  # the same ballpark as scrollback so a reload can rebuild the whole history.
+  ringMb: 16
+  # Cap on concurrently owned ptys per unit (open tabs + detached tabs).
+  maxSessions: 6
 
 # Browser-facing UI: openwork-server web — single origin (UI + API) on
 # serverPort, bound to 127.0.0.1 inside the pod; the nginx sidecar (:8082)

@@ -6099,6 +6099,46 @@ data:
     export LANG="${LANG:-C.UTF-8}"
     export LC_ALL="${LC_ALL:-C.UTF-8}"
     export LC_CTYPE="${LC_CTYPE:-C.UTF-8}"
+    # Native mode: termd.py owns the pty, so the tab survives a reload without
+    # tmux and the terminal stays a raw byte stream (xterm keeps the scrollback,
+    # which is what makes scrolling and copy local). tmux is still one command
+    # away if the user wants it.
+    if [ "${TERMINAL_MODE:-ttyd}" = "native" ] && [ -f /opt/preview/term_attach.py ]; then
+      exec python3 /opt/preview/term_attach.py "$name"
+    fi
+
+    # Native mode: termd.py owns the pty, so the tab survives a reload without
+    # tmux and the terminal stays a raw byte stream (xterm keeps the scrollback,
+    # which is what makes scrolling and copy local). tmux is still one command
+    # away if the user wants it.
+    if [ "${TERMINAL_MODE:-ttyd}" = "native" ] && [ -f /opt/preview/term_attach.py ]; then
+      exec python3 /opt/preview/term_attach.py "$name"
+    fi
+
+    # Native mode: termd.py owns the pty, so the tab survives a reload without
+    # tmux and the terminal stays a raw byte stream (xterm keeps the scrollback,
+    # which is what makes scrolling and copy local). tmux is still one command
+    # away if the user wants it.
+    if [ "${TERMINAL_MODE:-ttyd}" = "native" ] && [ -f /opt/preview/term_attach.py ]; then
+      exec python3 /opt/preview/term_attach.py "$name"
+    fi
+
+    # Native mode: termd.py owns the pty, so the tab survives a reload without
+    # tmux and the terminal stays a raw byte stream (xterm keeps the scrollback,
+    # which is what makes scrolling and copy local). tmux is still one command
+    # away if the user wants it.
+    if [ "${TERMINAL_MODE:-ttyd}" = "native" ] && [ -f /opt/preview/term_attach.py ]; then
+      exec python3 /opt/preview/term_attach.py "$name"
+    fi
+
+    # Native mode: termd.py owns the pty, so the tab survives a reload without
+    # tmux and the terminal stays a raw byte stream (xterm keeps the scrollback,
+    # which is what makes scrolling and copy local). tmux is still one command
+    # away if the user wants it.
+    if [ "${TERMINAL_MODE:-ttyd}" = "native" ] && [ -f /opt/preview/term_attach.py ]; then
+      exec python3 /opt/preview/term_attach.py "$name"
+    fi
+
     tty_conf="${HOME}/.tmux.conf"
     printf '%s\n' \
       'set -g default-terminal "tmux-256color"' \
@@ -6112,9 +6152,4040 @@ data:
       exec /var/openwork/bin/openwork-login-shell
     fi
     exec tmux -u new -A -s "$name" /var/openwork/bin/openwork-login-shell
+  termd.py: |
+    #!/usr/bin/env python3
+    """Per-unit persistent PTY daemon for the Terminals page ("native" mode).
+
+    One process per user unit. It OWNS the pty of every terminal tab, so a tab
+    survives the browser closing: ttyd (and the attach client it spawns) only ever
+    attach and detach. That is the whole point of this daemon - tmux used to hold
+    the pty open, and tmux is what made the terminal feel slow (it re-renders every
+    frame and owns the alternate screen, which kills xterm's own scrollback).
+
+    Output is kept in a bounded ring per session and replayed on attach, so a
+    reloaded page shows the history again without a screen multiplexer.
+
+    Protocol: unix socket, one JSON line to open a connection, then raw bytes.
+
+      {"cmd":"attach","name":"t-abc","cols":120,"rows":40}   -> raw bytes both ways
+      {"cmd":"control","name":"t-abc"}                       -> JSON lines (resize)
+      {"cmd":"list"} | {"cmd":"kill","name":...} | {"cmd":"ping"}
+
+    Environment: TERMD_SOCKET, TERMINAL_RING_MB, TERMINAL_MAX_SESSIONS, TERMD_SHELL,
+    TERMD_WORKDIR.
+    """
+    import errno
+    import fcntl
+    import json
+    import os
+    import pty
+    import re
+    import select
+    import selectors
+    import signal
+    import socket
+    import struct
+    import sys
+    import termios
+    import time
+    import traceback
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+    RING_BYTES = max(1, int(os.environ.get('TERMINAL_RING_MB', '16') or 16)) * 1024 * 1024
+    MAX_SESSIONS = max(1, int(os.environ.get('TERMINAL_MAX_SESSIONS', '6') or 6))
+    SHELL = os.environ.get('TERMD_SHELL', '/var/openwork/bin/openwork-login-shell')
+    WORKDIR = os.environ.get('TERMD_WORKDIR', '/workspace')
+    NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+    HEADER_LIMIT = 8192
+
+    sessions = {}
+    sel = selectors.DefaultSelector()
+
+
+    def log(msg):
+        sys.stderr.write('[termd] ' + msg + '\n')
+        sys.stderr.flush()
+
+
+    def select_select(readers, _w, _x, timeout):
+        return select.select(readers, [], [], timeout)
+
+
+    def set_winsize(fd, cols, rows):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', max(1, rows), max(1, cols), 0, 0))
+        except OSError:
+            pass
+
+
+    class Client(object):
+        __slots__ = ('sock', 'session', 'outbuf', 'kind')
+
+        def __init__(self, sock, session, kind):
+            self.sock = sock
+            self.session = session
+            self.outbuf = bytearray()
+            self.kind = kind
+
+
+    class Session(object):
+        __slots__ = ('name', 'pid', 'fd', 'ring', 'clients', 'cols', 'rows', 'created')
+
+        def __init__(self, name, pid, fd, cols, rows):
+            self.name = name
+            self.pid = pid
+            self.fd = fd
+            self.ring = bytearray()
+            self.clients = []
+            self.cols = cols
+            self.rows = rows
+            self.created = time.time()
+
+
+    # --- ring buffer -----------------------------------------------------------
+    def ring_append(session, data):
+        session.ring += data
+        overflow = len(session.ring) - RING_BYTES
+        if overflow <= 0:
+            return
+        # Cut on a line boundary and then past any escape sequence that is still
+        # open, so a replay never starts mid-CSI (which would paint garbage).
+        cut = session.ring.find(b'\n', overflow)
+        if cut < 0:
+            cut = overflow
+        else:
+            cut += 1
+        del session.ring[:cut]
+
+
+    def replay_bytes(session):
+        data = bytes(session.ring)
+        start = 0
+        # Skip a leading partial escape sequence: only replay from a clean boundary.
+        while start < len(data) and data[start:start + 1] == b'\x1b':
+            end = data.find(b'm', start)
+            if end < 0:
+                start = len(data)
+                break
+            start = end + 1
+            break
+        return data[start:]
+
+
+    # --- session lifecycle -----------------------------------------------------
+    def spawn(name, cols, rows):
+        if os.environ.get('TERMD_PTY_BACKEND') == 'socketpair':
+            return spawn_fake(name, cols, rows)
+        env = dict(os.environ)
+        env.setdefault('TERM', 'xterm-256color')
+        env.setdefault('COLORTERM', 'truecolor')
+        env.setdefault('LANG', 'C.UTF-8')
+        env.setdefault('LC_ALL', 'C.UTF-8')
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            try:
+                os.chdir(WORKDIR)
+            except OSError:
+                pass
+            shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+            try:
+                os.execve(shell, [shell], env)
+            except Exception:
+                os._exit(127)
+        set_winsize(fd, cols, rows)
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned pid=%d %dx%d' % (name, pid, cols, rows))
+        return session
+
+
+    def spawn_fake(name, cols, rows):
+        """Test backend: a socketpair instead of a pty.
+
+        The DSH sandbox cannot open /dev/ptmx, so the daemon's protocol, ring,
+        replay and lifecycle are exercised here against a plain shell over a socket
+        pair. Everything except the TIOCSWINSZ ioctl is the same code path.
+        """
+        parent, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.setsid()
+                os.close(parent.fileno())
+                for target in (0, 1, 2):
+                    os.dup2(child.fileno(), target)
+                os.chdir(WORKDIR)
+                shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+                os.execve(shell, [shell], dict(os.environ))
+            except Exception:
+                os._exit(127)
+        child.close()
+        fd = parent.detach()
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned (fake) pid=%d' % (name, pid))
+        return session
+
+
+    def signal_session(session, sig):
+        """Signal the session's process group, never our own.
+
+        A real pty session is its own session leader (pty.fork does setsid), so
+        killpg is safe there; the socketpair test backend is not, and a killpg on a
+        shared group would take the daemon (and its caller) down with it.
+        """
+        try:
+            pgid = os.getpgid(session.pid)
+        except OSError:
+            return
+        try:
+            if pgid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+            else:
+                os.kill(session.pid, sig)
+        except OSError:
+            pass
+
+
+    def kill_session(session, why='killed'):
+        name = session.name
+        signal_session(session, signal.SIGTERM)
+        time.sleep(0.15)
+        signal_session(session, signal.SIGKILL)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        try:
+            os.close(session.fd)
+        except OSError:
+            pass
+        for client in list(session.clients):
+            close_client(client)
+        sessions.pop(name, None)
+        log('session %s closed (%s)' % (name, why))
+
+
+    # --- client plumbing -------------------------------------------------------
+    def queue(client, data):
+        if not data:
+            return
+        client.outbuf += data
+        try:
+            sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+        except KeyError:
+            sel.register(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+
+
+    def flush_client(client):
+        while client.outbuf:
+            try:
+                sent = client.sock.send(bytes(client.outbuf[:65536]))
+            except BlockingIOError:
+                return
+            except OSError:
+                close_client(client)
+                return
+            if sent <= 0:
+                return
+            del client.outbuf[:sent]
+        if not client.outbuf:
+            try:
+                sel.modify(client.sock, selectors.EVENT_READ, ('client', client))
+            except KeyError:
+                pass
+
+
+    def close_client(client):
+        try:
+            sel.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+        if client.session is not None and client in client.session.clients:
+            client.session.clients.remove(client)
+
+
+    def broadcast(session, data):
+        for client in list(session.clients):
+            queue(client, data)
+
+
+    # --- connection handling ---------------------------------------------------
+    def read_header(conn):
+        conn.settimeout(5.0)
+        buf = b''
+        while b'\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise ValueError('eof')
+            buf += chunk
+            if len(buf) > HEADER_LIMIT:
+                raise ValueError('header too long')
+        line, rest = buf.split(b'\n', 1)
+        return json.loads(line.decode('utf-8')), rest
+
+
+    def fail(conn, message):
+        """Tell the user, not the protocol: the attach client relays raw bytes."""
+        try:
+            conn.sendall(('\r\n[terminal] ' + message + '\r\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def reply(conn, payload):
+        try:
+            conn.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def handle_connection(conn):
+        try:
+            header, rest = read_header(conn)
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        cmd = header.get('cmd')
+        if cmd == 'ping':
+            reply(conn, {'ok': True, 'mode': 'native', 'sessions': len(sessions), 'ringBytes': RING_BYTES})
+            return
+        if cmd == 'list':
+            reply(conn, {'ok': True, 'sessions': [
+                {'name': s.name, 'pid': s.pid, 'clients': len(s.clients), 'bytes': len(s.ring),
+                 'cols': s.cols, 'rows': s.rows, 'created': int(s.created)}
+                for s in sessions.values()
+            ]})
+            return
+        if cmd == 'selftest':
+            handle_selftest(conn)
+            return
+        if cmd == 'kill':
+            name = header.get('name') or ''
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            kill_session(session, 'client requested')
+            reply(conn, {'ok': True})
+            return
+
+        name = header.get('name') or ''
+        if not NAME_RE.match(name):
+            fail(conn, 'invalid session name')
+            return
+        cols = int(header.get('cols') or 120)
+        rows = int(header.get('rows') or 40)
+
+        if cmd == 'control':
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ, ('control', session))
+            return
+
+        if cmd != 'attach':
+            reply(conn, {'ok': False, 'error': 'unknown command'})
+            return
+
+        session = sessions.get(name)
+        if session is None:
+            if len(sessions) >= MAX_SESSIONS:
+                fail(conn, 'session limit reached (%d open tabs) - close a tab first' % MAX_SESSIONS)
+                return
+            session = spawn(name, cols, rows)
+        else:
+            set_winsize(session.fd, cols, rows)
+            session.cols, session.rows = cols, rows
+
+        conn.setblocking(False)
+        client = Client(conn, session, 'data')
+        session.clients.append(client)
+        sel.register(conn, selectors.EVENT_READ, ('client', client))
+        # Replay before live output: a client that attaches mid-stream must see the
+        # history first, then continue seamlessly.
+        queue(client, replay_bytes(session))
+        if rest:
+            try:
+                os.write(session.fd, rest)
+            except OSError:
+                pass
+        flush_client(client)
+
+
+    def handle_selftest(conn):
+        """Prove the real pty path end to end: spawn a shell, run a probe, read it.
+
+        Exposed through the terminal manager so a deployment can be verified with
+        one curl (no browser, no shell access to the pod).
+        """
+        name = '__selftest-%d' % int(time.time() * 1000)
+        if len(sessions) >= MAX_SESSIONS:
+            reply(conn, {'ok': False, 'error': 'session limit reached'})
+            return
+        session = spawn(name, 100, 30)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        out = bytearray()
+        try:
+            os.write(session.fd, b"printf 'TERMD-OK %s\\n' \"$(stty size 2>/dev/null || echo no-tty)\"\n")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                ready, _, _ = select_select([session.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(session.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                if b'TERMD-OK' in out:
+                    break
+        finally:
+            kill_session(session, 'selftest')
+        text = out.decode('utf-8', 'replace')
+        reply(conn, {
+            'ok': 'TERMD-OK' in text,
+            'backend': os.environ.get('TERMD_PTY_BACKEND', 'pty'),
+            'shell': SHELL,
+            'output': text[-600:],
+        })
+
+
+    def on_pty_readable(session):
+        try:
+            data = os.read(session.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                kill_session(session, 'pty closed')
+                return
+            raise
+        if not data:
+            kill_session(session, 'pty eof')
+            return
+        ring_append(session, data)
+        broadcast(session, data)
+
+
+    def on_client_readable(client):
+        try:
+            data = client.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            close_client(client)
+            return
+        if not data:
+            close_client(client)  # browser closed: the session stays alive
+            return
+        try:
+            os.write(client.session.fd, data)
+        except OSError:
+            close_client(client)
+
+
+    def on_control_readable(session, conn):
+        try:
+            data = conn.recv(8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            try:
+                sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line.decode('utf-8'))
+            except ValueError:
+                continue
+            if msg.get('cmd') == 'resize':
+                cols = int(msg.get('cols') or 0)
+                rows = int(msg.get('rows') or 0)
+                if cols > 0 and rows > 0:
+                    set_winsize(session.fd, cols, rows)
+                    session.cols, session.rows = cols, rows
+
+
+    def serve():
+        if os.path.exists(SOCKET_PATH):
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        listener.listen(64)
+        listener.setblocking(False)
+        sel.register(listener, selectors.EVENT_READ, ('listener', None))
+        log('listening on %s (ring=%dMB max=%d shell=%s)' % (SOCKET_PATH, RING_BYTES // (1024 * 1024), MAX_SESSIONS, SHELL))
+
+        def shutdown(_sig, _frame):
+            for session in list(sessions.values()):
+                kill_session(session, 'daemon shutdown')
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        while True:
+            for key, mask in sel.select(timeout=1.0):
+                kind, obj = key.data
+                try:
+                    if kind == 'listener':
+                        try:
+                            conn, _ = listener.accept()
+                        except BlockingIOError:
+                            continue
+                        handle_connection(conn)
+                    elif kind == 'pty':
+                        on_pty_readable(obj)
+                    elif kind == 'client':
+                        if mask & selectors.EVENT_WRITE:
+                            flush_client(obj)
+                        if mask & selectors.EVENT_READ:
+                            on_client_readable(obj)
+                    elif kind == 'control':
+                        on_control_readable(obj, key.fileobj)
+                except Exception:
+                    log('error handling %s:\n%s' % (kind, traceback.format_exc()))
+
+
+    if __name__ == '__main__':
+        serve()
+  term_attach.py: |
+    #!/usr/bin/env python3
+    """ttyd command: attach this pty to a daemon-owned session and shuttle bytes.
+
+    ttyd spawns this per browser connection. The daemon owns the actual shell, so
+    when this exits (browser closed) the session keeps running and a later attach
+    replays the history. Everything here is a raw byte pipe - no screen emulation.
+    """
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import sys
+    import tty
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+
+
+    def terminal_size():
+        try:
+            cols, rows = os.get_terminal_size(0)
+            return max(1, cols), max(1, rows)
+        except OSError:
+            return 120, 40
+
+
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(path)
+        return sock
+
+
+    def send_line(sock, payload):
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+
+
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+
+    def main():
+        name = sys.argv[1] if len(sys.argv) > 1 else 'main'
+        cols, rows = terminal_size()
+
+        data = connect(SOCKET_PATH)
+        send_line(data, {'cmd': 'attach', 'name': name, 'cols': cols, 'rows': rows})
+
+        try:
+            control = connect(SOCKET_PATH)
+            send_line(control, {'cmd': 'control', 'name': name})
+        except OSError:
+            control = None
+
+        try:
+            tty.setraw(0)
+        except Exception:
+            pass
+
+        def on_winch(_sig, _frame):
+            if control is None:
+                return
+            try:
+                c, r = terminal_size()
+                send_line(control, {'cmd': 'resize', 'cols': c, 'rows': r})
+            except OSError:
+                pass
+
+        def on_term(_sig, _frame):
+            try:
+                os.close(data.fileno())
+            except OSError:
+                pass
+            os._exit(0)
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_term)
+
+        data.setblocking(False)
+        stdin_fd = 0
+        while True:
+            try:
+                readable, _, _ = select.select([stdin_fd, data], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            if data in readable:
+                try:
+                    chunk = data.recv(65536)
+                except BlockingIOError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # daemon went away
+                write_all(1, chunk)
+            if stdin_fd in readable:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # browser closed: detach, leave the session running
+                try:
+                    data.sendall(chunk)
+                except OSError:
+                    return 0
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
+  termd.py: |
+    #!/usr/bin/env python3
+    """Per-unit persistent PTY daemon for the Terminals page ("native" mode).
+
+    One process per user unit. It OWNS the pty of every terminal tab, so a tab
+    survives the browser closing: ttyd (and the attach client it spawns) only ever
+    attach and detach. That is the whole point of this daemon - tmux used to hold
+    the pty open, and tmux is what made the terminal feel slow (it re-renders every
+    frame and owns the alternate screen, which kills xterm's own scrollback).
+
+    Output is kept in a bounded ring per session and replayed on attach, so a
+    reloaded page shows the history again without a screen multiplexer.
+
+    Protocol: unix socket, one JSON line to open a connection, then raw bytes.
+
+      {"cmd":"attach","name":"t-abc","cols":120,"rows":40}   -> raw bytes both ways
+      {"cmd":"control","name":"t-abc"}                       -> JSON lines (resize)
+      {"cmd":"list"} | {"cmd":"kill","name":...} | {"cmd":"ping"}
+
+    Environment: TERMD_SOCKET, TERMINAL_RING_MB, TERMINAL_MAX_SESSIONS, TERMD_SHELL,
+    TERMD_WORKDIR.
+    """
+    import errno
+    import fcntl
+    import json
+    import os
+    import pty
+    import re
+    import select
+    import selectors
+    import signal
+    import socket
+    import struct
+    import sys
+    import termios
+    import time
+    import traceback
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+    RING_BYTES = max(1, int(os.environ.get('TERMINAL_RING_MB', '16') or 16)) * 1024 * 1024
+    MAX_SESSIONS = max(1, int(os.environ.get('TERMINAL_MAX_SESSIONS', '6') or 6))
+    SHELL = os.environ.get('TERMD_SHELL', '/var/openwork/bin/openwork-login-shell')
+    WORKDIR = os.environ.get('TERMD_WORKDIR', '/workspace')
+    NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+    HEADER_LIMIT = 8192
+
+    sessions = {}
+    sel = selectors.DefaultSelector()
+
+
+    def log(msg):
+        sys.stderr.write('[termd] ' + msg + '\n')
+        sys.stderr.flush()
+
+
+    def select_select(readers, _w, _x, timeout):
+        return select.select(readers, [], [], timeout)
+
+
+    def set_winsize(fd, cols, rows):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', max(1, rows), max(1, cols), 0, 0))
+        except OSError:
+            pass
+
+
+    class Client(object):
+        __slots__ = ('sock', 'session', 'outbuf', 'kind')
+
+        def __init__(self, sock, session, kind):
+            self.sock = sock
+            self.session = session
+            self.outbuf = bytearray()
+            self.kind = kind
+
+
+    class Session(object):
+        __slots__ = ('name', 'pid', 'fd', 'ring', 'clients', 'cols', 'rows', 'created')
+
+        def __init__(self, name, pid, fd, cols, rows):
+            self.name = name
+            self.pid = pid
+            self.fd = fd
+            self.ring = bytearray()
+            self.clients = []
+            self.cols = cols
+            self.rows = rows
+            self.created = time.time()
+
+
+    # --- ring buffer -----------------------------------------------------------
+    def ring_append(session, data):
+        session.ring += data
+        overflow = len(session.ring) - RING_BYTES
+        if overflow <= 0:
+            return
+        # Cut on a line boundary and then past any escape sequence that is still
+        # open, so a replay never starts mid-CSI (which would paint garbage).
+        cut = session.ring.find(b'\n', overflow)
+        if cut < 0:
+            cut = overflow
+        else:
+            cut += 1
+        del session.ring[:cut]
+
+
+    def replay_bytes(session):
+        data = bytes(session.ring)
+        start = 0
+        # Skip a leading partial escape sequence: only replay from a clean boundary.
+        while start < len(data) and data[start:start + 1] == b'\x1b':
+            end = data.find(b'm', start)
+            if end < 0:
+                start = len(data)
+                break
+            start = end + 1
+            break
+        return data[start:]
+
+
+    # --- session lifecycle -----------------------------------------------------
+    def spawn(name, cols, rows):
+        if os.environ.get('TERMD_PTY_BACKEND') == 'socketpair':
+            return spawn_fake(name, cols, rows)
+        env = dict(os.environ)
+        env.setdefault('TERM', 'xterm-256color')
+        env.setdefault('COLORTERM', 'truecolor')
+        env.setdefault('LANG', 'C.UTF-8')
+        env.setdefault('LC_ALL', 'C.UTF-8')
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            try:
+                os.chdir(WORKDIR)
+            except OSError:
+                pass
+            shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+            try:
+                os.execve(shell, [shell], env)
+            except Exception:
+                os._exit(127)
+        set_winsize(fd, cols, rows)
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned pid=%d %dx%d' % (name, pid, cols, rows))
+        return session
+
+
+    def spawn_fake(name, cols, rows):
+        """Test backend: a socketpair instead of a pty.
+
+        The DSH sandbox cannot open /dev/ptmx, so the daemon's protocol, ring,
+        replay and lifecycle are exercised here against a plain shell over a socket
+        pair. Everything except the TIOCSWINSZ ioctl is the same code path.
+        """
+        parent, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.setsid()
+                os.close(parent.fileno())
+                for target in (0, 1, 2):
+                    os.dup2(child.fileno(), target)
+                os.chdir(WORKDIR)
+                shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+                os.execve(shell, [shell], dict(os.environ))
+            except Exception:
+                os._exit(127)
+        child.close()
+        fd = parent.detach()
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned (fake) pid=%d' % (name, pid))
+        return session
+
+
+    def signal_session(session, sig):
+        """Signal the session's process group, never our own.
+
+        A real pty session is its own session leader (pty.fork does setsid), so
+        killpg is safe there; the socketpair test backend is not, and a killpg on a
+        shared group would take the daemon (and its caller) down with it.
+        """
+        try:
+            pgid = os.getpgid(session.pid)
+        except OSError:
+            return
+        try:
+            if pgid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+            else:
+                os.kill(session.pid, sig)
+        except OSError:
+            pass
+
+
+    def kill_session(session, why='killed'):
+        name = session.name
+        signal_session(session, signal.SIGTERM)
+        time.sleep(0.15)
+        signal_session(session, signal.SIGKILL)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        try:
+            os.close(session.fd)
+        except OSError:
+            pass
+        for client in list(session.clients):
+            close_client(client)
+        sessions.pop(name, None)
+        log('session %s closed (%s)' % (name, why))
+
+
+    # --- client plumbing -------------------------------------------------------
+    def queue(client, data):
+        if not data:
+            return
+        client.outbuf += data
+        try:
+            sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+        except KeyError:
+            sel.register(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+
+
+    def flush_client(client):
+        while client.outbuf:
+            try:
+                sent = client.sock.send(bytes(client.outbuf[:65536]))
+            except BlockingIOError:
+                return
+            except OSError:
+                close_client(client)
+                return
+            if sent <= 0:
+                return
+            del client.outbuf[:sent]
+        if not client.outbuf:
+            try:
+                sel.modify(client.sock, selectors.EVENT_READ, ('client', client))
+            except KeyError:
+                pass
+
+
+    def close_client(client):
+        try:
+            sel.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+        if client.session is not None and client in client.session.clients:
+            client.session.clients.remove(client)
+
+
+    def broadcast(session, data):
+        for client in list(session.clients):
+            queue(client, data)
+
+
+    # --- connection handling ---------------------------------------------------
+    def read_header(conn):
+        conn.settimeout(5.0)
+        buf = b''
+        while b'\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise ValueError('eof')
+            buf += chunk
+            if len(buf) > HEADER_LIMIT:
+                raise ValueError('header too long')
+        line, rest = buf.split(b'\n', 1)
+        return json.loads(line.decode('utf-8')), rest
+
+
+    def fail(conn, message):
+        """Tell the user, not the protocol: the attach client relays raw bytes."""
+        try:
+            conn.sendall(('\r\n[terminal] ' + message + '\r\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def reply(conn, payload):
+        try:
+            conn.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def handle_connection(conn):
+        try:
+            header, rest = read_header(conn)
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        cmd = header.get('cmd')
+        if cmd == 'ping':
+            reply(conn, {'ok': True, 'mode': 'native', 'sessions': len(sessions), 'ringBytes': RING_BYTES})
+            return
+        if cmd == 'list':
+            reply(conn, {'ok': True, 'sessions': [
+                {'name': s.name, 'pid': s.pid, 'clients': len(s.clients), 'bytes': len(s.ring),
+                 'cols': s.cols, 'rows': s.rows, 'created': int(s.created)}
+                for s in sessions.values()
+            ]})
+            return
+        if cmd == 'selftest':
+            handle_selftest(conn)
+            return
+        if cmd == 'kill':
+            name = header.get('name') or ''
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            kill_session(session, 'client requested')
+            reply(conn, {'ok': True})
+            return
+
+        name = header.get('name') or ''
+        if not NAME_RE.match(name):
+            fail(conn, 'invalid session name')
+            return
+        cols = int(header.get('cols') or 120)
+        rows = int(header.get('rows') or 40)
+
+        if cmd == 'control':
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ, ('control', session))
+            return
+
+        if cmd != 'attach':
+            reply(conn, {'ok': False, 'error': 'unknown command'})
+            return
+
+        session = sessions.get(name)
+        if session is None:
+            if len(sessions) >= MAX_SESSIONS:
+                fail(conn, 'session limit reached (%d open tabs) - close a tab first' % MAX_SESSIONS)
+                return
+            session = spawn(name, cols, rows)
+        else:
+            set_winsize(session.fd, cols, rows)
+            session.cols, session.rows = cols, rows
+
+        conn.setblocking(False)
+        client = Client(conn, session, 'data')
+        session.clients.append(client)
+        sel.register(conn, selectors.EVENT_READ, ('client', client))
+        # Replay before live output: a client that attaches mid-stream must see the
+        # history first, then continue seamlessly.
+        queue(client, replay_bytes(session))
+        if rest:
+            try:
+                os.write(session.fd, rest)
+            except OSError:
+                pass
+        flush_client(client)
+
+
+    def handle_selftest(conn):
+        """Prove the real pty path end to end: spawn a shell, run a probe, read it.
+
+        Exposed through the terminal manager so a deployment can be verified with
+        one curl (no browser, no shell access to the pod).
+        """
+        name = '__selftest-%d' % int(time.time() * 1000)
+        if len(sessions) >= MAX_SESSIONS:
+            reply(conn, {'ok': False, 'error': 'session limit reached'})
+            return
+        session = spawn(name, 100, 30)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        out = bytearray()
+        try:
+            os.write(session.fd, b"printf 'TERMD-OK %s\\n' \"$(stty size 2>/dev/null || echo no-tty)\"\n")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                ready, _, _ = select_select([session.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(session.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                if b'TERMD-OK' in out:
+                    break
+        finally:
+            kill_session(session, 'selftest')
+        text = out.decode('utf-8', 'replace')
+        reply(conn, {
+            'ok': 'TERMD-OK' in text,
+            'backend': os.environ.get('TERMD_PTY_BACKEND', 'pty'),
+            'shell': SHELL,
+            'output': text[-600:],
+        })
+
+
+    def on_pty_readable(session):
+        try:
+            data = os.read(session.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                kill_session(session, 'pty closed')
+                return
+            raise
+        if not data:
+            kill_session(session, 'pty eof')
+            return
+        ring_append(session, data)
+        broadcast(session, data)
+
+
+    def on_client_readable(client):
+        try:
+            data = client.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            close_client(client)
+            return
+        if not data:
+            close_client(client)  # browser closed: the session stays alive
+            return
+        try:
+            os.write(client.session.fd, data)
+        except OSError:
+            close_client(client)
+
+
+    def on_control_readable(session, conn):
+        try:
+            data = conn.recv(8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            try:
+                sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line.decode('utf-8'))
+            except ValueError:
+                continue
+            if msg.get('cmd') == 'resize':
+                cols = int(msg.get('cols') or 0)
+                rows = int(msg.get('rows') or 0)
+                if cols > 0 and rows > 0:
+                    set_winsize(session.fd, cols, rows)
+                    session.cols, session.rows = cols, rows
+
+
+    def serve():
+        if os.path.exists(SOCKET_PATH):
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        listener.listen(64)
+        listener.setblocking(False)
+        sel.register(listener, selectors.EVENT_READ, ('listener', None))
+        log('listening on %s (ring=%dMB max=%d shell=%s)' % (SOCKET_PATH, RING_BYTES // (1024 * 1024), MAX_SESSIONS, SHELL))
+
+        def shutdown(_sig, _frame):
+            for session in list(sessions.values()):
+                kill_session(session, 'daemon shutdown')
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        while True:
+            for key, mask in sel.select(timeout=1.0):
+                kind, obj = key.data
+                try:
+                    if kind == 'listener':
+                        try:
+                            conn, _ = listener.accept()
+                        except BlockingIOError:
+                            continue
+                        handle_connection(conn)
+                    elif kind == 'pty':
+                        on_pty_readable(obj)
+                    elif kind == 'client':
+                        if mask & selectors.EVENT_WRITE:
+                            flush_client(obj)
+                        if mask & selectors.EVENT_READ:
+                            on_client_readable(obj)
+                    elif kind == 'control':
+                        on_control_readable(obj, key.fileobj)
+                except Exception:
+                    log('error handling %s:\n%s' % (kind, traceback.format_exc()))
+
+
+    if __name__ == '__main__':
+        serve()
+  term_attach.py: |
+    #!/usr/bin/env python3
+    """ttyd command: attach this pty to a daemon-owned session and shuttle bytes.
+
+    ttyd spawns this per browser connection. The daemon owns the actual shell, so
+    when this exits (browser closed) the session keeps running and a later attach
+    replays the history. Everything here is a raw byte pipe - no screen emulation.
+    """
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import sys
+    import tty
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+
+
+    def terminal_size():
+        try:
+            cols, rows = os.get_terminal_size(0)
+            return max(1, cols), max(1, rows)
+        except OSError:
+            return 120, 40
+
+
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(path)
+        return sock
+
+
+    def send_line(sock, payload):
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+
+
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+
+    def main():
+        name = sys.argv[1] if len(sys.argv) > 1 else 'main'
+        cols, rows = terminal_size()
+
+        try:
+            data = connect(SOCKET_PATH)
+        except OSError as exc:
+            sys.stdout.write('\r\n[terminal] session daemon is not running (%s)\r\n' % exc)
+            sys.stdout.flush()
+            return 1
+        send_line(data, {'cmd': 'attach', 'name': name, 'cols': cols, 'rows': rows})
+
+        try:
+            control = connect(SOCKET_PATH)
+            send_line(control, {'cmd': 'control', 'name': name})
+        except OSError:
+            control = None
+
+        try:
+            tty.setraw(0)
+        except Exception:
+            pass
+
+        def on_winch(_sig, _frame):
+            if control is None:
+                return
+            try:
+                c, r = terminal_size()
+                send_line(control, {'cmd': 'resize', 'cols': c, 'rows': r})
+            except OSError:
+                pass
+
+        def on_term(_sig, _frame):
+            try:
+                os.close(data.fileno())
+            except OSError:
+                pass
+            os._exit(0)
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_term)
+
+        data.setblocking(False)
+        stdin_fd = 0
+        while True:
+            try:
+                readable, _, _ = select.select([stdin_fd, data], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            if data in readable:
+                try:
+                    chunk = data.recv(65536)
+                except BlockingIOError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # daemon went away
+                write_all(1, chunk)
+            if stdin_fd in readable:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # browser closed: detach, leave the session running
+                try:
+                    data.sendall(chunk)
+                except OSError:
+                    return 0
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
+  termd.py: |
+    #!/usr/bin/env python3
+    """Per-unit persistent PTY daemon for the Terminals page ("native" mode).
+
+    One process per user unit. It OWNS the pty of every terminal tab, so a tab
+    survives the browser closing: ttyd (and the attach client it spawns) only ever
+    attach and detach. That is the whole point of this daemon - tmux used to hold
+    the pty open, and tmux is what made the terminal feel slow (it re-renders every
+    frame and owns the alternate screen, which kills xterm's own scrollback).
+
+    Output is kept in a bounded ring per session and replayed on attach, so a
+    reloaded page shows the history again without a screen multiplexer.
+
+    Protocol: unix socket, one JSON line to open a connection, then raw bytes.
+
+      {"cmd":"attach","name":"t-abc","cols":120,"rows":40}   -> raw bytes both ways
+      {"cmd":"control","name":"t-abc"}                       -> JSON lines (resize)
+      {"cmd":"list"} | {"cmd":"kill","name":...} | {"cmd":"ping"}
+
+    Environment: TERMD_SOCKET, TERMINAL_RING_MB, TERMINAL_MAX_SESSIONS, TERMD_SHELL,
+    TERMD_WORKDIR.
+    """
+    import errno
+    import fcntl
+    import json
+    import os
+    import pty
+    import re
+    import select
+    import selectors
+    import signal
+    import socket
+    import struct
+    import sys
+    import termios
+    import time
+    import traceback
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+    RING_BYTES = max(1, int(os.environ.get('TERMINAL_RING_MB', '16') or 16)) * 1024 * 1024
+    MAX_SESSIONS = max(1, int(os.environ.get('TERMINAL_MAX_SESSIONS', '6') or 6))
+    SHELL = os.environ.get('TERMD_SHELL', '/var/openwork/bin/openwork-login-shell')
+    WORKDIR = os.environ.get('TERMD_WORKDIR', '/workspace')
+    NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+    HEADER_LIMIT = 8192
+
+    sessions = {}
+    sel = selectors.DefaultSelector()
+
+
+    def log(msg):
+        sys.stderr.write('[termd] ' + msg + '\n')
+        sys.stderr.flush()
+
+
+    def select_select(readers, _w, _x, timeout):
+        return select.select(readers, [], [], timeout)
+
+
+    def set_winsize(fd, cols, rows):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', max(1, rows), max(1, cols), 0, 0))
+        except OSError:
+            pass
+
+
+    class Client(object):
+        __slots__ = ('sock', 'session', 'outbuf', 'kind')
+
+        def __init__(self, sock, session, kind):
+            self.sock = sock
+            self.session = session
+            self.outbuf = bytearray()
+            self.kind = kind
+
+
+    class Session(object):
+        __slots__ = ('name', 'pid', 'fd', 'ring', 'clients', 'cols', 'rows', 'created')
+
+        def __init__(self, name, pid, fd, cols, rows):
+            self.name = name
+            self.pid = pid
+            self.fd = fd
+            self.ring = bytearray()
+            self.clients = []
+            self.cols = cols
+            self.rows = rows
+            self.created = time.time()
+
+
+    # --- ring buffer -----------------------------------------------------------
+    def ring_append(session, data):
+        session.ring += data
+        overflow = len(session.ring) - RING_BYTES
+        if overflow <= 0:
+            return
+        # Cut on a line boundary and then past any escape sequence that is still
+        # open, so a replay never starts mid-CSI (which would paint garbage).
+        cut = session.ring.find(b'\n', overflow)
+        if cut < 0:
+            cut = overflow
+        else:
+            cut += 1
+        del session.ring[:cut]
+
+
+    def replay_bytes(session):
+        data = bytes(session.ring)
+        start = 0
+        # Skip a leading partial escape sequence: only replay from a clean boundary.
+        while start < len(data) and data[start:start + 1] == b'\x1b':
+            end = data.find(b'm', start)
+            if end < 0:
+                start = len(data)
+                break
+            start = end + 1
+            break
+        return data[start:]
+
+
+    # --- session lifecycle -----------------------------------------------------
+    def spawn(name, cols, rows):
+        if os.environ.get('TERMD_PTY_BACKEND') == 'socketpair':
+            return spawn_fake(name, cols, rows)
+        env = dict(os.environ)
+        env.setdefault('TERM', 'xterm-256color')
+        env.setdefault('COLORTERM', 'truecolor')
+        env.setdefault('LANG', 'C.UTF-8')
+        env.setdefault('LC_ALL', 'C.UTF-8')
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            try:
+                os.chdir(WORKDIR)
+            except OSError:
+                pass
+            shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+            try:
+                os.execve(shell, [shell], env)
+            except Exception:
+                os._exit(127)
+        set_winsize(fd, cols, rows)
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned pid=%d %dx%d' % (name, pid, cols, rows))
+        return session
+
+
+    def spawn_fake(name, cols, rows):
+        """Test backend: a socketpair instead of a pty.
+
+        The DSH sandbox cannot open /dev/ptmx, so the daemon's protocol, ring,
+        replay and lifecycle are exercised here against a plain shell over a socket
+        pair. Everything except the TIOCSWINSZ ioctl is the same code path.
+        """
+        parent, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.setsid()
+                os.close(parent.fileno())
+                for target in (0, 1, 2):
+                    os.dup2(child.fileno(), target)
+                os.chdir(WORKDIR)
+                shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+                os.execve(shell, [shell], dict(os.environ))
+            except Exception:
+                os._exit(127)
+        child.close()
+        fd = parent.detach()
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned (fake) pid=%d' % (name, pid))
+        return session
+
+
+    def signal_session(session, sig):
+        """Signal the session's process group, never our own.
+
+        A real pty session is its own session leader (pty.fork does setsid), so
+        killpg is safe there; the socketpair test backend is not, and a killpg on a
+        shared group would take the daemon (and its caller) down with it.
+        """
+        try:
+            pgid = os.getpgid(session.pid)
+        except OSError:
+            return
+        try:
+            if pgid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+            else:
+                os.kill(session.pid, sig)
+        except OSError:
+            pass
+
+
+    def kill_session(session, why='killed'):
+        name = session.name
+        signal_session(session, signal.SIGTERM)
+        time.sleep(0.15)
+        signal_session(session, signal.SIGKILL)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        try:
+            os.close(session.fd)
+        except OSError:
+            pass
+        for client in list(session.clients):
+            close_client(client)
+        sessions.pop(name, None)
+        log('session %s closed (%s)' % (name, why))
+
+
+    # --- client plumbing -------------------------------------------------------
+    MAX_CLIENT_BACKLOG = 4 * 1024 * 1024
+
+
+    def queue(client, data):
+        if not data:
+            return
+        # Flow control: a browser that cannot keep up is dropped (it reconnects and
+        # replays the ring) rather than letting one slow reader balloon the daemon's
+        # memory or stall every other client of the same session.
+        if len(client.outbuf) > MAX_CLIENT_BACKLOG:
+            log('dropping a client of %s: %d bytes of unsent output' % (client.session.name, len(client.outbuf)))
+            close_client(client)
+            return
+        client.outbuf += data
+        try:
+            sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+        except KeyError:
+            sel.register(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+
+
+    def flush_client(client):
+        while client.outbuf:
+            try:
+                sent = client.sock.send(bytes(client.outbuf[:65536]))
+            except BlockingIOError:
+                return
+            except OSError:
+                close_client(client)
+                return
+            if sent <= 0:
+                return
+            del client.outbuf[:sent]
+        if not client.outbuf:
+            try:
+                sel.modify(client.sock, selectors.EVENT_READ, ('client', client))
+            except KeyError:
+                pass
+
+
+    def close_client(client):
+        try:
+            sel.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+        if client.session is not None and client in client.session.clients:
+            client.session.clients.remove(client)
+
+
+    def broadcast(session, data):
+        for client in list(session.clients):
+            queue(client, data)
+
+
+    # --- connection handling ---------------------------------------------------
+    def read_header(conn):
+        conn.settimeout(5.0)
+        buf = b''
+        while b'\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise ValueError('eof')
+            buf += chunk
+            if len(buf) > HEADER_LIMIT:
+                raise ValueError('header too long')
+        line, rest = buf.split(b'\n', 1)
+        return json.loads(line.decode('utf-8')), rest
+
+
+    def fail(conn, message):
+        """Tell the user, not the protocol: the attach client relays raw bytes."""
+        try:
+            conn.sendall(('\r\n[terminal] ' + message + '\r\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def reply(conn, payload):
+        try:
+            conn.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def handle_connection(conn):
+        try:
+            header, rest = read_header(conn)
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        cmd = header.get('cmd')
+        if cmd == 'ping':
+            reply(conn, {'ok': True, 'mode': 'native', 'sessions': len(sessions), 'ringBytes': RING_BYTES})
+            return
+        if cmd == 'list':
+            reply(conn, {'ok': True, 'sessions': [
+                {'name': s.name, 'pid': s.pid, 'clients': len(s.clients), 'bytes': len(s.ring),
+                 'cols': s.cols, 'rows': s.rows, 'created': int(s.created)}
+                for s in sessions.values()
+            ]})
+            return
+        if cmd == 'selftest':
+            handle_selftest(conn)
+            return
+        if cmd == 'kill':
+            name = header.get('name') or ''
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            kill_session(session, 'client requested')
+            reply(conn, {'ok': True})
+            return
+
+        name = header.get('name') or ''
+        if not NAME_RE.match(name):
+            fail(conn, 'invalid session name')
+            return
+        cols = int(header.get('cols') or 120)
+        rows = int(header.get('rows') or 40)
+
+        if cmd == 'control':
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ, ('control', session))
+            return
+
+        if cmd != 'attach':
+            reply(conn, {'ok': False, 'error': 'unknown command'})
+            return
+
+        session = sessions.get(name)
+        if session is None:
+            if len(sessions) >= MAX_SESSIONS:
+                fail(conn, 'session limit reached (%d open tabs) - close a tab first' % MAX_SESSIONS)
+                return
+            session = spawn(name, cols, rows)
+        else:
+            set_winsize(session.fd, cols, rows)
+            session.cols, session.rows = cols, rows
+
+        conn.setblocking(False)
+        client = Client(conn, session, 'data')
+        session.clients.append(client)
+        sel.register(conn, selectors.EVENT_READ, ('client', client))
+        # Replay before live output: a client that attaches mid-stream must see the
+        # history first, then continue seamlessly.
+        queue(client, replay_bytes(session))
+        if rest:
+            try:
+                os.write(session.fd, rest)
+            except OSError:
+                pass
+        flush_client(client)
+
+
+    def handle_selftest(conn):
+        """Prove the real pty path end to end: spawn a shell, run a probe, read it.
+
+        Exposed through the terminal manager so a deployment can be verified with
+        one curl (no browser, no shell access to the pod).
+        """
+        name = '__selftest-%d' % int(time.time() * 1000)
+        if len(sessions) >= MAX_SESSIONS:
+            reply(conn, {'ok': False, 'error': 'session limit reached'})
+            return
+        session = spawn(name, 100, 30)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        out = bytearray()
+        try:
+            os.write(session.fd, b"printf 'TERMD-OK %s\\n' \"$(stty size 2>/dev/null || echo no-tty)\"\n")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                ready, _, _ = select_select([session.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(session.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                if b'TERMD-OK' in out:
+                    break
+        finally:
+            kill_session(session, 'selftest')
+        text = out.decode('utf-8', 'replace')
+        reply(conn, {
+            'ok': 'TERMD-OK' in text,
+            'backend': os.environ.get('TERMD_PTY_BACKEND', 'pty'),
+            'shell': SHELL,
+            'output': text[-600:],
+        })
+
+
+    def on_pty_readable(session):
+        try:
+            data = os.read(session.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                kill_session(session, 'pty closed')
+                return
+            raise
+        if not data:
+            kill_session(session, 'pty eof')
+            return
+        ring_append(session, data)
+        broadcast(session, data)
+
+
+    def on_client_readable(client):
+        try:
+            data = client.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            close_client(client)
+            return
+        if not data:
+            close_client(client)  # browser closed: the session stays alive
+            return
+        try:
+            os.write(client.session.fd, data)
+        except OSError:
+            close_client(client)
+
+
+    def on_control_readable(session, conn):
+        try:
+            data = conn.recv(8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            try:
+                sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line.decode('utf-8'))
+            except ValueError:
+                continue
+            if msg.get('cmd') == 'resize':
+                cols = int(msg.get('cols') or 0)
+                rows = int(msg.get('rows') or 0)
+                if cols > 0 and rows > 0:
+                    set_winsize(session.fd, cols, rows)
+                    session.cols, session.rows = cols, rows
+
+
+    def serve():
+        if os.path.exists(SOCKET_PATH):
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        listener.listen(64)
+        listener.setblocking(False)
+        sel.register(listener, selectors.EVENT_READ, ('listener', None))
+        log('listening on %s (ring=%dMB max=%d shell=%s)' % (SOCKET_PATH, RING_BYTES // (1024 * 1024), MAX_SESSIONS, SHELL))
+
+        def shutdown(_sig, _frame):
+            for session in list(sessions.values()):
+                kill_session(session, 'daemon shutdown')
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        while True:
+            for key, mask in sel.select(timeout=1.0):
+                kind, obj = key.data
+                try:
+                    if kind == 'listener':
+                        try:
+                            conn, _ = listener.accept()
+                        except BlockingIOError:
+                            continue
+                        handle_connection(conn)
+                    elif kind == 'pty':
+                        on_pty_readable(obj)
+                    elif kind == 'client':
+                        if mask & selectors.EVENT_WRITE:
+                            flush_client(obj)
+                        if mask & selectors.EVENT_READ:
+                            on_client_readable(obj)
+                    elif kind == 'control':
+                        on_control_readable(obj, key.fileobj)
+                except Exception:
+                    log('error handling %s:\n%s' % (kind, traceback.format_exc()))
+
+
+    if __name__ == '__main__':
+        serve()
+  term_attach.py: |
+    #!/usr/bin/env python3
+    """ttyd command: attach this pty to a daemon-owned session and shuttle bytes.
+
+    ttyd spawns this per browser connection. The daemon owns the actual shell, so
+    when this exits (browser closed) the session keeps running and a later attach
+    replays the history. Everything here is a raw byte pipe - no screen emulation.
+    """
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import sys
+    import tty
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+
+
+    def terminal_size():
+        try:
+            cols, rows = os.get_terminal_size(0)
+            return max(1, cols), max(1, rows)
+        except OSError:
+            return 120, 40
+
+
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(path)
+        return sock
+
+
+    def send_line(sock, payload):
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+
+
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+
+    def main():
+        name = sys.argv[1] if len(sys.argv) > 1 else 'main'
+        cols, rows = terminal_size()
+
+        try:
+            data = connect(SOCKET_PATH)
+        except OSError as exc:
+            sys.stdout.write('\r\n[terminal] session daemon is not running (%s)\r\n' % exc)
+            sys.stdout.flush()
+            return 1
+        send_line(data, {'cmd': 'attach', 'name': name, 'cols': cols, 'rows': rows})
+
+        try:
+            control = connect(SOCKET_PATH)
+            send_line(control, {'cmd': 'control', 'name': name})
+        except OSError:
+            control = None
+
+        try:
+            tty.setraw(0)
+        except Exception:
+            pass
+
+        def on_winch(_sig, _frame):
+            if control is None:
+                return
+            try:
+                c, r = terminal_size()
+                send_line(control, {'cmd': 'resize', 'cols': c, 'rows': r})
+            except OSError:
+                pass
+
+        def on_term(_sig, _frame):
+            try:
+                os.close(data.fileno())
+            except OSError:
+                pass
+            os._exit(0)
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_term)
+
+        data.setblocking(False)
+        stdin_fd = 0
+        while True:
+            try:
+                readable, _, _ = select.select([stdin_fd, data], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            if data in readable:
+                try:
+                    chunk = data.recv(65536)
+                except BlockingIOError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # daemon went away
+                write_all(1, chunk)
+            if stdin_fd in readable:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # browser closed: detach, leave the session running
+                try:
+                    data.sendall(chunk)
+                except OSError:
+                    return 0
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
+  termd.py: |
+    #!/usr/bin/env python3
+    """Per-unit persistent PTY daemon for the Terminals page ("native" mode).
+
+    One process per user unit. It OWNS the pty of every terminal tab, so a tab
+    survives the browser closing: ttyd (and the attach client it spawns) only ever
+    attach and detach. That is the whole point of this daemon - tmux used to hold
+    the pty open, and tmux is what made the terminal feel slow (it re-renders every
+    frame and owns the alternate screen, which kills xterm's own scrollback).
+
+    Output is kept in a bounded ring per session and replayed on attach, so a
+    reloaded page shows the history again without a screen multiplexer.
+
+    Protocol: unix socket, one JSON line to open a connection, then raw bytes.
+
+      {"cmd":"attach","name":"t-abc","cols":120,"rows":40}   -> raw bytes both ways
+      {"cmd":"control","name":"t-abc"}                       -> JSON lines (resize)
+      {"cmd":"list"} | {"cmd":"kill","name":...} | {"cmd":"ping"}
+
+    Environment: TERMD_SOCKET, TERMINAL_RING_MB, TERMINAL_MAX_SESSIONS, TERMD_SHELL,
+    TERMD_WORKDIR.
+    """
+    import errno
+    import fcntl
+    import json
+    import os
+    import pty
+    import re
+    import select
+    import selectors
+    import signal
+    import socket
+    import struct
+    import sys
+    import termios
+    import time
+    import traceback
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+    RING_BYTES = max(1, int(os.environ.get('TERMINAL_RING_MB', '16') or 16)) * 1024 * 1024
+    MAX_SESSIONS = max(1, int(os.environ.get('TERMINAL_MAX_SESSIONS', '6') or 6))
+    SHELL = os.environ.get('TERMD_SHELL', '/var/openwork/bin/openwork-login-shell')
+    WORKDIR = os.environ.get('TERMD_WORKDIR', '/workspace')
+    NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+    HEADER_LIMIT = 8192
+
+    sessions = {}
+    sel = selectors.DefaultSelector()
+
+
+    def log(msg):
+        sys.stderr.write('[termd] ' + msg + '\n')
+        sys.stderr.flush()
+
+
+    def select_select(readers, _w, _x, timeout):
+        return select.select(readers, [], [], timeout)
+
+
+    def set_winsize(fd, cols, rows):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', max(1, rows), max(1, cols), 0, 0))
+        except OSError:
+            pass
+
+
+    class Client(object):
+        __slots__ = ('sock', 'session', 'outbuf', 'kind')
+
+        def __init__(self, sock, session, kind):
+            self.sock = sock
+            self.session = session
+            self.outbuf = bytearray()
+            self.kind = kind
+
+
+    class Session(object):
+        __slots__ = ('name', 'pid', 'fd', 'ring', 'clients', 'cols', 'rows', 'created')
+
+        def __init__(self, name, pid, fd, cols, rows):
+            self.name = name
+            self.pid = pid
+            self.fd = fd
+            self.ring = bytearray()
+            self.clients = []
+            self.cols = cols
+            self.rows = rows
+            self.created = time.time()
+
+
+    # --- ring buffer -----------------------------------------------------------
+    def ring_append(session, data):
+        session.ring += data
+        overflow = len(session.ring) - RING_BYTES
+        if overflow <= 0:
+            return
+        # Cut on a line boundary and then past any escape sequence that is still
+        # open, so a replay never starts mid-CSI (which would paint garbage).
+        cut = session.ring.find(b'\n', overflow)
+        if cut < 0:
+            cut = overflow
+        else:
+            cut += 1
+        del session.ring[:cut]
+
+
+    def replay_bytes(session):
+        """The ring, verbatim.
+
+        ring_append already trims at a newline, so the buffer starts on a clean line
+        boundary and is safe to replay as-is. Do NOT try to "skip a partial escape"
+        here: a real interactive shell starts with something like ESC[?2004h, and
+        hunting for the end of that sequence silently ate the whole history.
+        """
+        return bytes(session.ring)
+
+
+    # --- session lifecycle -----------------------------------------------------
+    def spawn(name, cols, rows):
+        if os.environ.get('TERMD_PTY_BACKEND') == 'socketpair':
+            return spawn_fake(name, cols, rows)
+        env = dict(os.environ)
+        env.setdefault('TERM', 'xterm-256color')
+        env.setdefault('COLORTERM', 'truecolor')
+        env.setdefault('LANG', 'C.UTF-8')
+        env.setdefault('LC_ALL', 'C.UTF-8')
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            try:
+                os.chdir(WORKDIR)
+            except OSError:
+                pass
+            shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+            try:
+                os.execve(shell, [shell], env)
+            except Exception:
+                os._exit(127)
+        set_winsize(fd, cols, rows)
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned pid=%d %dx%d' % (name, pid, cols, rows))
+        return session
+
+
+    def spawn_fake(name, cols, rows):
+        """Test backend: a socketpair instead of a pty.
+
+        The DSH sandbox cannot open /dev/ptmx, so the daemon's protocol, ring,
+        replay and lifecycle are exercised here against a plain shell over a socket
+        pair. Everything except the TIOCSWINSZ ioctl is the same code path.
+        """
+        parent, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.setsid()
+                os.close(parent.fileno())
+                for target in (0, 1, 2):
+                    os.dup2(child.fileno(), target)
+                os.chdir(WORKDIR)
+                shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+                os.execve(shell, [shell], dict(os.environ))
+            except Exception:
+                os._exit(127)
+        child.close()
+        fd = parent.detach()
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned (fake) pid=%d' % (name, pid))
+        return session
+
+
+    def signal_session(session, sig):
+        """Signal the session's process group, never our own.
+
+        A real pty session is its own session leader (pty.fork does setsid), so
+        killpg is safe there; the socketpair test backend is not, and a killpg on a
+        shared group would take the daemon (and its caller) down with it.
+        """
+        try:
+            pgid = os.getpgid(session.pid)
+        except OSError:
+            return
+        try:
+            if pgid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+            else:
+                os.kill(session.pid, sig)
+        except OSError:
+            pass
+
+
+    def kill_session(session, why='killed'):
+        name = session.name
+        signal_session(session, signal.SIGTERM)
+        time.sleep(0.15)
+        signal_session(session, signal.SIGKILL)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        try:
+            os.close(session.fd)
+        except OSError:
+            pass
+        for client in list(session.clients):
+            close_client(client)
+        sessions.pop(name, None)
+        log('session %s closed (%s)' % (name, why))
+
+
+    # --- client plumbing -------------------------------------------------------
+    MAX_CLIENT_BACKLOG = 4 * 1024 * 1024
+
+
+    def queue(client, data):
+        if not data:
+            return
+        # Flow control: a browser that cannot keep up is dropped (it reconnects and
+        # replays the ring) rather than letting one slow reader balloon the daemon's
+        # memory or stall every other client of the same session.
+        if len(client.outbuf) > MAX_CLIENT_BACKLOG:
+            log('dropping a client of %s: %d bytes of unsent output' % (client.session.name, len(client.outbuf)))
+            close_client(client)
+            return
+        client.outbuf += data
+        try:
+            sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+        except KeyError:
+            sel.register(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+
+
+    def flush_client(client):
+        while client.outbuf:
+            try:
+                sent = client.sock.send(bytes(client.outbuf[:65536]))
+            except BlockingIOError:
+                return
+            except OSError:
+                close_client(client)
+                return
+            if sent <= 0:
+                return
+            del client.outbuf[:sent]
+        if not client.outbuf:
+            try:
+                sel.modify(client.sock, selectors.EVENT_READ, ('client', client))
+            except KeyError:
+                pass
+
+
+    def close_client(client):
+        try:
+            sel.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+        if client.session is not None and client in client.session.clients:
+            client.session.clients.remove(client)
+
+
+    def broadcast(session, data):
+        for client in list(session.clients):
+            queue(client, data)
+
+
+    # --- connection handling ---------------------------------------------------
+    def read_header(conn):
+        conn.settimeout(5.0)
+        buf = b''
+        while b'\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise ValueError('eof')
+            buf += chunk
+            if len(buf) > HEADER_LIMIT:
+                raise ValueError('header too long')
+        line, rest = buf.split(b'\n', 1)
+        return json.loads(line.decode('utf-8')), rest
+
+
+    def fail(conn, message):
+        """Tell the user, not the protocol: the attach client relays raw bytes."""
+        try:
+            conn.sendall(('\r\n[terminal] ' + message + '\r\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def reply(conn, payload):
+        try:
+            conn.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def handle_connection(conn):
+        try:
+            header, rest = read_header(conn)
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        cmd = header.get('cmd')
+        if cmd == 'ping':
+            reply(conn, {'ok': True, 'mode': 'native', 'sessions': len(sessions), 'ringBytes': RING_BYTES})
+            return
+        if cmd == 'list':
+            reply(conn, {'ok': True, 'sessions': [
+                {'name': s.name, 'pid': s.pid, 'clients': len(s.clients), 'bytes': len(s.ring),
+                 'cols': s.cols, 'rows': s.rows, 'created': int(s.created)}
+                for s in sessions.values()
+            ]})
+            return
+        if cmd == 'selftest':
+            handle_selftest(conn)
+            return
+        if cmd == 'kill':
+            name = header.get('name') or ''
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            kill_session(session, 'client requested')
+            reply(conn, {'ok': True})
+            return
+
+        name = header.get('name') or ''
+        if not NAME_RE.match(name):
+            fail(conn, 'invalid session name')
+            return
+        cols = int(header.get('cols') or 120)
+        rows = int(header.get('rows') or 40)
+
+        if cmd == 'control':
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ, ('control', session))
+            return
+
+        if cmd != 'attach':
+            reply(conn, {'ok': False, 'error': 'unknown command'})
+            return
+
+        session = sessions.get(name)
+        if session is None:
+            if len(sessions) >= MAX_SESSIONS:
+                fail(conn, 'session limit reached (%d open tabs) - close a tab first' % MAX_SESSIONS)
+                return
+            session = spawn(name, cols, rows)
+        else:
+            set_winsize(session.fd, cols, rows)
+            session.cols, session.rows = cols, rows
+
+        conn.setblocking(False)
+        client = Client(conn, session, 'data')
+        session.clients.append(client)
+        sel.register(conn, selectors.EVENT_READ, ('client', client))
+        # Replay before live output: a client that attaches mid-stream must see the
+        # history first, then continue seamlessly.
+        queue(client, replay_bytes(session))
+        if rest:
+            try:
+                os.write(session.fd, rest)
+            except OSError:
+                pass
+        flush_client(client)
+
+
+    def handle_selftest(conn):
+        """Prove the real pty path end to end: spawn a shell, run a probe, read it.
+
+        Exposed through the terminal manager so a deployment can be verified with
+        one curl (no browser, no shell access to the pod).
+        """
+        name = '__selftest-%d' % int(time.time() * 1000)
+        if len(sessions) >= MAX_SESSIONS:
+            reply(conn, {'ok': False, 'error': 'session limit reached'})
+            return
+        session = spawn(name, 100, 30)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        out = bytearray()
+        try:
+            # The marker is assembled by the shell so the echoed command line does
+            # NOT contain it - only the command's output does.
+            os.write(session.fd, b"printf 'TERMD%s %s\\n' '-OK' \"$(stty size 2>/dev/null || echo no-tty)\"\n")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                ready, _, _ = select_select([session.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(session.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                # The echoed command line carries "TERMD%s", the command's output
+                # carries "TERMD-OK": matching the latter proves the shell RAN it.
+                if b'TERMD-OK' in out:
+                    break
+        finally:
+            kill_session(session, 'selftest')
+        text = out.decode('utf-8', 'replace')
+        reply(conn, {
+            'ok': 'TERMD-OK' in text,
+            'backend': os.environ.get('TERMD_PTY_BACKEND', 'pty'),
+            'shell': SHELL,
+            'output': text[-600:],
+        })
+
+
+    def on_pty_readable(session):
+        try:
+            data = os.read(session.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                kill_session(session, 'pty closed')
+                return
+            raise
+        if not data:
+            kill_session(session, 'pty eof')
+            return
+        ring_append(session, data)
+        broadcast(session, data)
+
+
+    def on_client_readable(client):
+        try:
+            data = client.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            close_client(client)
+            return
+        if not data:
+            close_client(client)  # browser closed: the session stays alive
+            return
+        try:
+            os.write(client.session.fd, data)
+        except OSError:
+            close_client(client)
+
+
+    def on_control_readable(session, conn):
+        try:
+            data = conn.recv(8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            try:
+                sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line.decode('utf-8'))
+            except ValueError:
+                continue
+            if msg.get('cmd') == 'resize':
+                cols = int(msg.get('cols') or 0)
+                rows = int(msg.get('rows') or 0)
+                if cols > 0 and rows > 0:
+                    set_winsize(session.fd, cols, rows)
+                    session.cols, session.rows = cols, rows
+
+
+    def serve():
+        if os.path.exists(SOCKET_PATH):
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        listener.listen(64)
+        listener.setblocking(False)
+        sel.register(listener, selectors.EVENT_READ, ('listener', None))
+        log('listening on %s (ring=%dMB max=%d shell=%s)' % (SOCKET_PATH, RING_BYTES // (1024 * 1024), MAX_SESSIONS, SHELL))
+
+        def shutdown(_sig, _frame):
+            for session in list(sessions.values()):
+                kill_session(session, 'daemon shutdown')
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        while True:
+            for key, mask in sel.select(timeout=1.0):
+                kind, obj = key.data
+                try:
+                    if kind == 'listener':
+                        try:
+                            conn, _ = listener.accept()
+                        except BlockingIOError:
+                            continue
+                        handle_connection(conn)
+                    elif kind == 'pty':
+                        on_pty_readable(obj)
+                    elif kind == 'client':
+                        if mask & selectors.EVENT_WRITE:
+                            flush_client(obj)
+                        if mask & selectors.EVENT_READ:
+                            on_client_readable(obj)
+                    elif kind == 'control':
+                        on_control_readable(obj, key.fileobj)
+                except Exception:
+                    log('error handling %s:\n%s' % (kind, traceback.format_exc()))
+
+
+    if __name__ == '__main__':
+        serve()
+  term_attach.py: |
+    #!/usr/bin/env python3
+    """ttyd command: attach this pty to a daemon-owned session and shuttle bytes.
+
+    ttyd spawns this per browser connection. The daemon owns the actual shell, so
+    when this exits (browser closed) the session keeps running and a later attach
+    replays the history. Everything here is a raw byte pipe - no screen emulation.
+    """
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import sys
+    import tty
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+
+
+    def terminal_size():
+        try:
+            cols, rows = os.get_terminal_size(0)
+            return max(1, cols), max(1, rows)
+        except OSError:
+            return 120, 40
+
+
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(path)
+        return sock
+
+
+    def send_line(sock, payload):
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+
+
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+
+    def main():
+        name = sys.argv[1] if len(sys.argv) > 1 else 'main'
+        cols, rows = terminal_size()
+
+        try:
+            data = connect(SOCKET_PATH)
+        except OSError as exc:
+            sys.stdout.write('\r\n[terminal] session daemon is not running (%s)\r\n' % exc)
+            sys.stdout.flush()
+            return 1
+        send_line(data, {'cmd': 'attach', 'name': name, 'cols': cols, 'rows': rows})
+
+        try:
+            control = connect(SOCKET_PATH)
+            send_line(control, {'cmd': 'control', 'name': name})
+        except OSError:
+            control = None
+
+        try:
+            tty.setraw(0)
+        except Exception:
+            pass
+
+        def on_winch(_sig, _frame):
+            if control is None:
+                return
+            try:
+                c, r = terminal_size()
+                send_line(control, {'cmd': 'resize', 'cols': c, 'rows': r})
+            except OSError:
+                pass
+
+        def on_term(_sig, _frame):
+            try:
+                os.close(data.fileno())
+            except OSError:
+                pass
+            os._exit(0)
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_term)
+
+        data.setblocking(False)
+        stdin_fd = 0
+        while True:
+            try:
+                readable, _, _ = select.select([stdin_fd, data], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            if data in readable:
+                try:
+                    chunk = data.recv(65536)
+                except BlockingIOError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # daemon went away
+                write_all(1, chunk)
+            if stdin_fd in readable:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # browser closed: detach, leave the session running
+                try:
+                    data.sendall(chunk)
+                except OSError:
+                    return 0
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
+  termd.py: |
+    #!/usr/bin/env python3
+    """Per-unit persistent PTY daemon for the Terminals page ("native" mode).
+
+    One process per user unit. It OWNS the pty of every terminal tab, so a tab
+    survives the browser closing: ttyd (and the attach client it spawns) only ever
+    attach and detach. That is the whole point of this daemon - tmux used to hold
+    the pty open, and tmux is what made the terminal feel slow (it re-renders every
+    frame and owns the alternate screen, which kills xterm's own scrollback).
+
+    Output is kept in a bounded ring per session and replayed on attach, so a
+    reloaded page shows the history again without a screen multiplexer.
+
+    Protocol: unix socket, one JSON line to open a connection, then raw bytes.
+
+      {"cmd":"attach","name":"t-abc","cols":120,"rows":40}   -> raw bytes both ways
+      {"cmd":"control","name":"t-abc"}                       -> JSON lines (resize)
+      {"cmd":"list"} | {"cmd":"kill","name":...} | {"cmd":"ping"}
+
+    Environment: TERMD_SOCKET, TERMINAL_RING_MB, TERMINAL_MAX_SESSIONS, TERMD_SHELL,
+    TERMD_WORKDIR.
+    """
+    import errno
+    import fcntl
+    import json
+    import os
+    import pty
+    import re
+    import select
+    import selectors
+    import signal
+    import socket
+    import struct
+    import sys
+    import termios
+    import time
+    import traceback
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+    RING_BYTES = max(1, int(os.environ.get('TERMINAL_RING_MB', '16') or 16)) * 1024 * 1024
+    MAX_SESSIONS = max(1, int(os.environ.get('TERMINAL_MAX_SESSIONS', '6') or 6))
+    SHELL = os.environ.get('TERMD_SHELL', '/var/openwork/bin/openwork-login-shell')
+    WORKDIR = os.environ.get('TERMD_WORKDIR', '/workspace')
+    NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+    HEADER_LIMIT = 8192
+
+    sessions = {}
+    sel = selectors.DefaultSelector()
+
+
+    def log(msg):
+        sys.stderr.write('[termd] ' + msg + '\n')
+        sys.stderr.flush()
+
+
+    def select_select(readers, _w, _x, timeout):
+        return select.select(readers, [], [], timeout)
+
+
+    def set_winsize(fd, cols, rows):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', max(1, rows), max(1, cols), 0, 0))
+        except OSError:
+            pass
+
+
+    class Client(object):
+        __slots__ = ('sock', 'session', 'outbuf', 'kind')
+
+        def __init__(self, sock, session, kind):
+            self.sock = sock
+            self.session = session
+            self.outbuf = bytearray()
+            self.kind = kind
+
+
+    class Session(object):
+        __slots__ = ('name', 'pid', 'fd', 'ring', 'clients', 'cols', 'rows', 'created')
+
+        def __init__(self, name, pid, fd, cols, rows):
+            self.name = name
+            self.pid = pid
+            self.fd = fd
+            self.ring = bytearray()
+            self.clients = []
+            self.cols = cols
+            self.rows = rows
+            self.created = time.time()
+
+
+    # --- ring buffer -----------------------------------------------------------
+    def ring_append(session, data):
+        session.ring += data
+        overflow = len(session.ring) - RING_BYTES
+        if overflow <= 0:
+            return
+        # Cut on a line boundary and then past any escape sequence that is still
+        # open, so a replay never starts mid-CSI (which would paint garbage).
+        cut = session.ring.find(b'\n', overflow)
+        if cut < 0:
+            cut = overflow
+        else:
+            cut += 1
+        del session.ring[:cut]
+
+
+    def replay_bytes(session):
+        """The ring, verbatim.
+
+        ring_append already trims at a newline, so the buffer starts on a clean line
+        boundary and is safe to replay as-is. Do NOT try to "skip a partial escape"
+        here: a real interactive shell starts with something like ESC[?2004h, and
+        hunting for the end of that sequence silently ate the whole history.
+        """
+        return bytes(session.ring)
+
+
+    # --- session lifecycle -----------------------------------------------------
+    def spawn(name, cols, rows):
+        if os.environ.get('TERMD_PTY_BACKEND') == 'socketpair':
+            return spawn_fake(name, cols, rows)
+        env = dict(os.environ)
+        env.setdefault('TERM', 'xterm-256color')
+        env.setdefault('COLORTERM', 'truecolor')
+        env.setdefault('LANG', 'C.UTF-8')
+        env.setdefault('LC_ALL', 'C.UTF-8')
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            try:
+                os.chdir(WORKDIR)
+            except OSError:
+                pass
+            shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+            try:
+                os.execve(shell, [shell], env)
+            except Exception:
+                os._exit(127)
+        set_winsize(fd, cols, rows)
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned pid=%d %dx%d' % (name, pid, cols, rows))
+        return session
+
+
+    def spawn_fake(name, cols, rows):
+        """Test backend: a socketpair instead of a pty.
+
+        The DSH sandbox cannot open /dev/ptmx, so the daemon's protocol, ring,
+        replay and lifecycle are exercised here against a plain shell over a socket
+        pair. Everything except the TIOCSWINSZ ioctl is the same code path.
+        """
+        parent, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.setsid()
+                os.close(parent.fileno())
+                for target in (0, 1, 2):
+                    os.dup2(child.fileno(), target)
+                os.chdir(WORKDIR)
+                shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+                os.execve(shell, [shell], dict(os.environ))
+            except Exception:
+                os._exit(127)
+        child.close()
+        fd = parent.detach()
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned (fake) pid=%d' % (name, pid))
+        return session
+
+
+    def signal_session(session, sig):
+        """Signal the session's process group, never our own.
+
+        A real pty session is its own session leader (pty.fork does setsid), so
+        killpg is safe there; the socketpair test backend is not, and a killpg on a
+        shared group would take the daemon (and its caller) down with it.
+        """
+        try:
+            pgid = os.getpgid(session.pid)
+        except OSError:
+            return
+        try:
+            if pgid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+            else:
+                os.kill(session.pid, sig)
+        except OSError:
+            pass
+
+
+    def kill_session(session, why='killed'):
+        name = session.name
+        signal_session(session, signal.SIGTERM)
+        time.sleep(0.15)
+        signal_session(session, signal.SIGKILL)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        try:
+            os.close(session.fd)
+        except OSError:
+            pass
+        for client in list(session.clients):
+            close_client(client)
+        sessions.pop(name, None)
+        log('session %s closed (%s)' % (name, why))
+
+
+    # --- client plumbing -------------------------------------------------------
+    MAX_CLIENT_BACKLOG = 4 * 1024 * 1024
+
+
+    def queue(client, data):
+        if not data:
+            return
+        # Flow control: a browser that cannot keep up is dropped (it reconnects and
+        # replays the ring) rather than letting one slow reader balloon the daemon's
+        # memory or stall every other client of the same session.
+        if len(client.outbuf) > MAX_CLIENT_BACKLOG:
+            log('dropping a client of %s: %d bytes of unsent output' % (client.session.name, len(client.outbuf)))
+            close_client(client)
+            return
+        client.outbuf += data
+        try:
+            sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+        except KeyError:
+            sel.register(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+
+
+    def flush_client(client):
+        while client.outbuf:
+            try:
+                sent = client.sock.send(bytes(client.outbuf[:65536]))
+            except BlockingIOError:
+                return
+            except OSError:
+                close_client(client)
+                return
+            if sent <= 0:
+                return
+            del client.outbuf[:sent]
+        if not client.outbuf:
+            try:
+                sel.modify(client.sock, selectors.EVENT_READ, ('client', client))
+            except KeyError:
+                pass
+
+
+    def close_client(client):
+        try:
+            sel.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+        if client.session is not None and client in client.session.clients:
+            client.session.clients.remove(client)
+
+
+    def broadcast(session, data):
+        for client in list(session.clients):
+            queue(client, data)
+
+
+    # --- connection handling ---------------------------------------------------
+    def read_header(conn):
+        conn.settimeout(5.0)
+        buf = b''
+        while b'\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise ValueError('eof')
+            buf += chunk
+            if len(buf) > HEADER_LIMIT:
+                raise ValueError('header too long')
+        line, rest = buf.split(b'\n', 1)
+        return json.loads(line.decode('utf-8')), rest
+
+
+    def fail(conn, message):
+        """Tell the user, not the protocol: the attach client relays raw bytes."""
+        try:
+            conn.sendall(('\r\n[terminal] ' + message + '\r\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def reply(conn, payload):
+        try:
+            conn.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def handle_connection(conn):
+        try:
+            header, rest = read_header(conn)
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        cmd = header.get('cmd')
+        if cmd == 'ping':
+            reply(conn, {'ok': True, 'mode': 'native', 'sessions': len(sessions), 'ringBytes': RING_BYTES})
+            return
+        if cmd == 'list':
+            reply(conn, {'ok': True, 'sessions': [
+                {'name': s.name, 'pid': s.pid, 'clients': len(s.clients), 'bytes': len(s.ring),
+                 'cols': s.cols, 'rows': s.rows, 'created': int(s.created)}
+                for s in sessions.values()
+            ]})
+            return
+        if cmd == 'selftest':
+            handle_selftest(conn)
+            return
+        if cmd == 'kill':
+            name = header.get('name') or ''
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            kill_session(session, 'client requested')
+            reply(conn, {'ok': True})
+            return
+
+        name = header.get('name') or ''
+        if not NAME_RE.match(name):
+            fail(conn, 'invalid session name')
+            return
+        cols = int(header.get('cols') or 120)
+        rows = int(header.get('rows') or 40)
+
+        if cmd == 'control':
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ, ('control', session))
+            return
+
+        if cmd != 'attach':
+            reply(conn, {'ok': False, 'error': 'unknown command'})
+            return
+
+        session = sessions.get(name)
+        if session is None:
+            if len(sessions) >= MAX_SESSIONS:
+                fail(conn, 'session limit reached (%d open tabs) - close a tab first' % MAX_SESSIONS)
+                return
+            session = spawn(name, cols, rows)
+        else:
+            set_winsize(session.fd, cols, rows)
+            session.cols, session.rows = cols, rows
+
+        conn.setblocking(False)
+        client = Client(conn, session, 'data')
+        session.clients.append(client)
+        sel.register(conn, selectors.EVENT_READ, ('client', client))
+        # Replay before live output: a client that attaches mid-stream must see the
+        # history first, then continue seamlessly.
+        queue(client, replay_bytes(session))
+        if rest:
+            try:
+                os.write(session.fd, rest)
+            except OSError:
+                pass
+        flush_client(client)
+
+
+    def handle_selftest(conn):
+        """Prove the real pty path end to end: spawn a shell, run a probe, read it.
+
+        Exposed through the terminal manager so a deployment can be verified with
+        one curl (no browser, no shell access to the pod).
+        """
+        name = '__selftest-%d' % int(time.time() * 1000)
+        if len(sessions) >= MAX_SESSIONS:
+            reply(conn, {'ok': False, 'error': 'session limit reached'})
+            return
+        session = spawn(name, 100, 30)
+        session_ref = [session]
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        out = bytearray()
+        try:
+            # The marker is assembled by the shell so the echoed command line does
+            # NOT contain it - only the command's output does.
+            os.write(session.fd, b"printf 'TERMD%s %s\\n' '-OK' \"$(stty size 2>/dev/null || echo no-tty)\"\n")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                ready, _, _ = select_select([session.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(session.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                # Feed the ring the same way on_pty_readable does, so the replay
+                # assertion below exercises the real production path.
+                ring_append(session, chunk)
+                # The echoed command line carries "TERMD%s", the command's output
+                # carries "TERMD-OK": matching the latter proves the shell RAN it.
+                if b'TERMD-OK' in out:
+                    break
+        finally:
+            kill_session(session, 'selftest')
+        text = out.decode('utf-8', 'replace')
+        # Replay is the path that broke once (a "skip partial escape" heuristic ate
+        # the whole ring), so the selftest asserts it on every deployment.
+        replay = replay_bytes(session_ref[0]).decode('utf-8', 'replace') if session_ref[0] is not None else ''
+        reply(conn, {
+            'ok': 'TERMD-OK' in text and 'TERMD-OK' in replay,
+            'ran': 'TERMD-OK' in text,
+            'replayOk': 'TERMD-OK' in replay,
+            'backend': os.environ.get('TERMD_PTY_BACKEND', 'pty'),
+            'shell': SHELL,
+            'output': text[-400:],
+            'replayBytes': len(replay),
+        })
+
+
+    def on_pty_readable(session):
+        try:
+            data = os.read(session.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                kill_session(session, 'pty closed')
+                return
+            raise
+        if not data:
+            kill_session(session, 'pty eof')
+            return
+        ring_append(session, data)
+        broadcast(session, data)
+
+
+    def on_client_readable(client):
+        try:
+            data = client.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            close_client(client)
+            return
+        if not data:
+            close_client(client)  # browser closed: the session stays alive
+            return
+        try:
+            os.write(client.session.fd, data)
+        except OSError:
+            close_client(client)
+
+
+    def on_control_readable(session, conn):
+        try:
+            data = conn.recv(8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            try:
+                sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line.decode('utf-8'))
+            except ValueError:
+                continue
+            if msg.get('cmd') == 'resize':
+                cols = int(msg.get('cols') or 0)
+                rows = int(msg.get('rows') or 0)
+                if cols > 0 and rows > 0:
+                    set_winsize(session.fd, cols, rows)
+                    session.cols, session.rows = cols, rows
+
+
+    def serve():
+        if os.path.exists(SOCKET_PATH):
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        listener.listen(64)
+        listener.setblocking(False)
+        sel.register(listener, selectors.EVENT_READ, ('listener', None))
+        log('listening on %s (ring=%dMB max=%d shell=%s)' % (SOCKET_PATH, RING_BYTES // (1024 * 1024), MAX_SESSIONS, SHELL))
+
+        def shutdown(_sig, _frame):
+            for session in list(sessions.values()):
+                kill_session(session, 'daemon shutdown')
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        while True:
+            for key, mask in sel.select(timeout=1.0):
+                kind, obj = key.data
+                try:
+                    if kind == 'listener':
+                        try:
+                            conn, _ = listener.accept()
+                        except BlockingIOError:
+                            continue
+                        handle_connection(conn)
+                    elif kind == 'pty':
+                        on_pty_readable(obj)
+                    elif kind == 'client':
+                        if mask & selectors.EVENT_WRITE:
+                            flush_client(obj)
+                        if mask & selectors.EVENT_READ:
+                            on_client_readable(obj)
+                    elif kind == 'control':
+                        on_control_readable(obj, key.fileobj)
+                except Exception:
+                    log('error handling %s:\n%s' % (kind, traceback.format_exc()))
+
+
+    if __name__ == '__main__':
+        serve()
+  term_attach.py: |
+    #!/usr/bin/env python3
+    """ttyd command: attach this pty to a daemon-owned session and shuttle bytes.
+
+    ttyd spawns this per browser connection. The daemon owns the actual shell, so
+    when this exits (browser closed) the session keeps running and a later attach
+    replays the history. Everything here is a raw byte pipe - no screen emulation.
+    """
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import sys
+    import tty
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+
+
+    def terminal_size():
+        try:
+            cols, rows = os.get_terminal_size(0)
+            return max(1, cols), max(1, rows)
+        except OSError:
+            return 120, 40
+
+
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(path)
+        return sock
+
+
+    def send_line(sock, payload):
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+
+
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+
+    def main():
+        name = sys.argv[1] if len(sys.argv) > 1 else 'main'
+        cols, rows = terminal_size()
+
+        try:
+            data = connect(SOCKET_PATH)
+        except OSError as exc:
+            sys.stdout.write('\r\n[terminal] session daemon is not running (%s)\r\n' % exc)
+            sys.stdout.flush()
+            return 1
+        send_line(data, {'cmd': 'attach', 'name': name, 'cols': cols, 'rows': rows})
+
+        try:
+            control = connect(SOCKET_PATH)
+            send_line(control, {'cmd': 'control', 'name': name})
+        except OSError:
+            control = None
+
+        try:
+            tty.setraw(0)
+        except Exception:
+            pass
+
+        def on_winch(_sig, _frame):
+            if control is None:
+                return
+            try:
+                c, r = terminal_size()
+                send_line(control, {'cmd': 'resize', 'cols': c, 'rows': r})
+            except OSError:
+                pass
+
+        def on_term(_sig, _frame):
+            try:
+                os.close(data.fileno())
+            except OSError:
+                pass
+            os._exit(0)
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_term)
+
+        data.setblocking(False)
+        stdin_fd = 0
+        while True:
+            try:
+                readable, _, _ = select.select([stdin_fd, data], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            if data in readable:
+                try:
+                    chunk = data.recv(65536)
+                except BlockingIOError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # daemon went away
+                write_all(1, chunk)
+            if stdin_fd in readable:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # browser closed: detach, leave the session running
+                try:
+                    data.sendall(chunk)
+                except OSError:
+                    return 0
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
+  termd.py: |
+    #!/usr/bin/env python3
+    """Per-unit persistent PTY daemon for the Terminals page ("native" mode).
+
+    One process per user unit. It OWNS the pty of every terminal tab, so a tab
+    survives the browser closing: ttyd (and the attach client it spawns) only ever
+    attach and detach. That is the whole point of this daemon - tmux used to hold
+    the pty open, and tmux is what made the terminal feel slow (it re-renders every
+    frame and owns the alternate screen, which kills xterm's own scrollback).
+
+    Output is kept in a bounded ring per session and replayed on attach, so a
+    reloaded page shows the history again without a screen multiplexer.
+
+    Protocol: unix socket, one JSON line to open a connection, then raw bytes.
+
+      {"cmd":"attach","name":"t-abc","cols":120,"rows":40}   -> raw bytes both ways
+      {"cmd":"control","name":"t-abc"}                       -> JSON lines (resize)
+      {"cmd":"list"} | {"cmd":"kill","name":...} | {"cmd":"ping"}
+
+    Environment: TERMD_SOCKET, TERMINAL_RING_MB, TERMINAL_MAX_SESSIONS, TERMD_SHELL,
+    TERMD_WORKDIR.
+    """
+    import errno
+    import fcntl
+    import json
+    import os
+    import pty
+    import re
+    import select
+    import selectors
+    import signal
+    import socket
+    import struct
+    import sys
+    import termios
+    import time
+    import traceback
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+    RING_BYTES = max(1, int(os.environ.get('TERMINAL_RING_MB', '16') or 16)) * 1024 * 1024
+    MAX_SESSIONS = max(1, int(os.environ.get('TERMINAL_MAX_SESSIONS', '6') or 6))
+    SHELL = os.environ.get('TERMD_SHELL', '/var/openwork/bin/openwork-login-shell')
+    WORKDIR = os.environ.get('TERMD_WORKDIR', '/workspace')
+    NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]{1,64}$')
+    HEADER_LIMIT = 8192
+
+    sessions = {}
+    sel = selectors.DefaultSelector()
+
+
+    def log(msg):
+        sys.stderr.write('[termd] ' + msg + '\n')
+        sys.stderr.flush()
+
+
+    def select_select(readers, _w, _x, timeout):
+        return select.select(readers, [], [], timeout)
+
+
+    def set_winsize(fd, cols, rows):
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', max(1, rows), max(1, cols), 0, 0))
+        except OSError:
+            pass
+
+
+    class Client(object):
+        __slots__ = ('sock', 'session', 'outbuf', 'kind')
+
+        def __init__(self, sock, session, kind):
+            self.sock = sock
+            self.session = session
+            self.outbuf = bytearray()
+            self.kind = kind
+
+
+    class Session(object):
+        __slots__ = ('name', 'pid', 'fd', 'ring', 'clients', 'cols', 'rows', 'created')
+
+        def __init__(self, name, pid, fd, cols, rows):
+            self.name = name
+            self.pid = pid
+            self.fd = fd
+            self.ring = bytearray()
+            self.clients = []
+            self.cols = cols
+            self.rows = rows
+            self.created = time.time()
+
+
+    # --- ring buffer -----------------------------------------------------------
+    def ring_append(session, data):
+        session.ring += data
+        overflow = len(session.ring) - RING_BYTES
+        if overflow <= 0:
+            return
+        # Cut on a line boundary and then past any escape sequence that is still
+        # open, so a replay never starts mid-CSI (which would paint garbage).
+        cut = session.ring.find(b'\n', overflow)
+        if cut < 0:
+            cut = overflow
+        else:
+            cut += 1
+        del session.ring[:cut]
+
+
+    def replay_bytes(session):
+        """The ring, verbatim.
+
+        ring_append already trims at a newline, so the buffer starts on a clean line
+        boundary and is safe to replay as-is. Do NOT try to "skip a partial escape"
+        here: a real interactive shell starts with something like ESC[?2004h, and
+        hunting for the end of that sequence silently ate the whole history.
+        """
+        return bytes(session.ring)
+
+
+    # --- session lifecycle -----------------------------------------------------
+    def spawn(name, cols, rows):
+        if os.environ.get('TERMD_PTY_BACKEND') == 'socketpair':
+            return spawn_fake(name, cols, rows)
+        env = dict(os.environ)
+        env.setdefault('TERM', 'xterm-256color')
+        env.setdefault('COLORTERM', 'truecolor')
+        env.setdefault('LANG', 'C.UTF-8')
+        env.setdefault('LC_ALL', 'C.UTF-8')
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            try:
+                os.chdir(WORKDIR)
+            except OSError:
+                pass
+            shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+            try:
+                os.execve(shell, [shell], env)
+            except Exception:
+                os._exit(127)
+        set_winsize(fd, cols, rows)
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned pid=%d %dx%d' % (name, pid, cols, rows))
+        return session
+
+
+    def spawn_fake(name, cols, rows):
+        """Test backend: a socketpair instead of a pty.
+
+        The DSH sandbox cannot open /dev/ptmx, so the daemon's protocol, ring,
+        replay and lifecycle are exercised here against a plain shell over a socket
+        pair. Everything except the TIOCSWINSZ ioctl is the same code path.
+        """
+        parent, child = socket.socketpair()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.setsid()
+                os.close(parent.fileno())
+                for target in (0, 1, 2):
+                    os.dup2(child.fileno(), target)
+                os.chdir(WORKDIR)
+                shell = SHELL if os.path.exists(SHELL) else '/bin/bash'
+                os.execve(shell, [shell], dict(os.environ))
+            except Exception:
+                os._exit(127)
+        child.close()
+        fd = parent.detach()
+        os.set_blocking(fd, False)
+        session = Session(name, pid, fd, cols, rows)
+        sessions[name] = session
+        sel.register(fd, selectors.EVENT_READ, ('pty', session))
+        log('session %s spawned (fake) pid=%d' % (name, pid))
+        return session
+
+
+    def signal_session(session, sig):
+        """Signal the session's process group, never our own.
+
+        A real pty session is its own session leader (pty.fork does setsid), so
+        killpg is safe there; the socketpair test backend is not, and a killpg on a
+        shared group would take the daemon (and its caller) down with it.
+        """
+        try:
+            pgid = os.getpgid(session.pid)
+        except OSError:
+            return
+        try:
+            if pgid and pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+            else:
+                os.kill(session.pid, sig)
+        except OSError:
+            pass
+
+
+    def kill_session(session, why='killed'):
+        name = session.name
+        signal_session(session, signal.SIGTERM)
+        time.sleep(0.15)
+        signal_session(session, signal.SIGKILL)
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        try:
+            os.close(session.fd)
+        except OSError:
+            pass
+        for client in list(session.clients):
+            close_client(client)
+        sessions.pop(name, None)
+        log('session %s closed (%s)' % (name, why))
+
+
+    # --- client plumbing -------------------------------------------------------
+    MAX_CLIENT_BACKLOG = 4 * 1024 * 1024
+
+
+    def queue(client, data):
+        if not data:
+            return
+        # Flow control: a browser that cannot keep up is dropped (it reconnects and
+        # replays the ring) rather than letting one slow reader balloon the daemon's
+        # memory or stall every other client of the same session.
+        if len(client.outbuf) > MAX_CLIENT_BACKLOG:
+            log('dropping a client of %s: %d bytes of unsent output' % (client.session.name, len(client.outbuf)))
+            close_client(client)
+            return
+        client.outbuf += data
+        try:
+            sel.modify(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+        except KeyError:
+            sel.register(client.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, ('client', client))
+
+
+    def flush_client(client):
+        while client.outbuf:
+            try:
+                sent = client.sock.send(bytes(client.outbuf[:65536]))
+            except BlockingIOError:
+                return
+            except OSError:
+                close_client(client)
+                return
+            if sent <= 0:
+                return
+            del client.outbuf[:sent]
+        if not client.outbuf:
+            try:
+                sel.modify(client.sock, selectors.EVENT_READ, ('client', client))
+            except KeyError:
+                pass
+
+
+    def close_client(client):
+        try:
+            sel.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+        if client.session is not None and client in client.session.clients:
+            client.session.clients.remove(client)
+
+
+    def broadcast(session, data):
+        for client in list(session.clients):
+            queue(client, data)
+
+
+    # --- connection handling ---------------------------------------------------
+    def read_header(conn):
+        conn.settimeout(5.0)
+        buf = b''
+        while b'\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise ValueError('eof')
+            buf += chunk
+            if len(buf) > HEADER_LIMIT:
+                raise ValueError('header too long')
+        line, rest = buf.split(b'\n', 1)
+        return json.loads(line.decode('utf-8')), rest
+
+
+    def fail(conn, message):
+        """Tell the user, not the protocol: the attach client relays raw bytes."""
+        try:
+            conn.sendall(('\r\n[terminal] ' + message + '\r\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def reply(conn, payload):
+        try:
+            conn.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+    def handle_connection(conn):
+        try:
+            header, rest = read_header(conn)
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        cmd = header.get('cmd')
+        if cmd == 'ping':
+            reply(conn, {'ok': True, 'mode': 'native', 'sessions': len(sessions), 'ringBytes': RING_BYTES})
+            return
+        if cmd == 'list':
+            reply(conn, {'ok': True, 'sessions': [
+                {'name': s.name, 'pid': s.pid, 'clients': len(s.clients), 'bytes': len(s.ring),
+                 'cols': s.cols, 'rows': s.rows, 'created': int(s.created)}
+                for s in sessions.values()
+            ]})
+            return
+        if cmd == 'selftest':
+            handle_selftest(conn)
+            return
+        if cmd == 'kill':
+            name = header.get('name') or ''
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            kill_session(session, 'client requested')
+            reply(conn, {'ok': True})
+            return
+
+        name = header.get('name') or ''
+        if not NAME_RE.match(name):
+            fail(conn, 'invalid session name')
+            return
+        cols = int(header.get('cols') or 120)
+        rows = int(header.get('rows') or 40)
+
+        if cmd == 'control':
+            session = sessions.get(name)
+            if session is None:
+                reply(conn, {'ok': False, 'error': 'no such session'})
+                return
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ, ('control', session))
+            return
+
+        if cmd != 'attach':
+            reply(conn, {'ok': False, 'error': 'unknown command'})
+            return
+
+        session = sessions.get(name)
+        if session is None:
+            if len(sessions) >= MAX_SESSIONS:
+                fail(conn, 'session limit reached (%d open tabs) - close a tab first' % MAX_SESSIONS)
+                return
+            session = spawn(name, cols, rows)
+        else:
+            set_winsize(session.fd, cols, rows)
+            session.cols, session.rows = cols, rows
+
+        conn.setblocking(False)
+        client = Client(conn, session, 'data')
+        session.clients.append(client)
+        sel.register(conn, selectors.EVENT_READ, ('client', client))
+        # Replay before live output: a client that attaches mid-stream must see the
+        # history first, then continue seamlessly.
+        queue(client, replay_bytes(session))
+        if rest:
+            try:
+                os.write(session.fd, rest)
+            except OSError:
+                pass
+        flush_client(client)
+
+
+    def handle_selftest(conn):
+        """Prove the real pty path end to end: spawn a shell, run a probe, read it.
+
+        Exposed through the terminal manager so a deployment can be verified with
+        one curl (no browser, no shell access to the pod).
+        """
+        name = '__selftest-%d' % int(time.time() * 1000)
+        if len(sessions) >= MAX_SESSIONS:
+            reply(conn, {'ok': False, 'error': 'session limit reached'})
+            return
+        session = spawn(name, 100, 30)
+        session_ref = [session]
+        try:
+            sel.unregister(session.fd)
+        except Exception:
+            pass
+        out = bytearray()
+        try:
+            # The marker is assembled by the shell so the echoed command line does
+            # NOT contain it - only the command's output does.
+            os.write(session.fd, b"printf 'TERMD%s %s\\n' '-OK' \"$(stty size 2>/dev/null || echo no-tty)\"\n")
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                ready, _, _ = select_select([session.fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(session.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                # Feed the ring the same way on_pty_readable does, so the replay
+                # assertion below exercises the real production path.
+                ring_append(session, chunk)
+                # The echoed command line carries "TERMD%s", the command's output
+                # carries "TERMD-OK": matching the latter proves the shell RAN it.
+                if b'TERMD-OK' in out:
+                    break
+        finally:
+            kill_session(session, 'selftest')
+        text = out.decode('utf-8', 'replace')
+        # Replay is the path that broke once (a "skip partial escape" heuristic ate
+        # the whole ring), so the selftest asserts it on every deployment.
+        replay = replay_bytes(session_ref[0]).decode('utf-8', 'replace') if session_ref[0] is not None else ''
+        reply(conn, {
+            'ok': 'TERMD-OK' in text and 'TERMD-OK' in replay,
+            'ran': 'TERMD-OK' in text,
+            'replayOk': 'TERMD-OK' in replay,
+            'backend': os.environ.get('TERMD_PTY_BACKEND', 'pty'),
+            'shell': SHELL,
+            'output': text[-400:],
+            'replayBytes': len(replay),
+        })
+
+
+    def on_pty_readable(session):
+        try:
+            data = os.read(session.fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                kill_session(session, 'pty closed')
+                return
+            raise
+        if not data:
+            kill_session(session, 'pty eof')
+            return
+        ring_append(session, data)
+        broadcast(session, data)
+
+
+    def on_client_readable(client):
+        try:
+            data = client.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            close_client(client)
+            return
+        if not data:
+            close_client(client)  # browser closed: the session stays alive
+            return
+        try:
+            os.write(client.session.fd, data)
+        except OSError:
+            close_client(client)
+
+
+    def on_control_readable(session, conn):
+        try:
+            data = conn.recv(8192)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:
+            try:
+                sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line.decode('utf-8'))
+            except ValueError:
+                continue
+            if msg.get('cmd') == 'resize':
+                cols = int(msg.get('cols') or 0)
+                rows = int(msg.get('rows') or 0)
+                if cols > 0 and rows > 0:
+                    set_winsize(session.fd, cols, rows)
+                    session.cols, session.rows = cols, rows
+
+
+    def serve():
+        if os.path.exists(SOCKET_PATH):
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        listener.listen(64)
+        listener.setblocking(False)
+        sel.register(listener, selectors.EVENT_READ, ('listener', None))
+        log('listening on %s (ring=%dMB max=%d shell=%s)' % (SOCKET_PATH, RING_BYTES // (1024 * 1024), MAX_SESSIONS, SHELL))
+
+        def shutdown(_sig, _frame):
+            for session in list(sessions.values()):
+                kill_session(session, 'daemon shutdown')
+            try:
+                os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        while True:
+            for key, mask in sel.select(timeout=1.0):
+                kind, obj = key.data
+                try:
+                    if kind == 'listener':
+                        try:
+                            conn, _ = listener.accept()
+                        except BlockingIOError:
+                            continue
+                        handle_connection(conn)
+                    elif kind == 'pty':
+                        on_pty_readable(obj)
+                    elif kind == 'client':
+                        if mask & selectors.EVENT_WRITE:
+                            flush_client(obj)
+                        if mask & selectors.EVENT_READ:
+                            on_client_readable(obj)
+                    elif kind == 'control':
+                        on_control_readable(obj, key.fileobj)
+                except Exception:
+                    log('error handling %s:\n%s' % (kind, traceback.format_exc()))
+
+
+    if __name__ == '__main__':
+        serve()
+  term_attach.py: |
+    #!/usr/bin/env python3
+    """ttyd command: attach this pty to a daemon-owned session and shuttle bytes.
+
+    ttyd spawns this per browser connection. The daemon owns the actual shell, so
+    when this exits (browser closed) the session keeps running and a later attach
+    replays the history. Everything here is a raw byte pipe - no screen emulation.
+    """
+    import json
+    import os
+    import select
+    import signal
+    import socket
+    import sys
+    import tty
+
+    SOCKET_PATH = os.environ.get('TERMD_SOCKET', '/tmp/openwork-termd.sock')
+
+
+    def terminal_size():
+        try:
+            cols, rows = os.get_terminal_size(0)
+            return max(1, cols), max(1, rows)
+        except OSError:
+            return 120, 40
+
+
+    def connect(path):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10.0)
+        sock.connect(path)
+        return sock
+
+
+    def send_line(sock, payload):
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+
+
+    def write_all(fd, data):
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+
+    def main():
+        name = sys.argv[1] if len(sys.argv) > 1 else 'main'
+        cols, rows = terminal_size()
+
+        try:
+            data = connect(SOCKET_PATH)
+        except OSError as exc:
+            sys.stdout.write('\r\n[terminal] session daemon is not running (%s)\r\n' % exc)
+            sys.stdout.flush()
+            return 1
+        send_line(data, {'cmd': 'attach', 'name': name, 'cols': cols, 'rows': rows})
+
+        try:
+            control = connect(SOCKET_PATH)
+            send_line(control, {'cmd': 'control', 'name': name})
+        except OSError:
+            control = None
+
+        try:
+            tty.setraw(0)
+        except Exception:
+            pass
+
+        def on_winch(_sig, _frame):
+            if control is None:
+                return
+            try:
+                c, r = terminal_size()
+                send_line(control, {'cmd': 'resize', 'cols': c, 'rows': r})
+            except OSError:
+                pass
+
+        def on_term(_sig, _frame):
+            try:
+                os.close(data.fileno())
+            except OSError:
+                pass
+            os._exit(0)
+
+        signal.signal(signal.SIGWINCH, on_winch)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGHUP, on_term)
+
+        data.setblocking(False)
+        stdin_fd = 0
+        while True:
+            try:
+                readable, _, _ = select.select([stdin_fd, data], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            if data in readable:
+                try:
+                    chunk = data.recv(65536)
+                except BlockingIOError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # daemon went away
+                write_all(1, chunk)
+            if stdin_fd in readable:
+                try:
+                    chunk = os.read(stdin_fd, 65536)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    return 0  # browser closed: detach, leave the session running
+                try:
+                    data.sendall(chunk)
+                except OSError:
+                    return 0
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
   terminal_manager.js: |
     import http from 'node:http'
     import fs from 'node:fs'
+    import net from 'node:net'
     import { execFile } from 'node:child_process'
 
     const PORT = parseInt(process.env.TERMINAL_MANAGER_PORT || '7683', 10)
@@ -6123,6 +10194,10 @@ data:
     const SESSION_NAME = /^[a-zA-Z0-9_.-]{1,64}$/
     const USER_SLUG = process.env.PREVIEW_USER_SLUG || ''
     const TMUX_TIMEOUT = 5000
+    // 'native' = the pty is owned by termd.py (no tmux); 'ttyd' = the historical
+    // ttyd + tmux stack. The page and this API both branch on it.
+    const TERMINAL_MODE = process.env.TERMINAL_MODE === 'native' ? 'native' : 'ttyd'
+    const TERMD_SOCKET = process.env.TERMD_SOCKET || '/tmp/openwork-termd.sock'
     const MAX_BODY_BYTES = 4096
 
     // One display format carries everything the scrollbar needs: the offset into
@@ -6312,8 +10387,66 @@ data:
       })
     }
 
+    // --- native-mode daemon ----------------------------------------------------
+    // termd.py owns the ptys. One JSON line opens a request; the daemon answers one
+    // JSON line and closes.
+    function termdRequest(payload, timeoutMs) {
+      return new Promise((resolve) => {
+        let settled = false
+        let buffer = ''
+        let sock = null
+        const timer = setTimeout(() => finish(null), timeoutMs || 4000)
+        function finish(value) {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          try {
+            if (sock) sock.destroy()
+          } catch (e) {
+            // already gone
+          }
+          resolve(value)
+        }
+        try {
+          sock = net.connect(TERMD_SOCKET)
+        } catch (e) {
+          finish(null)
+          return
+        }
+        sock.on('connect', () => {
+          try {
+            sock.write(JSON.stringify(payload) + '\n')
+          } catch (e) {
+            finish(null)
+          }
+        })
+        sock.on('data', (chunk) => {
+          buffer += chunk.toString('utf8')
+        })
+        sock.on('close', () => {
+          const line = buffer.trim().split('\n')[0]
+          try {
+            finish(JSON.parse(line))
+          } catch (e) {
+            finish(null)
+          }
+        })
+        sock.on('error', () => finish(null))
+      })
+    }
+
     // --- sessions --------------------------------------------------------------
     function listSessions() {
+      if (TERMINAL_MODE === 'native') {
+        return termdRequest({ cmd: 'list' }).then((reply) => {
+          if (!reply || !Array.isArray(reply.sessions)) return []
+          return reply.sessions.map((s) => s.name).filter((n) => !String(n).startsWith('__selftest')).sort()
+        })
+      }
+      return listTmuxSessions()
+    }
+
+    function listTmuxSessions() {
       return new Promise((resolve) => {
         execFile('tmux', ['list-sessions', '-F', '#{session_name}'], { timeout: 5000 }, (err, stdout) => {
           if (err && err.code === 1) {
@@ -6332,6 +10465,12 @@ data:
     }
 
     function killSession(name) {
+      if (TERMINAL_MODE === 'native') {
+        return termdRequest({ cmd: 'kill', name }).then((reply) => {
+          if (reply && reply.ok) return { ok: true }
+          return { ok: false, error: (reply && reply.error) || 'daemon unavailable' }
+        })
+      }
       return new Promise((resolve) => {
         execFile('tmux', ['kill-session', '-t', name], { timeout: 5000 }, (err) => {
           if (err) {
@@ -6359,6 +10498,7 @@ data:
           spaHtml = loadSpaHtml()
             .replaceAll('__PREVIEW_USER_SLUG__', USER_SLUG)
             .replace('__APP_HOME__', USER_SLUG ? `/${USER_SLUG}/` : '/')
+            .replace('__TERMINAL_MODE__', TERMINAL_MODE)
         }
         // Never cache the SPA: it is a subPath mount that only changes when the
         // unit re-stamps, and a heuristically-cached copy makes a chart upgrade
@@ -6369,7 +10509,24 @@ data:
       }
 
       if (subPath === '/api/healthz') {
-        json(res, 200, { ok: true })
+        if (TERMINAL_MODE !== 'native') {
+          json(res, 200, { ok: true, mode: TERMINAL_MODE })
+          return
+        }
+        const daemon = await termdRequest({ cmd: 'ping' })
+        json(res, 200, { ok: !!daemon, mode: TERMINAL_MODE, daemon })
+        return
+      }
+
+      // Proves the real pty path end to end without a browser or a shell in the
+      // pod: spawns a throwaway session, runs a probe in it, reads the answer.
+      if (subPath === '/api/selftest' && req.method === 'GET') {
+        if (TERMINAL_MODE !== 'native') {
+          json(res, 409, { ok: false, error: 'selftest is only meaningful in native mode' })
+          return
+        }
+        const result = await termdRequest({ cmd: 'selftest' }, 12000)
+        json(res, result && result.ok ? 200 : 500, result || { ok: false, error: 'daemon unavailable' })
         return
       }
 
@@ -6662,6 +10819,12 @@ data:
     }
     .sb:hover .sb-thumb { background: var(--accent); }
     .sb.dragging .sb-thumb { background: var(--accent); }
+    /* Native mode: termd.py owns the pty, there is no tmux copy mode to drive, and
+       xterm's own scrollback (and scrollbar) is the scroll UI. */
+    body.terminal-native .scrollctl { display: none; }
+    body.terminal-native .pane { width: 100%; }
+    body.terminal-native .sb { display: none; }
+
     .sb.idle { cursor: default; }
     .sb.idle .sb-thumb { display: none; }
     .sb.idle:hover .sb-track { background: transparent; }
@@ -6715,6 +10878,10 @@ data:
     <script>
     const API = '/terminal/api';
     const TERM_PATH = '/term/';
+    // Replaced by terminal_manager.js. Left literal (=> tmux/ttyd mode) on charts
+    // that still run the tmux stack.
+    const TERMINAL_MODE = '__TERMINAL_MODE__';
+    const NATIVE = TERMINAL_MODE === 'native';
     const PAGE_OVERLAP = 2;
     const FLUSH_DELAY = 40;
     const POLL_TICK = 400;
@@ -6790,6 +10957,7 @@ data:
     }
 
     function render(tab) {
+      if (NATIVE) return;   // xterm owns the scrollback and the scrollbar here
       const st = tab.state;
       const pos = (tab.dirty || tab.inFlight) ? tab.desired : st.position;
       const hist = st.history;
@@ -6954,6 +11122,7 @@ data:
     }
 
     function attachTerm(tab) {
+      if (NATIVE) return;   // no wheel/key interception: scrolling is local
       let doc = null;
       try { doc = tab.frame.contentDocument; } catch (e) { return; }
       if (!doc) return;
@@ -6984,7 +11153,11 @@ data:
       if (tab) {
         render(tab);
         attachTerm(tab);
-        void getState(tab).then(function (data) { if (data) adoptState(tab, data); });
+        if (NATIVE) {
+          focusTerm(tab);   // xterm owns scrolling here; no state to fetch
+        } else {
+          void getState(tab).then(function (data) { if (data) adoptState(tab, data); });
+        }
       }
     }
 
@@ -7007,7 +11180,7 @@ data:
       close.textContent = '✕';
       close.addEventListener('click', function (ev) {
         ev.stopPropagation();
-        destroyTab(name);
+        requestClose(name);
       });
       li.appendChild(span);
       li.appendChild(close);
@@ -7092,23 +11265,45 @@ data:
       select(name);
     }
 
+    // Closing a tab kills whatever runs in it, so ask first and only then act.
+    // The old order (DELETE, then navigate the iframe away) meant ttyd's own
+    // "Leave site?" guard appeared AFTER the session was already dead: cancelling
+    // that prompt could not undo anything, and the page had already replaced the
+    // tab with a fresh one.
+    function requestClose(name) {
+      const t = tabs.get(name);
+      if (!t) return;
+      const message = NATIVE
+        ? 'Close this terminal? Anything running in it is terminated.'
+        : 'Close this terminal? The tmux session and everything in it is terminated.';
+      if (!window.confirm(message)) return;
+      void destroyTab(name);
+    }
+
     async function destroyTab(name) {
       const t = tabs.get(name);
       if (!t) return;
-      try {
-        await fetch(API + '/sessions/' + encodeURIComponent(name), { method: 'DELETE' });
-      } catch (e) {
-        // ignore network errors; still remove the tab below
-      }
+      // Detach the UI first: the tab must disappear even if the request fails, and
+      // nothing below may resurrect it.
       if (t.flushTimer) clearTimeout(t.flushTimer);
-      t.frame.src = 'about:blank';
+      tabs.delete(name);
       t.li.remove();
       t.wrap.remove();
-      tabs.delete(name);
       if (active === name) {
+        active = null;
         const remaining = Array.from(tabs.keys());
         if (remaining.length) select(remaining[remaining.length - 1]);
         else ensurePanes();
+      }
+      try {
+        t.frame.src = 'about:blank';
+      } catch (e) {
+        // already gone
+      }
+      try {
+        await fetch(API + '/sessions/' + encodeURIComponent(name), { method: 'DELETE' });
+      } catch (e) {
+        // ignore network errors; the tab is gone either way
       }
     }
 
@@ -7141,6 +11336,7 @@ data:
     });
 
     setInterval(function () {
+      if (NATIVE) return;   // nothing to poll: no copy-mode position to track
       if (document.hidden) return;
       const tab = activeTab();
       if (!tab || tab.inFlight || tab.dirty) return;
@@ -7156,6 +11352,7 @@ data:
     });
 
     (async function init() {
+      if (NATIVE) document.body.classList.add('terminal-native');
       let sessions = [];
       try {
         const resp = await fetch(API + '/sessions');
