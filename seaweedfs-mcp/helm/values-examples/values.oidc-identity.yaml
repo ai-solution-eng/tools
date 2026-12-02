@@ -239,7 +239,7 @@ filerGate:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-filer-gate
-    tag: "v0.3.0"
+    tag: "v0.3.1"
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080
@@ -263,6 +263,10 @@ filerGate:
         clientExistingSecret: "seaweedfs-filer-gate-oidc"  # secret-scan:allow (Secret NAME, not a credential)
         clientExistingSecretKey: "clientSecret"
         providerUrl: "http://keycloak-headless.keycloak.svc.cluster.local:8080/realms/UA/.well-known/openid-configuration"
+        # Empty = the discovered value; set BOTH to skip discovery entirely. The
+        # token endpoint is called by the gate pod, so it must be the in-cluster URL.
+        authorizationEndpoint: ""
+        tokenEndpoint: ""
         redirectUri: ""
         scopes: "openid profile email"
         cookieName: "filer-gate-sso"
@@ -408,7 +412,7 @@ mcp:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-mcp
-    tag: "v0.3.0"
+    tag: "v0.3.1"
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080

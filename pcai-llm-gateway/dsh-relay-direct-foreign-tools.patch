@@ -1,0 +1,131 @@
+diff -ru a/packages/core/tool-registry-ptc/src/config.ts b/packages/core/tool-registry-ptc/src/config.ts
+--- a/packages/core/tool-registry-ptc/src/config.ts	2026-12-01 17:47:01.158813801 -0500
++++ b/packages/core/tool-registry-ptc/src/config.ts	2026-12-01 17:47:10.110126761 -0500
+@@ -7,10 +7,18 @@
+   maxSubCallsPerMinute: number
+   /** Maximum overlapping concurrency-safe program subcalls. */
+   maxParallelSubCalls: number
++  /**
++   * The model route executes tools this registry does not bind — gateway-relayed
++   * MCP tools offered alongside the program entry — so the prompt must not claim
++   * the entry is the only directly callable tool. Off (the default) keeps the
++   * program-only rule byte for byte.
++   */
++  directForeignTools: boolean
+ }
+ 
+ /** Validated timeout-based call allowance and concurrency; parallelism of one makes subcalls serial. */
+ export const Config: z<Partial<Config>, Config> = z.object({
+   maxSubCallsPerMinute: z.natural().min(1).default(1024),
+   maxParallelSubCalls: z.natural().min(1).default(10),
++  directForeignTools: z.boolean().default(false),
+ })
+diff -ru a/packages/core/tool-registry-ptc/src/index.ts b/packages/core/tool-registry-ptc/src/index.ts
+--- a/packages/core/tool-registry-ptc/src/index.ts	2026-12-01 17:47:01.159915131 -0500
++++ b/packages/core/tool-registry-ptc/src/index.ts	2026-12-01 17:47:22.419556998 -0500
+@@ -15,6 +15,16 @@
+ 
+ const PTC_ONLY_INSTRUCTION = `\`${RUN_CODE_NAME}\` is the only tool you can call directly — a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program.`
+ 
++/**
++ * The same rule for a route that ALSO executes tools this registry does not
++ * bind: a gateway relay runs MCP tools in-cluster and offers them in the same
++ * request, so claiming the program entry is the only directly callable tool is
++ * false — and a model that believes it wraps those calls inside a program and
++ * gets `TypeError: tools.<server>__<tool> is not a function`. Only used when
++ * `directForeignTools` is configured.
++ */
++const DIRECT_FOREIGN_TOOLS_INSTRUCTION = `\`${RUN_CODE_NAME}\` is the program entry for the tools the SDK below declares — call those from inside a program, never directly. This model route also executes tools the harness does not bind (gateway-relayed tools): those are called directly at top level, never from inside a program.`
++
+ /** Entry, runtime, and limits of one PTC registry. */
+ export interface PtcToolRegistryOptions {
+   /** Model-facing program entry name; a root registry uses `run_code`. */
+@@ -42,6 +52,8 @@
+   private readonly pipeline: ToolExecutionPipeline
+   private readonly calls: PtcCalls
+   private readonly entry: ToolDefinition
++  /** Whether the route executes unbound tools, so the prompt names the rule that applies. */
++  private readonly directForeignTools: boolean
+ 
+   /**
+    * @param ctx - owning context: policy events, runtime and working-directory lookup, and program cleanup on disposal.
+@@ -55,6 +67,7 @@
+   ) {
+     const runtime = options.runtime === undefined ? undefined : requireRuntimeLanguage(options.runtime)
+     const config = Config(options.config ?? {})
++    this.directForeignTools = config.directForeignTools
+     const name = options.name
+     this.bindingEntries = new ToolEntries(`PTC registry "${name}"`)
+     this.calls = new PtcCalls(ctx)
+@@ -176,7 +189,9 @@
+         name: 'tools:ptc-only',
+         order: ctx.systemPrompt.getSectionOrder('PTC_ONLY'),
+         interpolate: false,
+-        text: ({ toolStep }) => registry.declaredBy(toolStep) ? PTC_ONLY_INSTRUCTION : '',
++        text: ({ toolStep }) => registry.declaredBy(toolStep)
++          ? registry.directForeignTools ? DIRECT_FOREIGN_TOOLS_INSTRUCTION : PTC_ONLY_INSTRUCTION
++          : '',
+       })
+       yield ctx.systemPrompt.section({
+         name: 'tools:sdk',
+diff -ru a/packages/core/tool-registry-ptc/tests/ptc.spec.ts b/packages/core/tool-registry-ptc/tests/ptc.spec.ts
+--- a/packages/core/tool-registry-ptc/tests/ptc.spec.ts	2026-12-01 17:47:01.162419322 -0500
++++ b/packages/core/tool-registry-ptc/tests/ptc.spec.ts	2026-12-01 17:47:35.178002775 -0500
+@@ -75,6 +75,7 @@
+   mode?: 'native' | 'ptc'
+   maxSubCallsPerMinute?: number
+   maxParallelSubCalls?: number
++  directForeignTools?: boolean
+   runtime?: false | { language?: string }
+   toolOrder?: string[]
+ }
+@@ -88,6 +89,7 @@
+   const executor = options.mode === 'native' ? mountNativeRoot(ctx) : new PtcToolRegistry(ctx, { name: RUN_CODE_NAME, config: {
+     ...options.maxSubCallsPerMinute !== undefined ? { maxSubCallsPerMinute: options.maxSubCallsPerMinute } : {},
+     ...options.maxParallelSubCalls !== undefined ? { maxParallelSubCalls: options.maxParallelSubCalls } : {},
++    ...options.directForeignTools !== undefined ? { directForeignTools: options.directForeignTools } : {},
+   } })
+   if (executor instanceof PtcToolRegistry) executor.mountRoot()
+   let runtime: FakeRuntime | undefined
+@@ -536,6 +538,29 @@
+     expect(names.indexOf('tools:ptc-only')).toBeLessThan(names.indexOf('tools:sdk'))
+   })
+ 
++  it("mode 'ptc' with directForeignTools states the relay-aware rule instead of the run_code-only one", async () => {
++    const { ctx } = await setup({ mode: 'ptc', directForeignTools: true })
++    registerEcho(ctx)
++
++    const assembly = await assembleStep(ctx)
++    const rule = assembly.sections.find(section => section.name === 'tools:ptc-only')
++    expect(rule?.text).toContain('This model route also executes tools the harness does not bind')
++    expect(rule?.text).toContain('called directly at top level, never from inside a program')
++    // The false claim must be GONE on a relayed route: it is what makes a model
++    // wrap `prometheus__prom_query` inside a program and get "not a function".
++    expect(rule?.text).not.toContain('is the only tool you can call directly')
++  })
++
++  it("mode 'ptc' keeps the run_code-only rule when directForeignTools is off (the default)", async () => {
++    const { ctx } = await setup({ mode: 'ptc' })
++    registerEcho(ctx)
++
++    const assembly = await assembleStep(ctx)
++    const rule = assembly.sections.find(section => section.name === 'tools:ptc-only')
++    expect(rule?.text).toContain(`\`${RUN_CODE_NAME}\` is the only tool you can call directly`)
++    expect(rule?.text).not.toContain('gateway-relayed tools')
++  })
++
+   it('projects deeply nested output schemas into the PTC mode SDK without structured-clone recursion', async () => {
+     const { ctx } = await setup({ mode: 'ptc' })
+     let output: JsonSchemaNode = { type: 'string' }
+diff -ru a/packages/core/tool-registry-ptc/tests/run-code.spec.ts b/packages/core/tool-registry-ptc/tests/run-code.spec.ts
+--- a/packages/core/tool-registry-ptc/tests/run-code.spec.ts	2026-12-01 17:48:27.746997689 -0500
++++ b/packages/core/tool-registry-ptc/tests/run-code.spec.ts	2026-12-01 17:48:27.753178150 -0500
+@@ -293,7 +293,7 @@
+     duplicate.register(definition)
+     expect(() => duplicate.register(definition)).toThrow('tool "cua" is already registered in PTC registry "duplicate_program"')
+     expect(() => new PtcToolRegistry(ctx, { ...options, config: { maxParallelSubCalls: 0 } })).toThrow()
+-    expect(PtcToolRegistry.Config({})).toEqual({ maxSubCallsPerMinute: 1024, maxParallelSubCalls: 10 })
++    expect(PtcToolRegistry.Config({})).toEqual({ maxSubCallsPerMinute: 1024, maxParallelSubCalls: 10, directForeignTools: false })
+     expect(ctx.tools.get('duplicate_program')).toBeUndefined()
+   })
+ })

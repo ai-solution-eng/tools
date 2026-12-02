@@ -75,14 +75,77 @@ def test_quarter_and_year_agree_on_jan_first() -> None:
     assert _window_start(when, "quarter") == _window_start(when, "year") == datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def test_window_ordering_year_quarter_month_week_day() -> None:
-    # The wider the period, the earlier (or equal) the boundary — the same
-    # now must satisfy year <= quarter <= month <= week <= day.
-    now = datetime.now(UTC)
+@pytest.mark.parametrize(
+    "now",
+    [
+        # The straddle days the old chained assertion got wrong:
+        datetime(2026, 12, 1, 19, 21, tzinfo=UTC),  # week starts Mon Nov 30 — BEFORE the month
+        datetime(2026, 10, 1, 9, 0, tzinfo=UTC),  # week starts Mon Sep 28 — BEFORE Q4
+        datetime(2026, 1, 1, 0, 0, tzinfo=UTC),  # week starts Mon Dec 29 2025 — BEFORE the year
+        # ... plus ordinary days and the exact boundaries.
+        datetime(2026, 3, 2, 8, 0, tzinfo=UTC),
+        datetime(2026, 12, 31, 23, 59, 59, 999999, tzinfo=UTC),
+    ],
+)
+def test_each_window_starts_at_or_before_now_and_nested_periods_are_ordered(now: datetime) -> None:
+    """Every window starts at or before `now`; the NESTED periods are ordered.
+
+    WEEK is deliberately NOT in that chain. A week is not a sub-period of a
+    month, a quarter, or a year: the week containing 2026-12-01 starts Mon
+    2026-11-30, the one containing 2026-10-01 starts Mon 2026-09-28, and the one
+    containing 2026-01-01 starts Mon 2025-12-29. The previous version of this
+    test chained `month <= week` and failed on ~1 day in 7 (plus every New
+    Year's Day and every quarter/month start that is not a Monday). It must not
+    be "fixed" by clamping the week to the larger boundary — see
+    test_week_window_is_a_calendar_week_not_clipped_to_larger_periods.
+    """
     starts = {p: _window_start(now, p) for p in ("year", "quarter", "month", "week", "day")}
-    assert starts["year"] <= starts["quarter"] <= starts["month"] <= starts["week"] <= starts["day"]
-    for ws in starts.values():
-        assert ws.tzinfo is UTC
+    assert starts["year"] <= starts["quarter"] <= starts["month"] <= starts["day"]
+    assert starts["week"] <= starts["day"]
+    for period, ws in starts.items():
+        assert ws.tzinfo is UTC, period
+        assert ws <= now, period
+
+
+@pytest.mark.parametrize(
+    ("now", "week_start", "bigger_period", "bigger_start"),
+    [
+        # 2026-12-01 is a Tuesday: the ISO week starts Mon 2026-11-30.
+        (
+            datetime(2026, 12, 1, 19, 21, tzinfo=UTC),
+            datetime(2026, 11, 30, tzinfo=UTC),
+            "month",
+            datetime(2026, 12, 1, tzinfo=UTC),
+        ),
+        # 2026-10-01 is a Thursday: the week starts Mon 2026-09-28, before Q4.
+        (
+            datetime(2026, 10, 1, 9, 0, tzinfo=UTC),
+            datetime(2026, 9, 28, tzinfo=UTC),
+            "quarter",
+            datetime(2026, 10, 1, tzinfo=UTC),
+        ),
+        # 2026-01-01 is a Thursday: the week starts Mon 2025-12-29, before the YEAR.
+        (
+            datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+            datetime(2025, 12, 29, tzinfo=UTC),
+            "year",
+            datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+    ],
+)
+def test_week_window_is_a_calendar_week_not_clipped_to_larger_periods(
+    now: datetime, week_start: datetime, bigger_period: str, bigger_start: datetime
+) -> None:
+    """A weekly budget window is the CALENDAR week, even when it starts before
+    the enclosing month/quarter/year.
+
+    Clamping it to the larger boundary would silently SHORTEN a weekly budget
+    (and the 7-day spend SUM behind it) on exactly the days an operator is most
+    likely to be reading a spend chart.
+    """
+    assert _window_start(now, "week") == week_start
+    assert _window_start(now, bigger_period) == bigger_start
+    assert week_start < bigger_start
 
 
 def test_quarter_boundary_is_oct_first_for_q4() -> None:

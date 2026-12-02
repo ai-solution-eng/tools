@@ -253,7 +253,7 @@ filerGate:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-filer-gate
-    tag: "v0.3.0"
+    tag: "v0.3.1"
     pullPolicy: IfNotPresent
   # Stateless (session rides an HttpOnly cookie), so more than one is safe.
   replicas: 1
@@ -293,6 +293,13 @@ filerGate:
         # In-cluster discovery URL (plain HTTP). The public issuer is only ever
         # claim-compared, never fetched.
         providerUrl: ""
+        # Endpoint overrides for a non-Keycloak IdP. Empty = use the discovered
+        # value; setting BOTH skips discovery entirely (one alone still leaves the
+        # other to discovery). The token endpoint is called by the gate pod, so on
+        # an in-cluster IdP it must be the in-cluster URL - the browser only ever
+        # follows the authorization endpoint.
+        authorizationEndpoint: ""
+        tokenEndpoint: ""
         redirectUri: ""
         scopes: "openid profile email"
         cookieName: "filer-gate-sso"
@@ -392,7 +399,7 @@ mcp:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-mcp
-    tag: "v0.3.0"
+    tag: "v0.3.1"
     pullPolicy: IfNotPresent
   replicas: 1
   # The image binds 8080; the render refuses anything else rather than shipping a

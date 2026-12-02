@@ -2969,6 +2969,191 @@ def test_hybrid_meta_tool_is_not_rendered_as_a_client_tool_call(monkeypatch) -> 
     assert '"name": "pcai_tools"' not in text
 
 
+# --- promotion stickiness (2026-12-01) ------------------------------------
+#
+# The promoted set used to be a function local of relay_stream(), so it died
+# with the HTTP request: a harness step that ended in a handback restarted the
+# next step at meta-tools-only while the model's own history still showed the
+# server's tools answering. Models that skipped the re-describe then had
+# nothing callable but the client's tool (measured live 2026-12-01: seven no-op
+# run_code steps, then a relay call wrapped INSIDE the program ->
+# "tools.prometheus__prom_query is not a function"). These tests pin that the
+# memory survives a request, stays scoped to one conversation, and expires.
+
+
+def _sticky_env(monkeypatch, *, ttl: float = 900.0) -> dict:
+    """Hybrid surface + sticky promotion, with the durable store faked.
+
+    The store itself (SQL, TTL filter, fail-open) is pinned in
+    tests/test_tool_promote_store.py; here the subject is the WIRING: that a
+    promotion is loaded at request start, saved on describe, and scoped to one
+    conversation.
+    """
+    from pcai_llm.config import settings
+
+    monkeypatch.setattr(settings, "tool_relay_surface", "hybrid", raising=False)
+    monkeypatch.setattr(settings, "tool_promote_ttl_s", ttl, raising=False)
+
+    async def fake_settle(*a, **k):
+        return None
+
+    async def fake_trace(*a, **k):
+        return None
+
+    async def fake_budgets(key_id, model, est):
+        from pcai_llm.core.budgets import GateResult
+
+        return GateResult(True)
+
+    monkeypatch.setattr(toolrelay, "settle", fake_settle)
+    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
+
+    memory: dict[tuple[str, str], set[str]] = {}
+    seen_ttl: list[float] = []
+
+    async def fake_load(key_id, thread, ttl_s):
+        seen_ttl.append(ttl_s)
+        return set(memory.get((str(key_id), str(thread)), set()))
+
+    async def fake_save(key_id, thread, servers):
+        memory[(str(key_id), str(thread))] = set(servers)
+
+    monkeypatch.setattr(toolrelay.tool_promote_store, "load", fake_load)
+    monkeypatch.setattr(toolrelay.tool_promote_store, "save", fake_save)
+    return {"memory": memory, "seen_ttl": seen_ttl}
+
+
+def _describe_model(server: str) -> list[dict]:
+    return [
+        {
+            "content": None,
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "function": {
+                        "name": "pcai_tools",
+                        "arguments": json.dumps({"action": "describe", "server": server}),
+                    },
+                }
+            ],
+        },
+        {"content": "done"},
+    ]
+
+
+def _names(offered: list, call: int) -> list[str]:
+    return [t["function"]["name"] for t in offered[call]]
+
+
+def test_promotion_survives_the_next_request(monkeypatch) -> None:
+    """Request 2 (the next harness step) already offers the server's tools.
+
+    This is the fix for the live loop: the model did the discovery once, and
+    the following step — a NEW HTTP request — must not restart at
+    meta-tools-only while the transcript still shows the tools working.
+    """
+    import uuid
+
+    _sticky_env(monkeypatch)
+    key = uuid.uuid4()
+    messages = [{"role": "user", "content": "how much storage is free?"}]
+    grants = {("logsearch", "search_logs")}
+
+    first: list = []
+    text, _ = _stream_relay(
+        _describe_model("logsearch"), [], grants=grants, offered=first, key_id=key, messages=messages
+    )
+    assert _names(first, 0) == ["pcai_tools"]
+    assert "logsearch__search_logs" in _names(first, 1)
+    # the ritual is now VISIBLE in the reasoning stream
+    assert "[relay] promoted logsearch" in text
+
+    second: list = []
+    _stream_relay([{"content": "done"}], [], grants=grants, offered=second, key_id=key, messages=messages)
+    assert "logsearch__search_logs" in _names(second, 0)
+
+
+def test_promotion_is_scoped_to_one_conversation(monkeypatch) -> None:
+    """A different conversation on the same key starts cold."""
+    import uuid
+
+    _sticky_env(monkeypatch)
+    key = uuid.uuid4()
+    grants = {("logsearch", "search_logs")}
+
+    _stream_relay(
+        _describe_model("logsearch"),
+        [],
+        grants=grants,
+        offered=[],
+        key_id=key,
+        messages=[{"role": "user", "content": "conversation A"}],
+    )
+
+    second: list = []
+    _stream_relay(
+        [{"content": "done"}],
+        [],
+        grants=grants,
+        offered=second,
+        key_id=key,
+        messages=[{"role": "user", "content": "conversation B"}],
+    )
+    assert _names(second, 0) == ["pcai_tools"]
+
+
+def test_promotion_ttl_zero_restores_per_request_behaviour(monkeypatch) -> None:
+    """Rollback path: 0.0 means the old per-request surface, byte for byte."""
+    import uuid
+
+    _sticky_env(monkeypatch, ttl=0.0)
+    key = uuid.uuid4()
+    messages = [{"role": "user", "content": "go"}]
+    grants = {("logsearch", "search_logs")}
+
+    _stream_relay(_describe_model("logsearch"), [], grants=grants, offered=[], key_id=key, messages=messages)
+    second: list = []
+    _stream_relay([{"content": "done"}], [], grants=grants, offered=second, key_id=key, messages=messages)
+    assert _names(second, 0) == ["pcai_tools"]
+
+
+def test_promotion_load_asks_for_the_configured_ttl(monkeypatch) -> None:
+    """The relay passes the configured window to the store; the store owns
+    expiry (its SQL filters on updated_at — pinned in
+    tests/test_tool_promote_store.py, so this wiring cannot silently ask for
+    an infinite window)."""
+    import uuid
+
+    env = _sticky_env(monkeypatch, ttl=123.0)
+    key = uuid.uuid4()
+    _stream_relay(
+        _describe_model("logsearch"),
+        [],
+        grants={("logsearch", "search_logs")},
+        offered=[],
+        key_id=key,
+        messages=[{"role": "user", "content": "go"}],
+    )
+    assert env["seen_ttl"] == [123.0]
+
+
+def test_keyless_requests_are_never_remembered(monkeypatch) -> None:
+    """No key, no tenant to attribute the memory to — stays per-request."""
+    env = _sticky_env(monkeypatch)
+    grants = {("logsearch", "search_logs")}
+    messages = [{"role": "user", "content": "go"}]
+
+    _stream_relay(_describe_model("logsearch"), [], grants=grants, offered=[], messages=messages)
+    assert env["memory"] == {}
+    assert env["seen_ttl"] == []
+
+    second: list = []
+    _stream_relay([{"content": "done"}], [], grants=grants, offered=second, messages=messages)
+    assert _names(second, 0) == ["pcai_tools"]
+
+
 def test_discovery_budget_bounds_a_spinner_but_allows_real_discovery() -> None:
     """Discovery is exempt from the identical-call abort, but NOT unbounded.
 

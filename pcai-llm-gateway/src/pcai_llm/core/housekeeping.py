@@ -26,7 +26,15 @@ import time
 from ..config import settings
 from ..db import db
 from ..routing.router import router as model_router
-from . import context_window, embedcache, response_cache, toolcompress_store, trace_payloads, upstream_auth
+from . import (
+    context_window,
+    embedcache,
+    response_cache,
+    tool_promote_store,
+    toolcompress_store,
+    trace_payloads,
+    upstream_auth,
+)
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +109,19 @@ async def _sweep_once() -> None:
                 log.info("housekeeping: pruned %d compressed tool results", reclaimed)
     except Exception:
         log.debug("housekeeping: tool_compress_store prune skipped", exc_info=True)
+
+    # 1d-2) relay promotion memory (2026-12-01): one row per (key,
+    #       conversation) that discovered a server with pcai_tools describe.
+    #       The LOOKUP already ignores rows older than tool_promote_ttl_s, so
+    #       this is pure reclamation — a missed sweep can only leave a row
+    #       that nobody will ever match again.
+    try:
+        if settings.tool_promote_ttl_s > 0:
+            reclaimed = await tool_promote_store.prune(settings.tool_promote_ttl_s)
+            if reclaimed:
+                log.info("housekeeping: pruned %d relay promotion rows", reclaimed)
+    except Exception:
+        log.debug("housekeeping: tool_promote_store prune skipped", exc_info=True)
 
     # 1e) agent trace payloads (2026-11-23): tool arguments and results, the
     #     highest-sensitivity rows the gateway stores — everything the fleet

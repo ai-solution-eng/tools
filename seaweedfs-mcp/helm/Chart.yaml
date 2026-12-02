@@ -2,7 +2,7 @@ apiVersion: v2
 name: seaweedfs
 description: SeaweedFS - distributed object store with an S3-compatible gateway, ported for HPE Private Cloud AI
 type: application
-version: 0.3.0
+version: 0.3.1
 appVersion: "4.55"
 keywords:
   - seaweedfs

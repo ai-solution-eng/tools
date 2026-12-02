@@ -21,7 +21,7 @@ The S3 host is deliberately *not* behind PCAI SSO: a SigV4 client cannot follow 
 |---|---|---|---|
 | Platform SSO + admin key (default) | `true` | `key` | SSO admits the person, then the gate's key-entry page |
 | Admin key only | `false` | `key` | the key-entry page, no SSO |
-| SSO only (no prompt) | `false` | `oidc` | SSO, admitted only if in `adminGroups`; key kept for break-glass |
+| SSO only (no prompt) | `false` | `oidc` | the gate's sign-in page: SSO as the primary button, the admin-key form folded under it; admitted only if in `adminGroups` |
 
 **Why the default is two prompts.** The oauth2-proxy policy proves the person is a PCAI user; it says nothing about whether they may browse *this* store. The gate's admin key is the store-level authorisation, and keeping it as a separate credential means a PCAI account alone does not grant object access. It is also the pattern the other PCAI applications in this fleet use.
 
@@ -62,7 +62,7 @@ kubectl get secret seaweedfs-filer-gate -n seaweedfs \
 | `Authorization: Bearer <key>` | any method | `curl -H "Authorization: Bearer $KEY" …` |
 | `?key=<key>` | `mode: key`, `GET` only | `curl "https://seaweedfs.<domain>/buckets?key=$KEY"` |
 
-In `key` mode, a browser `GET` with no credential is redirected to **`/__gate/login`** — a small branded page with one field for the admin key — which on success plants an `HttpOnly` session cookie and sends the browser back to where it was going. Every other client still gets **401** with `WWW-Authenticate: Basic realm="SeaweedFS"` (so `curl`, probes and scripts keep a machine-checkable contract), and the browser's native dialog remains the fallback if someone cancels the page. The cookie exists because the key arrives in a form body rather than an `Authorization` header: a proxy in front that rewrites `Authorization` cannot break it. A wrong key and no key are the same answer — the gate does not disclose which. (In `oidc` mode a browser `GET` with no credential is redirected to `/oauth/login` instead, and a verified token outside `adminGroups` is `403`; the admin key is still accepted on every method.)
+In `key` mode, a browser `GET` with no credential is redirected to **`/__gate/login`** — a small branded page with one field for the admin key — which on success plants an `HttpOnly` session cookie and sends the browser back to where it was going. Every other client still gets **401** with `WWW-Authenticate: Basic realm="SeaweedFS"` (so `curl`, probes and scripts keep a machine-checkable contract), and the browser's native dialog remains the fallback if someone cancels the page. The cookie exists because the key arrives in a form body rather than an `Authorization` header: a proxy in front that rewrites `Authorization` cannot break it. A wrong key and no key are the same answer — the gate does not disclose which. (In `oidc` mode a browser navigation with no credential — or with a session cookie that no longer verifies — lands on that same page, where the SSO button is the primary way in and the admin-key form is folded under `Use the admin key instead` (§ 3); a `GET` that is not a navigation (`curl`, a script) is redirected to `/oauth/login` instead, and a verified token outside `adminGroups` is `403`. The admin key is still accepted on every method.)
 
 **Why a file and not an env var.** The kubelet refreshes a mounted Secret in place, so a rotated key reaches a running gate pod on the next request, with no restart. `GATE_ADMIN_KEY` (inline env) exists as a fallback and is never unioned with the file: env is a process-start snapshot, so a key *removed* from the Secret would otherwise keep authenticating.
 
@@ -74,7 +74,7 @@ In `key` mode, a browser `GET` with no credential is redirected to **`/__gate/lo
 
 ## 3. Browser SSO — `filerGate.auth.mode: oidc`
 
-In `oidc` mode the gate is an OIDC **client** of the Keycloak `UA` realm. The browser does a standard authorization-code flow with PKCE; the CSRF `state` rides a short-lived HttpOnly cookie, so the gate stays stateless across replicas and any pod can serve any request.
+In `oidc` mode the gate is an OIDC **client** of the Keycloak `UA` realm. The browser does a standard authorization-code flow with PKCE; the CSRF `state` rides a short-lived HttpOnly cookie, so the gate stays stateless across replicas and any pod can serve any request. The entry point is the sign-in page (`/__gate/login`, § 2): it shows the SSO button whenever the browser flow is fully usable (`authenticator.oidc_login_enabled`) and folds the admin-key form under `Use the admin key instead` when an admin key is also configured — SSO stays primary, but a broken IdP is never a locked door. With neither usable the page says so instead of rendering a dead end.
 
 | Route | Purpose |
 |---|---|
@@ -92,14 +92,22 @@ In `oidc` mode the gate is an OIDC **client** of the Keycloak `UA` realm. The br
 | `filerGate.auth.oidc.sso.clientId` | `ua` | OAuth client id used for the code flow |
 | `filerGate.auth.oidc.sso.clientExistingSecret` / `…Key` | `""` / `clientSecret` | where the client secret lives; empty = the chart-generated gate Secret |
 | `filerGate.auth.oidc.sso.providerUrl` | `""` | in-cluster discovery URL (plain HTTP), e.g. `http://keycloak.<ns>.svc:8080/realms/UA` |
+| `filerGate.auth.oidc.sso.authorizationEndpoint` | `""` | explicit authorization endpoint; with `tokenEndpoint` set too, discovery is skipped entirely (non-Keycloak IdP) |
+| `filerGate.auth.oidc.sso.tokenEndpoint` | `""` | explicit token endpoint — the one the **gate pod** calls; set alone it pins just the server-side exchange |
 | `filerGate.auth.oidc.sso.redirectUri` | `""` | empty derives `https://<ezua.virtualService.endpoint>/oauth/oidc/callback` |
 | `filerGate.auth.oidc.sso.cookieSecure` | `true` | the session cookie is HTTPS-only; leave it on |
 
 **Authorisation is a group intersection.** A request is admitted when the token verifies (signature via JWKS, `iss`, `aud`, `exp`, RFC 9068 `typ`) **and** the token's groups claim intersects `adminGroups` — or, when the identity policy is configured, when one of its groups is a policy admin or carries a grant (§ 3a). A verified token outside those groups gets **403** — not a redirect, not a downgrade to anonymous. That distinction matters: a 403 tells the user they are authenticated but not authorised, where a 401-with-challenge would pop a basic-auth dialog they cannot satisfy.
 
-**The discovery URL is in-cluster and plain HTTP.** The public issuer URL is only ever *claim-compared*, never fetched, so a platform-CA TLS gap between the gate and Keycloak cannot break sign-in. The token endpoint is reached through the same in-cluster URL.
+**The discovery URL is in-cluster and plain HTTP.** The public issuer URL is only ever *claim-compared*, never fetched, so a platform-CA TLS gap between the gate and Keycloak cannot break sign-in. The token endpoint is reached through the same in-cluster URL — including when Keycloak advertises the public origin anyway, see below.
 
 **The client secret is env-sourced** (`secretKeyRef`), unlike the admin key: rotating it requires a gate pod restart. The admin key does not.
+
+### The token endpoint is pinned to the discovery origin
+
+A Keycloak started with `--hostname=<public host>` serves its `.well-known` document over the in-cluster URL while advertising the **public** origin for every endpoint in it. The gate then POSTed the authorization-code exchange to the ingress host *from inside the pod*, where it hung for the whole `urllib` timeout — the observed log line is `OIDC SSO code exchange failed (URLError: <urlopen error timed out>)` — and every sign-in landed on `/?sso=error` (2026-12-01).
+
+When the provider URL is a private/in-cluster origin (`.svc`, `.svc.cluster.local`, `.local`, RFC 1918, loopback), `provider_config()` rewrites the **token** endpoint onto that origin, path preserved, and logs one INFO line the first time (`gate/src/filer_gate/oidc_sso.py` `_pin_to_provider_origin`). The authorization endpoint is deliberately *not* rewritten — it is a browser redirect target and must stay public — a public provider URL is never touched, and an explicit `filerGate.auth.oidc.sso.tokenEndpoint` always wins over the pin.
 
 ---
 

@@ -323,6 +323,21 @@ class Settings(BaseSettings):
     # cannot see a tool will not call it. Flip per site, after watching a
     # turn actually discover and use a server, not on faith.
     tool_relay_surface: str = "full"
+    # --- promotion stickiness (2026-12-01) -------------------------------
+    # In "hybrid" the model must call pcai_tools describe <server> before that
+    # server's real tools are offered. That promotion used to live for ONE
+    # HTTP request, i.e. one client step: the next step restarted at
+    # meta-tools-only, while the model's own history still showed the server's
+    # tools working. A model that skips the re-describe then has nothing to
+    # call but the client's own tool (measured live: a harness turn emitted
+    # no-op run_code calls for 7 steps, then wrapped a relay call inside the
+    # program and got "tools.prometheus__prom_query is not a function").
+    # Now the promoted set is remembered per (key, conversation) for this
+    # many seconds, so discovery is paid once per conversation instead of
+    # once per step. 0.0 = the old per-request behaviour, byte for byte.
+    # Grants are still re-checked on every request (load_grants is uncached),
+    # so a remembered server that was de-granted simply contributes no tools.
+    tool_promote_ttl_s: float = 900.0
     # 16 MODEL rounds (not tool calls — a round may batch several parallel
     # calls): a serial research turn (search, then a fetch per page, then
     # synthesize) burns ~1 round per call and exhausted 8 mid-research. The

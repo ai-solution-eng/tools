@@ -1135,6 +1135,16 @@
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between;margin-bottom:8px">
         <h3 style="margin:0">Usage over time</h3>
         <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <!-- What a line PAIR is: one user (who spent it) or one model (what
+               spent it). Two different questions from the same ledger read —
+               the chargeback view and the capacity view. -->
+          <label style="flex-direction:row;align-items:center;gap:6px;font-size:12px">split
+            <select id="u-chart-dim">
+              <option value="user" selected>by user</option>
+              <option value="model">by model</option>
+              <option value="pair">by user × model</option>
+            </select>
+          </label>
           <label style="flex-direction:row;align-items:center;gap:6px;font-size:12px">bucket
             <select id="u-chart-bucket">
               <option value="auto" selected>auto</option>
@@ -5055,6 +5065,31 @@ function uChartNiceMax(v) {
 // Default visibility: the top N users by TOTAL tokens. With 40 users on the
 // server the chart would otherwise be 80 lines of noise; the legend's
 // checkboxes are how the rest come back.
+// The dimension the chart is split by. The server groups by user by default
+// and by model on request; the wire carries `label` either way, which is why
+// nothing below has to care which one it got.
+function uChartDim() {
+  const sel = $('u-chart-dim');
+  const v = sel ? sel.value : 'user';
+  // Whitelisted, not passed through: the server 400s an unknown dimension, and
+  // a stale <option> in a cached page must not turn into a broken chart.
+  return v === 'model' || v === 'pair' ? v : 'user';
+}
+
+// How the caption names what a series IS. The chart does not care — every
+// series carries `label` — but 'top 8 of 40 users' would be a lie on a
+// pair split, where the same 40 rows are 40 user·model combinations.
+function uChartDimWords(d) {
+  const dim = (d && d.dimension) || 'user';
+  if (dim === 'model') return { one: 'model', many: 'models' };
+  if (dim === 'pair') return { one: 'user × model pair', many: 'user × model pairs' };
+  return { one: 'user', many: 'users' };
+}
+
+function uChartSeriesLabel(s) {
+  return (s && (s.label || s.user_name || s.model || s.user_id)) || '(unnamed)';
+}
+
 function uChartDefaults(series) {
   const order = series.map((s, i) => ({ i: i, tot: (+s.total_input_uncached || 0) + (+s.total_output || 0) }))
     .sort((a, b) => b.tot - a.tot);
@@ -5177,13 +5212,13 @@ function uChartSvg(d, W) {
 function uChartLegendHtml(d) {
   const series = d.series || [];
   const ctl = '<span style="display:flex;gap:4px;align-items:center">' +
-    '<button class="ghost mini" type="button" data-u-chart-all="all" title="Show every user">all</button>' +
-    '<button class="ghost mini" type="button" data-u-chart-all="none" title="Hide every user">none</button>' +
+    '<button class="ghost mini" type="button" data-u-chart-all="all" title="Show every series">all</button>' +
+    '<button class="ghost mini" type="button" data-u-chart-all="none" title="Hide every series">none</button>' +
     '</span>';
   const rows = series.map((s, i) => {
     const col = U_CHART_COLORS[i % U_CHART_COLORS.length];
     const on = !uChartState.hidden.has(i);
-    const name = s.user_name || s.user_id || '(unnamed user)';
+    const name = uChartSeriesLabel(s);
     return '<label class="u-chart-key' + (on ? '' : ' off') + '" title="' + esc(name) + ' — solid: cache-free input tokens, dashed: output tokens">' +
       '<input type="checkbox" data-u-chart-user="' + i + '"' + (on ? ' checked' : '') + '>' +
       '<span class="u-chart-sw"><i style="border-top-color:' + esc(col) + '"></i>' +
@@ -5197,6 +5232,8 @@ function uChartLegendHtml(d) {
 
 function uChartCaption(d) {
   const parts = [];
+  const dimWords = uChartDimWords(d);
+  parts.push('split by ' + (d.dimension === 'pair' ? 'user × model' : dimWords.one));
   parts.push('bucket: ' + (d.bucket || uChartState.bucket || 'auto'));
   if (d.window && d.window.since) {
     const from = new Date(d.window.since).toLocaleString();
@@ -5222,7 +5259,8 @@ function uChartCaption(d) {
   if (isFinite(total) && isFinite(shown) && total > shown) {
     // The cap is the server's (50 users per response). Saying 'top N of M'
     // without naming the cap reads as a client-side bug the operator can fix.
-    parts.push('showing the top ' + shown + ' of ' + total + ' users — the series is capped server-side at 50');
+    parts.push('showing the top ' + shown + ' of ' + total + ' ' + dimWords.many +
+      ' — the series is capped server-side at 50');
   }
   return parts.join(' · ');
 }
@@ -5267,7 +5305,7 @@ function uChartHover(ev) {
     if (uChartState.hidden.has(i)) return;
     const col = U_CHART_COLORS[i % U_CHART_COLORS.length];
     rows.push('<div><span class="sw" style="background:' + esc(col) + '"></span>' +
-      esc(s.user_name || s.user_id || '(unnamed)') + ': ' +
+      esc(uChartSeriesLabel(s)) + ': ' +
       fmtInt((s.input_uncached || [])[di]) + ' in · ' + fmtInt((s.output || [])[di]) + ' out</div>');
   });
   const when = uChartBucketLabel((d.t || [])[di], d.bucket) + ' UTC';
@@ -5318,11 +5356,14 @@ async function uChartLoad() {
     return;
   }
   const bucket = ($('u-chart-bucket') && $('u-chart-bucket').value) || 'auto';
+  const dim = uChartDim();
   uChartState.bucket = bucket;
+  uChartState.dimension = dim;
   if (box) box.innerHTML = '<p class="muted">loading the series…</p>';
   // 'auto' is the SERVER's bucket choice — sending it would be a second guess
   // at the same thing, and the response echoes whichever bucket it picked.
-  const url = '/usage/timeseries' + win.qs + (bucket === 'auto' ? '' : '&bucket=' + encodeURIComponent(bucket));
+  const url = '/usage/timeseries' + win.qs + '&dimension=' + encodeURIComponent(dim) +
+    (bucket === 'auto' ? '' : '&bucket=' + encodeURIComponent(bucket));
   try {
     const d = await api(url);
     uChartState.data = d || {};
@@ -5342,14 +5383,29 @@ async function uChartLoad() {
 // Without that guard a render that changes the box's height re-triggers the
 // observer and the chart loops forever.
 let uChartRo = null;
+let uChartRoFrame = 0;
 function uChartWatch() {
   const box = $('u-chart-plot');
   if (!box || uChartRo || typeof ResizeObserver === 'undefined') return;
   uChartRo = new ResizeObserver(() => {
-    if (!uChartState.data) return;
+    if (!uChartState.open || !uChartState.data) return;
     const w = Math.round(box.clientWidth || 0);
+    // A closed card measures 0. Rendering into it would draw an SVG at a
+    // phantom width and then fire the observer again on the way back in.
+    if (!w) return;
     if (Math.abs(w - uChartState.lastW) < 8) return;
-    uChartRender();
+    // Deferred by a frame, never rendered inside the delivery. Rewriting the
+    // plot re-enters the observer, and Chrome reports that re-entry as
+    // 'ResizeObserver loop completed with undelivered notifications' (the
+    // 2026-11-30 close/reopen report). One pending frame is enough — the last
+    // measurement wins, so a drag still lands on its final width.
+    if (uChartRoFrame) return;
+    const raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
+    uChartRoFrame = raf(() => {
+      uChartRoFrame = 0;
+      if (!uChartState.open || !uChartState.data) return;
+      uChartRender();
+    });
   });
   uChartRo.observe(box);
 }
@@ -5366,7 +5422,17 @@ function uChartShow(on) {
   const card = $('u-chart-card');
   uChartState.open = !!on;
   if (card) card.hidden = !uChartState.open;
-  if (!uChartState.open) return;
+  if (!uChartState.open) {
+    // A frame queued while the card was visible would render into a hidden
+    // box; and lastW must not survive the close, or a reopen at the same
+    // width would skip the redraw the observer would otherwise trigger.
+    if (uChartRoFrame) {
+      (window.cancelAnimationFrame || clearTimeout)(uChartRoFrame);
+      uChartRoFrame = 0;
+    }
+    uChartState.lastW = 0;
+    return;
+  }
   uChartWatch();
   uChartLoad().catch(e => banner(e.message, 'error', 5000));
 }
@@ -5374,6 +5440,7 @@ $('u-chart-btn').addEventListener('click', () => uChartShow(!uChartState.open));
 $('u-chart-close').addEventListener('click', () => uChartShow(false));
 $('u-chart-render').addEventListener('click', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
 $('u-chart-bucket').addEventListener('change', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
+$('u-chart-dim').addEventListener('change', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
 $('u-chart-legend').addEventListener('change', ev => {
   const box = ev.target && ev.target.closest ? ev.target.closest('[data-u-chart-user]') : null;
   if (!box) return;

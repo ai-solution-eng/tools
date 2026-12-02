@@ -58,12 +58,12 @@ So the trust boundary is the **network**, not the filer:
 
 | | `key` (default) | `oidc` |
 |---|---|---|
-| Browser credential | the admin key typed once into `/__gate/login` → HttpOnly session cookie | SSO session cookie set by `/oauth/oidc/callback` (the same page shows a **Sign in with SSO** button) |
+| Browser credential | the admin key typed once into `/__gate/login` → HttpOnly session cookie | SSO session cookie set by `/oauth/oidc/callback` (the same page shows a **Sign in with SSO** button, with the admin-key form folded under it as break-glass) |
 | Automation credential | `Authorization: Bearer <key>` | `Authorization: Bearer <key>` (break-glass) **and** the session cookie |
 | HTTP Basic (any username, password = key) | yes | yes (break-glass) |
 | `?key=<key>` | yes, `GET` only | no |
 | Key session cookie | yes (`GATE_KEY_COOKIE_NAME`, also break-glass in `oidc` mode) | yes (break-glass) |
-| No credential, **browser navigation** (GET/HEAD + `Accept: text/html`) | `302` → `/__gate/login?next=…` | `302` → `/__gate/login?next=…` (SSO button) |
+| No credential, **browser navigation** (GET/HEAD + `Accept: text/html`) | `302` → `/__gate/login?next=…` | `302` → `/__gate/login?next=…` (SSO button + admin-key form) |
 | No credential, **anything else** (curl, probes, `fetch()`) | `401` + `WWW-Authenticate: Basic realm="SeaweedFS"` | `302` → `/oauth/login?next=…` (non-HTML GET/HEAD); `401` otherwise |
 | Valid session, groups not admitted | n/a | `403` page — authenticated but not authorised (not in `adminGroups`, or no policy grant), **never** a silent downgrade |
 | What must be configured | `GATE_ADMIN_KEY_FILE` (or `GATE_ADMIN_KEY`) | `{P}_OIDC_ISSUER` + `{P}_OIDC_JWKS_URL` (or Keycloak-shaped issuer) + the `{P}_OIDC_SSO_*` client + `GATE_OIDC_ADMIN_GROUPS` (or `GATE_IDENTITY_POLICY_FILE`, which admits users from the policy instead) |
@@ -120,6 +120,27 @@ modules **at import time**.
 3. Every subsequent request: the cookie's token is verified again and its
    groups claim (env `GATE_OIDC_GROUPS_CLAIM`, default `groups`; a string or a
    list) must intersect `GATE_OIDC_ADMIN_GROUPS` (csv).
+
+**The sign-in page offers both ways in.** `oidc` mode used to render the SSO
+button ALONE, so a broken IdP round trip was a locked door — 2026-12-01 every
+click ended on `/?sso=error` and there was no alternative. `/__gate/login` now
+renders the SSO button when the browser flow is fully configured, and the
+admin-key form folded under it (`<details>`) whenever an admin key is mounted:
+SSO stays the obvious path, break-glass is one click away. An inert SSO block
+shows the key form alone, and if neither is usable the page says so instead of
+offering a button that 404s.
+
+**The code exchange never leaves the cluster.** The endpoints come from the
+discovery document at `{P}_OIDC_SSO_PROVIDER_URL`, but a Keycloak started with
+`--hostname=<public host>` advertises the PUBLIC origin even when asked over the
+in-cluster Service. The gate used to dial that public origin for the token POST,
+hang for the whole fetch timeout and land every sign-in on `/?sso=error`
+(`OIDC SSO code exchange failed (URLError: <urlopen error timed out>)`). The
+token endpoint is now pinned to the discovery origin whenever that origin is
+private/in-cluster (path preserved, one INFO line the first time). The
+authorization endpoint is deliberately NOT pinned: the BROWSER follows it, so it
+must stay on the public origin. A public provider URL is never rewritten, and an
+explicit `{P}_OIDC_SSO_TOKEN_ENDPOINT` always wins.
 
 **Group enforcement is a new pattern in this fleet.** The only other
 group-gated service (`PCAI_LLM`) trusts proxy-injected headers; filer-gate
@@ -231,7 +252,7 @@ with `filerGate.enabled: false` — then no browser is scoped.)
 | `/healthz` | none | `200 {"status":"ok"}` — liveness; never touches the filer |
 | `/readyz` | none | probes the filer root with a short timeout: `200` ready, `503` when the filer is unreachable **or the gate is misconfigured** (so Kubernetes pulls the pod out of the Service while liveness stays green) |
 | `/__gate/status` | required | JSON: auth mode, method, identity, groups, branding on/off, OIDC config summary — never a key or a token |
-| `/__gate/login` | none (it *is* the way in) | `GET` renders the key-entry page (OIDC mode: a **Sign in with SSO** button instead); `POST` validates the key and sets the HttpOnly session cookie (`303` to `next`, or `401` with the page again) |
+| `/__gate/login` | none (it *is* the way in) | `GET` renders the sign-in page — `key` mode: the key form; `oidc` mode: a **Sign in with SSO** button with the key form folded under it (each offered only when that method is actually usable). `POST` validates the key and sets the HttpOnly session cookie (`303` to `next`, or `401` with the page again); a failed SSO round trip lands here with `?sso=error` and the reason shown |
 | `/oauth/login` | none | starts SSO (`404` when the browser flow is inert) |
 | `/oauth/oidc/callback` | none | finishes SSO (fleet-wide redirect URI) |
 | `/oauth/logout` | none | clears the OIDC session + state cookies **and** the key cookie, then redirects to `/` (or the IdP end-session URL, when the vendored `oidc_sso` exposes one) |
@@ -306,6 +327,7 @@ this is the variable the gate reads.
 | `{P}_OIDC_SSO_REDIRECT_URI` | — | must be `<gate external URL>/oauth/oidc/callback` (fleet-wide path). |
 | `{P}_OIDC_SSO_PROVIDER_URL` | `{issuer}/.well-known/openid-configuration` | discovery document (cached; a down IdP is negative-cached). |
 | `{P}_OIDC_SSO_AUTHORIZATION_ENDPOINT`, `{P}_OIDC_SSO_TOKEN_ENDPOINT` | — | explicit endpoints; when both are set, discovery is skipped entirely (non-Keycloak IdPs). |
+| `{P}_OIDC_SSO_TOKEN_ENDPOINT` **alone** | discovered | pins just the server-side code exchange; the authorization endpoint still comes from discovery. Needed when the IdP advertises a public origin the pod cannot reach — an in-cluster `{P}_OIDC_SSO_PROVIDER_URL` is pinned to its own origin automatically. |
 | `{P}_OIDC_SSO_SCOPES` | `openid profile email` | requested scopes. |
 | `{P}_OIDC_SSO_COOKIE_NAME` | `pcai-sso` | session cookie name; set `__Host-pcai-sso` on a shared ingress host to prevent cookie tossing. |
 | `{P}_OIDC_SSO_COOKIE_MAX_AGE` | `43200` | cookie ceiling; the effective Max-Age is clamped to the token `exp`. |
@@ -516,6 +538,14 @@ truth — they carry PKCE and the RFC 9068 `typ` guard). They are hardlinked
 fleet-wide and must not be edited or reformatted here; `ruff.toml` excludes
 them from lint/format for exactly that reason. To pick up a fleet fix, re-copy
 the files (do not patch them locally).
+
+> **Promoted upstream (2026-12-01).** The token-endpoint pin
+> (`_pin_to_provider_origin()` and its `provider_config()` call, see the SSO
+> section above) now lives in the fleet source `pcai_utils/oidc_sso.py`,
+> hardlinked into every consumer on the mesh — `fleet_drift_check.sh` passes and
+> this copy is byte-identical to it. Re-copy as usual when the fleet moves. The
+> chart still exposes `filerGate.auth.oidc.sso.tokenEndpoint` as an explicit pin
+> for a site that would rather not rely on discovery at all.
 
 ## Known limitations
 

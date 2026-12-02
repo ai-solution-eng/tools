@@ -112,6 +112,8 @@ The gate is the authenticated proxy in front of the filer UI. The filer's own po
 | `filerGate.auth.oidc.sso.clientExistingSecret` | `""` | Secret holding the client secret. Empty = the chart-generated gate Secret (which then carries both `admin-key` and `clientSecret`). | `oidc` with a client you manage. |
 | `filerGate.auth.oidc.sso.clientExistingSecretKey` | `clientSecret` | Key name in that Secret. | Rarely. |
 | `filerGate.auth.oidc.sso.providerUrl` | `""` | In-cluster discovery URL (plain HTTP), e.g. `http://keycloak.<ns>.svc:8080/realms/UA`. The public issuer is only claim-compared, never fetched. | `oidc` on PCAI. |
+| `filerGate.auth.oidc.sso.authorizationEndpoint` | `""` | Explicit authorization endpoint. Setting it **and** `tokenEndpoint` skips discovery entirely — the path for a non-Keycloak IdP. | An IdP whose discovery document is absent, wrong or unavailable. |
+| `filerGate.auth.oidc.sso.tokenEndpoint` | `""` | Explicit token endpoint — the one the **gate pod** calls, not the browser. Set alone it pins just the server-side code exchange ([AUTH.md](AUTH.md) § 3). | An IdP that advertises a public origin from an in-cluster discovery URL. |
 | `filerGate.auth.oidc.sso.redirectUri` | `""` | Empty derives `https://<ezua.virtualService.endpoint>/oauth/oidc/callback`. | `oidc` with a different UI host. |
 | `filerGate.auth.oidc.sso.scopes` | `openid profile email` | Scopes requested. | `oidc` when groups need another scope. |
 | `filerGate.auth.oidc.sso.cookieName` | `filer-gate-sso` | Session cookie name. | Rarely. |
@@ -383,6 +385,7 @@ Every environment variable the chart sets, and every mount path.
 | `FILERGATE_OIDC_ENABLED`, `FILERGATE_OIDC_ISSUER`, `FILERGATE_OIDC_AUDIENCE`, `FILERGATE_OIDC_JWKS_URL` | filer-gate | `filerGate.auth.oidc.*` | the fleet modules' names, prefixed by `PCAI_OIDC_ENV_PREFIX`. Rendered **only in `oidc` mode**. |
 | `GATE_OIDC_GROUPS_CLAIM`, `GATE_OIDC_ADMIN_GROUPS` | filer-gate | `filerGate.auth.oidc.groupsClaim` / `.adminGroups` | the gate's **own** knobs stay unprefixed, like `GATE_AUTH_MODE`. The `FILERGATE_OIDC_*` forms are accepted by the app as a fallback, not rendered. |
 | `FILERGATE_OIDC_SSO_*` | filer-gate | `filerGate.auth.oidc.sso.*` | rendered only in `oidc` mode. The client secret arrives via `secretKeyRef`, never as a literal. |
+| `FILERGATE_OIDC_SSO_AUTHORIZATION_ENDPOINT`, `FILERGATE_OIDC_SSO_TOKEN_ENDPOINT` | filer-gate | `filerGate.auth.oidc.sso.authorizationEndpoint` / `.tokenEndpoint` | rendered **only when the value is non-empty** (both default `""`): an unset one leaves that endpoint to discovery, both set skips discovery, and the token one is the endpoint the pod itself calls. |
 | `GATE_BRANDING_*` | filer-gate | `filerGate.branding.*` | rendered only when `branding.enabled`. |
 | `GATE_IDENTITY_POLICY_FILE` | filer-gate | literal `/etc/seaweedfs-identity/<identityPolicy.configMapKey>`, only when `identityPolicy.enabled` | the shared group → bucket/prefix document. A **file**, so an edited ConfigMap reaches the running pod with no restart; unset means the policy is disabled and `GATE_OIDC_ADMIN_GROUPS` remains the admission list. |
 | `MCP_API_KEYS` | mcp | `secretKeyRef` → the bearer-key Secret | boot-time fallback for the deployment key set. Consulted **only while no group-key file is configured** (`MCP_GROUP_KEYS_FILE` is then authoritative). |

@@ -812,6 +812,27 @@ CREATE TABLE IF NOT EXISTS tool_compress_store (
 CREATE INDEX IF NOT EXISTS tool_compress_store_created_at
     ON tool_compress_store (created_at);
 
+-- Relay hybrid-surface promotion memory (2026-12-01).
+-- `pcai_tools describe <server>` promotes that server so its real tools are
+-- offered; the set used to live for ONE HTTP request, so every client step
+-- restarted at meta-tools-only while the model's own history still showed the
+-- server's tools answering (measured live: seven no-op run_code steps, then a
+-- relay call wrapped inside the program). KEY + CONVERSATION scoped, because a
+-- promotion is a discovery convenience, never an authorization: grants are
+-- re-read per request and build_tools() only offers servers the current
+-- catalog lists, so a remembered server that was de-granted contributes
+-- nothing. Expiry is the LOOKUP's job (tool_promote_ttl_s in the WHERE), with
+-- housekeeping reclamation as a backstop.
+CREATE TABLE IF NOT EXISTS tool_promotions (
+    key_id     UUID NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+    thread     TEXT NOT NULL,
+    servers    TEXT[] NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (key_id, thread)
+);
+CREATE INDEX IF NOT EXISTS tool_promotions_updated_at
+    ON tool_promotions (updated_at);
+
 -- Self-service key enrollment (invite codes): the admin mints a code bound
 -- to tenant+profile; anyone holding it redeems at POST /v1/enroll for a
 -- personal key with the profile's budgets/cascade/grants applied. Codes are

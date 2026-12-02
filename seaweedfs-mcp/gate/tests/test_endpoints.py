@@ -130,7 +130,9 @@ async def test_oauth_callback_rejects_a_state_mismatch(oidc, oidc_gate):
         headers={"cookie": f"{oidc_sso.state_cookie_name()}=real-state|%2F"},
     )
     assert response.status_code == 302
-    assert response.headers["location"] == "/?sso=error"
+    location = response.headers["location"]
+    assert location.startswith("/__gate/login?sso=error"), location
+    assert "next=" in location, "the real target survives a failed attempt"
     assert not any("pcai-sso=" in cookie for cookie in _set_cookies(response))
 
 
@@ -138,7 +140,9 @@ async def test_oauth_callback_rejects_a_missing_code(oidc, oidc_gate):
     client, _ = oidc_gate()
     response = await client.get("/oauth/oidc/callback?state=whatever")
     assert response.status_code == 302
-    assert response.headers["location"] == "/?sso=error"
+    location = response.headers["location"]
+    assert location.startswith("/__gate/login?sso=error"), location
+    assert "next=" in location, "the real target survives a failed attempt"
 
 
 async def test_oauth_callback_establishes_a_session(monkeypatch, oidc, oidc_gate):
@@ -182,7 +186,9 @@ async def test_oauth_callback_refuses_a_token_that_does_not_verify(monkeypatch, 
         headers={"cookie": f"{oidc_sso.state_cookie_name()}=st|%2F"},
     )
     assert response.status_code == 302
-    assert response.headers["location"] == "/?sso=error"
+    location = response.headers["location"]
+    assert location.startswith("/__gate/login?sso=error"), location
+    assert "next=" in location, "the real target survives a failed attempt"
     assert not any(cookie.startswith(f"{oidc_sso.cookie_name()}={forged}") for cookie in _set_cookies(response))
 
 

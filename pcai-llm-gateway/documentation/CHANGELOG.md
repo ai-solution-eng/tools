@@ -5,6 +5,35 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-01 — promotion that survives the step: the discovery memory moves to Postgres
+
+A `hybrid`-surface relay turn is not one request. A DSH harness step ends when the model hands a client
+tool back (`run_code`); the next step is a NEW HTTP request, and the promoted set lived in a function local
+of `relay_stream()`, so it died there. Every step restarted at meta-tools-only while the model's own
+transcript still showed the server's tools answering — so the model skipped the re-`describe` it could no
+longer see the need for, had nothing callable but `run_code`, and (measured live on a storage question)
+spent seven steps emitting no-op `run_code` calls before wrapping a relay call INSIDE the program and
+getting `tools.prometheus__prom_query is not a function`.
+
+- **Durable promotion memory.** A `pcai_tools describe <server>` now writes the promoted server set to a
+  new `tool_promotions` table keyed by (key, conversation fingerprint), and each relayed request seeds its
+  promoted set from it. **Postgres, not a dict**, for the same reason `tool_compress_store` is: consecutive
+  steps of one conversation land on different gateway replicas, so an in-process map would make "did I
+  already discover prometheus?" a replica lottery. Lookup filters on age (`settings.relay.promoteTtlS`,
+  default 900 s) so an unreclaimed row can never extend a promotion; housekeeping prunes as a backstop.
+  `0` restores the per-request behaviour byte for byte. Grants are untouched by this: they are re-read per
+  request and `build_tools()` only offers servers the CURRENT catalog lists, so a remembered server that
+  was de-granted contributes no tools.
+- **The ritual is visible.** A `describe` that promotes now also emits a one-line reasoning trace
+  (`[relay] promoted prometheus — directly callable now`). The meta-tool call itself stays OFF the wire —
+  rendering it as a native delta is what made a client try `tools.pcai_tools(...)` in 2026-10-28 — so this
+  trace is the only place the transcript records how a server's tools became callable.
+- **Companion harness patch** (`dsh-relay-direct-foreign-tools.patch`, in the PCAI_LLM repo root): the
+  harness prompt's "run_code is the only tool you can call directly" is false on a relayed route and is the
+  other half of the same loop. The patch adds an opt-in `directForeignTools` flag to the PTC registry that
+  swaps in the relay-aware rule; default off, so every existing snapshot and non-relay deployment is
+  unchanged.
+
 ## 2026-11-30 — the inspector layer: usage over time, and MCP tools you can actually run
 
 Two surfaces that existed only as numbers and names now answer the question an operator actually asks:

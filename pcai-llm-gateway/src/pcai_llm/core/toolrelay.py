@@ -42,6 +42,7 @@ from . import (
     offpeak,
     tool_injection,
     tool_pin,
+    tool_promote_store,
     tool_span,
     tool_surface,
     toolcompress,
@@ -1183,6 +1184,62 @@ def _thread_key(msgs: list[dict], key_id: Any) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# promotion stickiness (2026-12-01)
+# ---------------------------------------------------------------------------
+# In "hybrid" the model must `pcai_tools describe <server>` before that
+# server's real tools are offered. That set used to be a function local of
+# relay_stream(), so it died with the HTTP request: a harness step that ended
+# in a handback (run_code) restarted the next step at meta-tools-only while
+# the model's own history still showed the server's tools answering. Models
+# that skipped the re-describe then had nothing callable but the client tool
+# (measured live 2026-12-01: seven no-op run_code steps, then a relay call
+# wrapped INSIDE the program -> "tools.prometheus__prom_query is not a
+# function"). Remembered in Postgres per (key, conversation) for
+# settings.tool_promote_ttl_s seconds (core.tool_promote_store explains why the
+# memory is durable: consecutive steps of one conversation land on different
+# gateway replicas); 0.0 restores the per-request behaviour.
+
+
+def _promote_ttl_s() -> float:
+    """Configured stickiness window in seconds; 0 (or garbage) = per-request."""
+    try:
+        return max(0.0, float(getattr(settings, "tool_promote_ttl_s", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _promote_scope_key(key_id: Any, thread_id: str | None) -> tuple[Any, str] | None:
+    """(key, conversation) a promotion is remembered under; None when keyless.
+
+    Keyless turns are never remembered: with no key there is no stable tenant
+    to attribute the memory to, and they never rewrite the surface anyway.
+    """
+    if key_id is None:
+        return None
+    return (key_id, str(thread_id or ""))
+
+
+async def _promoted_load(scope: tuple[Any, str] | None) -> set[str]:
+    """The servers this conversation already discovered, if still fresh."""
+    ttl = _promote_ttl_s()
+    if scope is None or ttl <= 0.0:
+        return set()
+    return await tool_promote_store.load(scope[0], scope[1], ttl)
+
+
+async def _promoted_save(scope: tuple[Any, str] | None, promoted: set[str]) -> None:
+    """Remember a conversation's promoted servers (fail-open, idempotent).
+
+    A remembered server that is later de-granted contributes nothing:
+    build_tools() only offers servers the CURRENT request's catalog lists, and
+    grants are re-read from the DB on every request.
+    """
+    if scope is None or _promote_ttl_s() <= 0.0 or not promoted:
+        return
+    await tool_promote_store.save(scope[0], scope[1], promoted)
+
+
+# ---------------------------------------------------------------------------
 # streaming machinery — the relay loop runs INSIDE the SSE response, so
 # thinking + intermediate text + tool events reach the client live.
 # ---------------------------------------------------------------------------
@@ -1878,9 +1935,13 @@ async def relay_stream(
     if _surface_mode not in tool_surface.MODES:
         log.warning("toolrelay: unknown tool_relay_surface %r - using 'full'", _surface_mode)
         _surface_mode = tool_surface.MODE_FULL
-    # Promoted servers for THIS relay turn. Mutated by the meta-tool handler in
-    # the dispatch loop; read by _tools_now() on the next iteration.
-    _promoted: set[str] = set()
+    # Promoted servers for this relay turn, SEEDED from what this
+    # conversation already discovered (promotion stickiness, 2026-12-01: the
+    # set used to be empty on every request, so a client step that ended in a
+    # handback restarted at meta-tools-only). Mutated by the meta-tool handler
+    # in the dispatch loop; read by _tools_now() on the next iteration.
+    _promote_scope = _promote_scope_key(key_id, thread_id)
+    _promoted: set[str] = await _promoted_load(_promote_scope)
 
     def _tools_now() -> list[dict]:
         """The tools to offer RIGHT NOW (gateway surface + client tools).
@@ -3489,7 +3550,22 @@ async def relay_stream(
             # server's real tools on the NEXT model call -- the model pays for
             # definitions only where it needs them.
             if fn_name == tool_surface.META_TOOL and _surface_mode == tool_surface.MODE_HYBRID:
+                _promoted_before = set(_promoted)
                 _meta_text, _promoted = tool_surface.handle_meta_call(fn.get("arguments"), catalog, _promoted)
+                _newly_promoted = sorted(_promoted - _promoted_before)
+                if _newly_promoted:
+                    # STICKY PROMOTION (2026-12-01): remember this conversation's
+                    # discovery so the next client step does not restart at
+                    # meta-tools-only (see _promoted_save).
+                    await _promoted_save(_promote_scope, _promoted)
+                    # Make the ritual VISIBLE. The meta-tool call itself is
+                    # never rendered on the wire (2026-10-28: rendering it made
+                    # clients call tools.pcai_tools inside their program), so
+                    # without this line the transcript shows a server's tools
+                    # answering with no trace of how they became callable.
+                    yield _reasoning_delta(
+                        "\n[relay] promoted " + ", ".join(_newly_promoted) + " — directly callable now\n"
+                    )
                 _meta_out, _meta_stats = await _prepare_tool_content(
                     _meta_text, mode=compress_mode, key_id=key_id, server="pcai", tool="tools"
                 )

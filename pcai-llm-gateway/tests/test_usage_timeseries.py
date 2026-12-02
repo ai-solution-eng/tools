@@ -187,7 +187,9 @@ def test_the_query_carries_both_exclusions_and_the_cache_free_expression(client)
     assert "AS input_uncached" in sql and "AS output" in sql
     # grouped by USER (rotation-proof), never by key id
     assert "k.user_id" in sql and "k.id = l.key_id" in sql
-    assert "GROUP BY 1, 2, 3" in sql
+    # one bucket + THREE identity columns: every dimension projects all three
+    # (unused ones as typed NULLs) so the positional GROUP BY never changes
+    assert "GROUP BY 1, 2, 3, 4" in sql
     assert "date_trunc($3" in sql
     # args = (since, until, effective bucket) in that order
     assert args == (datetime.fromisoformat(WINDOW["since"]), datetime.fromisoformat(WINDOW["until"]), "day")
@@ -420,3 +422,156 @@ def test_the_window_block_echoes_the_effective_bounds(client) -> None:
     assert body["window"] == {"since": WINDOW["since"], "until": WINDOW["until"]}
     assert len(body["t"]) == 4  # Nov 1..4, one point per day
     assert body["series"] == [] and body["users_total"] == 0
+
+
+# ---------------------------------------------------------------------------
+# dimension=model — the same series, split by the ledger's model column
+# ---------------------------------------------------------------------------
+
+
+def test_dimension_model_swaps_the_identity_columns(client) -> None:
+    """The breakdown is a projection swap, not a second query: the column the
+    dimension does not use rides as a typed NULL so GROUP BY 1,2,3 stays right."""
+    tc, fake = client
+    r = tc.get("/admin/usage/timeseries", params={**WINDOW, "dimension": "model"}, headers=ADMIN_H)
+    assert r.status_code == 200, r.text
+    sql, _args = fake.calls[0]
+    assert "l.model AS model" in sql
+    assert "NULL::uuid AS user_id" in sql
+
+    # the DEFAULT dimension must not group by model: that would split one
+    # person into one series per model they touched
+    r2 = tc.get("/admin/usage/timeseries", params=WINDOW, headers=ADMIN_H)
+    assert r2.status_code == 200
+    default_sql = fake.calls[1][0]
+    assert "k.user_id AS user_id" in default_sql
+    assert "l.model AS model" not in default_sql
+    assert r2.json()["dimension"] == "user"
+
+
+def test_dimension_model_series_carry_model_and_label(client) -> None:
+    tc, fake = client
+    fake.rows = [
+        {
+            "bucket": _naive("2026-11-01T00:00:00"),
+            "user_id": None,
+            "user_name": None,
+            "model": "Qwen/Qwen3.8-27B-FP8",
+            "input_uncached": 100,
+            "output": 10,
+        },
+        {
+            "bucket": _naive("2026-11-02T00:00:00"),
+            "user_id": None,
+            "user_name": None,
+            "model": "llama-8b",
+            "input_uncached": 50,
+            "output": 5,
+        },
+    ]
+    r = tc.get("/admin/usage/timeseries", params={**WINDOW, "dimension": "model"}, headers=ADMIN_H)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["dimension"] == "model"
+    # traffic-desc, same ordering rule as the user dimension
+    assert [s["label"] for s in body["series"]] == ["Qwen/Qwen3.8-27B-FP8", "llama-8b"]
+    top = body["series"][0]
+    assert top["model"] == "Qwen/Qwen3.8-27B-FP8"
+    assert top["user_id"] == "" and top["user_name"] == ""
+    assert top["input_uncached"] == [100, 0, 0, 0]
+    assert top["total_input_uncached"] == 100
+
+
+def test_the_user_dimension_also_carries_a_label(client) -> None:
+    """`label` is the one field the chart reads whatever the dimension is; the
+    user series keeps user_id/user_name so an older console still renders."""
+    tc, fake = client
+    fake.rows = [
+        {
+            "bucket": _naive("2026-11-01T00:00:00"),
+            "user_id": uuid.UUID(int=1),
+            "user_name": "andrew",
+            "input_uncached": 1,
+            "output": 1,
+        }
+    ]
+    r = tc.get("/admin/usage/timeseries", params=WINDOW, headers=ADMIN_H)
+    series = r.json()["series"][0]
+    assert series["label"] == "andrew"
+    assert series["user_name"] == "andrew"
+    assert "model" not in series
+
+
+def test_dimension_is_validated_before_the_query(client) -> None:
+    tc, fake = client
+    r = tc.get("/admin/usage/timeseries", params={**WINDOW, "dimension": "key"}, headers=ADMIN_H)
+    assert r.status_code == 400, r.text
+    assert "dimension must be one of" in r.json()["detail"]
+    assert fake.calls == []  # a typo must not reach the database
+
+
+# ---------------------------------------------------------------------------
+# dimension=pair — the joint (user, model) view
+# ---------------------------------------------------------------------------
+
+
+def test_dimension_pair_projects_both_halves(client) -> None:
+    tc, fake = client
+    r = tc.get("/admin/usage/timeseries", params={**WINDOW, "dimension": "pair"}, headers=ADMIN_H)
+    assert r.status_code == 200, r.text
+    sql, _args = fake.calls[0]
+    # BOTH halves are real columns here — that is what makes the pair a pair
+    assert "k.user_id AS user_id" in sql
+    assert "COALESCE(u.name, '(no user)') AS user_name" in sql
+    assert "l.model AS model" in sql
+    assert "NULL::" not in sql, "the pair dimension uses no placeholder column"
+
+
+def test_dimension_pair_keeps_one_series_per_combination(client) -> None:
+    """Two models under ONE user must stay two lines: collapsing them is what
+    the user dimension does, and 'andrew spent 100' would hide that 90 of it
+    went to the expensive model."""
+    tc, fake = client
+    fake.rows = [
+        {
+            "bucket": _naive("2026-11-01T00:00:00"),
+            "user_id": uuid.UUID(int=1),
+            "user_name": "andrew",
+            "model": "llama-8b",
+            "input_uncached": 10,
+            "output": 1,
+        },
+        {
+            "bucket": _naive("2026-11-01T00:00:00"),
+            "user_id": uuid.UUID(int=1),
+            "user_name": "andrew",
+            "model": "Qwen/Qwen3.8-27B-FP8",
+            "input_uncached": 90,
+            "output": 9,
+        },
+        {
+            "bucket": _naive("2026-11-02T00:00:00"),
+            "user_id": uuid.UUID(int=2),
+            "user_name": "fran",
+            "model": "llama-8b",
+            "input_uncached": 5,
+            "output": 1,
+        },
+    ]
+    r = tc.get("/admin/usage/timeseries", params={**WINDOW, "dimension": "pair"}, headers=ADMIN_H)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["dimension"] == "pair"
+    # three combinations, traffic-desc — andrew's two models never merge
+    assert [s["label"] for s in body["series"]] == [
+        "andrew · Qwen/Qwen3.8-27B-FP8",
+        "andrew · llama-8b",
+        "fran · llama-8b",
+    ]
+    top = body["series"][0]
+    assert top["user_name"] == "andrew"
+    assert top["model"] == "Qwen/Qwen3.8-27B-FP8"
+    assert top["input_uncached"] == [90, 0, 0, 0]
+    # the same model under a different user is a DIFFERENT series
+    assert body["series"][1]["model"] == body["series"][2]["model"] == "llama-8b"
+    assert body["series"][1]["user_name"] != body["series"][2]["user_name"]

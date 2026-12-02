@@ -616,3 +616,60 @@ def test_chart_geometry_under_node() -> None:
     # and the untrimmed cases keep the full window (a flat zero chart still
     # spans it, because "nothing happened" is an answer, not a blank axis)
     assert len(zero["xlabels"]) >= 2, zero["xlabels"]
+
+
+def test_usage_chart_can_be_split_by_model() -> None:
+    """The same endpoint answers a second question: 'split by' switches the
+    SERIES identity from user (who spent it) to model (what spent it). One
+    renderer serves both because the wire carries a dimension-agnostic label."""
+    s = _read()
+    sel = re.search(r'<select id="u-chart-dim">(.*?)</select>', s, re.DOTALL)
+    assert sel, "the chart needs a breakdown select"
+    options = sel.group(1)
+    assert 'value="user"' in options and 'value="model"' in options
+    assert 'value="user" selected' in options, "user stays the default"
+    load = _js_function(s, "async function uChartLoad() {")
+    assert "uChartDim()" in load
+    assert "'&dimension=' + encodeURIComponent(dim)" in load
+    assert "$('u-chart-dim').addEventListener('change'" in s
+    # ONE label helper, read by the legend and the tooltip: the series is a
+    # user or a model depending on the request, and neither caller should care
+    assert "function uChartSeriesLabel(s)" in s
+    assert "uChartSeriesLabel(s)" in _js_function(s, "function uChartLegendHtml(d) {")
+    assert "uChartSeriesLabel(s)" in _js_function(s, "function uChartHover(ev) {")
+
+
+def test_chart_observer_defers_its_redraw() -> None:
+    """Chrome reports 'ResizeObserver loop completed with undelivered
+    notifications' when a callback rewrites the box it observes (2026-11-30
+    close/reopen report). The redraw therefore leaves the delivery phase, is
+    skipped while the card is hidden, and a queued frame dies on close."""
+    s = _read()
+    watch = _js_function(s, "function uChartWatch() {")
+    assert "requestAnimationFrame" in watch, "the redraw must not run inside the delivery"
+    assert "if (uChartRoFrame) return;" in watch, "one pending frame, last measurement wins"
+    assert "if (!w) return;" in watch, "a closed card measures 0"
+    assert "uChartState.open" in watch, "a hidden card must not render at all"
+    show = _js_function(s, "function uChartShow(on) {")
+    assert "cancelAnimationFrame" in show, "a frame queued before close must not paint"
+    assert "uChartState.lastW = 0" in show, "reopening at the same width must still redraw"
+
+
+def test_usage_chart_can_split_by_the_user_model_pair() -> None:
+    """The joint view: one series per (user, model) combination, labelled
+    '<user> · <model>'. It is the only breakdown where 'who spent it' and 'on
+    what' are answered by the same line — and the caption must stop saying
+    'users' there, because the same rows are user·model pairs."""
+    s = _read()
+    sel = re.search(r'<select id="u-chart-dim">(.*?)</select>', s, re.DOTALL)
+    assert sel, "the chart needs a breakdown select"
+    assert 'value="pair"' in sel.group(1)
+    assert "by user × model" in sel.group(1)
+    dim = _js_function(s, "function uChartDim() {")
+    # whitelisted, not passed through: a stale <option> must not 400 the chart
+    assert "v === 'model' || v === 'pair'" in dim
+    words = _js_function(s, "function uChartDimWords(d) {")
+    assert "'user × model pairs'" in words
+    cap = _js_function(s, "function uChartCaption(d) {")
+    assert "uChartDimWords(d)" in cap
+    assert "dimWords.many" in cap, "the cap note must name what a series IS"

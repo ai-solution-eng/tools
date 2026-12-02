@@ -412,9 +412,71 @@ def _urlopen(req, timeout: float):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+#: One-shot record of the endpoints the pin rewrote (never per request).
+_pinned_warned: set[str] = set()
+_pinned_lock = threading.Lock()
+
+
+def _origin_of(url: str) -> str:
+    """``scheme://host[:port]`` of *url* — for log lines, never a secret."""
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme else ""
+
+
+def _pin_to_provider_origin(endpoint: str, provider_url: str) -> str:
+    """Point a SERVER-SIDE endpoint at the origin discovery was fetched from.
+
+    The module's contract (see the design notes at the top of this file) is
+    that the EXTERNAL issuer URL is claim-compared only and never fetched, so
+    the platform-CA TLS gap cannot break sign-in.  A Keycloak started with
+    ``--hostname=<external host>`` breaks that contract by itself: the
+    well-known document served over the IN-CLUSTER URL still advertises the
+    PUBLIC origin for every endpoint, so the gate would dial the ingress host
+    from inside the pod — which is how the observed
+
+        OIDC SSO code exchange failed (URLError: <urlopen error timed out>)
+
+    loop happens (2026-12-01: the token POST never reached the ingress
+    gateway at all; the browser-facing authorization URL was fine).
+
+    So: when discovery came from a PRIVATE/in-cluster provider URL, the
+    endpoints the SERVER calls are rewritten onto that URL's origin, path
+    preserved.  The authorization endpoint is deliberately NOT rewritten — it
+    is a browser redirect target and must stay on the public origin.  A public
+    provider URL is left untouched (its advertised origin is the only way in).
+    """
+    if not endpoint or not provider_url:
+        return endpoint
+    provider = urllib.parse.urlsplit(provider_url)
+    target = urllib.parse.urlsplit(endpoint)
+    if not provider.hostname or not target.hostname:
+        return endpoint
+    if (target.scheme, target.netloc) == (provider.scheme, provider.netloc):
+        return endpoint
+    if not _is_private_target(provider.hostname):
+        return endpoint
+    pinned = urllib.parse.urlunsplit(target._replace(scheme=provider.scheme, netloc=provider.netloc))
+    with _pinned_lock:
+        first = pinned not in _pinned_warned
+        _pinned_warned.add(pinned)
+    if first:
+        logger.info(
+            "OIDC SSO: calling %s instead of the advertised %s (discovery came from the in-cluster "
+            "provider URL, so the public origin is never dialed from the pod)",
+            _origin_of(pinned),
+            _origin_of(endpoint),
+        )
+    return pinned
+
+
 def provider_config() -> tuple[str, str] | None:
     """``(authorization_endpoint, token_endpoint)`` — env overrides win, then
     the cached well-known document.  ``None`` = unavailable (fail closed).
+
+    The token endpoint is what THIS PROCESS calls, so it is pinned to the
+    discovery origin when that origin is in-cluster (see
+    :func:`_pin_to_provider_origin`); an explicit
+    ``{P}_OIDC_SSO_TOKEN_ENDPOINT`` always wins.
 
     Network/parse failures arm a short negative cache so a down IdP sees at
     most one attempt per window per replica.
@@ -438,7 +500,7 @@ def provider_config() -> tuple[str, str] | None:
             doc = cached[1]
             return (
                 authz_env or str(doc["authorization_endpoint"]),
-                token_env or str(doc["token_endpoint"]),
+                token_env or _pin_to_provider_origin(str(doc["token_endpoint"]), url),
             )
         negative_until = _discovery_negative.get(url)
         if negative_until and now < negative_until:
@@ -463,7 +525,7 @@ def provider_config() -> tuple[str, str] | None:
         _discovery_cache[url] = (time.time(), doc)
     return (
         authz_env or str(doc["authorization_endpoint"]),
-        token_env or str(doc["token_endpoint"]),
+        token_env or _pin_to_provider_origin(str(doc["token_endpoint"]), url),
     )
 
 
