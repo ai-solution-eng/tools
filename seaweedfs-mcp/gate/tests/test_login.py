@@ -326,13 +326,75 @@ async def test_an_unconfigured_gate_answers_the_login_page_with_503(gate):
     assert (await client.post("/__gate/login", data={"key": "anything"})).status_code == 503
 
 
-async def test_oidc_mode_shows_the_sso_button_instead_of_the_form(oidc, oidc_gate):
+async def test_oidc_mode_offers_both_the_sso_button_and_the_admin_key(oidc, oidc_gate):
+    """SSO is the normal way in; the admin key is the break-glass path, SAME page.
+
+    2026-12-01: the page used to show the SSO button ALONE, so when the token
+    exchange broke every visitor was locked out with no alternative.
+    """
     client, _ = oidc_gate()
     response = await client.get("/__gate/login?next=/dir/buckets/")
     assert response.status_code == 200
     assert "Sign in with SSO" in response.text
     assert 'href="/oauth/login?next=/dir/buckets/"' in response.text
-    assert 'type="password"' not in response.text
+    assert 'type="password"' in response.text
+    assert "Use the admin key instead" in response.text
+    # SSO first: it is the primary path, the key form is folded under it.
+    assert response.text.index("Sign in with SSO") < response.text.index('type="password"')
+
+
+async def test_oidc_mode_without_an_admin_key_offers_only_sso(oidc, oidc_gate):
+    client, _ = oidc_gate(admin_key="")
+    page = (await client.get("/__gate/login")).text
+    assert "Sign in with SSO" in page
+    assert 'type="password"' not in page
+
+
+async def test_an_inert_sso_block_falls_back_to_the_admin_key(oidc, oidc_gate, monkeypatch):
+    """A half-filled oidc block must not leave a dead button as the only way in."""
+    monkeypatch.delenv("OIDC_SSO_CLIENT_SECRET", raising=False)
+    client, _ = oidc_gate()
+    page = (await client.get("/__gate/login")).text
+    assert "Sign in with SSO" not in page
+    assert 'type="password"' in page
+
+
+async def test_a_key_post_with_no_configured_key_is_401_without_a_cookie(oidc, oidc_gate):
+    client, _ = oidc_gate(admin_key="")
+    response = await client.post("/__gate/login", data={"key": "anything"})
+    assert response.status_code == 401
+    assert _set_cookies(response) == []
+    assert "does not accept an admin key" in response.text
+
+
+async def test_a_failed_sso_attempt_comes_back_to_the_page_with_a_reason(oidc, oidc_gate):
+    """The 2026-12-01 report: a dead button dropped the user on /?sso=error.
+
+    The callback used to redirect to /?sso=error, which the middleware bounced
+    to /__gate/login?next=/%3Fsso%3Derror - a page that explained nothing and
+    carried a junk next.  It must now land on the page WITH the reason and the
+    real target, and still offer both ways in.
+    """
+    client, _ = oidc_gate()
+    response = await client.get("/__gate/login?sso=error&next=/dir/buckets/")
+    assert response.status_code == 200
+    assert "did not complete" in response.text
+    assert "Sign in with SSO" in response.text, "retrying must stay possible"
+    assert 'type="password"' in response.text, "the break-glass path must stay possible"
+    assert 'value="/dir/buckets/"' in response.text, "the target survives"
+
+
+async def test_the_button_label_cannot_be_repainted_by_the_theme_css(gate):
+    """The theme payload styles the FILER's markup with a{color:var(--accent)!important}.
+
+    Without an !important class rule of its own the button label rendered in the
+    accent colour ON the accent background - an unreadable button in both themes
+    (reported 2026-12-01).
+    """
+    client, _ = gate(branding_enabled=True, branding_theme="auto")
+    page = (await client.get("/__gate/login")).text
+    assert "a{color:var(--accent)!important}" in page, "the conflicting rule must be present"
+    assert "text-decoration:none;color:#fff!important" in page, "the button rule must win on specificity"
 
 
 async def test_oidc_mode_browser_navigation_goes_through_the_gate_login_page(oidc, oidc_gate):

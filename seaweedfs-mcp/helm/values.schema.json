@@ -4,6 +4,29 @@
   "type": "object",
   "required": ["ezua", "filer", "filerGate", "identityPolicy", "master", "mcp", "s3", "volume"],
   "properties": {
+    "filerGate": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "type": "object",
+          "properties": {
+            "oidc": {
+              "type": "object",
+              "properties": {
+                "sso": {
+                  "type": "object",
+                  "properties": {
+                    "providerUrl": { "type": "string", "default": "" },
+                    "authorizationEndpoint": { "type": "string", "default": "" },
+                    "tokenEndpoint": { "type": "string", "default": "" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "identityPolicy": {
       "type": "object",
       "additionalProperties": false,

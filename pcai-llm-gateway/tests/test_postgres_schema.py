@@ -452,4 +452,80 @@ def test_tool_pin_sql_round_trip(pg: str) -> None:
         finally:
             await conn.close()
 
+
+# ---------------------------------------------------------------------------
+# 7. tool_promotions — the durable promotion memory (2026-12-01)
+# ---------------------------------------------------------------------------
+# The relay's cross-request stickiness rests on three things a fake cannot see:
+# TEXT[] round-tripping, an ON CONFLICT upsert that must not duplicate, and an
+# AGE FILTER that is the only thing stopping a stale promotion from being
+# offered forever.
+
+
+def test_tool_promotions_round_trip(pg: str) -> None:
+    """save/load/prune/forget against a real PostgreSQL."""
+    from pcai_llm.core import tool_promote_store as store
+
+    async def go() -> None:
+        conn = await _connect()
+        try:
+            await conn.execute(SCHEMA_SQL)
+            tenant = await conn.fetchval("INSERT INTO tenants (name) VALUES ('t-promote') RETURNING id")
+            user = await conn.fetchval(
+                "INSERT INTO users (tenant_id, name) VALUES ($1,'u-promote') RETURNING id", tenant
+            )
+            key = await conn.fetchval(
+                "INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes) "
+                "VALUES ($1,'k-promote','hllm-promote',$2,$3::text[]) RETURNING id",
+                user,
+                uuid.uuid4().hex,
+                ["proxy"],
+            )
+
+            class _DB:
+                async def execute(self, sql: str, *a: Any) -> str:
+                    return await conn.execute(sql, *a)
+
+                async def fetchrow(self, sql: str, *a: Any) -> Any:
+                    return await conn.fetchrow(sql, *a)
+
+            original = store.db
+            store.db = _DB()  # type: ignore[assignment]
+            try:
+                # TEXT[] round-trips as a set of names
+                await store.save(key, "thread-1", {"prometheus", "logsearch"})
+                assert await store.load(key, "thread-1", 900.0) == {"prometheus", "logsearch"}
+
+                # scoped to the conversation, not the key
+                assert await store.load(key, "thread-2", 900.0) == set()
+
+                # upsert, not insert: a second describe extends the set in place
+                await store.save(key, "thread-1", {"prometheus", "logsearch", "k8s-ops"})
+                assert await store.load(key, "thread-1", 900.0) == {"prometheus", "logsearch", "k8s-ops"}
+                rows = await conn.fetch(
+                    "SELECT servers FROM tool_promotions WHERE key_id = $1 AND thread = 'thread-1'", key
+                )
+                assert len(rows) == 1, "ON CONFLICT must update, not duplicate"
+
+                # THE AGE FILTER: the lookup, not housekeeping, decides expiry
+                await conn.execute(
+                    "UPDATE tool_promotions SET updated_at = now() - make_interval(secs => 1000) "
+                    "WHERE key_id = $1 AND thread = 'thread-1'",
+                    key,
+                )
+                assert await store.load(key, "thread-1", 900.0) == set()
+
+                # ... and housekeeping reclaims the row it can no longer serve
+                assert await store.prune(900.0) >= 1
+                assert await store.load(key, "thread-1", 900.0) == set()
+
+                # forget drops exactly one conversation
+                await store.save(key, "thread-3", {"applygate"})
+                await store.forget(key, "thread-3")
+                assert await store.load(key, "thread-3", 900.0) == set()
+            finally:
+                store.db = original  # type: ignore[assignment]
+        finally:
+            await conn.close()
+
     _run(go())

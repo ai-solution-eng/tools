@@ -1073,47 +1073,92 @@ def _login_style(accent: str) -> str:
             f"input[type=password]:focus{{outline:2px solid {accent};outline-offset:1px;border-color:{accent}}}",
             (
                 "button,a.gate-button{display:inline-block;margin-top:18px;padding:10px 18px;"
-                "font-size:15px;font-weight:600;color:#fff;border:0;border-radius:6px;cursor:pointer;"
+                "font-size:15px;font-weight:600;border:0;border-radius:6px;cursor:pointer;"
                 "text-decoration:none;"
             ),
+            # !important AND the class selector, both load-bearing: the theme
+            # payload (branding._THEME_CSS) styles the FILER's markup with
+            # "a{color:var(--accent)!important}", which painted this button's
+            # label in the accent colour ON the accent background — an unreadable
+            # button in BOTH light and dark mode (observed 2026-12-01).  A class
+            # selector outranks the bare "a" rule once both are !important.
+            "color:#fff!important;",
             f"background:{accent}}}",
-            "button:hover,a.gate-button:hover{filter:brightness(.92)}",
+            (
+                "button:hover,button:focus,a.gate-button:hover,a.gate-button:focus{filter:brightness(.92);"
+                "color:#fff!important}"
+            ),
+            # The second way in (admin key) folds under the SSO button.
+            "details{margin-top:22px;border-top:1px solid var(--border,#c9ccce);padding-top:14px}",
+            "summary{cursor:pointer;font-weight:600;color:var(--muted,#6b7280)}",
+            f"summary:focus-visible{{outline:2px solid {accent};outline-offset:2px}}",
             ".gate-error{color:#b3001b;font-weight:600}",
             "code{background:#f0f1f2;padding:1px 4px;border-radius:3px}",
         ]
     )
 
 
-def _login_page(settings: Settings, *, next_path: str, error: str = "") -> bytes:
+def _key_form(target: str, *, autofocus: bool) -> str:
+    """The admin-key form (the same markup in both modes)."""
+    return (
+        '<form method="post" action="/__gate/login">'
+        f'<input type="hidden" name="next" value="{html_module.escape(target, quote=True)}">'
+        '<label for="gate-key">Admin key</label>'
+        '<input id="gate-key" name="key" type="password" autocomplete="current-password" '
+        f'autocapitalize="off" spellcheck="false" required{" autofocus" if autofocus else ""}>'
+        '<button type="submit">Open the filer</button>'
+        "</form>"
+    )
+
+
+def _login_page(
+    settings: Settings,
+    *,
+    next_path: str,
+    error: str = "",
+    sso_available: bool = False,
+    key_available: bool = True,
+) -> bytes:
     """The self-contained sign-in page (inline CSS, no external requests).
 
-    Key mode: a single password field for the admin key.  OIDC mode: the same
-    page shows a "Sign in with SSO" button instead, so both modes have one
-    branded entry point and the platform's native Basic dialog is never shown.
+    ONE page, and up to TWO ways in - a deployment can offer both, and a dead
+    SSO round trip must never be a locked door (2026-12-01: the button was the
+    only option and every click ended on ``/?sso=error``):
+
+    * ``sso_available``: the "Sign in with SSO" button (platform account);
+    * ``key_available``: the admin-key form - the only entry in ``key`` mode,
+      and FOLDED under the SSO button when both exist, so SSO stays the obvious
+      choice and the break-glass path is one click away instead of missing.
+
+    Both flags come from the authenticator, never from the mode alone: SSO can be
+    configured-but-inert (a half-filled ``oidc`` block), and an ``oidc``
+    deployment can have no admin key at all.
     """
     target = safe_next_path(next_path)
     bar = branding.render_bar(settings, show_logout=False) if settings.branding_enabled else ""
     theme_head = branding.render_theme_head(settings)
     error_html = f'<p class="gate-error" role="alert">{html_module.escape(error)}</p>' if error else ""
-    if settings.is_oidc:
+    parts: list[str] = []
+    if sso_available:
         sso_href = f"{LOGIN_PATH}?next={quote(target, safe='/')}"
-        body_html = (
-            "<p>Use your platform account to open the SeaweedFS filer.</p>"
-            f"{error_html}"
-            f'<a class="gate-button" href="{html_module.escape(sso_href, quote=True)}">Sign in with SSO</a>'
-        )
+        parts.append("<p>Use your platform account to open the SeaweedFS filer.</p>")
+        parts.append(error_html)
+        parts.append(f'<a class="gate-button" href="{html_module.escape(sso_href, quote=True)}">Sign in with SSO</a>')
+        if key_available:
+            parts.append("<details><summary>Use the admin key instead</summary>")
+            parts.append(_key_form(target, autofocus=False))
+            parts.append("</details>")
+    elif key_available:
+        parts.append("<p>Enter the admin key to open the SeaweedFS filer.</p>")
+        parts.append(error_html)
+        parts.append(_key_form(target, autofocus=True))
     else:
-        body_html = (
-            "<p>Enter the admin key to open the SeaweedFS filer.</p>"
-            f"{error_html}"
-            '<form method="post" action="/__gate/login">'
-            f'<input type="hidden" name="next" value="{html_module.escape(target, quote=True)}">'
-            '<label for="gate-key">Admin key</label>'
-            '<input id="gate-key" name="key" type="password" autocomplete="current-password" '
-            'autocapitalize="off" spellcheck="false" required autofocus>'
-            '<button type="submit">Open the filer</button>'
-            "</form>"
-        )
+        # Fail closed AND say so: neither the IdP nor a key is usable, so the
+        # only honest page is the one that names the problem.
+        parts.append("<p>This deployment has no usable sign-in method configured.</p>")
+        parts.append(error_html)
+        parts.append("<p>Ask an administrator to check the gate's authentication settings.</p>")
+    body_html = "".join(parts)
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1172,12 +1217,50 @@ def _make_key_login(settings: Settings, authenticator: Authenticator):
                 status_code=503,
                 media_type="text/html",
             )
+        # BOTH ways in are offered when both work: the page is the only entry
+        # point, so a dead IdP must not hide the admin key (and an oidc
+        # deployment may legitimately have no key at all).
+        sso_available = authenticator.oidc_login_enabled
+        key_available = authenticator.admin_keys.configured()
         next_path = safe_next_path(request.query_params.get("next", "/"))
+        # A failed round trip comes back here with sso=error (see _sso_failed):
+        # say so instead of showing a blank page as if nothing happened.
+        sso_failed = request.query_params.get("sso") == "error"
+        if sso_failed:
+            logger.info("sign-in page reached after a failed SSO attempt")
+        sso_error = ""
+        if sso_failed:
+            sso_error = "Signing in through the platform did not complete."
+            sso_error += " Try again, or use the admin key below." if key_available else " Please try again."
         if request.method != "POST":
-            return Response(_login_page(settings, next_path=next_path), media_type="text/html")
+            return Response(
+                _login_page(
+                    settings,
+                    next_path=next_path,
+                    sso_available=sso_available,
+                    key_available=key_available,
+                    error=sso_error,
+                ),
+                media_type="text/html",
+            )
 
         form = await _read_urlencoded_form(request)
         next_path = safe_next_path(form.get("next", next_path))
+        if not key_available:
+            # No admin key on this deployment, so the form is not offered: a POST
+            # here is a stale page or a script.  Fail closed without comparing.
+            logger.warning("admin-key sign-in attempted but no admin key is configured")
+            return Response(
+                _login_page(
+                    settings,
+                    next_path=next_path,
+                    sso_available=sso_available,
+                    key_available=False,
+                    error="This deployment does not accept an admin key.",
+                ),
+                status_code=401,
+                media_type="text/html",
+            )
         # .strip(): a key is 40 alphanumerics, so surrounding whitespace can only be
         # paste noise — and pasting from a terminal almost always carries the newline
         # that ended the command's output. Failing on that reads as "wrong key".
@@ -1193,7 +1276,13 @@ def _make_key_login(settings: Settings, authenticator: Authenticator):
             client_host,
         )
         return Response(
-            _login_page(settings, next_path=next_path, error="That key was not accepted."),
+            _login_page(
+                settings,
+                next_path=next_path,
+                error="That key was not accepted.",
+                sso_available=sso_available,
+                key_available=True,
+            ),
             status_code=401,
             media_type="text/html",
         )
@@ -1222,34 +1311,52 @@ def _make_oauth_login(authenticator: Authenticator):
     return oauth_login
 
 
+def _sso_failed(target: str = "/") -> RedirectResponse:
+    """Send a failed SSO attempt to the SIGN-IN PAGE, and say that it failed.
+
+    It used to redirect to ``/?sso=error``, which the auth middleware then
+    bounced to ``/__gate/login?next=/%3Fsso%3Derror``: a page that explained
+    nothing, carried a junk ``next``, and offered no alternative (the
+    2026-12-01 report).  The page now names the failure, keeps the real target,
+    and offers both ways in.
+    """
+    safe = safe_next_path(target)
+    return RedirectResponse(
+        f"{KEY_LOGIN_PATH}?sso=error&next={quote(safe, safe='/')}",
+        status_code=302,
+    )
+
+
 def _make_oauth_callback(authenticator: Authenticator):
     async def oauth_callback(request: Request) -> Response:
-        """Finish the SSO round trip; every failure lands on / without a cookie."""
+        """Finish the SSO round trip; every failure lands on the sign-in page."""
         if not authenticator.oidc_login_enabled:
             return PlainTextResponse("SSO is not enabled on this deployment", status_code=404)
+        # The target rides the state cookie; keep it for the failure path too, so
+        # a retry still lands where the user was going.
+        raw_state = request.cookies.get(oidc_sso.state_cookie_name(), "")
+        cookie_state, _, cookie_target = raw_state.partition("|")
+        target = oidc_sso.safe_next_path(unquote(cookie_target or "/"))
         code = request.query_params.get("code", "")
         state = request.query_params.get("state", "")
         if not code or not state:
-            return RedirectResponse("/?sso=error", status_code=302)
-        raw_state = request.cookies.get(oidc_sso.state_cookie_name(), "")
-        cookie_state, _, cookie_target = raw_state.partition("|")
+            return _sso_failed(target)
         if not oidc_sso.state_matches(cookie_state, state):
             logger.warning("OIDC callback: state mismatch (CSRF check failed)")
-            return RedirectResponse("/?sso=error", status_code=302)
+            return _sso_failed(target)
         # PKCE: the verifier is derived from the attempt's own state, so a code
         # intercepted without its attempt is worthless even before the secret.
         token_response = await _run_blocking(oidc_sso.exchange_code, code, oidc_sso.pkce_verifier(cookie_state))
         if not token_response:
-            return RedirectResponse("/?sso=error", status_code=302)
+            return _sso_failed(target)
         token = str(token_response.get("access_token") or "")
         if not token:
-            return RedirectResponse("/?sso=error", status_code=302)
+            return _sso_failed(target)
         claims = await _run_blocking(authenticator.verify_session_token, token)
         if not claims:
             logger.warning("OIDC callback: the access token did not verify — no session established")
-            return RedirectResponse("/?sso=error", status_code=302)
+            return _sso_failed(target)
         max_age = await _run_blocking(oidc_sso.cookie_max_age_for, token)
-        target = oidc_sso.safe_next_path(unquote(cookie_target or "/"))
         response = RedirectResponse(target, status_code=302)
         response.headers.append("set-cookie", _session_cookie_header(token, max_age))
         response.headers.append("set-cookie", _clear_cookie(oidc_sso.state_cookie_name()))

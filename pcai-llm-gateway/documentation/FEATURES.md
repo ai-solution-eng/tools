@@ -305,7 +305,10 @@ only — TPM is blind to them.
   discover-then-call.
   The discovery tool (`pcai_tools`) answers three actions: `list` (the server
   directory), `describe` (one server's full schemas — which also PROMOTES that
-  server so its tools become directly callable for the rest of the turn) and
+  server so its tools become directly callable for the rest of the
+  CONVERSATION: the promoted set is stored per (key, conversation) for
+  `settings.relay.promoteTtlS`, default 900 s, because a client step that ends
+  in a handback is a NEW request and used to restart at meta-tools-only) and
   **`search`** (2026-11-23): BM25 over server name, tool name and description,
   returning the top `tool_search_max_results` candidates (chart:
   `settings.relay.toolSearchMaxResults`). Search
@@ -1859,6 +1862,13 @@ one prompt, one taxonomy, one credential path, one place to maintain.
   in UTC (local getters would name the day bucket `2026-11-01` as `10-31` west of
   Greenwich). Nothing is fetched until the button is pressed: the aggregate is not
   free, and charting on tab activation pays for a picture nobody looked at.
+  The `split` select asks the SAME query three questions — **by user** (who
+  spent it, the chargeback view), **by model** (what spent it, the capacity
+  view), or **by user × model** (one line per combination, the only view where
+  both halves are answered at once). The dimension swaps the identity columns,
+  not the query: all three project the same three slots, the unused one riding
+  as a typed NULL so the positional GROUP BY never changes. Every series
+  carries a dimension-agnostic `label`, so one renderer serves all three.
 - **Self-service** (`GET /v1/usage`): the calling key's budgets (both
   kinds, limit vs fraction-weighted spent), the current-minute rate window
   vs RPM/TPM, and the 20 most recent outcomes — the "why am I 429ing"

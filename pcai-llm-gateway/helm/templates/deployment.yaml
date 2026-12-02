@@ -210,6 +210,10 @@ spec:
               value: {{ .Values.settings.relay.surface | default "full" | quote }}
             - name: PCAI_LLM_TOOL_RELAY_WALL_CLOCK_S
               value: {{ .Values.settings.relay.wallClockS | int | quote }}
+            # How long a describe-promotion is remembered per (key, conversation).
+            # 0 = per-request (the pre-2026-12-01 behaviour).
+            - name: PCAI_LLM_TOOL_PROMOTE_TTL_S
+              value: {{ .Values.settings.relay.promoteTtlS | default 900 | int | quote }}
             # Per-turn retries for a timed-out relay model call; spends only
             # remaining wall clock (>=10s left to attempt). 0 = fail fast.
             - name: PCAI_LLM_TOOL_RELAY_CALL_RETRIES

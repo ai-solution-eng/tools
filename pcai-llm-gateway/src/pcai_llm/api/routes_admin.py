@@ -5422,6 +5422,20 @@ _TS_MAX_POINTS = 2000
 # zero-filled array on the wire.
 _TS_MAX_USERS = 200
 
+# What a series IS: one line pair per user (the chargeback question) or per
+# model ("which model is burning the input tokens"). The projection is a
+# whitelist, never interpolated from the request: the validated name is the
+# only thing that reaches the SQL.
+_TS_DIMENSIONS: dict[str, str] = {
+    "user": ("k.user_id AS user_id, COALESCE(u.name, '(no user)') AS user_name, NULL::text AS model"),
+    "model": ("NULL::uuid AS user_id, NULL::text AS user_name, l.model AS model"),
+    # The JOINT view: one series per (user, model) combination — "who spent it
+    # ON WHAT". It is the only breakdown where a heavy user on a cheap model
+    # and a light user on an expensive one stay separable; the other two
+    # dimensions each collapse one half of that sentence.
+    "pair": ("k.user_id AS user_id, COALESCE(u.name, '(no user)') AS user_name, l.model AS model"),
+}
+
 
 def _bucket_floor(ts: datetime, bucket: str) -> datetime:
     """The bucket boundary at or before `ts` (UTC), for one bucket name.
@@ -5479,10 +5493,13 @@ async def usage_timeseries(
     since: str | None = None,
     until: str | None = None,
     bucket: str = "auto",
+    dimension: str = "user",
     limit: int = 50,
 ) -> dict[str, Any]:
-    """Per-user ledger time series: cache-free input tokens and output tokens
-    per bucket — the two lines the Usage tab's chart draws.
+    """Ledger time series: cache-free input tokens and output tokens per
+    bucket, split per USER (default), per MODEL, or per (user, model) PAIR —
+    the two lines the Usage tab's chart draws, whichever breakdown the operator
+    picked.
 
     CACHE-FREE INPUT, not prompt_tokens: cached_tokens is UPSTREAM prompt
     cache (vLLM/SGLang prefix hits) the model did not have to process, so
@@ -5504,6 +5521,16 @@ async def usage_timeseries(
     across rotation generations (usage_summary records the same lesson for
     its by_key rollup). A ledger row whose key resolves to no user reports
     user_id '' — never the string 'None'.
+
+    dimension swaps the identity columns, never the query:
+    - `user`   k.user_id + u.name, model NULL;
+    - `model`  l.model, user NULL;
+    - `pair`   BOTH — one series per (user, model) combination, labelled
+      '<user> · <model>', which is the only view where "who spent it" and
+      "on what" are answered by the same line.
+    Every series carries `label` whatever the dimension, and
+    users_total/users_shown/truncated count SERIES (the keys are named for the
+    default dimension and kept for the console that already reads them).
 
     The sums are cast ::bigint for the trap usage_summary documents: SUM over
     bigint is numeric, asyncpg decodes numeric as Decimal, the JSON layer
@@ -5528,12 +5555,18 @@ async def usage_timeseries(
             bucket = "day"
         else:
             bucket = "week"
+    if dimension not in _TS_DIMENSIONS:
+        raise HTTPException(400, f"dimension must be one of {sorted(_TS_DIMENSIONS)}")
     axis = _bucket_axis(since_dt, until_dt, bucket)
+    # The identity columns are SWAPPED per dimension rather than the whole query
+    # duplicated: `GROUP BY 1, 2, 3` stays correct because the column a
+    # dimension does not use is a typed NULL constant. Interpolated from a
+    # whitelist keyed by a VALIDATED name — never from the request text.
+    ident = _TS_DIMENSIONS[dimension]
     rows = await db.fetch(
-        """
+        f"""
         SELECT date_trunc($3, l.ts AT TIME ZONE 'UTC') AS bucket,
-               k.user_id                              AS user_id,
-               COALESCE(u.name, '(no user)')          AS user_name,
+               {ident},
                COALESCE(SUM(GREATEST(l.prompt_tokens - l.cached_tokens, 0)), 0)::bigint AS input_uncached,
                COALESCE(SUM(l.completion_tokens), 0)::bigint                            AS output
           FROM usage_ledger l
@@ -5541,7 +5574,7 @@ async def usage_timeseries(
           LEFT JOIN users u    ON u.id = k.user_id
          WHERE l.ts >= $1 AND l.ts <= $2
            AND l.status NOT IN ('routing', 'cache_hit')
-         GROUP BY 1, 2, 3
+         GROUP BY 1, 2, 3, 4
          ORDER BY 1
         """,
         since_dt,
@@ -5565,18 +5598,56 @@ async def usage_timeseries(
             # nearest slot rather than drop the tokens: an under-counted line
             # is a worse lie than a point that is one bucket early.
             idx = max(0, min(int((ts - axis[0]) / step), len(axis) - 1))
-        user_key = d["user_id"]
-        entry = series.get(user_key)
+        # Identity per dimension. A USER series keeps user_id/user_name — the
+        # pre-2026-11-30 wire shape, so an older console still reads it — and
+        # gains `label`; a MODEL series carries model + label and no user; a
+        # PAIR series carries both halves. `label` is the ONE field the chart
+        # reads whatever the dimension is.
+        #
+        # series_key is deliberately HETEROGENEOUS — a uuid for the user
+        # dimension, a model string, a (uuid, model) tuple for the pair — which
+        # is why `series` above is keyed Any. It is ANNOTATED rather than
+        # inferred: without it mypy types the variable from whichever branch it
+        # reads first (the tuple) and then rejects the others, which is exactly
+        # how this failed the release gate at 4.5.3.
+        series_key: Any
+        if dimension == "pair":
+            pair_uid = d["user_id"]
+            pair_model = d.get("model")
+            series_key = (pair_uid, pair_model)
+            ident_fields = {
+                "user_id": str(pair_uid) if pair_uid is not None else "",
+                "user_name": d["user_name"],
+                "model": pair_model if pair_model is not None else "",
+                # The pair is ONE series, so its label has to name both halves;
+                # the legend has one row per series and no second column.
+                "label": str(d["user_name"]) + " · " + str(pair_model or "(no model)"),
+            }
+        elif dimension == "model":
+            series_key = d.get("model")
+            ident_fields = {
+                "user_id": "",
+                "user_name": "",
+                "model": series_key if series_key is not None else "",
+                "label": series_key if series_key is not None else "(no model)",
+            }
+        else:
+            series_key = d["user_id"]
+            ident_fields = {
+                "user_id": str(series_key) if series_key is not None else "",
+                "user_name": d["user_name"],
+                "label": d["user_name"],
+            }
+        entry = series.get(series_key)
         if entry is None:
             entry = {
-                "user_id": str(user_key) if user_key is not None else "",
-                "user_name": d["user_name"],
+                **ident_fields,
                 "input_uncached": [0] * len(axis),
                 "output": [0] * len(axis),
                 "total_input_uncached": 0,
                 "total_output": 0,
             }
-            series[user_key] = entry
+            series[series_key] = entry
         # int() at the boundary: a reverted/mis-cast SUM comes back as Decimal
         # and leaves as a JSON string. The ::bigint above is the primary fix;
         # this keeps the wire numeric if that ever regresses.
@@ -5588,12 +5659,13 @@ async def usage_timeseries(
         entry["total_output"] += tokens_out
     ordered = sorted(
         series.values(),
-        key=lambda s: (-(s["total_input_uncached"] + s["total_output"]), s["user_name"]),
+        key=lambda s: (-(s["total_input_uncached"] + s["total_output"]), s["label"]),
     )
     shown = ordered[: max(1, min(limit, _TS_MAX_USERS))]
     return {
         "window": {"since": since_dt.isoformat(), "until": until_dt.isoformat()},
         "bucket": bucket,
+        "dimension": dimension,
         # '%Y-%m-%dT%H:%M:%SZ' rather than isoformat(): the browser's
         # new Date() must parse it unambiguously, and isoformat() writes
         # '+00:00' on some versions and 'Z' on none.

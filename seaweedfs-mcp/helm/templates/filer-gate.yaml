@@ -143,6 +143,14 @@ spec:
             - name: FILERGATE_OIDC_SSO_PROVIDER_URL
               value: {{ $sso.providerUrl | quote }}
             {{- end }}
+            {{- if $sso.authorizationEndpoint }}
+            - name: FILERGATE_OIDC_SSO_AUTHORIZATION_ENDPOINT
+              value: {{ $sso.authorizationEndpoint | quote }}
+            {{- end }}
+            {{- if $sso.tokenEndpoint }}
+            - name: FILERGATE_OIDC_SSO_TOKEN_ENDPOINT
+              value: {{ $sso.tokenEndpoint | quote }}
+            {{- end }}
             - name: FILERGATE_OIDC_SSO_SCOPES
               value: {{ $sso.scopes | quote }}
             - name: FILERGATE_OIDC_SSO_COOKIE_NAME

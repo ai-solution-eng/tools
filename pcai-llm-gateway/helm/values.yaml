@@ -39,7 +39,7 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.5.2
+  tag: v4.6.0
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -192,6 +192,16 @@ settings:
     maxIterations: 32
     wallClockS: 900
     callRetries: 1          # per turn; spends only the remaining wall clock, needs >=10s left; 0 = fail fast
+    # How long a `pcai_tools describe <server>` promotion is REMEMBERED for a
+    # (key, conversation). The promoted set used to live for one HTTP request,
+    # so a client step that ended in a handback restarted at meta-tools-only
+    # while the model's own history still showed the server's tools answering —
+    # the model then emitted calls it was no longer offered (2026-12-01 live
+    # loop: seven no-op run_code steps, then a relay call wrapped inside the
+    # program). 900s = discovery is paid once per conversation. 0 = the old
+    # per-request behaviour, byte for byte. Grants are re-read per request, so
+    # a remembered server that was de-granted contributes no tools.
+    promoteTtlS: 900
     grantMode: explicit
     # Cap on the `search` action of the pcai_tools discovery tool (BM25 over the
     # in-memory catalogue). Discovery, not enforcement: the default is a sane

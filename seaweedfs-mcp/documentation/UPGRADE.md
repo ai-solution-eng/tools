@@ -44,7 +44,7 @@ kubectl -n <ns> get secret seaweedfs-filer-gate \
   -o jsonpath='{.data.admin-key}' | base64 -d; echo
 ```
 
-With `ezua.authorizationPolicy.enabled: true` **and** `filerGate.auth.mode: key` (the g2 posture) the browser sees SSO first, then asks for that key. On chart 0.2.0 that is the browser's native basic-auth dialog (any username, the key as the password); from **0.2.1** it is the gate's own `/__gate/login` page, which sets a session cookie so the key is entered once (`filerGate.auth.sessionMaxAgeSeconds`, default 12 h). One prompt instead of two is a values change: either `authorizationPolicy.enabled: false` (key only) or `auth.mode: oidc` (SSO only, needs the Keycloak client).
+With `ezua.authorizationPolicy.enabled: true` **and** `filerGate.auth.mode: key` (the g2 posture) the browser sees SSO first, then asks for that key. On chart 0.2.0 that is the browser's native basic-auth dialog (any username, the key as the password); from **0.2.1** it is the gate's own `/__gate/login` page, which sets a session cookie so the key is entered once (`filerGate.auth.sessionMaxAgeSeconds`, default 12 h). One prompt instead of two is a values change: either `authorizationPolicy.enabled: false` (key only) or `auth.mode: oidc` (SSO, needs the Keycloak client — the admin key stays available as break-glass on the same sign-in page).
 
 ## What to do before the upgrade
 
