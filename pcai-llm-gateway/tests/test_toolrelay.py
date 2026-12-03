@@ -116,10 +116,15 @@ def _stream_relay(model_side_effects, exec_side_effects, **kwargs):
     # hybrid tool surface's whole contract is "what the model was offered",
     # and that is only observable here (2026-10-28).
     offered = kwargs.pop("offered", None)
+    # Optional capture of the MESSAGE LIST each model call saw: the gateway's
+    # system prefix (playbook block, relay-surface hint) is only observable here.
+    msgs_seen = kwargs.pop("msgs_seen", None)
 
     def stream_once(msgs, tools):
         if offered is not None:
             offered.append(tools)
+        if msgs_seen is not None:
+            msgs_seen.append(msgs)
         call_idx = idx["n"]
         idx["n"] += 1
         r = model_side_effects[min(call_idx, len(model_side_effects) - 1)]
@@ -3152,6 +3157,103 @@ def test_keyless_requests_are_never_remembered(monkeypatch) -> None:
     second: list = []
     _stream_relay([{"content": "done"}], [], grants=grants, offered=second, messages=messages)
     assert _names(second, 0) == ["pcai_tools"]
+
+
+# --- relay-surface hint (2026-12-02) --------------------------------------
+#
+# The harness prompt teaches its own run_code SDK in hundreds of lines and says
+# nothing about the relayed <server>__<tool> definitions, so the model's only
+# evidence that they exist is the tools array. Measured live 2026-12-02: after
+# several successful k8s-ops calls a model emitted a no-op program
+# (inspect(await tools.bash({description:'placeholder', command:'true'})))
+# instead of the relay call it had just reasoned about — four wasted steps in
+# one turn. These tests pin the counterweight: one line naming what is callable
+# right now, recomputed per model call, absent when it would add nothing.
+
+
+def test_surface_hint_names_the_offered_gateway_tools() -> None:
+    hint = toolrelay._surface_hint(
+        [
+            {"function": {"name": "k8s-ops__run_kubectl"}},
+            {"function": {"name": "pcai_tools"}},
+        ]
+    )
+    assert "k8s-ops__run_kubectl" in hint
+    assert "pcai_tools" in hint
+    assert "TOP LEVEL" in hint and "never inside a program" in hint
+    # nothing offered -> no line at all (prompt stays byte-identical)
+    assert toolrelay._surface_hint([]) == ""
+    assert toolrelay._surface_hint([{"function": {}}]) == ""
+
+
+def test_surface_hint_caps_the_name_list() -> None:
+    tools = [{"function": {"name": f"srv__t{i}"}} for i in range(30)]
+    hint = toolrelay._surface_hint(tools)
+    assert "srv__t23" in hint
+    assert "srv__t24" not in hint
+    assert "(+6 more)" in hint
+
+
+def test_surface_hint_reaches_the_model_prefix(monkeypatch) -> None:
+    """After a mid-request promotion the NEXT model call names the new tools."""
+    import uuid
+
+    _sticky_env(monkeypatch)
+    seen: list = []
+    _stream_relay(
+        _describe_model("logsearch"),
+        [],
+        grants={("logsearch", "search_logs")},
+        key_id=uuid.uuid4(),
+        messages=[{"role": "user", "content": "go"}],
+        msgs_seen=seen,
+    )
+    first_prefix = seen[0][0]["content"]
+    later_prefix = seen[1][0]["content"]
+    assert "DIRECTLY CALLABLE IN THIS REQUEST" in first_prefix
+    # call 1 runs BEFORE the describe, so only the discovery tool is named ...
+    assert "logsearch__search_logs" not in first_prefix
+    # ... and call 2 (after the promotion) names the promoted tool.
+    assert "logsearch__search_logs" in later_prefix
+
+
+def test_surface_hint_can_be_disabled(monkeypatch) -> None:
+    import uuid
+
+    from pcai_llm.config import settings
+
+    _sticky_env(monkeypatch)
+    monkeypatch.setattr(settings, "tool_relay_surface_hint", False, raising=False)
+    seen: list = []
+    _stream_relay(
+        _describe_model("logsearch"),
+        [],
+        grants={("logsearch", "search_logs")},
+        key_id=uuid.uuid4(),
+        messages=[{"role": "user", "content": "go"}],
+        msgs_seen=seen,
+    )
+    assert all("DIRECTLY CALLABLE IN THIS REQUEST" not in m[0]["content"] for m in seen)
+
+
+def test_surface_hint_is_off_in_full_mode(monkeypatch) -> None:
+    """full mode inlines every definition, so a name list adds nothing."""
+    import uuid
+
+    from pcai_llm.config import settings
+
+    _sticky_env(monkeypatch)
+    monkeypatch.setattr(settings, "tool_relay_surface", "full", raising=False)
+    seen: list = []
+    _stream_relay(
+        [{"content": "done"}],
+        [],
+        grants={("logsearch", "search_logs")},
+        key_id=uuid.uuid4(),
+        messages=[{"role": "user", "content": "go"}],
+        msgs_seen=seen,
+    )
+    assert all("DIRECTLY CALLABLE IN THIS REQUEST" not in m[0]["content"] for m in seen)
 
 
 def test_discovery_budget_bounds_a_spinner_but_allows_real_discovery() -> None:

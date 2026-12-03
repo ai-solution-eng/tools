@@ -67,6 +67,10 @@
     <nav class="main-nav">
       <a href="/" class="nav-link active" aria-current="page">Download</a>
       <a href="/catalog" class="nav-link">Model Catalog</a>
+      {%- if mlis_enabled and mlis_configured %}
+      <a href="/packaged-models" class="nav-link">Packaged Models</a>
+      <a href="/deployments" class="nav-link">Deployments</a>
+      {%- endif %}
       {%- if manual_delete_enabled %}
       <a href="/admin/delete" class="nav-link">Manual Deletion</a>
       {%- endif %}

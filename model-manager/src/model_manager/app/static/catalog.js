@@ -144,7 +144,9 @@ function configMatches(cfg, q) {
   // A caveat is searchable too: "rdma" or "patch-model-mooncake" finds the
   // configuration whose deployment needs the manual step.
   const caveatBlob = (cfg.caveats || []).map(c => [
-    c.chip, c.title, c.body, (c.commands || []).map(cmd => cmd.command).join(' '),
+    c.chip, c.title, c.body, c.hover,
+    (c.link && (c.link.label || c.link.url)) || '',
+    (c.commands || []).map(cmd => cmd.command).join(' '),
   ].join(' ')).join(' ');
   const blob = [
     cfg.label, cfg.framework, cfg.quant, cfg.publisher, cfg.model_id, caveatBlob,
@@ -280,9 +282,10 @@ function configLabelHtml(cfg) {
 
 // One configuration leaf: select box, label, and the actions that were
 // previously table-row buttons (details / download / delete).  A configuration
-// whose deployment needs a manual step (Mooncake RDMA) carries a caveat chip
-// that expands the note inline -- the catalog cannot express the step, but the
-// user must not discover it only after deploying.
+// whose deployment needs a manual step the catalog cannot express -- Mooncake
+// RDMA, host IPC and a writable /cache, huge pages for the Engram host table,
+// a CUDA 13 unit -- carries one caveat chip per step, each expanding its own
+// note inline: the user must not discover the step only after deploying.
 function buildConfigRow(cfg) {
   const e = cfg.entry;
   const caveats = cfg.caveats || [];
@@ -290,12 +293,24 @@ function buildConfigRow(cfg) {
   const row = document.createElement('div');
   row.className = 'tree-config';
 
-  const caveatChip = caveats.length
-    ? '<button type="button" class="caveat-btn" aria-expanded="false"' +
-        ' title="Deployment caveat -- click for the manual step">' +
-        '\u26a0 ' + esc(caveats.length > 1 ? caveats.length + ' caveats' : caveats[0].chip) +
-      '</button>'
-    : '';
+  // One chip PER caveat.  Two independent manual steps must stay readable as
+  // two things ("shm + /cache", "PCAI 1.12.1+") instead of collapsing into
+  // "2 caveats": the chip label is the summary, the hover title is the one-line
+  // reason, and the click expands that caveat's own panel.
+  const caveatPanelId = (caveat, i) =>
+    'caveat-' + esc(e.catalog_id) + '-' + esc(caveat.id || i);
+  // kind:"info" is a note (an upgrade the deployment could take), not a
+  // hazard: it gets the information glyph and the green chip so a page of
+  // warnings is not where the user has to look for it.
+  const caveatChip = caveats.map((c, i) => {
+    const info = c.kind === 'info';
+    return '<button type="button" class="caveat-btn' + (info ? ' caveat-btn-info' : '') +
+      '" aria-expanded="false"' +
+      ' aria-controls="' + caveatPanelId(c, i) + '"' +
+      ' title="' + esc(c.hover || c.title || 'Deployment caveat') + '">' +
+      (info ? '\u24d8 ' : '\u26a0 ') + esc(c.chip) +
+    '</button>';
+  }).join('');
 
   // EVAL: a quantised variant with no eval block is served as equivalent to
   // the bf16 model whether or not it actually is -- the badge makes that gap
@@ -346,28 +361,40 @@ function buildConfigRow(cfg) {
   const block = document.createElement('div');
   block.className = 'tree-config-block';
 
-  const panel = document.createElement('div');
-  panel.className = 'tree-config-caveat';
-  panel.id = 'caveat-' + e.catalog_id;
-  panel.hidden = true;
-  panel.innerHTML = caveats.map(c => {
+  const panels = caveats.map((c, i) => {
+    const panel = document.createElement('div');
+    panel.className = 'tree-config-caveat' + (c.kind === 'info' ? ' tree-config-caveat-info' : '');
+    panel.id = caveatPanelId(c, i);
+    panel.hidden = true;
     const commands = (c.commands || []).map(cmd =>
       '<li><span class="caveat-cmd-label">' + esc(cmd.label) + '</span>' +
       '<code>' + esc(cmd.command) + '</code></li>').join('');
-    return '<p class="caveat-title">' + esc(c.title) + '</p>' +
+    // A caveat whose whole point is a procedure elsewhere (the huge-pages
+    // runbook) has to carry the link; the URL is an operator-facing doc, not
+    // anything the catalog stores or pushes.
+    const link = c.link && c.link.url
+      ? '<p class="caveat-link"><a href="' + esc(c.link.url) + '"' +
+        ' target="_blank" rel="noopener noreferrer">' +
+        esc(c.link.label || c.link.url) + ' \u2197</a></p>'
+      : '';
+    panel.innerHTML =
+      '<p class="caveat-title">' + esc(c.title) + '</p>' +
       '<p class="caveat-body">' + esc(c.body) + '</p>' +
+      link +
       (commands ? '<ul class="caveat-commands">' + commands + '</ul>' : '');
-  }).join('');
+    return panel;
+  });
 
-  const chipBtn = row.querySelector('.caveat-btn');
-  chipBtn.setAttribute('aria-controls', panel.id);
-  chipBtn.addEventListener('click', () => {
-    panel.hidden = !panel.hidden;
-    chipBtn.setAttribute('aria-expanded', panel.hidden ? 'false' : 'true');
+  row.querySelectorAll('.caveat-btn').forEach((chipBtn, i) => {
+    const panel = panels[i];
+    chipBtn.addEventListener('click', () => {
+      panel.hidden = !panel.hidden;
+      chipBtn.setAttribute('aria-expanded', panel.hidden ? 'false' : 'true');
+    });
   });
 
   block.appendChild(row);
-  block.appendChild(panel);
+  panels.forEach(panel => block.appendChild(panel));
   return block;
 }
 

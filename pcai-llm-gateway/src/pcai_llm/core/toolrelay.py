@@ -435,6 +435,42 @@ def with_system_prefix(msgs: list[dict], prefix: str) -> list[dict]:
     return [*msgs[:lead], head, *msgs[lead:]]
 
 
+# Names listed per hint. A server can carry 20+ tools; the point is salience,
+# not an inventory — the full definitions are already in the tools array.
+_SURFACE_HINT_MAX_NAMES = 24
+
+
+def _surface_hint(gw_tools: list[dict]) -> str:
+    """One compact line naming the gateway tools offered RIGHT NOW. PURE.
+
+    WHY (2026-12-02, measured): in the hybrid surface the model's prompt is
+    lopsided. The harness spends hundreds of lines teaching its own `run_code`
+    program entry (a generated SDK section) and says nothing about the relayed
+    <server>__<tool> definitions, which are merely present in the request's
+    tools array. A model that had just called k8s-ops tools successfully for
+    several steps emitted `inspect(await tools.bash({description:'placeholder',
+    command:'true'}))` — a no-op program — instead of the relay call it had
+    just reasoned about, then recovered on the next step. Four such wasted
+    steps in one turn. This line is the relay surface's own salience budget.
+
+    Empty string when nothing is offered (relay off / empty catalog), so the
+    prompt stays byte-identical in that case.
+    """
+    names = [str((t.get("function") or {}).get("name") or "") for t in gw_tools or []]
+    names = [name for name in names if name]
+    if not names:
+        return ""
+    shown = names[:_SURFACE_HINT_MAX_NAMES]
+    more = len(names) - len(shown)
+    listed = ", ".join(shown) + (f" (+{more} more)" if more > 0 else "")
+    return (
+        "\n\nDIRECTLY CALLABLE IN THIS REQUEST — call these at TOP LEVEL, never inside a program: "
+        + listed
+        + ".\nA relayed tool NOT in that list is not offered right now: promote it with"
+        ' pcai_tools {"action":"describe","server":"<name>"}.'
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pre-task playbook injection (2026-11-23)
 # ---------------------------------------------------------------------------
@@ -1943,11 +1979,11 @@ async def relay_stream(
     _promote_scope = _promote_scope_key(key_id, thread_id)
     _promoted: set[str] = await _promoted_load(_promote_scope)
 
-    def _tools_now() -> list[dict]:
-        """The tools to offer RIGHT NOW (gateway surface + client tools).
+    def _gw_tools_now() -> list[dict]:
+        """The GATEWAY half of the offer, recomputed per iteration.
 
-        Recomputed per iteration so a server promoted by a meta-tool call is
-        callable on the very next model call. The client half never changes.
+        Split out of _tools_now so the surface HINT (below) names only the
+        relayed tools — the client's own entries are not relay surface.
         """
         gw = tool_surface.build_tools(catalog, mode=_surface_mode, promoted=_promoted, sep=TOOLSEP) if grants else []
         # COLLISION: if the client offers its own tool named META_TOOL, our
@@ -1965,7 +2001,32 @@ async def relay_stream(
             # lookup, so offering the tool there would advertise a call that
             # can never succeed (and keyless turns never rewrite anyway).
             gw = [*gw, *tools_payload([toolcompress.retrieve_catalog_entry()])]
-        return gw + offered_client
+        return gw
+
+    def _tools_now() -> list[dict]:
+        """The tools to offer RIGHT NOW (gateway surface + client tools).
+
+        Recomputed per iteration so a server promoted by a meta-tool call is
+        callable on the very next model call. The client half never changes.
+        """
+        return _gw_tools_now() + offered_client
+
+    def _prefix_now() -> str:
+        """system_prefix + the live relay-surface hint, per model call.
+
+        Recomputed (not captured once) so a server promoted mid-turn appears in
+        the hint on the very next model call, exactly like the offer itself.
+        Off for `full` (every definition is already inline, so a name list adds
+        nothing) and for settings.tool_relay_surface_hint=False.
+        """
+        if _surface_mode != tool_surface.MODE_HYBRID:
+            return system_prefix
+        if not getattr(settings, "tool_relay_surface_hint", True):
+            return system_prefix
+        hint = _surface_hint(_gw_tools_now())
+        if not hint:
+            return system_prefix
+        return system_prefix + hint if system_prefix else hint.lstrip("\n")
 
     # mixed-mode: the caller's OWN tools ride along under the MCP catalog —
     # a model call that names one hands back to the client (partition below).
@@ -2173,7 +2234,7 @@ async def relay_stream(
         effective-prompt capture must describe the request that was actually
         sent, not the client list without the gateway own prefix.
         """
-        msgs = with_system_prefix(msgs, system_prefix)
+        msgs = with_system_prefix(msgs, _prefix_now())
         u = usage or {}
         prompt = int(u.get("prompt_tokens") or 0)
         completion = int(u.get("completion_tokens") or 0)
@@ -2301,7 +2362,7 @@ async def relay_stream(
         # THE one place a model call is assembled: the agent prompt (if any) is
         # prepended HERE, so what goes upstream and what the capture records are
         # the same list by construction.
-        ait = stream_once(with_system_prefix(msgs, system_prefix), tools_arg).__aiter__()
+        ait = stream_once(with_system_prefix(msgs, _prefix_now()), tools_arg).__aiter__()
         pending = asyncio.ensure_future(anext(ait))
         try:
             while True:

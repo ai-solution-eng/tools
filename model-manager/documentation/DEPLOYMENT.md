@@ -4,7 +4,7 @@
 
 ## The deployment contract
 
-- The chart is **packaged and imported into PCAI once** (AI Essentials / EzAppConfig — PCAI's application custom resource — import; PCAI uploads the chart to its ChartMuseum, a Helm chart repository server, and its controller installs it). The packaged artifact is `model-manager-<version>.tar.gz` (2.1.2 today, built by `./automation.sh <version>`).
+- The chart is **packaged and imported into PCAI once** (AI Essentials / EzAppConfig — PCAI's application custom resource — import; PCAI uploads the chart to its ChartMuseum, a Helm chart repository server, and its controller installs it). The packaged artifact is `model-manager-<version>.tar.gz` (3.0.1 today, built by `./automation.sh <version>`).
 - **The operator's only surface is the values editor.** Every site-specific decision must be a value. No template edits, no post-render patching, no editing rendered manifests.
 - **What PCAI does for you:** substitutes `${DOMAIN_NAME}` everywhere before rendering (leave the placeholders as-is), provides the platform Istio gateway and oauth2-proxy SSO that the chart's `ezua` block wires into, creates the release namespace, and provides the shared `models-pvc` in every `project-user-*` namespace.
 - **What you must do out-of-band, because it cannot be a value:** the Secrets in [§1.1](#11-secrets-the-operator-creates) and the cluster objects/patches in [§1.2](#12-cluster-objects-and-patches).
@@ -19,14 +19,14 @@ Each item states its purpose, its failure mode, and how to verify it — from in
 
 | Secret | Keys | Consumed by | Why it exists | Fails how without it | Create with |
 |---|---|---|---|---|---|
-| `aioli-db-password` (in namespace `mlis` by default) | `password` | Catalog **Push to MLIS** (`/api/push`), the GC CronJob's read-only cross-check, the manual-deletion AIOLI re-verify | The MLIS/AIOLI database password. The chart stores only the *reference* (`aioli.dbPasswordSecret.name/namespace/key`) in values and reads the value at runtime through the Kubernetes API — the credential never appears in the pod spec or in git | Push requests fail with a database error; the GC report and manual-deletion verdicts fail closed (cross-check "unavailable" — everything blocked or kept, nothing deleted); no model ever reaches MLIS | `kubectl -n mlis create secret generic aioli-db-password --from-literal=password='<aioli-db-password>'` — then point `aioli.dbPasswordSecret.*` at it (defaults shown) |
+| `aioli-db-password` (in namespace `mlis` by default) | `password` | Catalog **Push to MLIS** (`/api/push`), the Packaged Models tab (read, versioned insert, description update), the GC CronJob's read-only cross-check, the manual-deletion AIOLI re-verify | The MLIS/AIOLI database password. The chart stores only the *reference* (`aioli.dbPasswordSecret.name/namespace/key`) in values and reads the value at runtime through the Kubernetes API — the credential never appears in the pod spec or in git | Push requests fail with a database error; the Packaged Models tab cannot list or save (502); the GC report and manual-deletion verdicts fail closed (cross-check "unavailable" — everything blocked or kept, nothing deleted); no model ever reaches MLIS | `kubectl -n mlis create secret generic aioli-db-password --from-literal=password='<aioli-db-password>'` — then point `aioli.dbPasswordSecret.*` at it (defaults shown) |
 | `model-delete-key` (release namespace unless `manualDelete.auth.secret.namespace` says otherwise) | `token` | Manual deletion **only** when `manualDelete.auth.mode: secret` | Shared-secret fallback for installs with no SSO gate; every deletion is then attributed to `shared-key:<fingerprint>` instead of a person | Every admin-deletion request returns 403 "deletion is not configured on this deployment"; an empty Secret disables the feature | `kubectl -n <release-ns> create secret generic model-delete-key --from-literal=token="$(openssl rand -hex 32)"` |
 
 Notes:
 
 - **HF tokens and NGC API keys are not deploy-time Secrets.** Every download creates its own `hf-token-<model>-<suffix>` Secret in the target namespace from the token typed in the UI and deletes it when the Job finishes; every NIM mirror creates `ngc-api-...` (plus an `nvcr.io` pull Secret) per submission. The chart ships neither credential.
 - **`s3.accessKeyId` / `s3.secretAccessKey` are plain values** — this chart has no Secret indirection for them. Keep the real keys only in `helm/local/values.<site>.yaml` (gitignored, hardlink-ignored, never packaged — see [helm/local/README.md](../helm/local/README.md)); the shareable examples under `helm/values-examples/` carry role-named placeholders.
-- Skip `aioli-db-password` entirely only if you never use Push to MLIS — the GC and manual-deletion cross-checks then always report the AIOLI signal as unavailable and fail safe.
+- Skip `aioli-db-password` entirely only if you never use Push to MLIS or the Packaged Models tab — the GC and manual-deletion cross-checks then always report the AIOLI signal as unavailable and fail safe.
 
 ### 1.2 Cluster objects and patches
 
@@ -57,7 +57,8 @@ Prove each from inside the cluster — a check from your laptop proves nothing a
 | Dependency | Used for | Prove it from the cluster |
 |---|---|---|
 | S3/MinIO (`s3.endpointUrl`, default `http://minio.minio.svc.cluster.local:9000`) | Model files on the S3 backend; the NIM mirror destination. **The bucket must already exist** (`s3.bucket`, default `mlis-models`) — the chart does not create buckets | `kubectl run s3check --rm -it --image=curlimages/curl -- curl -s <endpoint>/minio/health/live` (expect `200`); then list the bucket with the values' credentials from any pod |
-| MLIS/AIOLI database (`aioli.dbHost`:`aioli.dbPort`, default `aioli-db-service-hpe-mlis.mlis.svc.cluster.local:5432`) | Push to MLIS; the GC and manual-deletion cross-checks | `kubectl run pgcheck --rm -it --image=postgres:16 -- pg_isready -h <dbHost> -p <dbPort>` (expect `accepting connections`) |
+| MLIS/AIOLI database (`aioli.dbHost`:`aioli.dbPort`, default `aioli-db-service-hpe-mlis.mlis.svc.cluster.local:5432`) | Push to MLIS; the Packaged Models tab's read/edit path; the GC and manual-deletion cross-checks | `kubectl run pgcheck --rm -it --image=postgres:16 -- pg_isready -h <dbHost> -p <dbPort>` (expect `accepting connections`) |
+| MLIS API (`mlis.apiUrl`, default `http://aioli-master-service-hpe-mlis.mlis.svc.cluster.local:8080`) | Deployment control (list, create, edit, pause, scale, canary, delete) and the packaged-model delete path and deployment association | `kubectl run mlischeck --rm -it --image=curlimages/curl -- curl -s -o /dev/null -w '%{http_code}' <apiUrl>/api/v1/deployments` — expect `401`/`403` (reachable, token refused); a timeout or connection error is the failure |
 | NGC (`nvcr.io` + the NGC API) | NIM profile mirrors — source images and profiles, authenticated by the per-submission NGC key | Submit one small NIM mirror from the UI; `401 Unauthorized` from `nvcr.io` means a bad or expired key, an unsupported-action error means a NIM 1.x image (2.x required) |
 | GitHub raw (`catalog.githubUrl`) | The catalog's **Refresh from GitHub** button. Reachable directly or through the wired proxy; the fetch honors `catalog.githubVerifyTls` | Click the button (the result table reports the outcome), or `kubectl run ghcheck --rm -it --image=curlimages/curl -- curl -sI <githubUrl>` (expect `200`; the default URL verified live 2026-11-11) |
 | Keycloak (`oidc.issuer` / `oidc.jwksUrl`) | Verifying the admin-deletion gate's bearer tokens. Point `oidc.jwksUrl` at the in-cluster Keycloak headless service over plain HTTP — the fetch then bypasses the egress proxy and the platform-CA TLS gap | Open the deletion page as an admin; a 403 naming token verification means issuer/JWKS mismatch, not a missing role |
@@ -86,10 +87,32 @@ Optional groups — the default is already sane; touch a group when your site ne
 - **Storage lifecycle** — `gc.*` (nightly TTL eviction; keep `dryRun: true` until the report is trusted) and `manualDelete.*` (admin deletion, `auth.*`, `verdictTtlSeconds`).
 - **Admin identity** — `oidc.*`: verified-token gate for manual deletion. Set `issuer` + `jwksUrl` on any shared cluster; an empty issuer silently weakens the gate to the proxy header.
 - **Catalog** — `catalog.*`: PVC size/class, the GitHub refresh URL, `defaultProject` (which project owns pushed models that name none).
+- **Serving control** — `mlis.*`: the MLIS API URL, TLS verification, the writes gate and the token source for the Packaged Models and Deployments tabs (§2.1).
 - **Inventory** — `downloadList.*`: scanner image, auto-scan switch and interval.
 - **Debug** — `debugPod.*`: the inspection shell's image, PVC override, TTL.
 - **PCAI gates** — `pcai.enabled` (**defaults to false — set it true explicitly on PCAI**; it no longer follows any other flag), `kyverno.enabled` (keep true), `ezua.authorizationPolicy.*`.
 - **Boilerplate** — `resources`, `service.*`, `nameOverride`/`fullnameOverride`: standard Kubernetes knobs, same meaning as in any chart.
+
+### 2.1 The `mlis:` block
+
+The MLIS deployment-control tab talks HTTP to MLIS's REST API; the packaged-models tab beside it reads and writes the AIOLI `packaged_models` table with the same credentials the catalog push already uses, and deletes through MLIS's API. Neither adds RBAC or Jobs, so the only things this block can get wrong are the URL, the TLS trust and the token. The canonical commented default is [helm/values.yaml](../helm/values.yaml).
+
+| Value | Default | Why |
+|---|---|---|
+| `mlis.enabled` | `true` | Renders the **Deployments** and **Packaged Models** tabs and mounts `/api/mlis/*`. `false` hides both tabs and makes every route that needs MLIS answer 503; the app then never calls MLIS. The packaged-model list is the exception: it reads the AIOLI table, so it still answers, with every deployment association unknown. |
+| `mlis.apiUrl` | `http://aioli-master-service-hpe-mlis.mlis.svc.cluster.local:8080` | API base URL. The in-cluster plain-HTTP default is the same decision as `oidc.jwksUrl`: the call stays inside the cluster, off the corporate egress proxy and away from the platform CA's TLS gap. |
+| `mlis.verifyTls` | `true` | TLS verification for `apiUrl`. Set `false` only for an external endpoint whose certificate the pod does not trust (a MITM egress proxy) — the same per-knob exception as `catalog.githubVerifyTls`. |
+| `mlis.timeoutSeconds` | `15` | One HTTP call, not a deployment: `Pending` is MLIS's state and can last up to 72 h before `Failed`. |
+| `mlis.writes.enabled` | `false` | The writes gate. Off: status and list only, and create/update/delete return 403 naming this value. On: the pages can edit, pause, resume, scale, canary and delete deployments, and edit (as a new version) or delete packaged models — enable it per site, after the read-only lists match MLIS. Packaged-model writes also require a token and, with an IdP configured, a verified subject (notes below). |
+| `mlis.tokenSource` | `caller` | Whose identity the call carries. `caller` forwards the bearer token oauth2-proxy injects, so MLIS's own RBAC decides who may deploy where; `secret` reads the token below. |
+| `mlis.tokenSecret.name` / `.namespace` / `.key` | `""` / release namespace / `AUTH_TOKEN` | `tokenSource: secret` only. The chart names the Secret and never creates it, like `aioli.dbPasswordSecret`; the template renders the namespace as the release namespace when it is empty. |
+
+Notes:
+
+- **In-cluster or external, not both.** `apiUrl` is one base URL. The default assumes the app pod can reach `aioli-master` in the `mlis` namespace, which a normal install can. A site that only exposes the API through the MLIS ingress sets that HTTPS URL plus, if needed, `verifyTls: false`. `catalog.mlisUrl` is unrelated — it is the human-facing MLIS link on the catalog page, not the API.
+- **`tokenSource: caller` needs the SSO gate.** Reached directly (no oauth2-proxy), there is no bearer token to forward and the page's calls return 401 with the hint to sign in through the gateway or configure `mlis.tokenSecret`. `tokenSource: secret` supplies a token instead, but its **writes** still require a verified caller token while `oidc.enabled` is on — the Secret names the MLIS credential, not the person — so an install with no SSO gate at all can read with the Secret and must route through the gateway (or turn `oidc` off) to write.
+- **Writes off is not an error state.** Both tabs are read-only views until `mlis.writes.enabled` is flipped, and the banners say so. Why the default is off: [mlis-deployment-control.md §7](mlis-deployment-control.md#7-the-writes-gate).
+- **Packaged-model writes are gated harder than deployment writes.** A deployment write is authorized by MLIS itself — the caller's token is forwarded and MLIS decides — but an edit writes the AIOLI row directly, so this app is the only authorizer: the write routes require a token and, whenever `oidc.enabled` is on, a token that verifies. The packaged-model list itself is database-backed and still answers when MLIS is unreachable, marking the deployment association unknown rather than guessing. [mlis-deployment-control.md §10.5](mlis-deployment-control.md#105-the-tab-and-its-http-surface)
 
 ## 3. Import and install
 
@@ -100,7 +123,7 @@ Optional groups — the default is already sane; touch a group when your site ne
 5. **Apply.** A first render that fails with `Valid .Values.ezua.virtualService.endpoint is required !` means `ezua.enabled` stayed true while the endpoint was left empty — set it.
 6. **Verify:**
    - Pod: `kubectl -n <release-ns> get pods` — the app pod `Running`.
-   - UI: `https://model-manager.${DOMAIN_NAME}` opens behind oauth2-proxy SSO; the header shows the three tabs (Manual Deletion only when enabled).
+   - UI: `https://model-manager.${DOMAIN_NAME}` opens behind oauth2-proxy SSO; the header shows the five tabs (Packaged Models and Deployments only when MLIS is enabled and configured, Manual Deletion only when enabled).
    - Health: `/api/healthz` answers on the UI host.
    - End to end: submit one small model you can re-download; the Jobs table shows success and the Downloaded-models row appears.
    - (Developer path only: the chart's `helm install` NOTES recap proxy/Kyverno/ezua state after install.)
@@ -145,6 +168,8 @@ Symptom → cause → fix. The rows are real failure histories from this package
 | Deletion page: 403 naming token verification while `oidc.enabled: true` | The bearer token is missing or does not verify — wrong `oidc.issuer` (claim-compared) or `oidc.jwksUrl` | Set `issuer` to the exact Keycloak realm URL and `jwksUrl` to the in-cluster Keycloak certs endpoint (§1.3) |
 | After an app restart, in-flight rows vanished from the Jobs table | Queue state is in-process memory (single replica by design) | Expected: submitted Kubernetes Jobs keep running and self-clean; still-running Jobs reappear via reconciliation |
 | Push to MLIS fails with a database error; GC report says the AIOLI cross-check is unavailable | The `aioli-db-password` Secret is missing, or the database is unreachable from the cluster | Create the Secret (§1.1) and prove reachability (§1.3); both paths fail closed rather than write blind |
+| Packaged Models tab: delete returns 409 — `v16 is used by deployment '...'` or `cannot verify whether v16 is in use` | The no-deployment guard refused before calling MLIS: a deployment still references that version, or MLIS is unreachable so the association cannot be read and the guard fails closed | Delete the deployment, or repoint it to another version in the Deployments tab, then delete the version. For the `cannot verify` form, fix MLIS reachability first — it is the designed fail-closed answer, not a transient error to retry blindly ([mlis-deployment-control.md §10.4](mlis-deployment-control.md#104-the-no-deployment-delete-guard)) |
+| Deployments tab: red banner with `error` + `hint`, and `/api/mlis/status` reports `reachable: false` | `mlis.apiUrl` does not resolve from the app pod, the endpoint's certificate is not trusted, or MLIS rejects the forwarded token | Read the `hint` — it names `mlis.apiUrl` or `mlis.verifyTls`. Point `apiUrl` at the reachable base URL, trust the endpoint's CA or set `verifyTls: false` only for a known MITM proxy; a rejected token comes back as a 401 and is fixed with `mlis.tokenSource: secret` (§2.1) |
 
 ## 6. Developer path: sanitary checks and plain Helm
 

@@ -1,6 +1,6 @@
 # Model Manager
 
-**Model Manager** submits HuggingFace model downloads and NVIDIA NIM profile mirrors as Kubernetes Jobs onto a PCAI cluster's shared storage, then manages what landed — the inventory, the catalog, and the deletion path — for platform and ML teams on **HPE Private Cloud AI (PCAI / HPE Ezmeral Unified Analytics, AI Essentials)**. It deploys as Helm chart `model-manager` v2.1.2 with the images `ghcr.io/ai-solution-eng/model-manager` and `ghcr.io/ai-solution-eng/hf-downloader`.
+**Model Manager** submits HuggingFace model downloads and NVIDIA NIM profile mirrors as Kubernetes Jobs onto a PCAI cluster's shared storage, then manages what landed — the inventory, the catalog, and the deletion path — for platform and ML teams on **HPE Private Cloud AI (PCAI / HPE Ezmeral Unified Analytics, AI Essentials)**. It deploys as Helm chart `model-manager` v3.0.1 with the images `ghcr.io/ai-solution-eng/model-manager` and `ghcr.io/ai-solution-eng/hf-downloader`.
 
 [![Model Manager UI](model-manager.jpg)](model-manager.jpg)
 
@@ -24,10 +24,10 @@ Model Manager is a web UI plus a FastAPI service (a Python ASGI web application)
 | Ingress — `istio-system/ezaf-gateway` + oauth2-proxy SSO | Serves the UI at `model-manager.${DOMAIN_NAME}` behind SSO |
 | Shared storage — `models-pvc` in each `project-user-*` namespace | Default download destination (HF cache layout) |
 | S3/MinIO object store | Second download destination and the NIM mirror target |
-| MLIS / AIOLI serving stack | Receives pushed model configurations; its rows protect models from GC/deletion |
+| MLIS / AIOLI serving stack | Receives pushed model configurations; hosts the packaged-model versions the Packaged Models tab manages; its rows protect models from GC/deletion |
 | NVIDIA NGC | Source of NIM images and profiles (per-submission NGC key) |
 
-**Depends on:** the shared `models-pvc`, the platform Kyverno policy admitting its labeled Jobs, an existing S3 bucket (when the S3 backend is on), the AIOLI database (catalog push, GC and deletion cross-checks), and — for the admin-deletion gate — an OIDC issuer to verify tokens against. **Depended on by:** MLIS model serving (via pushed configurations) and NIM deployments (via the mirrored bucket).
+**Depends on:** the shared `models-pvc`, the platform Kyverno policy admitting its labeled Jobs, an existing S3 bucket (when the S3 backend is on), the AIOLI database (catalog push, packaged-model management, GC and deletion cross-checks), and — for the admin-deletion gate — an OIDC issuer to verify tokens against. **Depended on by:** MLIS model serving (via pushed configurations) and NIM deployments (via the mirrored bucket).
 
 ## Capabilities by theme
 
@@ -42,6 +42,8 @@ Model Manager is a web UI plus a FastAPI service (a Python ASGI web application)
 
 - **NIM profile mirror** — runs the NIM 2.x image's own `mirror s3` as a Job, with a per-submission NGC key (deleted with the Job) and no GPU request, so an air-gapped cluster can serve from a pre-seeded bucket. [Design and operations](documentation/FEATURES.md#nim-profile-mirror)
 - **Model catalog + Push to MLIS** — a seeded, editable lab → model → configuration tree with composable filters (GPU class, a GPU-count min/max window defaulting to what fits one node, full-text search), a link to the deployment's MLIS home page, and push feedback in the status line; **versions are assigned by MLIS, not authored in the catalog**, so a catalog moved between instances does not carry stale version numbers; projects are canonicalized (the `project-` namespace prefix is stripped) and Mooncake/RDMA caveats are derived from the serving arguments rather than stored. [Why](documentation/FEATURES.md#the-model-catalog)
+- **MLIS deployment control** — the Deployments tab lists MLIS deployments and, with writes enabled, creates one from a catalog entry and operates it (edit, pause, resume, scale, canary, delete) through MLIS's own REST API, forwarding the caller's token so MLIS's RBAC decides who may deploy where; MLIS's controller owns the deployment row, so the app never writes it or a KServe object, and writes ship dark behind `mlis.writes.enabled`. [Why](documentation/FEATURES.md#mlis-deployment-control)
+- **Packaged models** — the fifth tab manages the MLIS packaged models (the versioned serving recipes) the Deployments tab runs: one row per name with every version in a dropdown, an edit that changes the recipe lands as version+1 through the catalog push's own rule (a description-only edit is written in place; an unchanged form is a no-op), and a delete is refused while a deployment still references that version — an association that cannot be verified counts as in use, never as unused. Its write guard is deliberately stricter than the Deployments tab's, because an edit writes the AIOLI row directly and MLIS never authorizes it. [Why](documentation/FEATURES.md#packaged-models-tab)
 
 ### Inventory and integrity
 
@@ -64,7 +66,7 @@ Model Manager is a web UI plus a FastAPI service (a Python ASGI web application)
 ## Deploy on PCAI (one screen)
 
 1. **Prerequisites** — `models-pvc` in the target namespace; an S3 bucket if the S3 backend is on; the `aioli-db-password` Secret if Push to MLIS is used; on hosted trials, the Kyverno job-controller patch.
-2. **Import the chart** — `model-manager-2.1.2.tar.gz` into PCAI once (AI Essentials → Applications / EzAppConfig).
+2. **Import the chart** — `model-manager-3.0.1.tar.gz` into PCAI once (AI Essentials → Applications / EzAppConfig).
 3. **Set values** — paste a values document into the chart's Helm Values editor (start from [helm/values-examples/values.g2.yaml](helm/values-examples/values.g2.yaml) or [values.hosted-trial.yaml](helm/values-examples/values.hosted-trial.yaml)); leave every `${DOMAIN_NAME}` placeholder as-is.
 4. **Apply.**
 5. **Verify** — the pod is Running; `https://model-manager.${DOMAIN_NAME}` opens behind SSO; submit one small model and watch the Jobs table.
@@ -79,6 +81,7 @@ The full procedure — prerequisites with failure modes, the values contract, up
 | Platform `protect-models-pvc` Kyverno policy admits labeled Jobs | Lets the chart's Jobs mount the shared PVC | Admission denial naming `prevent-unauthorized-create-with-mlis` |
 | S3 bucket (`s3.bucket`) + keys as values | S3 backend and NIM mirror target | S3/NIM Jobs fail with `AccessDenied`/`NoSuchBucket` |
 | `aioli-db-password` Secret (operator-created) | Push to MLIS; GC and deletion cross-checks | Push errors; cross-checks fail safe (blocked/kept) |
+| MLIS API reachable from the app pod, plus a bearer token it accepts (`mlis.apiUrl`, `mlis.tokenSource`) | Deployment control (list, create, edit, pause, scale, canary, delete deployments) and packaged-model management (list, edit as a new version, delete unused versions) | Deployments banner red with `reachable: false`; calls 401 without a token MLIS accepts. The packaged-model list still answers from the database, but deletes refuse with 409 `cannot verify` while the association is unknown |
 | `model-delete-key` Secret | Manual deletion in `secret` auth mode only | 403 "deletion is not configured on this deployment" |
 | `ezua.virtualService.endpoint` value | The UI's ingress host | The chart render fails |
 | OIDC `issuer` / `jwksUrl` values | Verified-token admin gate | An empty issuer weakens the gate to the proxy header |
@@ -101,6 +104,7 @@ Creation commands, verification, and the failure-mode detail for each: [DEPLOYME
 | [documentation/DEPLOYMENT.md](documentation/DEPLOYMENT.md) | How do I deploy, upgrade and troubleshoot this on PCAI, and what must exist first? |
 | [documentation/nim-mirror-design.md](documentation/nim-mirror-design.md) | How does the NIM profile mirror work, and what can go wrong? |
 | [documentation/manual-delete-design.md](documentation/manual-delete-design.md) | Why is admin deletion designed this way (threat model, gates, fail-closed matrix)? |
+| [documentation/mlis-deployment-control.md](documentation/mlis-deployment-control.md) | Why is deployment control a client of MLIS's API, what does MLIS own, why is a packaged-model edit a new version, and what can go wrong? |
 | [documentation/gpu-node-hugepages.md](documentation/gpu-node-hugepages.md) | What node-level huge-page tuning do the DeepSeek-V4.1-Flash catalog entries assume, and how do I replicate, verify and roll it back? |
 | [helm/values.yaml](helm/values.yaml) | What is the canonical, fully commented default for every value? |
 | [helm/values-examples/README.md](helm/values-examples/README.md) | Paste-ready sanitized values for a proxied site or a hosted trial? |

@@ -21,6 +21,7 @@ import httpx2
 
 from ..config import settings
 from ..core import metrics as _metrics  # breaker gauge/counters (no-op shims w/o prometheus_client)
+from ..core.egress import build_egress_transport
 
 log = logging.getLogger(__name__)
 
@@ -38,12 +39,32 @@ def upstream_client(**kwargs: Any) -> httpx2.AsyncClient:
     * a valid HTTP_PROXY silently reroutes every upstream call (prompts,
       API keys, completions) through a host this gateway does not control.
 
-    Upstream targets are in-cluster, admin-registered URLs: proxies and
-    other ambient env must never apply. trust_env is pinned False here and
-    EVERY construction site must build through this factory (one place to
-    audit). verify/limits/timeout policy stays with the caller as before.
+    Upstream targets are admin-registered URLs: ambient proxies and other
+    env must never apply. trust_env is pinned False here and EVERY
+    construction site must build through this factory (one place to audit).
+    verify/limits/timeout policy stays with the caller as before.
+
+    REMOTE ENDPOINTS (2026-12-02): the in-cluster assumption above breaks
+    when an endpoint lives on another box and the only path out is a proxy.
+    settings.upstream_external_proxy is the EXPLICIT opt-in for that case:
+    when set, a per-request transport sends non-cluster hosts through the
+    proxy and keeps the cluster/private ones direct (core.egress). Ambient
+    HTTP(S)_PROXY is STILL ignored — this is the one supported proxy path.
     """
     kwargs["trust_env"] = False
+    proxy_url = (settings.upstream_external_proxy or "").strip()
+    if proxy_url and kwargs.get("transport") is None:
+        # A caller-supplied transport (tests, MockTransport) is never wrapped.
+        # verify/limits belong to the inner transports when a custom transport
+        # is used: the AsyncClient ignores both in that mode.
+        verify = kwargs.pop("verify", True)
+        limits = kwargs.pop("limits", None)
+        kwargs["transport"] = build_egress_transport(
+            proxy_url=proxy_url,
+            no_proxy=settings.upstream_external_no_proxy,
+            verify=verify,
+            limits=limits,
+        )
     return httpx2.AsyncClient(**kwargs)
 
 

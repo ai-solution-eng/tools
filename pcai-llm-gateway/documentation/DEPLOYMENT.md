@@ -350,6 +350,8 @@ touch these directly. Every app knob in `src/pcai_llm/config.py` is
 | `PCAI_LLM_LOG_LEVEL` | `settings.server.logLevel` |
 | `PCAI_LLM_KEEP_ALIVE_TIMEOUT_S` / `PCAI_LLM_LIMIT_CONCURRENCY` | `settings.server.keepAliveTimeoutS` / `settings.server.limitConcurrency` — uvicorn keep-alive idle timeout (default 75s, matches LB idle windows; the 5s default caused constant TLS re-handshakes for pooled consumers) and the concurrency cap (default 0 = unbounded; a cap sheds load with 503, the same fail-fast discipline as pool exhaustion) |
 | `PCAI_LLM_UPSTREAM_TIMEOUT_S` | `settings.upstream.timeoutS` (chart default 900 — timeout for a single upstream model call, chat/embeddings) |
+| `PCAI_LLM_UPSTREAM_EXTERNAL_PROXY` | `settings.upstream.externalProxy` (default `""`) — EXPLICIT egress proxy for REMOTE/non-cluster upstream endpoints (model pools, admin probes, MCP sessions). Empty = direct egress. **This is not `HTTP_PROXY`**: upstream clients pin `trust_env=False` (audit L-1), so ambient proxy env never applies — this is the supported path to a remote endpoint behind a corporate egress proxy (§ Remote model endpoints) |
+| `PCAI_LLM_UPSTREAM_EXTERNAL_NO_PROXY` | `settings.upstream.externalNoProxy` (default `""` = the built-in cluster/private list) — comma-separated host suffixes and CIDRs that stay DIRECT when the external proxy is set. Matched on the URL HOST, not the resolved address (§ Remote model endpoints) |
 | `PCAI_LLM_ENDPOINT_FAILURE_THRESHOLD` | `settings.upstream.breakerFailureThreshold` |
 | `PCAI_LLM_ENDPOINT_COOLDOWN_S` | `settings.upstream.breakerCooldownS` |
 | `PCAI_LLM_MAX_BODY_BYTES` | `settings.server.maxBodyBytes` |
@@ -454,6 +456,7 @@ FEATURES.md coverage; the design rationale for each lives in
 | `settings.cache.response.mode` / `.ttlS` (`PCAI_LLM_RESPONSE_CACHE_MODE` / `_TTL_S`) | `off` / 3600 | Exact-match response cache for non-streaming chat (`off \| shadow \| active`); `shadow` measures the hit rate without serving — run shadow first, then flip `active` (FEATURES.md § Response cache) |
 | `settings.relay.compress.mode` / `.minChars` / `.ratioFloor` / `.storeTtlS` / `.maxStoreChars` (`PCAI_LLM_TOOL_COMPRESS_*`) | off / 4096 / 0.15 / 86400 / 1000000 | Relay tool-result compression defaults (the per-request `X-PCAI-Compress-Tools` header overrides; FEATURES.md § Tool-use relay) |
 | `settings.relay.surface` (`PCAI_LLM_TOOL_RELAY_SURFACE`) | `hybrid` | Relay tool surface: `hybrid` offers a compact discover-then-call catalog (~4.6-6k tokens for the whole fleet); `full` re-offers every definition — only for a client that cannot discover-then-call |
+| `settings.relay.surfaceHint` (`PCAI_LLM_TOOL_RELAY_SURFACE_HINT`) | `true` | Append one line to the gateway system prefix naming the relayed tools directly callable in this request (24-name cap). The harness prompt documents its own `run_code` SDK at length and the relayed tools not at all; without this a model that has been calling them can emit a no-op program instead (2026-12-02: four wasted steps in one turn). `false` = the pre-change prompt |
 | `settings.relay.promoteTtlS` (`PCAI_LLM_TOOL_PROMOTE_TTL_S`) | `900` | How long a `pcai_tools describe <server>` promotion is remembered per (key, conversation). Discovery is a `hybrid`-surface cost: without the memory every client step restarts at meta-tools-only and a model that skips the re-describe has nothing to call (2026-12-01 live loop). `0` = per-request, the pre-change behaviour |
 | `settings.relay.renderDeltas` / `.renderIndexBase` (`PCAI_LLM_TOOL_RELAY_RENDER_DELTAS` / `_INDEX_BASE`) | false / 1000 | Re-emit each in-cluster tool call as a NATIVE `tool_call` delta stamped `pcai.relay: true`; requires request header `X-PCAI-Relay-Deltas: 1` — the stamp blocks client execution (unlike `settings.relay.streamWireTools`, safe to enable) |
 | `settings.routing.sticky.enabled` / `.idleResetS` (`PCAI_LLM_STICKY_ROUTING` / `_IDLE_RESET_S`) | false / 1800 | Conversation stickiness for the ROUTER (never-downgrade): a routed conversation holds a capability FLOOR, may escalate, never falls below; idle reset re-decides fresh (0 = never) |
@@ -1267,6 +1270,71 @@ TLS verification is unconditional — there is no verify=False knob (the
 AgentBuilder lesson: an awkward CA setup must not push anyone toward
 disabling verification).
 
+## Remote (external) model endpoints (optional — egress proxy)
+
+A model endpoint does not have to live in this cluster. Register the remote
+box's OpenAI-compatible base URL (`https://<model>.<ns>.serving.<domain>/v1`)
+and its key exactly like an in-cluster pool — the router, breaker, probe and
+`test` button are unchanged. What differs is the NETWORK PATH, and the
+gateway deliberately does not use ambient proxy env for upstream calls:
+
+- Every upstream client is built with `trust_env=False` (audit L-1), so
+  `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` **never** apply to a model call.
+  That keeps in-cluster traffic off a proxy; it also means a remote endpoint
+  behind a corporate egress proxy is unreachable until you set the explicit
+  knob below.
+- `settings.upstream.externalProxy` (`PCAI_LLM_UPSTREAM_EXTERNAL_PROXY`) —
+  the explicit egress proxy for upstream calls. Empty (default) = direct.
+  `user:pass@` in the URL is supported.
+- `settings.upstream.externalNoProxy` (`PCAI_LLM_UPSTREAM_EXTERNAL_NO_PROXY`)
+  — comma-separated host suffixes and CIDRs that stay DIRECT when the proxy
+  is set. Empty = the built-in list (`.svc`, `.svc.cluster`,
+  `.svc.cluster.local`, `.cluster.local`, `localhost`, loopback,
+  link-local and RFC1918). Matching is on the URL HOST, never the resolved
+  address: a remote endpoint registered by DNS name is proxied even when it
+  resolves into a private range, and an in-cluster endpoint registered by
+  ClusterIP stays direct.
+
+```yaml
+settings:
+  upstream:
+    externalProxy: http://proxy.corp.example:8080
+    # externalNoProxy: ".svc.cluster.local,.cluster.local,10.0.0.0/8"
+```
+
+**Split-horizon DNS.** A pod can resolve the remote name differently from the
+node or your laptop — typically to an internal VIP that does not serve the
+route, so the TCP connect succeeds and the TLS handshake is reset. Compare
+the answers:
+
+```bash
+python -c 'import socket; print(socket.gethostbyname("<host>"))'   # from the pod
+getent hosts <host>                                                # from the node
+```
+
+If they differ, pin the working address with `hostAliases` (pod `/etc/hosts`;
+bypasses CoreDNS and the Istio DNS proxy):
+
+```yaml
+hostAliases:
+  - ip: 203.0.113.10
+    hostnames: ["<host>"]
+```
+
+Re-check the address if the remote ingress is recreated (cloud LBs rotate
+IPs); a platform DNS fix is the durable version.
+
+The `test` button is the first proof: it issues `GET {base_url}/models` from
+the POD with a 5 s connect timeout and returns the exception TYPE
+(`ConnectTimeout` = no TCP path; `ConnectError` = DNS/refused; `HTTP 401` =
+reachable, credential wrong). A remote endpoint that answers from your laptop
+but shows `ConnectTimeout` in the console is a pod-network/proxy problem, not
+a URL problem. If the remote ingress presents a private CA, add it to
+`settings.upstream.caBundle` (§ Upstream CA bundle) — it applies to remote
+endpoints too. A remote endpoint that does not serve `/models` still routes
+(`test` shows the HTTP status); leave the active health probe off for it, or
+trust the probe only after checking `/admin/endpoints`.
+
 ## Troubleshooting
 
 Real failure modes from this package's history, `symptom → cause → fix`.
@@ -1283,6 +1351,7 @@ schema startup in the log).
 | Pod NotReady: kubelet probes fail while the app answers fine through the gateway | Probes run outside the mesh (no separate probe port) — an enforcing AuthorizationPolicy denies the kubelet | `excludeInboundPorts: [9200]` (the ipBlock rule becomes the control) or a platform-side probe-port exemption; never exclude a port serving real traffic (§ Network isolation) |
 | `503 database busy` under load (retryable) | The Postgres pool is saturated — the bounded-acquire fail-fast is your saturation signal, by design | Escalation order: `settings.dbPool.max` → pod limits → `replicaCount` → autoscaling; check the shared DB's `max_connections` — worst case is `maxReplicas × settings.dbPool.max` (§ Sizing; `templates/NOTES.txt` prints the arithmetic) |
 | A relay turn dies as `(model error: relay model call timed out)` | ONE model call exceeded `settings.upstream.timeoutS` — under agent fan-out the usual trigger is prefill queueing on the endpoint, not a wedged upstream | Raise the COUPLED trio together: `settings.upstream.timeoutS` ≤ `settings.relay.wallClockS` < `ezua.virtualService.timeout` (e.g. 900 / 900 / 960) — the long-turn note above |
+| Remote endpoint `test` shows `ConnectTimeout` from the pod but the same URL works from a laptop | Upstream calls pin `trust_env=False` (audit L-1), so `HTTP_PROXY` never applies; the pod has no direct route to the remote host | Set `settings.upstream.externalProxy` (+ `externalNoProxy` if the default list is wrong for the target) — § Remote model endpoints; or run the gateway where the endpoint is directly reachable |
 | A model/MCP registered on one pod 404s on another replica (HPA ≥ 2) | `PCAI_LLM_REGISTRY_WATCH_S: 0` disabled the cross-replica watermark poll — correct only on a single replica | Restore the watcher (default 5 s); out-of-band SQL edits converge too (the stamps are trigger-maintained) |
 | `/v1/keys/for-me` mints keys for unauthenticated callers | The identity endpoints were exposed without the SSO chain, or `settings.auth.trustProxyIdentity` / `settings.auth.ssoKeyCreate.enabled` were flipped before the chain enforced | Run the § SSO self-mint rollout IN ORDER; `for-me` + `/v1/identity` stay BEHIND oauth2-proxy, never skip-auth |
 | Admin console 401 behind the SSO chain with a valid admin key | The proxy overwrote the console's `Authorization: Bearer` with its id_token — not an admin key | The console already sends `X-API-Key` as the surviving envelope; alternatively keep `/admin` skip-auth, or use `PCAI_LLM_ADMIN_GROUPS` (§ SSO self-mint rollout step 3) |

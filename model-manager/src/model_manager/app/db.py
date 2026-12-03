@@ -81,14 +81,21 @@ class AioliDB:
         data = await self.k8s.read_secret(self.secret_ns, self.secret_name)
         return data[self.secret_key]
 
-    async def push_batch(self, configs: list[dict], project: str = "") -> list[dict]:
+    async def push_batch(
+        self, configs: list[dict], project: str = "", apply_default_project: bool = True
+    ) -> list[dict]:
         """Insert configs into packaged_models. Returns per-config results.
 
         "project" is the project picked for this push (the UI's optional
         namespace field); it files a config that names no project of its own.
+
+        apply_default_project=False is for an EDIT of an existing row: the row
+        already holds the project it was filed under, and re-applying the chart
+        default would rewrite that column, change the configuration fingerprint,
+        and mint a version even when the operator changed nothing.
         """
         password = await self._password()
-        return await asyncio.to_thread(self._push_sync, configs, password, project)
+        return await asyncio.to_thread(self._push_sync, configs, password, project, apply_default_project)
 
     async def fetch_packaged_uris(self) -> list[tuple[str, str]]:
         """Read-only SELECT of packaged_models (name, uri) for the GC cross-check.
@@ -119,7 +126,69 @@ class AioliDB:
         finally:
             conn.close()
 
-    def _push_sync(self, configs: list[dict], password: str, project: str = "") -> list[dict]:
+    async def update_packaged_description(self, model_id: str, description: str) -> int:
+        """Rewrite the description of one version IN PLACE.  Returns rows hit.
+
+        Description is cosmetic: versioning.py deliberately leaves it out of the
+        configuration fingerprint so a typo fix cannot mint a version.  That is
+        right for the sequence, but it must not mean the edit is dropped -- so a
+        description-only change lands here instead of in a new row.
+        """
+        password = await self._password()
+        return await asyncio.to_thread(self._update_description_sync, model_id, description, password)
+
+    def _update_description_sync(self, model_id: str, description: str, password: str) -> int:
+        conn = psycopg2.connect(
+            host=self.host,
+            port=self.port,
+            dbname=self.dbname,
+            user=self.user,
+            password=password,
+            connect_timeout=10,
+        )
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE packaged_models SET description = %s WHERE id::text = %s",
+                    (description, model_id),
+                )
+                return cur.rowcount
+        finally:
+            conn.close()
+
+    async def fetch_packaged_models(self) -> list[dict]:
+        """Every packaged-model row, for the Packaged Models tab.
+
+        SELECT * on purpose: the row IS the object (resources, environment,
+        arguments, project, format) and MLIS adds columns between releases.
+        Naming them here would turn an upstream schema addition into a 500 on a
+        page whose whole job is to show what is there.  Read-only connection,
+        like fetch_packaged_uris.  The version column stays an int: it is the
+        sequence MLIS assigns, and the tab sorts on it.
+        """
+        password = await self._password()
+        return await asyncio.to_thread(self._fetch_packaged_models_sync, password)
+
+    def _fetch_packaged_models_sync(self, password: str) -> list[dict]:
+        conn = psycopg2.connect(
+            host=self.host,
+            port=self.port,
+            dbname=self.dbname,
+            user=self.user,
+            password=password,
+            connect_timeout=10,
+            options="-c default_transaction_read_only=on",
+        )
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT * FROM packaged_models ORDER BY name, version")
+                columns = [column[0] for column in cur.description]
+                return [dict(zip(columns, row)) for row in cur.fetchall()]
+        finally:
+            conn.close()
+    def _push_sync(
+        self, configs: list[dict], password: str, project: str = "", apply_default_project: bool = True
+    ) -> list[dict]:
         results = []
         conn = psycopg2.connect(
             host=self.host,
@@ -132,7 +201,8 @@ class AioliDB:
         try:
             with conn, conn.cursor() as cur:
                 for cfg in configs:
-                    results.append(self._push_one(cur, self._with_default_project(cfg, project)))
+                    prepared = self._with_default_project(cfg, project) if apply_default_project else cfg
+                    results.append(self._push_one(cur, prepared))
         finally:
             conn.close()
         return results

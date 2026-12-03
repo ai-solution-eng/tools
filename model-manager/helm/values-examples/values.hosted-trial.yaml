@@ -30,7 +30,7 @@ fullnameOverride: ""
 # Tags are packaged with the chart — change only if you build your own images.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v2.2.3
+  tag: v3.0.5
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -235,6 +235,38 @@ catalog:
   storageClassName: ""
   # Raw URL of the seed catalog JSON; a trial without GitHub egress can clear it.
   githubUrl: "https://raw.githubusercontent.com/ai-solution-eng/tools/main/model-manager/src/model_manager/app/seed_catalog.json"
+
+# ============================================================================
+# MLIS deployment control
+# ============================================================================
+
+# List MLIS deployments and pause/resume/scale/canary/delete them through
+# MLIS's REST API; MLIS keeps owning deployment state. enabled: false hides
+# the tab on a trial that has no MLIS.
+mlis:
+  enabled: true
+  # In-cluster API service, not the https://mlis.${DOMAIN_NAME} ingress: the
+  # app pod is outside the Istio mesh and a hosted trial usually egresses
+  # through the customer proxy, so the ingress would need the proxy plus a
+  # disabled TLS check. Same reason oidc.jwksUrl targets the in-cluster
+  # Keycloak headless service.
+  apiUrl: "http://aioli-master-service-hpe-mlis.mlis.svc.cluster.local:8080"
+  # Only false for an external https URL behind a platform CA the pod lacks.
+  verifyTls: true
+  timeoutSeconds: 15
+  # Writes are a separate gate: read-only until the customer confirms the
+  # token their gateway forwards is one MLIS accepts, then flip to true.
+  writes:
+    enabled: false
+  # caller forwards the signed-in user's token, so MLIS RBAC and its audit
+  # trail name the real user.
+  tokenSource: caller
+  tokenSecret:
+    # tokenSource: secret only — an EXISTING Secret the chart never creates;
+    # empty namespace = the release namespace.
+    name: ""
+    namespace: ""
+    key: "AUTH_TOKEN"
 
 # ============================================================================
 # MLIS database

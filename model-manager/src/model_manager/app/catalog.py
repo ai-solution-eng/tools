@@ -356,6 +356,176 @@ def entry_local_inference_pod(entry: dict) -> bool:
     return "local-inference-lab/vllm" in str(entry.get("image") or "").lower()
 
 
+# Catalog-only caveat attached to configurations that keep the Engram table in
+# HOST memory.  DERIVED for the same reason as the two above, and here the
+# argument is even stronger: the tuning it names is a NODE-level sysfs knob
+# (/sys/kernel/mm/transparent_hugepage/shmem_enabled), which is neither a chart
+# value nor a catalog field -- the pod belongs to MLIS, the node belongs to
+# whoever provisioned it.  SGLang already asks the kernel for 2 MiB pages; an
+# untuned node refuses the madvise SILENTLY, so the model serves fine while
+# every number taken on it is quietly incomparable to ours.  The user has to
+# meet the requirement before the first benchmark, not after it.
+HUGE_PAGES_DOC_URL = (
+    "https://github.com/ai-solution-eng/tools/blob/main/model-manager/documentation/gpu-node-hugepages.md"
+)
+
+ENGRAM_HUGEPAGES_CAVEAT: dict = {
+    "id": "engram-hugepages",
+    "chip": "hugepages",
+    "hover": (
+        "The Engram host table only gets 2 MiB pages when the node's "
+        "transparent_hugepage/shmem_enabled is 'advise' -- a node-level knob, "
+        "not a catalog field. Click for the runbook."
+    ),
+    "title": "Engram host table needs huge pages on the serving node",
+    "body": (
+        "This configuration serves the Engram table from host memory "
+        "(SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1). SGLang asks the kernel for "
+        "2 MiB pages via madvise(MADV_HUGEPAGE); on a node whose "
+        "/sys/kernel/mm/transparent_hugepage/shmem_enabled is 'never' that "
+        "request is a NO-OP -- no error, no warning -- and the ~97 GiB table "
+        "runs on 4 KiB pages. The model still serves; the lookup path is the "
+        "part that pays, and any benchmark taken there is not comparable. "
+        "The table is allocated at boot, so set the knob and then RESTART the "
+        "serving pod. Success is the pod's own boot line: 'engram host table "
+        "layer 1: layout=shared, ... 100% huge pages'."
+    ),
+    "link": {
+        "url": HUGE_PAGES_DOC_URL,
+        "label": "GPU node huge pages: procedure, success marker, rollback",
+    },
+    "commands": [
+        {
+            "label": "read the knob on the node",
+            "command": "cat /sys/kernel/mm/transparent_hugepage/shmem_enabled",
+        },
+        {
+            "label": "confirm the table got huge pages",
+            "command": 'kubectl -n <ns> logs <predictor-pod> | grep -i "engram host table"',
+        },
+    ],
+}
+
+
+def _env_truthy(value: object) -> bool:
+    """False for the ways an env var says "off"; true for everything else."""
+    return str(value).strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def entry_engram_host_table(entry: dict) -> bool:
+    """True when the serving config keeps the Engram table in HOST memory.
+
+    The host table is what the node's THP setting governs: a device-resident
+    Engram table never touches the kernel's page allocator, so badging that
+    configuration "hugepages" would point the user at a knob that cannot
+    change its behaviour.
+    """
+    for key, value in (entry.get("environment") or {}).items():
+        name = str(key).upper()
+        if "ENGRAM" in name and "HOST_TABLE" in name and _env_truthy(value):
+            return True
+    for arg in entry.get("arguments") or []:
+        if "engram-host-table" in str(arg).lower():
+            return True
+    return False
+
+
+# Catalog-only caveat attached to configurations whose runtime needs CUDA 13.
+# The Local Inference Lab container is built against CUDA 13 for the SM120
+# (RTX Pro 6000 Blackwell) kernels -- its own notes record CUTE_DSL_ARCH=sm_120a
+# / TORCH_CUDA_ARCH_LIST=12.0a -- and a PCAI unit at 1.11 or earlier ships CUDA
+# 12.9, so the predictor cannot initialise there.  That is a property of the
+# UNIT, not of the entry, so it can only be a caveat.
+CUDA13_PCAI_CAVEAT: dict = {
+    "id": "cuda13-pcai",
+    "chip": "PCAI 1.12.1+",
+    "hover": ("PCAI 1.12.1+ only. CUDA 13+ is required and only 12.9 is available on 1.11-"),
+    "title": "PCAI 1.12.1+ only: this container needs CUDA 13",
+    "body": (
+        "PCAI 1.12.1+ only. CUDA 13+ is required and only 12.9 is available on "
+        "1.11-. This configuration runs a container built against CUDA 13 for "
+        "the SM120 kernels (CUTE_DSL_ARCH=sm_120a, TORCH_CUDA_ARCH_LIST=12.0a), "
+        "so a unit on PCAI 1.11 or earlier -- which ships CUDA 12.9 -- fails "
+        "at runtime initialisation rather than degrading. Check the unit's "
+        "version before you deploy."
+    ),
+    "commands": [
+        {
+            "label": "CUDA the pod actually runs",
+            "command": 'kubectl -n <ns> exec <predictor-pod> -- python -c "import torch; print(torch.version.cuda)"',
+        },
+    ],
+}
+
+
+def entry_requires_cuda13(entry: dict) -> bool:
+    """True when the configuration's runtime needs a CUDA 13 unit.
+
+    Two signals, either sufficient: the container family (the Local Inference
+    Lab runtime is built for CUDA 13), and an explicit SM120 arch target in the
+    environment -- which is what actually fails on an older unit, so it is
+    trusted even when the image is something else.
+    """
+    if entry_local_inference_pod(entry):
+        return True
+    environment = {str(key).upper(): str(value).lower() for key, value in (entry.get("environment") or {}).items()}
+    for name in ("CUTE_DSL_ARCH", "TORCH_CUDA_ARCH_LIST"):
+        if "120a" in environment.get(name, "") or "12.0a" in environment.get(name, ""):
+            return True
+    return False
+
+
+# Catalog-only caveat attached to configurations pinned to a CUDA 12.x vLLM
+# image.  The pin is not a mistake -- PCAI 1.11 and earlier ship CUDA 12.9, so a
+# cu129 build is the only one that starts there -- but it stops being a
+# constraint once the unit moves to 1.12.0 or later, which ships CUDA 13.  Said
+# out loud, the user knows the pin is a platform floor rather than the catalog
+# being behind upstream.  It is INFO, not a warning: nothing is wrong, and
+# nothing has to be done on the unit they have today.
+VLLM_LATEST_AFTER_PCAI_CAVEAT: dict = {
+    "id": "vllm-latest-after-pcai-112",
+    "kind": "info",
+    "chip": "vLLM latest",
+    "hover": (
+        "Pinned to a CUDA 12.9 vLLM image because PCAI 1.11- ships CUDA 12.9. "
+        "On PCAI 1.12.0 or later, vllm/vllm-openai:latest runs -- click for the "
+        "upgrade path."
+    ),
+    "title": "cu12.9 pin: vllm/vllm-openai:latest works on PCAI 1.12.0+",
+    "body": (
+        "The image is pinned to a CUDA 12.9 build (a 'cu129' tag) because a "
+        "PCAI unit at 1.11 or earlier ships CUDA 12.9 -- the cu13 images cannot "
+        "start there. That pin is a platform floor, not a preference. On PCAI "
+        "1.12.0 or later the unit provides CUDA 13 and the stock "
+        "vllm/vllm-openai:latest image runs, so the pin can be dropped: edit "
+        "this entry's image. Prefer a specific cu13 tag over 'latest' -- "
+        "'latest' floats, the catalog badges it 'unpinned', and a redeploy can "
+        "then silently pick up a different engine release."
+    ),
+}
+
+
+_CUDA12_TAG = re.compile(r"cu12\d", re.IGNORECASE)
+
+
+def entry_cu12_vllm_pin(entry: dict) -> bool:
+    """True for a stock vLLM image pinned to a CUDA 12.x tag.
+
+    Only the upstream repo is matched.  A downstream rebuild (vllmaudio, a
+    vendor container) may carry its own CUDA constraint, and telling the user to
+    swap that for vllm/vllm-openai would be wrong.
+    """
+    image = str(entry.get("image") or "").strip()
+    if not image:
+        return False
+    head, _, last = image.rpartition("/")
+    name, _, tag = last.partition(":")
+    repo = (head + "/" + name) if head else name
+    if not repo.lower().endswith("vllm/vllm-openai"):
+        return False
+    return bool(_CUDA12_TAG.search(tag))
+
+
 def entry_caveats(entry: dict) -> list[dict]:
     """Operational caveats the UI shows for a configuration (never pushed).
 
@@ -367,14 +537,20 @@ def entry_caveats(entry: dict) -> list[dict]:
     for detected, template in (
         (entry_mooncake(entry), MOONCAKE_RDMA_CAVEAT),
         (entry_local_inference_pod(entry), LOCAL_INFERENCE_POD_CAVEAT),
+        (entry_engram_host_table(entry), ENGRAM_HUGEPAGES_CAVEAT),
+        (entry_requires_cuda13(entry), CUDA13_PCAI_CAVEAT),
+        (entry_cu12_vllm_pin(entry), VLLM_LATEST_AFTER_PCAI_CAVEAT),
     ):
         if detected:
-            caveats.append(
-                dict(
-                    template,
-                    commands=[dict(command) for command in template["commands"]],
-                )
+            caveat = dict(
+                template,
+                commands=[dict(command) for command in template.get("commands") or []],
             )
+            # "link" is a nested dict too: copying the outer dict alone would
+            # let one caller's mutation reach every later request.
+            if template.get("link"):
+                caveat["link"] = dict(template["link"])
+            caveats.append(caveat)
     return caveats
 
 

@@ -30,7 +30,7 @@ fullnameOverride: ""
 # FastAPI service that serves the UI and submits downloader Jobs.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v2.2.3
+  tag: v3.0.5
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -237,6 +237,37 @@ catalog:
   githubUrl: "https://raw.githubusercontent.com/ai-solution-eng/tools/main/model-manager/src/model_manager/app/seed_catalog.json"
   # MITM proxy presents an untrusted cert — bypassed deliberately; default is verify-on.
   githubVerifyTls: false
+
+# ============================================================================
+# MLIS deployment control
+# ============================================================================
+
+# List MLIS deployments and pause/resume/scale/canary/delete them through
+# MLIS's REST API; MLIS keeps owning deployment state. enabled: false hides
+# the tab on a site without MLIS.
+mlis:
+  enabled: true
+  # In-cluster API service, not the https://mlis.${DOMAIN_NAME} ingress: the
+  # app pod is outside the Istio mesh and this site egresses through the MITM
+  # proxy, so the ingress would need the proxy plus a disabled TLS check. Same
+  # reason oidc.jwksUrl targets the in-cluster Keycloak headless service.
+  apiUrl: "http://aioli-master-service-hpe-mlis.mlis.svc.cluster.local:8080"
+  # Only false for an external https URL behind a platform CA the pod lacks.
+  verifyTls: true
+  timeoutSeconds: 15
+  # Writes are a separate gate. The G2 trial turns them on: changing
+  # deployments is what the trial evaluates.
+  writes:
+    enabled: true
+  # caller forwards the signed-in user's token, so MLIS RBAC and its audit
+  # trail name the real user.
+  tokenSource: caller
+  tokenSecret:
+    # tokenSource: secret only — an EXISTING Secret the chart never creates;
+    # empty namespace = the release namespace.
+    name: ""
+    namespace: ""
+    key: "AUTH_TOKEN"
 
 # ============================================================================
 # MLIS database

@@ -60,6 +60,13 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.hostAliases }}
+      # Split-horizon DNS workaround (remote model endpoints): pod-scoped
+      # /etc/hosts entries, so these names bypass CoreDNS and the Istio DNS
+      # proxy. See values.yaml hostAliases.
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if hasKey .Values.deployment "terminationGracePeriodSeconds" }}
       # P6 (perf round 2026-10-16): settings.upstream.timeoutS is 900 and SSE streams
       # settle their ledger rows in _StreamLedger.finish — a bare SIGKILL
@@ -138,6 +145,18 @@ spec:
             - name: PCAI_LLM_UPSTREAM_CA_BUNDLE
               value: {{ .Values.settings.upstream.caBundle | quote }}
             {{- end }}
+            {{- if .Values.settings.upstream.externalProxy }}
+            # Remote (external) model endpoints: an EXPLICIT egress proxy. Upstream
+            # clients pin trust_env=False (audit L-1), so HTTP(S)_PROXY is ignored;
+            # this env is the one supported proxy path. Only non-cluster hosts are
+            # proxied (core.egress classifies every request by URL host).
+            - name: PCAI_LLM_UPSTREAM_EXTERNAL_PROXY
+              value: {{ .Values.settings.upstream.externalProxy | quote }}
+            {{- if .Values.settings.upstream.externalNoProxy }}
+            - name: PCAI_LLM_UPSTREAM_EXTERNAL_NO_PROXY
+              value: {{ .Values.settings.upstream.externalNoProxy | quote }}
+            {{- end }}
+            {{- end }}
             {{- if hasKey (.Values.settings.retention | default dict) "effectivePromptCapture" }}
             - name: PCAI_LLM_EFFECTIVE_PROMPT_CAPTURE
               value: {{ .Values.settings.retention.effectivePromptCapture | quote }}
@@ -214,6 +233,9 @@ spec:
             # 0 = per-request (the pre-2026-12-01 behaviour).
             - name: PCAI_LLM_TOOL_PROMOTE_TTL_S
               value: {{ .Values.settings.relay.promoteTtlS | default 900 | int | quote }}
+            # One prompt line naming the relayed tools callable right now.
+            - name: PCAI_LLM_TOOL_RELAY_SURFACE_HINT
+              value: {{ dig "relay" "surfaceHint" true .Values.settings | quote }}
             # Per-turn retries for a timed-out relay model call; spends only
             # remaining wall clock (>=10s left to attempt). 0 = fail fast.
             - name: PCAI_LLM_TOOL_RELAY_CALL_RETRIES

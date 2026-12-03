@@ -1,6 +1,6 @@
 # Huge pages on GPU serving nodes — THP (madvise) enablement
 
-**This is a node-level tuning, not a chart value and not a Model Manager setting.** It is documented here because the `deepseek-v41-flash-1017` catalog entries in `seed_catalog.json` encode a serving configuration whose host-memory tier (the Engram host table) only reaches its intended behaviour when the node's transparent-hugepage knobs are set as below. If you deploy those entries onto an untuned node, the model still serves — it just silently runs its host table on 4 KiB pages, and every performance number you take there is not comparable to ours.
+**This is a node-level tuning, not a chart value and not a Model Manager setting.** It is documented here because the `deepseek-v41-flash-1017` catalog entries in `seed_catalog.json` encode a serving configuration whose host-memory tier (the Engram host table) only reaches its intended behaviour when the node's transparent-hugepage knobs are set as below. If you deploy those entries onto an untuned node, the model still serves — it just silently runs its host table on 4 KiB pages, and every performance number you take there is not comparable to ours. Those same catalog configurations carry a **`hugepages`** chip in Model Manager, which links to this page.
 
 Everything below was applied on **`pcai-se-scs04.hst.lab`** (the internal **G2** cluster, 4×H200) on **2026-10-02**, re-verified **2026-10-17**. It is mode-only, needs no memory reservation, and is reversible by deleting one file. Re-read from the host on **2026-11-19** — still in force, no drift (§2).
 
@@ -234,21 +234,24 @@ The question gets asked because a benchmark dashboard shows `deepseek-v4.1-flash
 
 Both runs postdate the 2026-10-02 enablement, both landed on the same node, and the -1017 side's own boot log reports the table fully huge-paged. Huge pages are a **constant** in that comparison: the chart is evidence the tuning was working, not evidence that it helped.
 
-What actually differs, ranked by how well it fits the shape of the curves:
+What actually differs. **Revised 2026-11-29** — the first version of this section ranked mem-fraction first, by fitting the *TTFT* curve. That ranking does not survive the *decode* curve, which is the larger and more surprising movement in the chart:
 
-1. **mem-fraction 0.70 → 0.80** — the capacity knob. The largest movement in the chart is TTFT at 64 concurrent users and throughput everywhere else, which is a queueing/pool-capacity signature, not a page-size signature.
-2. **The checkpoint refresh** (the -1017 weights) — a per-token-speed variable.
-3. **The engine minor** (v0.5.21 → v0.5.22/23) — real, but unquantified for this workload. The only number we hold is upstream's "v0.5.21 met both (#40352 = 22 % faster TTFT)", which is a prefill claim, not a decode claim.
+1. **The engine minor, v0.5.21 → v0.5.22 — the leading explanation.** The -1017 arm ran `lmsysorg/sglang:latest`, which was v0.5.22 that day; the ref arm ran v0.5.21-cu130. Upstream's own v0.5.22 release notes claim, as a highlight: *"DeepSeek-V4.1 gets up to **2.3x more throughput per GPU on H200**"* ([#41251](https://github.com/sgl-project/sglang/pull/41251), [#41308](https://github.com/sgl-project/sglang/pull/41308)), and mainline **DSpark speculative-decoding support landed in that same release** ([#41623](https://github.com/sgl-project/sglang/pull/41623)). A ~2x *per-request decode* delta at **one** concurrent user — where nothing queues and no pool is under pressure — is an engine-class change: it is per-token cost, which only the kernels, the KV/state dtype resolution, or the spec-decode accept path can move.
+2. **The checkpoint refresh** (the -1017 weights) — the architecture is unchanged (552B MoE + 196B Engram), so this should be second-order for per-token speed. It is not nothing: a refresh can carry a different spec-decoding draft head, which moves the accept rate. But it cannot plausibly carry the whole gap on its own.
+3. **mem-fraction 0.70 → 0.80 — demoted; it cannot explain this chart.** It is a *capacity* knob, and it does not bind at this workload. At 0.80 the device pool holds on the order of 17M tokens; at 0.70 the conservative floor is still >6M. The heaviest level set is 64 users × 32.8k ctx ≈ **2.1M** prompt tokens — about a third of that conservative floor, and an eighth of the 0.80 pool. The pool was never full, so neither preemption nor queueing is in play at 32 or 64 users, and no capacity setting can produce a single-user decode delta at all.
+4. **Huge pages** — a constant across both arms (see the table above), so ~nil for this chart. Its only quantified effect remains the engine's own boot warning when the tuning is *missing* — `No huge pages: expect ~10x slower lookups` — which is about the Engram lookup path, not decode throughput.
 
-**And the honest state of our record: no note anywhere attributes this bump to huge pages or to the SGLang update.** The only quantified huge-page claim we have is the engine's own boot warning when the tuning is *missing* — `No huge pages: expect ~10x slower lookups` — which is about the Engram lookup path, not decode throughput.
+**One caveat on the flags, and it is the reason this took a second pass.** The ref arm's catalog entry records `image: lmsysorg/sglang:latest` (a floating tag) and `--speculative-algorithm DSPARK`. Because mainline DSpark support arrived *in* v0.5.22, an entry claiming DSPARK against a v0.5.21 image is a **post-hoc** record — the entry was edited after the run, so it is not evidence of what actually launched on 2026-10-04. Apart from the image, the two arms' recorded flags are otherwise identical (`--tp-size 4 --ep-size 4 --speculative-algorithm DSPARK --chunked-prefill-size 8192 --max-running-requests 128 --cuda-graph-max-bs-decode 128`, no `--kv-cache-dtype`, no HiCache), with mem-fraction the only recorded difference.
+
+**And the honest state of our record: no note anywhere attributes this bump to huge pages.** The engine is now the leading candidate on upstream's own numbers, but nobody has isolated it for this workload.
 
 ### The A/B that would actually measure it
 
-Pin the image **by digest** for every arm; a floating `:latest` is precisely what made the original question unanswerable. Same node, same harness level set (users 1/4/32/64 × ctx 0/32768 × coding+creative, `/flush_cache` between arms), one variable at a time:
+Pin the image **by digest** for every arm; a floating `:latest` is precisely what made the original question unanswerable. Same node, same harness level set (users 1/4/32/64 × ctx 0/32768 × coding+creative, `/flush_cache` between arms), one variable at a time. **Read the list in order of what settles the most**: the engine A/B is the only one that can explain the decode gap, and the THP A/B is the one that tells you whether the node tuning is worth keeping at all — a different question, which nobody has measured:
 
-1. **THP A/B — the only one nobody has measured.** Same digest, same checkpoint, same flags, same mem-fraction; arm A `shmem_enabled=advise`, arm B `never`. Each arm needs scale-to-0 → GPU drain → scale-up, and each is verified by its own boot line (`100 % huge pages` vs the `No huge pages` warning). This tells you whether the tuning is worth keeping — it does **not** explain the 2026-10 chart, which held THP constant.
-2. **Engine A/B.** Same node, THP held at `advise`, same checkpoint and flags: `v0.5.21-cu130` vs `v0.5.23-cu130`, by digest.
-3. **Checkpoint A/B.** Same digest, flags and THP: V4.1-Flash vs V4.1-Flash-1017.
+1. **Engine A/B — the one that explains the decode gap.** Same node, THP held at `advise`, same checkpoint and flags, mem-fraction equalized: `v0.5.21-cu130` vs `v0.5.23-cu130`, by digest. Run it at **one user** as well as under load: the single-user number is the one that isolates per-token cost from every scheduling effect.
+2. **Checkpoint A/B.** Same digest, flags and THP: V4.1-Flash vs V4.1-Flash-1017.
+3. **THP A/B — the only one nobody has measured, and a different question.** Same digest, same checkpoint, same flags, same mem-fraction; arm A `shmem_enabled=advise`, arm B `never`. Each arm needs scale-to-0 → GPU drain → scale-up, and each is verified by its own boot line (`100 % huge pages` vs the `No huge pages` warning). This tells you whether the tuning is worth keeping — it does **not** explain the 2026-10 chart, which held THP constant.
 
 If you are re-running any of these to reproduce the dashboard gap, **equalize mem-fraction first** (0.775 is the recorded operating point) — otherwise you have rebuilt the original confound and will learn nothing.
 
@@ -276,5 +279,7 @@ If you are re-running any of these to reproduce the dashboard gap, **equalize me
 | THP guidance in the serving stack's own docs (layout trade-off, the `No huge pages` warning) | `ModelDeploymentApproaches/sproket/deepseek-v4.1/DSV41-SGLANG/docs/memory-ledger.md` | 2026-10 |
 | Both sides of the benchmark pair measured with THP already on | `ModelBenchmarker/results/deepseek_v41_flash/H200x4_engram_offload.md` | 2026-10-04 / 2026-10-18 |
 | Live node state re-read (both nodes, sysfs + `/proc/meminfo`) | this document, §2 | 2026-11-19 |
+| Upstream v0.5.22 release notes — "DeepSeek-V4.1 … up to 2.3x more throughput per GPU on H200" (#41251, #41308) and mainline DSpark support (#41623) | `github.com/sgl-project/sglang/releases/tag/v0.5.22` | 2026-11-29 |
+| §7 re-ranked: engine first, mem-fraction demoted (the pool was never near full at this workload) | this document, §7 | 2026-11-29 |
 
 **A note on the PDF:** it was generated from session memory rather than from the cluster, and the first render came out mangled (byte-patched xref offsets). This markdown file is the source of record; regenerate any PDF from it rather than hand-editing one.

@@ -107,6 +107,12 @@ settings:
   upstream:
     timeoutS: 900
     caBundle: ""                    # private-CA bundle path; empty = system trust store
+    # Remote (external) model endpoints: EXPLICIT egress proxy. Empty = direct.
+    # Upstream calls pin trust_env=False (audit L-1), so HTTP(S)_PROXY is ignored
+    # by design — this is the only way to reach a remote endpoint from a pod whose
+    # path out is a proxy. Only non-cluster hosts are proxied (core.egress).
+    #   externalProxy: http://proxy.corp.example:8080
+    #   externalNoProxy: ".svc.cluster.local,.cluster.local,10.0.0.0/8"
     breakerFailureThreshold: 5
     breakerCooldownS: 60
     zeroCompletionRetry: true       # retry once on 2xx + empty content + finish_reason=stop

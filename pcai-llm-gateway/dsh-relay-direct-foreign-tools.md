@@ -46,7 +46,18 @@ Optional but cheap, in the same shell:
 
 ## Enable it for the ptc preset
 
-`~/.dsh/profiles/web/cordis.patch.yml`, in the `ptc` preset (`- id: preset-ptc`), the registry row:
+`~/.dsh/profiles/web/cordis.patch.yml` is bind-mounted **read-only** into the agent sandbox (and the
+running host shares that sandbox), so it can only be changed from a host shell. Use the script — it is
+idempotent, backs the file up, and refuses to write a file that would not parse:
+
+    python3 ~/Code/HPE/PCAI_LLM/apply-direct-foreign-tools.py
+
+It turns this row (inside `- id: preset-ptc`):
+
+    - id: tool-registry-ptc
+      name: '@deepseek-ai/dsh-tool-registry-ptc'
+
+into:
 
     - id: tool-registry-ptc
       name: '@deepseek-ai/dsh-tool-registry-ptc'
@@ -57,7 +68,8 @@ Optional but cheap, in the same shell:
         directForeignTools: true
 
 Order matters: apply the patch and rebuild BEFORE adding the key — preset rows are validated against
-the plugin schema at mount, and the old schema has no such key.
+the plugin schema at mount, and the old schema has no such key. (The built schema accepts it:
+`Config({directForeignTools: true})` → `{..., "directForeignTools": true}`.)
 
 ## Restart
 

@@ -1037,6 +1037,12 @@ details[open] > .tree-model-summary::before { transform: rotate(90deg); }
 .caveat-btn:hover,
 .caveat-btn[aria-expanded="true"] { background: var(--hpe-warning); color: #1F1F1F; }
 .caveat-btn:focus-visible { outline: 2px solid var(--hpe-focus); outline-offset: 1px; }
+/* INFO caveat (a cu12.9 pin that can become vllm/vllm-openai:latest on a newer
+   unit): a note, not a hazard. Green, so a row full of amber warnings is not
+   where the user has to look for it -- and so it cannot read as "broken". */
+.caveat-btn-info { border-color: var(--hpe-green); background: var(--hpe-green-tint); }
+.caveat-btn-info:hover,
+.caveat-btn-info[aria-expanded="true"] { background: var(--hpe-green); color: #1F1F1F; }
 
 /* Aligns under the label: row padding (8px) + checkbox (15px) + gap (10px). */
 .tree-config-caveat {
@@ -1048,8 +1054,18 @@ details[open] > .tree-model-summary::before { transform: rotate(90deg); }
   font-size: 12px;
   line-height: 1.45;
 }
+.tree-config-caveat-info { border-left-color: var(--hpe-green); }
 .tree-config-caveat .caveat-title { margin: 0 0 4px; font-weight: 700; }
 .tree-config-caveat .caveat-body { margin: 0 0 6px; color: var(--hpe-text-soft); }
+/* A caveat that points at a procedure documented elsewhere (the GPU-node
+   huge-pages runbook) carries a real link, so it must read as one: the
+   page's green, bold, underlined, with an outbound marker from the JS. */
+.tree-config-caveat .caveat-link { margin: 0 0 6px; }
+.tree-config-caveat .caveat-link a {
+  color: var(--hpe-green-dark);
+  font-weight: 700;
+  text-decoration: underline;
+}
 .caveat-commands { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
 .caveat-commands li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .caveat-cmd-label {
@@ -1280,3 +1296,328 @@ details[open] > .tree-model-summary::before { transform: rotate(90deg); }
   font-size: 11px;
   overflow-wrap: anywhere;
 }
+
+/* ---- MLIS deployments ---- */
+/* Status banner above the table. The reachable case is a quiet line (surface +
+   green left rule) because it is the normal state; the error case takes the
+   same left-ruled panel shape as .md-modal-error, so "something is wrong here"
+   reads the same way across pages. */
+.mlis-banner {
+  margin: 14px 0 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--hpe-border);
+  border-left: 3px solid var(--hpe-border);
+  border-radius: 0 3px 3px 0;
+  background: var(--hpe-surface);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--hpe-text-soft);
+}
+.mlis-banner code {
+  padding: 1px 5px;
+  border: 1px solid var(--hpe-border-soft);
+  border-radius: 3px;
+  background: var(--hpe-code-bg);
+  font-size: 12px;
+  color: var(--hpe-text);
+  overflow-wrap: anywhere;
+}
+.mlis-banner-ok { border-left-color: var(--hpe-green); }
+.mlis-banner-error {
+  border-left-color: var(--hpe-critical);
+  background: var(--hpe-critical-tint);
+  color: var(--hpe-text);
+}
+.mlis-banner-error strong { color: var(--hpe-critical); }
+.mlis-banner-text { overflow-wrap: anywhere; }
+.mlis-banner-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--hpe-text-soft);
+}
+.mlis-banner-sep { color: var(--hpe-text-soft); }
+
+/* Writes gate: the page still reads, only the actions are off. Same left-ruled
+   note shape as the manual-deletion override note, in the warning tint. */
+.mlis-readonly {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--hpe-warning);
+  border-radius: 0 3px 3px 0;
+  background: var(--hpe-skip-tint);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--hpe-text);
+}
+.mlis-readonly code {
+  padding: 1px 5px;
+  border: 1px solid var(--hpe-border-soft);
+  border-radius: 3px;
+  background: var(--hpe-surface);
+  font-size: 11px;
+}
+
+/* Control bar: the deploy/refresh buttons plus the MLIS link, one row like the
+   catalog's .catalog-controls. */
+.mlis-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0 6px;
+}
+
+/* Status chip: the shared .backend-badge pill, tinted by the MEANING of the
+   MLIS goal status (ready green, transitional/paused warning, failed red) so a
+   new transitional status renders neutral instead of looking healthy. */
+.mlis-chip-ok {
+  background: var(--hpe-green-tint);
+  border-color: var(--hpe-green);
+  color: var(--hpe-green-dark);
+}
+.mlis-chip-warn {
+  background: var(--hpe-skip-tint);
+  border-color: var(--hpe-warning);
+  color: var(--hpe-text);
+}
+.mlis-chip-err {
+  background: var(--hpe-critical-tint);
+  border-color: var(--hpe-critical);
+  color: var(--hpe-critical);
+}
+.mlis-chip-idle {
+  background: var(--hpe-code-bg);
+  border-color: var(--hpe-border);
+  color: var(--hpe-text-soft);
+}
+
+/* Version suffix in the Model cell: MLIS carries it in the model string
+   ("qwen3.8-27b.v16"), shown as a quiet suffix so the name stays scannable. */
+.mlis-version {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--hpe-border-soft);
+  border-radius: 3px;
+  background: var(--hpe-code-bg);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--hpe-text-soft);
+}
+
+/* Row actions: a fixed 2x2 block, not a wrapping flex row. As a flex row the
+   four buttons sized themselves to their labels, so the column read as a
+   ragged pile ("Pause" narrower than "Delete") and the row grew four lines
+   tall. A grid gives every cell the same width and height no matter which
+   label a state-dependent button carries (Pause / Resume). */
+.mlis-actions {
+  display: grid;
+  /* 2 columns keeps the cell roughly the height of the row content. For a
+     single 4x1 column instead, change the next line to
+     `grid-template-columns: minmax(0, 1fr);` and the width to 5.2rem. */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  width: 10.5rem; /* two equal cells + gap: compact, never stretched by the cell */
+}
+.mlis-actions .action-btn {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  font-size: 11px;
+  text-align: center;
+}
+
+/* Failure text under the status chip: the one cell detail that must read as
+   an error, not as a footnote. */
+.mlis-failure { color: var(--hpe-critical); }
+
+/* Empty / loading / error row spanning the table. */
+.mlis-empty {
+  padding: 18px 11px;
+  color: var(--hpe-text-soft);
+  font-style: italic;
+  font-size: 13px;
+  text-align: center;
+}
+
+/* Endpoint cells are long MLIS URLs: the shared .pvc-url ellipsis keeps the row
+   height stable, and the Actions column must not wrap mid-label. */
+#mlis-table .pvc-url { max-width: 300px; }
+#mlis-table th, #mlis-table td { vertical-align: middle; }
+#mlis-table td:last-child { white-space: nowrap; }
+
+/* Sortable headers: the button is the control (keyboard and screen readers get
+   it for free) and the th carries aria-sort, so the state is announced rather
+   than only drawn. Underline instead of a colour change: the th already sits on
+   the green tint, where a green-on-green hover would lose contrast. */
+/* Both tables use the same sortable-header control, so the rules are keyed on
+   the class rather than on one table id. */
+.sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.sort-btn:hover,
+.sort-btn:focus-visible,
+.sort-btn.sort-active {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sort-ind { font-size: 0.72em; line-height: 1; }
+/* A disabled control has to LOOK disabled. The deploy button carries the same
+   primary-button styling as every other action, so with the write gate closed
+   it read as clickable while the server refused it. */
+#deploy-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+#mlis-refresh:disabled { opacity: 0.6; cursor: progress; }
+
+/* Dialog shells: .modal-panel defaults to 900px for the logs viewer; the scale
+   and delete confirms are short forms. The delete panel keeps the red top rule
+   the manual-deletion confirm uses, so it cannot be mistaken for a read-only
+   dialog. */
+.mlis-dialog-panel { max-width: 560px; }
+.mlis-dialog-panel .form-grid { grid-template-columns: 1fr 1fr; }
+.mlis-delete-panel { max-width: 560px; border-top-color: var(--hpe-critical); }
+#deploy-form > button[type="submit"] { margin-top: 16px; width: 100%; }
+
+/* ---- MLIS packaged models ---- */
+/* Sibling of the deployments block above and deliberately built from the same
+   vocabulary (.mlis-banner, .mlis-readonly, .mlis-controls, .modal/.form-grid,
+   .action-btn, .backend-badge, .pvc-wrap/.copy-btn, .md-modal-error): this page
+   is the same feature family, so only what it adds is defined here. It adds two
+   controls the deployments table does not have. First, a version dropdown per
+   model NAME: the row's image, resources and actions always describe the
+   version picked there, so the operator edits or deletes exactly what they read.
+   Second, a per-version checkbox strip under each name, because the delete
+   guard is per VERSION (v16 may be free while v14 serves traffic) and a
+   dropdown can only ever hold one of them at a time. */
+
+/* Bulk-delete bar above the table: the same flex row as .mlis-controls, kept
+   apart from it so the destructive button never sits beside Refresh. */
+.pm-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 10px;
+}
+.pm-bulk-note { font-size: 12px; color: var(--hpe-text-soft); }
+/* A disabled control has to LOOK disabled: with the write gate closed these two
+   read as clickable while the server refuses them. */
+#pm-select-undeployed:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* Model table. The global td:nth-child(4) rule bolds the status column of the
+   jobs table; here the 4th column is Actions, so neutralise it (the same
+   override #md-table carries for its Size column). */
+#pm-table td:nth-child(4) { font-weight: 400; }
+#pm-table th, #pm-table td { vertical-align: middle; }
+#pm-table td:last-child { white-space: nowrap; }
+#pm-table .pvc-url { max-width: 340px; }
+#pm-table .action-btn:disabled { opacity: 0.55; cursor: not-allowed; filter: none; }
+
+/* Version dropdown: bounded so the image column keeps the width, compact
+   because the row is a summary, not a form. */
+.pm-version-select { max-width: 15rem; padding: 6px 8px; font-size: 13px; }
+/* Endpoint probe result: a one-line verdict under the URL.  Green only for a
+   real answer, red only for a refused token -- "unreachable" stays muted
+   because it is not a verdict about the credential. */
+.mlis-probe-note { margin-top: 3px; }
+.mlis-probe-authenticated { color: var(--hpe-green-dark); }
+.mlis-probe-rejected { color: var(--hpe-critical); }
+.mlis-probe-unreachable,
+.mlis-probe-unknown { color: var(--hpe-text-soft); }
+
+/* Recency reads as a footnote, not as data: muted, one line, never wrapped. */
+.pm-edited { white-space: nowrap; color: var(--hpe-text-soft); font-size: 13px; }
+
+/* Selected version's summary: the state badge on its own line (deployed / not
+   deployed / unknown), then the image with its copy button, then the quiet
+   resource and description notes. */
+.pm-detail .backend-badge { margin-bottom: 3px; }
+.pm-resources { font-family: "SF Mono", "Fira Code", Consolas, monospace; }
+.pm-description { font-style: italic; }
+/* "Unknown" is a warning, not a footnote: it is the third state of the delete
+   guard, so it must not read as quietly as "not deployed". */
+.pm-unknown-note { color: var(--hpe-text); font-weight: 700; }
+/* Why a row's Delete is blocked, under the button. A hover-only title is
+   invisible to a reader scanning the column, and "silently disabled" is
+   indistinguishable from a bug. */
+.pm-blocked-note {
+  max-width: 13rem;
+  white-space: normal;
+  font-weight: 700;
+  color: var(--hpe-text-soft);
+}
+
+/* Version strip: one row per model name, directly under it and tinted as that
+   group's footer so the name row still reads as THE row. The chip carries the
+   guard: deployed = green tint and disabled, unknown = warning tint and
+   disabled, undeployed = plain and selectable. */
+.pm-versions-row td {
+  padding: 4px 11px 9px;
+  background: var(--hpe-code-bg);
+  border-bottom: 1px solid var(--hpe-border-soft);
+}
+.pm-versions-label {
+  margin-right: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--hpe-text-soft);
+}
+.pm-version-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 6px 2px 0;
+  padding: 2px 8px;
+  border: 1px solid var(--hpe-border);
+  border-radius: 999px;
+  background: var(--hpe-surface);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pm-version-chip input[type="checkbox"] { width: 13px; height: 13px; margin: 0; }
+.pm-chip-deployed {
+  border-color: var(--hpe-green);
+  background: var(--hpe-green-tint);
+  color: var(--hpe-green-dark);
+  cursor: not-allowed;
+}
+.pm-chip-unknown {
+  border-color: var(--hpe-warning);
+  background: var(--hpe-skip-tint);
+  color: var(--hpe-text);
+  cursor: not-allowed;
+}
+.pm-chip-state { font-weight: 600; color: var(--hpe-text-soft); }
+.pm-chip-deployed .pm-chip-state { color: var(--hpe-green-dark); }
+
+/* Read-only fields in the edit dialog: an input that cannot be typed into must
+   not look like the editable ones beside it. */
+#pm-edit-form input[readonly] {
+  background: var(--hpe-code-bg);
+  color: var(--hpe-text-soft);
+}
+.pm-edit-panel .form-grid { grid-template-columns: 1fr 1fr; }
+
+/* Bulk dialog: wider than the single-delete panel because it lists one line per
+   selected version, and red-topped like every destructive confirm. */
+.pm-bulk-panel { max-width: 640px; border-top-color: var(--hpe-critical); }
+
+/* Per-id results: the shared .md-path-list shell, coloured by outcome so a
+   refusal cannot be skimmed as a deletion. */
+.pm-result-ok code { color: var(--hpe-green-dark); }
+.pm-result-blocked code { color: var(--hpe-critical); }
+.pm-result-text { margin-left: 8px; font-size: 12px; color: var(--hpe-text-soft); }
+.pm-result-blocked .pm-result-text { color: var(--hpe-critical); }
+

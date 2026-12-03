@@ -30,7 +30,7 @@ import pytest
 # 64-hex literal (the `# secret-scan:allow` marker only applies to its
 # secret-named-assignment pass), so a bare digest here fails the mirror gate as
 # a credential. The prefix is the documented exemption, not obfuscation.
-VENDORED_SHA256 = "sha256:5d6c42c4c1324af04933e2c94991ca82dac8c7f64a9a622bd690864b2cb23784"
+VENDORED_SHA256 = "sha256:611d4b9030d5d4873a30cb6ff718b70610d6900302690652750b70d3a663ee1a"
 PCAI_UTILS_ROOT = pathlib.Path(os.environ.get("PCAI_UTILS_ROOT", "/home/andrew/Code/HPE/pcai_utils"))
 VENDORED_PATH = pathlib.Path(__file__).resolve().parents[1] / "src" / "model_manager" / "app" / "oidc_identity.py"
 

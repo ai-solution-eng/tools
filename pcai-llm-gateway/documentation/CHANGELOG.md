@@ -5,6 +5,70 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-02 — remote model endpoints: an explicit egress proxy (audit L-1 amendment)
+
+The gateway could not use a model endpoint outside its own cluster when the
+only path out was a proxy. That was deliberate: every upstream client is
+built with `trust_env=False` (audit L-1) so ambient `HTTP(S)_PROXY` can never
+reroute prompts or keys, and a bracketed-IPv6 `NO_PROXY` entry cannot crash
+the app at lifespan start — but the same pin made a remote endpoint behind a
+corporate egress proxy unreachable.
+
+- **`settings.upstream.externalProxy` (`PCAI_LLM_UPSTREAM_EXTERNAL_PROXY`,
+  default empty = direct, byte-identical to before).** An EXPLICIT egress
+  proxy for upstream calls. When set, `routing.router.upstream_client` builds
+  a per-request transport (`core.egress.UpstreamEgressTransport`): requests
+  whose URL host is in the no-proxy list use a direct transport, everything
+  else uses the proxy transport. Both transports keep `trust_env=False`, so
+  the explicit knob remains the ONLY proxy path for prompts/keys.
+- **`settings.upstream.externalNoProxy` (`PCAI_LLM_UPSTREAM_EXTERNAL_NO_PROXY`,
+  default empty = the built-in list).** Comma-separated host suffixes and
+  CIDRs that stay direct: `.svc`, `.svc.cluster`, `.svc.cluster.local`,
+  `.cluster.local`, `localhost`, loopback/link-local/RFC1918. Matching is on
+  the URL host, never the resolved address — a remote endpoint registered by
+  DNS name is proxied even if it resolves into a private range, and an
+  in-cluster endpoint registered by ClusterIP stays direct.
+- Chart: `settings.upstream.externalProxy` / `externalNoProxy` render the two
+  env vars; both default empty, so the default render is unchanged.
+- Chart: top-level `hostAliases` (pod `/etc/hosts`, default empty) — the
+  workaround for SPLIT-HORIZON DNS on a remote endpoint: a pod can resolve the
+  name to an internal VIP that does not serve the route (TCP connects, TLS
+  handshake is reset) while the node/laptop resolves the public address that
+  does. Pin the working address per host; pod-scoped and DNS-free.
+- Verified by `tests/test_upstream_egress.py` (classifier + per-host
+  transport + factory wiring) and `tests/test_helm_upstream_egress.py`
+  (default render has no new env; the knobs render when set). The operator
+  section is DEPLOYMENT.md § Remote (external) model endpoints.
+
+## 2026-12-02 — the relay surface gets its own salience budget
+
+With promotion now sticky, the remaining failure was different in kind and visible in the transcript: a
+model that had been calling `k8s-ops__run_kubectl` successfully for several steps would emit
+`inspect(await tools.bash({description:'placeholder', command:'true'}))` — a no-op program — instead of
+the relay call it had just reasoned about, then recover on the next step. Four such wasted steps in one
+turn, two of them consecutive.
+
+Diagnosis first, because the obvious suspect was wrong. The surface was NOT disappearing: replaying the
+session shows relay bursts at steps 8/12/16/20 with **no** re-`describe`, and 20 live probe requests
+against the deployed gateway measured **0/20** meta-only fallbacks and **0/20** re-promotions. What the
+prompt actually looks like is lopsided: the harness generates hundreds of lines teaching its own
+`run_code` SDK and says nothing at all about the relayed `<server>__<tool>` definitions, whose only
+evidence is the request's tools array.
+
+- **`settings.relay.surfaceHint` (`PCAI_LLM_TOOL_RELAY_SURFACE_HINT`, default true).** One line is
+  appended to the gateway system prefix naming the relayed tools that are directly callable right now —
+  `DIRECTLY CALLABLE IN THIS REQUEST — call these at TOP LEVEL, never inside a program: k8s-ops__run_kubectl, …`
+  — capped at 24 names with a `(+N more)` tail, plus the one recovery rule (a relayed tool that is not
+  listed is not offered; promote it with `pcai_tools describe`). Recomputed **per model call**, so a
+  server promoted mid-turn is named on the very next call, exactly like the offer itself. Off for
+  `surface=full` (every definition is already inline, so a name list adds nothing) and empty when
+  nothing is offered, so those prompts stay byte-identical.
+- The prefix is applied per CALL by `with_system_prefix` and never to the message list the handback
+  boundary slices at, so this cannot disturb `X-PCAI-Continue` or the canonical conversation store.
+
+This is a mitigation, and the honest framing is that it attacks the asymmetry rather than the model's
+degeneration: it makes the correct action the salient one. Rollback is the one flag.
+
 ## 2026-12-01 — promotion that survives the step: the discovery memory moves to Postgres
 
 A `hybrid`-surface relay turn is not one request. A DSH harness step ends when the model hands a client

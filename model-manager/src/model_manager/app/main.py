@@ -16,6 +16,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import psycopg2
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,7 +35,7 @@ from .catalog import (
     entry_quant,
     entry_unvalidated,
 )
-from .db import AioliDB
+from .db import COLUMNS, AioliDB
 from .gc import (
     VERDICT_BLOCK,
     VERDICT_DELETABLE,
@@ -45,6 +46,20 @@ from .gc import (
     parse_aioli_rows,
 )
 from .k8s import K8sClient
+from .mlis_api import (
+    MlisClient,
+    MlisConfig,
+    MlisError,
+    MlisNotConfigured,
+    MlisUnauthorized,
+    MlisWritesDisabled,
+    build_create_payload,
+    build_update_payload,
+    normalize_deployment,
+    normalize_model,
+    probe_endpoint,
+    resolve_models,
+)
 from .preflight import (
     PreflightConfig,
     PreflightError,
@@ -126,6 +141,10 @@ def _resolve_mlis_url(raw: str) -> str:
 # MLIS home page linked from the catalog (chart: catalog.mlisUrl).  Empty = no
 # link: the catalog page hides the button rather than pointing nowhere.
 MLIS_URL = _resolve_mlis_url(os.environ.get("MLIS_URL", ""))
+# MLIS deployment control (chart: mlis.*).  Read once at import time like every
+# other setting here: a values change is a pod restart, and a per-request read
+# would let a half-applied rollout disagree with itself.
+MLIS = MlisConfig.from_env()
 # Namespace dropdown search on the front page: only namespaces with this
 # prefix are offered (empty prefix offers every namespace).
 NAMESPACE_PREFIX = os.environ.get("NAMESPACE_PREFIX", "project-user-")
@@ -215,7 +234,15 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 # that predates the custom download-location field) after an upgrade — silently
 # dropping cache_root from submissions. A per-file hash guarantees the browser
 # refetches the asset on the next deploy.
-ASSET_NAMES = ("app.js", "style.css", "catalog.js", "admin_delete.js", "favicon.jpg")
+ASSET_NAMES = (
+    "app.js",
+    "style.css",
+    "catalog.js",
+    "admin_delete.js",
+    "deployments.js",
+    "packaged_models.js",
+    "favicon.jpg",
+)
 
 
 def _static_hashes() -> dict[str, str]:
@@ -563,6 +590,12 @@ async def _page_context(request: Request | None = None) -> dict:
         # The third header tab (Manual Deletion) renders only when the feature is
         # on: its route 404s otherwise, so an unconditional tab would be a dead link.
         "manual_delete_enabled": MANUAL_DELETE_ENABLED,
+        # The Deployments tab needs an MLIS API to talk to; writes are a separate
+        # gate so a read-only site still gets the inventory.  mlis_url above stays
+        # the human-facing MLIS link and is unrelated to the API URL.
+        "mlis_enabled": MLIS.enabled,
+        "mlis_configured": MLIS.configured,
+        "mlis_writes_enabled": MLIS.writes_enabled,
         "assets": STATIC_HASHES,
     }
 
@@ -575,6 +608,30 @@ async def index(request: Request):
 @app.get("/catalog", response_class=HTMLResponse)
 async def catalog_page(request: Request):
     return templates.TemplateResponse(request=request, name="catalog.html", context=await _page_context(request))
+
+
+@app.get("/deployments", response_class=HTMLResponse)
+async def deployments_page(request: Request):
+    """MLIS deployments: inventory + lifecycle actions.
+
+    Always renders — an unreachable MLIS is a banner on the page, not a 404,
+    because "why is my deployment not there" is exactly the question this page
+    has to answer.
+    """
+    return templates.TemplateResponse(request=request, name="deployments.html", context=await _page_context(request))
+
+
+@app.get("/packaged-models", response_class=HTMLResponse)
+async def packaged_models_page(request: Request):
+    """The versioned recipes MLIS can deploy — the other half of the pair.
+
+    Deployments are what is running; packaged models are what could run, one row
+    per version.  Renders even when MLIS is unreachable, for the same reason the
+    deployments page does: the banner is the answer to "why is nothing here".
+    """
+    return templates.TemplateResponse(
+        request=request, name="packaged_models.html", context=await _page_context(request)
+    )
 
 
 @app.post("/api/jobs")
@@ -1699,6 +1756,653 @@ async def push_models(req: Request, project: str = ""):
     errors = sum(1 for r in results if r["status"] == "error")
     return {"results": results, "pushed": pushed, "skipped": skipped, "errors": errors}
 
+
+# ---- MLIS deployment control ------------------------------------------------
+#
+# Deployments go through the MLIS REST API, never through the AIOLI database.
+# The push path (db.py) writes packaged_models because a row there is inert
+# until someone deploys it; a deployment row is not inert -- the aioli-master
+# controller reconciles it into a KServe InferenceService and writes the
+# rollout state back, so a second writer would race the reconciler and would
+# have to reimplement canary and rollback bookkeeping.  mlis_api.py documents
+# the contract; this block is the HTTP surface the UI drives.
+
+_DEPLOYMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _caller_token(request: Request) -> str:
+    """The bearer token oauth2-proxy attached to this request, or "".
+
+    The same header the verified-OIDC admin gate reads, but here it is
+    forwarded to MLIS rather than verified locally: MLIS is the authority on
+    who may deploy what, and it must see the caller identity rather than a
+    service one.
+    """
+    header = request.headers.get("Authorization") or ""
+    if not header.lower().startswith("bearer "):
+        return ""
+    return header[7:].strip()
+
+
+async def _mlis_token(request: Request) -> str:
+    """Token for the MLIS call: the caller token, or a configured service one.
+
+    mlis.tokenSource=secret exists for sites whose proxy does not forward a
+    token MLIS accepts.  It costs per-user attribution, so it is opt-in and the
+    secret is read with the existing Secret RBAC of the app.
+    """
+    if MLIS.token_source == "secret" and MLIS.token_secret_name:
+        namespace = MLIS.token_secret_namespace or APP_NAMESPACE
+        try:
+            data = await k8s_client.read_secret(namespace, MLIS.token_secret_name)
+        except ApiException as exc:
+            raise HTTPException(
+                502,
+                f"could not read mlis.tokenSecret {namespace}/{MLIS.token_secret_name}: {exc.reason}",
+            ) from exc
+        return (data.get(MLIS.token_secret_key) or "").strip()
+    return _caller_token(request)
+
+
+async def _mlis_client(request: Request) -> MlisClient:
+    """A client carrying this caller token (or the configured service token)."""
+    return MlisClient(MLIS, await _mlis_token(request))
+
+
+async def _mlis_call(request: Request, operation):
+    """Run one MLIS operation, mapping MlisError onto the app HTTP contract.
+
+    Every MlisError already carries the status the caller should see (403 for
+    the writes gate, 401 for a rejected token, 503 unconfigured, 502 upstream),
+    so the mapping stays one line instead of a per-route try/except ladder.
+    """
+    client = await _mlis_client(request)
+    try:
+        return await operation(client)
+    except MlisError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+async def _mlis_write(request: Request, operation):
+    """A write: identity check first, then the MLIS call.
+
+    Only mlis.tokenSource=secret needs the local check.  In the default caller
+    mode the token IS the caller token, so a forged header is simply a forged
+    JWT that MLIS itself rejects.  In secret mode the call would otherwise run
+    as the service identity with no evidence of who asked, so it gets the same
+    posture as the admin-deletion gate: when an IdP is configured the caller
+    must present a token we can verify.  MLIS still authorizes the call; this
+    only establishes WHO is asking.
+    """
+    await _mlis_write_guard(request)
+    return await _mlis_call(request, operation)
+
+
+async def _mlis_write_guard(request: Request) -> None:
+    """Refuse a write the deployment forbids, then establish who is asking.
+
+    Split out from _mlis_write because the packaged-model EDIT path writes the
+    AIOLI table rather than the MLIS API: it needs the same two gates without
+    needing a client.
+    """
+    if not MLIS.writes_enabled:
+        raise HTTPException(403, str(MlisWritesDisabled()))
+    if MLIS.token_source == "secret" and oidc_identity.oidc_enabled() and not await _verified_subject(request):
+        raise HTTPException(
+            403,
+            "MLIS writes require a verified SSO token when mlis.tokenSource=secret",
+        )
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(400, "request body must be JSON") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "request body must be a JSON object")
+    return body
+
+
+def _deployment_id(raw: str) -> str:
+    """Validate an id before it is interpolated into an upstream URL path."""
+    if not _DEPLOYMENT_ID_RE.match(raw or ""):
+        raise HTTPException(400, "invalid deployment id")
+    return raw
+
+
+def _catalog_by_model_name() -> dict[str, str]:
+    """packaged-model name -> catalog_id, for the join the UI renders.
+
+    The catalog entry is the only place that knows the tested recipe, so the
+    deployments table links a live deployment back to the row it came from.
+    """
+    return {str(entry.get("name") or ""): str(entry.get("catalog_id") or "") for entry in catalog.all()}
+
+
+def _joined(item: dict, index: dict[str, str]) -> dict:
+    """Attach the catalog row a deployment was pushed from, if there is one.
+
+    Takes an already-normalized (and model-resolved) deployment: the join key
+    is the packaged-model NAME, which only resolve_models() can produce from
+    the id the live API sends.
+    """
+    item = dict(item)
+    item["catalog_id"] = index.get(item["model_name"], "")
+    item["catalog_name"] = item["model_name"] if item["catalog_id"] else ""
+    return item
+
+
+@app.get("/api/mlis/status")
+async def mlis_status(request: Request):
+    """Probe MLIS and report why it is or is not usable.
+
+    Always 200: this is the page banner, and a probe that fails must still
+    carry the reason and the value to change.  Never echoes the token.
+    """
+    payload = {
+        "enabled": MLIS.enabled,
+        "configured": MLIS.configured,
+        "api_url": MLIS.api_url,
+        "writes_enabled": MLIS.writes_enabled,
+        "token_source": MLIS.token_source,
+        "token_present": False,
+        "reachable": False,
+        "deployment_count": None,
+        "error": "",
+        "hint": "",
+    }
+    try:
+        token = await _mlis_token(request)
+    except HTTPException as exc:
+        payload["error"] = str(exc.detail)
+        payload["hint"] = "check mlis.tokenSecret exists and the app may read it"
+        return payload
+    payload["token_present"] = bool(token)
+    if not MLIS.configured:
+        payload["error"] = "MLIS deployment control is not configured on this deployment"
+        payload["hint"] = "set mlis.enabled=true and mlis.apiUrl"
+        return payload
+    try:
+        deployments = await MlisClient(MLIS, token).list_deployments()
+    except MlisError as exc:
+        payload["error"] = exc.message
+        payload["hint"] = exc.hint
+        return payload
+    payload["reachable"] = True
+    payload["deployment_count"] = len(deployments)
+    return payload
+
+
+@app.get("/api/mlis/deployments")
+async def mlis_list_deployments(request: Request):
+    deployments = await _mlis_call(request, lambda client: client.list_deployments())
+    # MLIS sends the packaged-model ID in the model field, so the table would
+    # show a UUID and the catalog join would never match.  Resolve ids through
+    # the models list -- and degrade to unresolved rows if that call fails,
+    # because a models outage must not empty the deployments table.
+    try:
+        models = await _mlis_call(request, lambda client: client.list_models())
+    except HTTPException:
+        models = []
+    enriched = resolve_models([normalize_deployment(item) for item in deployments], models)
+    index = _catalog_by_model_name()
+    return {
+        "api_url": MLIS.api_url,
+        "deployments": [_joined(item, index) for item in enriched],
+    }
+
+
+@app.get("/api/mlis/models")
+async def mlis_list_models(request: Request):
+    """Packaged models MLIS knows about -- the deploy target picker.
+
+    Read from MLIS rather than from the local catalog on purpose: the deploy
+    body references the MLIS id, and a catalog row that was never pushed has no
+    id to reference.
+    """
+    models = await _mlis_call(request, lambda client: client.list_models())
+    return {"models": [normalize_model(item) for item in models]}
+
+
+@app.post("/api/mlis/deployments")
+async def mlis_create_deployment(request: Request):
+    spec = await _json_body(request)
+    try:
+        payload = build_create_payload(spec)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    created = await _mlis_write(request, lambda client: client.create_deployment(payload))
+    return JSONResponse(status_code=201, content={"deployment": normalize_deployment(created)})
+
+
+@app.put("/api/mlis/deployments/{deployment_id}")
+async def mlis_update_deployment(deployment_id: str, request: Request):
+    """Update a deployment: pause/resume (goalStatus), scale (autoScaling),
+    canary (canaryTrafficPercent), model switch (model_id), edit (the rest).
+
+    The body MLIS receives is the CURRENT object with the requested fields
+    changed, not just the requested fields: this endpoint is a full-document
+    update, and a partial body is read as "set everything else to empty" (it
+    answers 400 "Changing the deployment namespace is not supported" for the
+    namespace alone).
+    """
+    deployment_id = _deployment_id(deployment_id)
+    spec = await _json_body(request)
+    try:
+        # Validate the request before spending a round trip on the current
+        # object; the same call is rebuilt below with that object merged in.
+        build_update_payload(spec)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    async def operation(client: MlisClient):
+        current = await _raw_deployment(client, deployment_id)
+        payload = build_update_payload(spec, current=current)
+        return await client.update_deployment(deployment_id, payload)
+
+    updated = await _mlis_write(request, operation)
+    return {"deployment": normalize_deployment(updated or {"id": deployment_id})}
+
+
+@app.post("/api/mlis/deployments/{deployment_id}/probe")
+async def mlis_probe_deployment(deployment_id: str, request: Request):
+    """Probe an endpoint with the caller token. Read-only: mints nothing.
+
+    This answers the question the PCAI API-token page exists for -- "will my
+    credential get through?" -- by making the request a client would make and
+    reporting the status code.  The three outcomes are kept distinct on purpose:
+    a token that is refused, an endpoint that answers, and an endpoint we could
+    not reach are different facts.
+    """
+    deployment_id = _deployment_id(deployment_id)
+    token = await _mlis_token(request)
+    if not token:
+        raise HTTPException(401, str(MlisUnauthorized()))
+    raw = await _mlis_call(request, lambda client: _raw_deployment(client, deployment_id))
+    item = normalize_deployment(raw)
+    candidates: list[str] = []
+    # In-cluster first: the app pod egresses through the corporate proxy and the
+    # serving hostname is not in no_proxy, so the reported URL can fail for
+    # reasons that have nothing to do with the token.  The KServe service name
+    # is deterministic (<isvc>-predictor) and its sidecar enforces the same
+    # Istio authz chain, so the probe still tests auth.
+    if item["name"] and item["namespace"]:
+        candidates.append(f"http://{item['name']}-predictor.{item['namespace']}.svc.cluster.local")
+    if item["endpoint"]:
+        candidates.append(item["endpoint"])
+    if not candidates:
+        raise HTTPException(409, "deployment has no endpoint (it may be paused or not ready)")
+    result: dict = {}
+    for url in candidates:
+        result = await probe_endpoint(url, token, verify_tls=MLIS.verify_tls, timeout=min(MLIS.timeout, 15.0))
+        if result.get("verdict") != "unreachable":
+            break
+    return result
+
+
+@app.delete("/api/mlis/deployments/{deployment_id}")
+async def mlis_delete_deployment(deployment_id: str, request: Request):
+    deployment_id = _deployment_id(deployment_id)
+    await _mlis_write(request, lambda client: client.delete_deployment(deployment_id))
+    return {"ok": True, "id": deployment_id}
+
+
+# ---- MLIS packaged models -------------------------------------------------
+#
+# The catalog PUSHES a recipe into MLIS; this block manages the recipes that are
+# already there.  Read and edit go through the AIOLI table because a packaged
+# model is a plain versioned row (nothing reconciles it, unlike a deployment)
+# and because the push path already implements the version rule exactly:
+# identical configuration -> skip, different configuration -> max(version)+1.
+# Delete goes through the MLIS API so MLIS does its own cleanup, and the caller
+# has to prove nothing is serving that version first -- MLIS does not refuse a
+# delete for a model in use, it just revokes access to it.
+
+_PACKAGED_EDITABLE = (
+    "description",
+    "image",
+    "uri",
+    "registry",
+    "model_format",
+    "project",
+    "caching_enabled",
+    "arguments",
+    "environment",
+)
+
+_PACKAGED_RESOURCES = {
+    "request_cpu": "resource_request_cpu",
+    "request_memory": "resource_request_memory",
+    "request_gpu": "resource_request_gpu",
+    "limit_cpu": "resource_limit_cpu",
+    "limit_memory": "resource_limit_memory",
+    "limit_gpu": "resource_limit_gpu",
+    "gpu_type": "resource_gpu_type",
+}
+
+
+def _deployment_index(deployments: list[dict]) -> dict[str, list[str]]:
+    """Packaged-model reference -> names of the deployments using it.
+
+    This release sends the packaged-model ID in the deployment model field, but
+    the object model also allows "<name>.v<N>", so both spellings are indexed.
+    """
+    index: dict[str, list[str]] = {}
+    for raw in deployments:
+        item = normalize_deployment(raw)
+        label = item["name"] or item["id"]
+        keys = [str(item["model"] or "")]
+        if item["model_name"] and item["model_version"] is not None:
+            keys.append(f"{item['model_name']}.v{item['model_version']}")
+        for key in keys:
+            if not key:
+                continue
+            index.setdefault(key, []).append(label)
+    return index
+
+
+async def _raw_deployment(client: MlisClient, deployment_id: str) -> dict:
+    """The raw MLIS object for one deployment, for a full-document PUT.
+
+    This release documents no GET /deployments/{id}, so the list is read and
+    filtered.  The update path needs the RAW object, not the normalized one: it
+    is echoed back so fields this app does not model survive the round trip.
+    """
+    for raw in await client.list_deployments():
+        if str(normalize_deployment(raw)["id"]) == deployment_id:
+            return raw
+    raise HTTPException(404, f"deployment {deployment_id} not found in MLIS")
+
+
+def _packaged_used_by(row: dict, index: dict[str, list[str]]) -> list[str]:
+    """Deployment names that would break if this version were deleted."""
+    used: list[str] = []
+    for key in (str(row.get("id") or ""), f"{row.get('name')}.v{row.get('version')}"):
+        for label in index.get(key, []):
+            if label not in used:
+                used.append(label)
+    return used
+
+
+def _timestamp(value) -> str | None:
+    """A DB timestamp as an ISO string, or None.
+
+    psycopg2 hands back a datetime (naive for timestamp, aware for timestamptz)
+    and a driver that returns text hands back a string; an older schema has no
+    such column at all.  Normalise once, here, so the page never has to care.
+    """
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _packaged_item(row: dict, index: dict[str, list[str]], association_known: bool) -> dict:
+    """One packaged_models row -> the shape the tab renders.
+
+    deployed is None when the deployment list could not be read: the tab must
+    not render "undeployed" for an unknown, because that flag is the delete
+    guard.
+    """
+    used = _packaged_used_by(row, index) if association_known else []
+    return {
+        "id": str(row.get("id") or ""),
+        "name": str(row.get("name") or ""),
+        "version": int(row.get("version") or 0),
+        "description": str(row.get("description") or ""),
+        "image": str(row.get("image") or ""),
+        "uri": str(row.get("uri") or ""),
+        "registry": str(row.get("registry") or ""),
+        "model_format": str(row.get("model_format") or ""),
+        "project": str(row.get("project") or ""),
+        "caching_enabled": bool(row.get("caching_enabled")),
+        "arguments": list(row.get("arguments") or []),
+        "environment": dict(row.get("environment") or {}),
+        "resources": {key: str(row.get(column) or "") for key, column in _PACKAGED_RESOURCES.items()},
+        "deployed": bool(used) if association_known else None,
+        "deployments": used,
+        "created_at": _timestamp(row.get("created_at")),
+        # updated_at is what the table's "Last edited" column shows; an older
+        # schema has no such column, so the tab falls back to created_at.
+        "updated_at": _timestamp(row.get("updated_at")),
+    }
+
+
+def _merge_packaged(row: dict, body: dict) -> dict:
+    """Apply an edit to a row and return the config to push as a new version.
+
+    name and version are identity, never editable: a rename would split the
+    version history, and the version is MLIS sequence to assign.  Everything
+    else is carried from the row first, so a partial body cannot silently blank
+    a column the operator never opened.
+    """
+    cfg = {column: row.get(column) for column in COLUMNS}
+    for key in _PACKAGED_EDITABLE:
+        if key in body:
+            cfg[key] = body[key]
+    resources = body.get("resources")
+    if isinstance(resources, dict):
+        for source, column in _PACKAGED_RESOURCES.items():
+            if source in resources:
+                cfg[column] = resources[source]
+    return cfg
+
+
+async def _packaged_rows() -> list[dict]:
+    try:
+        return await aioli_db.fetch_packaged_models()
+    except psycopg2.Error as exc:
+        raise HTTPException(502, f"could not read the AIOLI packaged_models table: {exc}") from exc
+
+
+async def _packaged_context(request: Request) -> tuple[list[dict], dict[str, list[str]], bool]:
+    """Rows plus the deployment association, fetched once per request.
+
+    The bulk path must not re-read the table and the deployment list per id:
+    both are fetched here and the loop works off the snapshot.
+    """
+    rows = await _packaged_rows()
+    try:
+        deployments = await _mlis_call(request, lambda client: client.list_deployments())
+    except HTTPException as exc:
+        # A rejected token is the caller's problem and must surface as such; an
+        # unreachable MLIS is not, and only costs us the association (which the
+        # delete guard then treats as unsafe).
+        if exc.status_code in (401, 403):
+            raise
+        return rows, {}, False
+    return rows, _deployment_index(deployments), True
+
+
+async def _packaged_timestamps(request: Request) -> dict[str, str]:
+    """packaged-model id -> last modified, from the MLIS API.
+
+    The AIOLI row is written by the push path and MLIS never stamps it, so the
+    table has no usable "last edited" value.  The API does: it is the same field
+    the MLIS UI renders its Last modified column from.  A failure here is not
+    fatal -- the page falls back to the DB columns and shows an em dash, which
+    is the honest answer rather than a wrong date.
+    """
+    try:
+        raw_models = await _mlis_call(request, lambda client: client.list_models())
+    except HTTPException:
+        return {}
+    stamps: dict[str, str] = {}
+    for raw in raw_models:
+        item = normalize_model(raw)
+        if item["id"] and item["last_modified"]:
+            stamps[item["id"]] = item["last_modified"]
+    return stamps
+
+
+def _packaged_row(rows: list[dict], model_id: str) -> dict:
+    row = next((item for item in rows if str(item.get("id") or "") == model_id), None)
+    if row is None:
+        raise HTTPException(404, "packaged model version not found")
+    return row
+
+
+async def _delete_packaged(request: Request, row: dict, index: dict[str, list[str]], known: bool) -> dict:
+    """Delete one version, refusing anything that may still be serving."""
+    version = int(row.get("version") or 0)
+    if not known:
+        raise HTTPException(
+            409,
+            f"cannot verify whether v{version} is in use: the MLIS deployment list is unavailable",
+        )
+    used = _packaged_used_by(row, index)
+    if used:
+        raise HTTPException(
+            409,
+            f"v{version} is used by deployment {used[0]!r} -- delete or repoint it first",
+        )
+    await _mlis_call(request, lambda client: client.delete_model(str(row["id"])))
+    return {"ok": True, "id": str(row.get("id") or ""), "version": version}
+
+
+async def _packaged_write_guard(request: Request) -> str:
+    """Gates for anything that writes a packaged model; returns the caller token.
+
+    Stricter than the deployment gate, on purpose.  A deployment write is
+    authorized by MLIS itself -- the caller token is forwarded and MLIS decides.
+    An EDIT here writes the AIOLI row directly: MLIS never sees that call, so
+    this app is the only thing between a caller and the table.  Hence the
+    verified-subject requirement whenever an IdP is configured, exactly like the
+    admin-deletion gate.
+    """
+    if not MLIS.configured:
+        raise HTTPException(503, str(MlisNotConfigured()))
+    await _mlis_write_guard(request)
+    token = await _mlis_token(request)
+    if not token:
+        raise HTTPException(401, str(MlisUnauthorized()))
+    if oidc_identity.oidc_enabled() and not await _verified_subject(request):
+        raise HTTPException(
+            403,
+            "packaged-model edits require a verified SSO token: this app writes them, "
+            "MLIS does not authorize them",
+        )
+    return token
+
+
+@app.get("/api/mlis/packaged-models")
+async def mlis_packaged_models(request: Request):
+    rows, index, known = await _packaged_context(request)
+    timestamps = await _packaged_timestamps(request)
+    items = []
+    for row in rows:
+        item = _packaged_item(row, index, known)
+        api_stamp = timestamps.get(item["id"])
+        if api_stamp:
+            item["updated_at"] = api_stamp
+        items.append(item)
+    return {
+        "api_url": MLIS.api_url,
+        "association_known": known,
+        "models": items,
+    }
+
+
+@app.put("/api/mlis/packaged-models/{model_id}")
+async def mlis_edit_packaged_model(model_id: str, request: Request):
+    """Save an edit as a NEW version (v<latest+1>), never an in-place mutation.
+
+    A packaged model is a versioned pointer: a deployment pinned to v16 must
+    keep serving exactly what v16 said, so the edit lands beside it.  An edit
+    that changes nothing is reported as skipped rather than minting a version.
+    """
+    model_id = _deployment_id(model_id)
+    await _packaged_write_guard(request)
+    body = await _json_body(request)
+    row = _packaged_row(await _packaged_rows(), model_id)
+    cfg = _merge_packaged(row, body)
+    try:
+        # apply_default_project=False: the row already carries its project, and
+        # letting the chart default rewrite it would change the fingerprint and
+        # mint a version even when nothing was edited.
+        results = await aioli_db.push_batch([cfg], apply_default_project=False)
+    except psycopg2.Error as exc:
+        raise HTTPException(502, f"could not write the AIOLI packaged_models table: {exc}") from exc
+    result = results[0] if results else {"status": "error", "detail": "no result", "version": 0}
+    if result["status"] == "error":
+        raise HTTPException(400, result["detail"])
+    if result["status"] == "skipped":
+        # Nothing that gets deployed changed.  A description edit must still
+        # land, though: it is cosmetic, so it is written in place rather than
+        # being reported as "no changes" and silently dropped.
+        wanted = str(cfg.get("description") or "")
+        if wanted != str(row.get("description") or ""):
+            try:
+                await aioli_db.update_packaged_description(model_id, wanted)
+            except psycopg2.Error as exc:
+                raise HTTPException(502, f"could not update the packaged model description: {exc}") from exc
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "updated",
+                    "version": result["version"],
+                    "detail": (
+                        "description updated in place - it is not part of what gets deployed, "
+                        "so it does not mint a version"
+                    ),
+                },
+            )
+    return JSONResponse(
+        status_code=200 if result["status"] == "skipped" else 201,
+        content={
+            "status": result["status"],
+            "version": result["version"],
+            "detail": result["detail"],
+        },
+    )
+
+
+@app.delete("/api/mlis/packaged-models/{model_id}")
+async def mlis_delete_packaged_model(model_id: str, request: Request):
+    model_id = _deployment_id(model_id)
+    await _packaged_write_guard(request)
+    rows, index, known = await _packaged_context(request)
+    return await _delete_packaged(request, _packaged_row(rows, model_id), index, known)
+
+
+@app.post("/api/mlis/packaged-models/bulk-delete")
+async def mlis_bulk_delete_packaged_models(request: Request):
+    """Delete several versions in one pass, re-checking each against a snapshot.
+
+    The guard is re-evaluated here rather than trusted from the client: the
+    selection was made against a list that may already be stale, and a delete
+    cannot be undone.  A 409 means "still in use"; anything else is an error.
+    """
+    await _packaged_write_guard(request)
+    body = await _json_body(request)
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(400, "ids must be a non-empty array")
+    if len(ids) > 100:
+        raise HTTPException(400, "at most 100 versions per request")
+    rows, index, known = await _packaged_context(request)
+    results: list[dict] = []
+    deleted = blocked = errors = 0
+    for raw in ids:
+        candidate = str(raw or "").strip()
+        if not _DEPLOYMENT_ID_RE.match(candidate):
+            results.append({"id": candidate, "ok": False, "detail": "invalid id"})
+            errors += 1
+            continue
+        try:
+            row = _packaged_row(rows, candidate)
+            outcome = await _delete_packaged(request, row, index, known)
+            results.append({"id": candidate, "ok": True, "detail": f"deleted v{outcome['version']}"})
+            deleted += 1
+        except HTTPException as exc:
+            results.append({"id": candidate, "ok": False, "detail": str(exc.detail)})
+            if exc.status_code == 409:
+                blocked += 1
+            else:
+                errors += 1
+    return {"results": results, "deleted": deleted, "blocked": blocked, "errors": errors}
 
 app.mount(
     "/static",

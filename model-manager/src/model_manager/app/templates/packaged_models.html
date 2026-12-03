@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Packaged Models — Model Manager</title>
+  <link rel="icon" type="image/jpeg" href="/static/favicon.jpg?v={{ assets['favicon.jpg'] }}">
+  <link rel="stylesheet" href="/static/style.css?v={{ assets['style.css'] }}">
+  <script>
+    // Theme — Auto (default, follows the OS) / Light / Dark, remembered per browser.
+    // Same pre-paint resolver as the other pages: this page shares the stylesheet,
+    // so it must share the theme switch or dark mode would break here.
+    var THEME_KEY = 'md-theme';
+
+    // Pre-paint resolver: apply the saved choice before first paint.
+    (function () {
+      var t = 'auto';
+      try { t = localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) {}
+      if (t !== 'light' && t !== 'dark') t = 'auto';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+
+    function applyTheme(t) {
+      if (t !== 'light' && t !== 'dark') t = 'auto';
+      document.documentElement.setAttribute('data-theme', t);
+      try { localStorage.setItem(THEME_KEY, t); } catch (e) {}
+      var btns = document.querySelectorAll('[data-theme-btn]');
+      for (var i = 0; i < btns.length; i++) {
+        var on = btns[i].getAttribute('data-theme-btn') === t;
+        btns[i].classList.toggle('on', on);
+        btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    }
+
+    // Auto resolves to the OS scheme — no consumer may treat data-theme as binary.
+    function effectiveTheme() {
+      var t = document.documentElement.getAttribute('data-theme');
+      if (t === 'light' || t === 'dark') return t;
+      return (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+    }
+
+    function initTheme() {
+      var btns = document.querySelectorAll('[data-theme-btn]');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].addEventListener('click', function () {
+          applyTheme(this.getAttribute('data-theme-btn'));
+        });
+      }
+      var saved = 'auto';
+      try { saved = localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) {}
+      applyTheme(saved);
+      // The palette is pure CSS, so an OS flip while in Auto needs no re-render;
+      // the listener stays as the hook for any follow-up added later.
+      try {
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+          if (document.documentElement.getAttribute('data-theme') !== 'auto') return;
+          document.dispatchEvent(new CustomEvent('md-theme-change', { detail: { theme: effectiveTheme() } }));
+        });
+      } catch (e) {}
+    }
+
+    document.addEventListener('DOMContentLoaded', initTheme);
+  </script>
+</head>
+<body>
+  <header class="brandbar">
+    <span class="wordmark"><span class="bar"></span>HPE</span>
+    <span class="app-title">Model Manager</span>
+    <nav class="main-nav">
+      <a href="/" class="nav-link">Download</a>
+      <a href="/catalog" class="nav-link">Model Catalog</a>
+      {%- if mlis_enabled and mlis_configured %}
+      <a href="/packaged-models" class="nav-link active" aria-current="page">Packaged Models</a>
+      <a href="/deployments" class="nav-link">Deployments</a>
+      {%- endif %}
+      {%- if manual_delete_enabled %}
+      <a href="/admin/delete" class="nav-link">Manual Deletion</a>
+      {%- endif %}
+    </nav>
+    <span class="spacer"></span>
+    <div class="theme-seg" role="group" aria-label="Theme">
+      <button type="button" data-theme-btn="auto">Auto</button>
+      <button type="button" data-theme-btn="light">Light</button>
+      <button type="button" data-theme-btn="dark">Dark</button>
+    </div>
+    <span class="tag">Parallel models: {{ max_concurrency }}</span>
+  </header>
+  <main>
+    <h1>Packaged models</h1>
+    <p class="hint">
+      The list is read from the AIOLI <code>packaged_models</code> table through this app, not from
+      MLIS. An edit writes a new version row into that same table through the push path (MLIS never
+      sees the call), while a delete goes through MLIS's own API and only for a version nothing is
+      serving.
+    </p>
+
+    <div id="mlis-banner" class="mlis-banner" role="status" aria-live="polite">Loading MLIS status...</div>
+    <div id="mlis-readonly" class="mlis-readonly" hidden>
+      MLIS writes are disabled on this deployment (<code>mlis.writes.enabled=false</code>),
+      so editing and deleting are read-only here. Listing, search and the version dropdowns still
+      work. The Model Catalog push is unaffected.
+    </div>
+
+    <div class="mlis-controls">
+      <button id="pm-refresh" type="button" class="secondary-btn">Refresh</button>
+      {% if mlis_url %}
+      <a id="pm-link" class="mlis-link" href="{{ mlis_url }}" target="_blank" rel="noopener noreferrer"
+         title="Open the MLIS home page for this deployment">Open MLIS &#8599;</a>
+      {% endif %}
+      <span id="pm-ctl-status" class="ctl-status" role="status" aria-live="polite"></span>
+    </div>
+    <div id="mlis-msg" class="msg"></div>
+
+    <div class="catalog-search">
+      <input id="pm-search" type="search" autocomplete="off" spellcheck="false"
+             placeholder="Filter by model name, image or description" aria-label="Filter packaged models">
+      <button id="pm-search-clear" type="button" class="secondary-btn" hidden>Clear</button>
+      <span id="pm-search-summary" class="search-summary" role="status" aria-live="polite"></span>
+    </div>
+
+    <div class="pm-bulk-bar">
+      <button id="pm-select-undeployed" type="button" class="secondary-btn" disabled>Select all undeployed</button>
+      <button id="pm-delete-selected" type="button" class="danger-btn" disabled>Delete selected&#8230;</button>
+      <span id="pm-selection" class="search-summary" role="status" aria-live="polite"></span>
+      <span class="pm-bulk-note">
+        Bulk delete only sends versions no deployment references; the server re-checks every id
+        before it deletes anything.
+      </span>
+    </div>
+
+    <table id="pm-table">
+      <thead>
+        <tr>
+          <th aria-sort="none"><button type="button" class="sort-btn" data-sort="model">Model<span class="sort-ind" aria-hidden="true"></span></button></th>
+          <th aria-sort="none" title="Sorts on the newest version of each model"><button type="button" class="sort-btn" data-sort="version" title="Sorts on the newest version of each model">Version<span class="sort-ind" aria-hidden="true"></span></button></th>
+          <th aria-sort="none"><button type="button" class="sort-btn" data-sort="edited" title="Most recent edit to any version of this model">Last edited<span class="sort-ind" aria-hidden="true"></span></button></th>
+          <th aria-sort="none"><button type="button" class="sort-btn" data-sort="image">Image &amp; resources<span class="sort-ind" aria-hidden="true"></span></button></th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <div id="pm-edit-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="pm-edit-title">
+      <div class="modal-backdrop"></div>
+      <div class="modal-panel modal-wide pm-edit-panel">
+        <div class="modal-header">
+          <span id="pm-edit-title">Edit packaged model</span>
+          <button class="modal-close" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body-scroll">
+          <p class="hint">
+            Saving appends <strong id="pm-edit-next">v&lt;next&gt;</strong>: an edit lands as a new
+            row in the AIOLI <code>packaged_models</code> table, so the version you opened here stays
+            exactly as it is and every deployment pinned to it keeps serving it. A description-only
+            change is the one exception — it is saved in place on the version you opened, because it
+            cannot change what is served.
+          </p>
+          <div id="pm-edit-form">
+            <div class="form-grid">
+              <label>
+                <span>Name (read-only)</span>
+                <input id="pm-edit-name" readonly>
+              </label>
+              <label>
+                <span>Version (read-only)</span>
+                <input id="pm-edit-version" readonly>
+              </label>
+              <label class="full-width">
+                <span>Description</span>
+                <textarea id="pm-edit-description" rows="2"></textarea>
+              </label>
+              <label class="full-width">
+                <span>Image</span>
+                <input id="pm-edit-image" placeholder="registry/repo:tag">
+              </label>
+              <label class="full-width">
+                <span>URI</span>
+                <input id="pm-edit-uri" placeholder="pvc://... or s3://...">
+              </label>
+              <label>
+                <span>Registry</span>
+                <input id="pm-edit-registry">
+              </label>
+              <label>
+                <span>Project</span>
+                <input id="pm-edit-project" placeholder="user-...">
+              </label>
+              <label>
+                <span>Model format</span>
+                <input id="pm-edit-format" placeholder="vllm">
+              </label>
+              <label>
+                <span>GPU type</span>
+                <input id="pm-edit-gpu-type" placeholder="h200">
+              </label>
+              <label>
+                <span>Request CPU</span>
+                <input id="pm-edit-request-cpu" placeholder="2">
+              </label>
+              <label>
+                <span>Request memory</span>
+                <input id="pm-edit-request-memory" placeholder="16Gi">
+              </label>
+              <label>
+                <span>Request GPU</span>
+                <input id="pm-edit-request-gpu" placeholder="4">
+              </label>
+              <label>
+                <span>Limit CPU</span>
+                <input id="pm-edit-limit-cpu" placeholder="4">
+              </label>
+              <label>
+                <span>Limit memory</span>
+                <input id="pm-edit-limit-memory" placeholder="32Gi">
+              </label>
+              <label>
+                <span>Limit GPU</span>
+                <input id="pm-edit-limit-gpu" placeholder="4">
+              </label>
+              <label class="full-width">
+                <span>Arguments (one per line)</span>
+                <textarea id="pm-edit-args" rows="4" placeholder="--tensor-parallel-size&#10;4"></textarea>
+              </label>
+              <label class="full-width">
+                <span>Environment (KEY=VALUE per line)</span>
+                <textarea id="pm-edit-env" rows="3" placeholder="HF_TOKEN=hf_..."></textarea>
+              </label>
+              <label class="checkbox-label full-width">
+                <input id="pm-edit-caching" type="checkbox">
+                <span>Caching enabled</span>
+              </label>
+            </div>
+            <p class="field-note">
+              Name and version are read-only because both are part of the identity MLIS versions on:
+              a rename is a different model, and an in-place edit would change what a deployment is
+              already running. If nothing changed, no version is created.
+            </p>
+            <p id="pm-edit-error" class="md-modal-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="md-modal-actions">
+          <button type="button" id="pm-edit-cancel" class="secondary-btn">Cancel</button>
+          <button type="button" id="pm-edit-go">Save changes</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="pm-delete-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="pm-delete-title">
+      <div class="modal-backdrop"></div>
+      <div class="modal-panel mlis-delete-panel">
+        <div class="modal-header">
+          <span id="pm-delete-title">Delete packaged model version</span>
+          <button class="modal-close" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body-scroll">
+          <p class="md-modal-summary">
+            This deletes <strong id="pm-delete-label"></strong> from MLIS. Deployments pinned to a
+            different version of this model are unaffected.
+          </p>
+          <p class="hint">
+            MLIS refuses to delete a version a deployment still references, and the server checks that
+            association again before it calls MLIS; a refusal is shown here verbatim instead of
+            closing the dialog.
+          </p>
+          <p id="pm-delete-error" class="md-modal-error" role="alert" hidden></p>
+        </div>
+        <div class="md-modal-actions">
+          <input id="pm-delete-confirm" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="Type the model and version (exact) to enable"
+                 aria-label="Type the model name and version to confirm deletion">
+          <button type="button" id="pm-delete-cancel" class="secondary-btn">Cancel</button>
+          <button type="button" id="pm-delete-go" class="danger-btn" disabled>Delete version</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="pm-bulk-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="pm-bulk-title">
+      <div class="modal-backdrop"></div>
+      <div class="modal-panel pm-bulk-panel">
+        <div class="modal-header">
+          <span id="pm-bulk-title">Delete selected versions</span>
+          <button class="modal-close" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body-scroll">
+          <p id="pm-bulk-summary" class="md-modal-summary"></p>
+          <p id="pm-bulk-blocked" class="md-override-note" hidden></p>
+          <ul id="pm-bulk-list" class="md-path-list"></ul>
+          <div id="pm-bulk-results" hidden>
+            <p id="pm-bulk-counts" class="md-modal-summary"></p>
+            <ul id="pm-bulk-result-list" class="md-path-list"></ul>
+          </div>
+          <p class="hint">
+            Every id is re-checked server-side at delete time: a version that gained a deployment
+            since this page loaded is refused, not deleted.
+          </p>
+          <p id="pm-bulk-error" class="md-modal-error" role="alert" hidden></p>
+        </div>
+        <div class="md-modal-actions">
+          <button type="button" id="pm-bulk-cancel" class="secondary-btn">Cancel</button>
+          <button type="button" id="pm-bulk-go" class="danger-btn">Delete versions</button>
+          <button type="button" id="pm-bulk-close" class="secondary-btn" hidden>Close</button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script src="/static/packaged_models.js?v={{ assets['packaged_models.js'] }}" defer></script>
+</body>
+</html>

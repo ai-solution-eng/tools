@@ -644,6 +644,11 @@ EVIDENCE_REF_THREAD = "thread:"
 # with unbounded length, and the metadata value must stay a single line.
 EVIDENCE_REF_MAX_CHARS = 200
 
+#: Bound on the echoed memory id (a UUID is 36 chars). The id is the handle
+#: record_playbook_outcome takes, so it rides on the rendered TASK line; it
+#: arrives from the store, so it is bounded like every other echoed value.
+MEMORY_ID_MAX_CHARS = 64
+
 # --- staleness (B6, 2026-11-23) --------------------------------------------
 # The timestamp fields consulted for staleness, in PREFERENCE order. These are
 # the fields the store actually echoes back (record_from_payload) and stamps
@@ -873,7 +878,8 @@ def parse_recall_records(
     task_signature AND at least one step - and its smoothed success rate
     clears min_success_rate. Duplicates are dropped by playbook_key (else by
     signature + steps), so one stored playbook can never be injected twice in
-    a turn. The store order is kept (it already ranks by evidence).
+    a turn. The store order is kept (it already ranks by evidence). memory_id
+    is carried through (bounded) because it is the only handle scoring takes.
 
     STALENESS (B6, 2026-11-23): a record whose first usable timestamp
     (STALE_TIMESTAMP_FIELDS) is older than stale_after_days carries
@@ -922,6 +928,7 @@ def parse_recall_records(
             continue
         dedupe = str(row.get("playbook_key") or "") or signature.casefold() + " || " + " | ".join(steps)
         record = {
+            "memory_id": _one_line(row.get("memory_id"), MEMORY_ID_MAX_CHARS),
             "task_signature": signature[:SIGNATURE_MAX_CHARS],
             "steps": steps,
             "failure_modes": _text_list(row.get("failure_modes")),
@@ -953,8 +960,8 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
     """The compact preamble block for recalled records; "" when none render.
 
     One header line, one untrusted-data line, then per playbook: its task
-    signature with the evidence counters, its ORDERED steps and the failure
-    modes to avoid. No prose. The whole block is hard-capped at max_chars: an
+    signature with the evidence counters and the scoring handle (`| id:
+    <memory_id>`), its ORDERED steps and the failure modes to avoid. No prose. The whole block is hard-capped at max_chars: an
     over-long block is cut on a line boundary and TRUNCATION_MARKER appended,
     so a pathological store can never grow the preamble without limit. A cap
     with no room for even the marker yields "" (no block beats a mutilated
@@ -983,10 +990,16 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
             # procedure are exactly what must not reach the preamble, but the
             # block has to say that something was withheld and why, or an
             # operator sees a known playbook simply never appear.
-            lines.append("- TASK: " + signature + _evidence_label(record) + _stale_label(record))
+            lines.append(
+                "- TASK: "
+                + signature
+                + _evidence_label(record)
+                + _id_label(record)
+                + _stale_label(record)
+            )
             rendered += 1
             continue
-        lines.append("- TASK: " + signature + _evidence_label(record))
+        lines.append("- TASK: " + signature + _evidence_label(record) + _id_label(record))
         for index, step in enumerate(steps, 1):
             lines.append("  " + str(index) + ". " + step)
         failure_modes = _text_list(record.get("failure_modes"))
@@ -1006,6 +1019,19 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
     if cut > 0:
         head = head[:cut]
     return head.rstrip() + TRUNCATION_MARKER
+
+
+def _id_label(record: dict) -> str:
+    """The scoring handle on a rendered TASK line: " | id: <memory_id>".
+
+    record_playbook_outcome takes a memory_id and nothing else identifies a
+    playbook, so without the id here an agent that decides to apply a
+    procedure must spend a second recall call just to learn what to score.
+    An absent or blank id renders as "" - a dangling " | id: " would be
+    worse than no id at all.
+    """
+    memory_id = _one_line(record.get("memory_id"), MEMORY_ID_MAX_CHARS)
+    return " | id: " + memory_id if memory_id else ""
 
 
 def _evidence_label(record: dict) -> str:

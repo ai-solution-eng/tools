@@ -8,6 +8,11 @@ psycopg2-binary>=2.9
 # RS256 verification for the SSO admin gate (app/oidc_identity.py, vendored
 # from pcai_utils). Imported lazily: without it the gate fails closed.
 cryptography>=42.0
+# MLIS deployment control (app/mlis_api.py): the only outbound API client in
+# the app. httpx rather than requests because it is already the transport the
+# test suite's TestClient uses, so the pinned version the tests exercise is the
+# one the image ships.
+httpx>=0.28
 # Pinned exactly, not >=: an open boto3 range sent pip's resolver into an
 # unbounded backtrack over boto3/botocore pairs (it flashed versions and never
 # settled, so the image build hung). boto3, botocore and s3transfer are

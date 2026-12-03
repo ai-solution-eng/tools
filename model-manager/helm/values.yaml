@@ -33,7 +33,7 @@ fullnameOverride: ""
 # FastAPI service that serves the UI and submits downloader Jobs.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v2.2.3
+  tag: v3.0.5
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -355,6 +355,54 @@ catalog:
   # out.  Changing it later mints a new version of every affected model, because
   # project is part of the configuration fingerprint.
   defaultProject: ""
+
+# ============================================================================
+# MLIS deployment control
+# ============================================================================
+
+# List MLIS deployments and pause/resume/scale/canary/delete them through
+# MLIS's own REST API. MLIS keeps owning deployment state (its controller
+# reconciles a deployment row into the project's KServe InferenceService), so
+# this app is a client only and never writes the deployments table.
+mlis:
+  # false hides the Deployments tab and turns its routes into 503s; the
+  # catalog's "Push Selected to MLIS" path is unaffected (it writes the AIOLI
+  # database, not this API).
+  enabled: true
+  # The in-cluster API service, NOT the https://mlis.${DOMAIN_NAME} ingress.
+  # Same reason oidc.jwksUrl points at the in-cluster Keycloak headless
+  # service: the app pod is outside the Istio mesh and this site egresses
+  # through a MITM proxy, so an external URL would need the corporate proxy
+  # plus a disabled TLS check. The plain-HTTP service has neither problem;
+  # catalog.mlisUrl above stays the human-facing link either way.
+  apiUrl: "http://aioli-master-service-hpe-mlis.mlis.svc.cluster.local:8080"
+  # Verify the API certificate. false is the documented alternative for an
+  # external https URL behind a platform CA this pod does not trust (same
+  # trade as catalog.githubVerifyTls).
+  verifyTls: true
+  # Per-request HTTP timeout. Create/update waits on MLIS's controller, so a
+  # too-tight value turns a slow rollout into a 502.
+  timeoutSeconds: 15
+  # Writes are a SEPARATE gate from enabled: with false the deployment list
+  # stays readable but Pause/Scale/Delete are hidden and their routes return
+  # 403, so a site can watch MLIS without being able to change it.
+  writes:
+    enabled: false
+  # Where the bearer token comes from:
+  #   caller - forward the signed-in user's token, so MLIS RBAC and its audit
+  #            trail name the real user. Needs the PCAI gateway in front.
+  #   secret - read a static token from the Secret below; actions then run as
+  #            that service identity (a proxy that forwards no usable token).
+  #            Secret-mode writes need a VERIFIED OIDC subject whenever the oidc
+  #            block is enabled: nothing else names who asked for the change.
+  tokenSource: caller
+  tokenSecret:
+    # Existing Secret holding the static token (tokenSource: secret); the
+    # chart never creates it. Empty namespace = the release namespace.
+    name: ""
+    namespace: ""
+    # Key inside that Secret holding the token.
+    key: "AUTH_TOKEN"
 
 # ============================================================================
 # MLIS database

@@ -9,8 +9,8 @@ description: >-
   Kubernetes: submits PVC- or S3-backed downloader Jobs, lists downloaded
   models, and pushes model configs to the AIOLI/MLIS database.
 type: application
-version: 2.2.3
-appVersion: "2.2.3"
+version: 3.0.5
+appVersion: "3.0.5"
 keywords:
   - huggingface
   - models

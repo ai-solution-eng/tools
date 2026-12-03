@@ -83,6 +83,46 @@ Run with the repo's app sources importable (no package install needed):
   that disappears when the value is empty or an unresolved `${DOMAIN_NAME}`,
   plus the script's progress/outcome status, the disabled push buttons while a
   request is in flight, and the scroll to the result table.
+- `test_mlis_api.py` — the MLIS deployment API client: URL resolution
+  (empty/whitespace/unsubstituted placeholder/trailing slash), env parsing
+  (defaults, overrides, a garbage timeout and tokenSource, and that an unknown
+  value cannot open the writes gate), create/update payload building
+  (`model_id` wins over `model`, camelCase out, autoscaling completed from the
+  fixed-1 defaults, canary 0 preserved, a partial PUT stays partial, an empty
+  update refused), tolerant normalization (camelCase, snake_case, nested
+  state/secondaryState, bare and object `model`, non-list `failureInfo`,
+  traffic falling back to the requested canary, missing fields total) and the
+  client over `httpx.MockTransport` (bearer header, both list envelopes,
+  401/403 -> `MlisUnauthorized`, 5xx -> 502, MLIS's 4xx detail text, 204 ->
+  `{}`, connect error -> 502 with a hint naming `mlis.apiUrl`, writes gate
+  refused with no request made, empty token, unconfigured).
+- `test_mlis_deploy_wiring.py` — the real FastAPI app with the REAL client over
+  an `httpx.MockTransport` (so the writes gate and the error mapping stay in
+  the path): `/api/mlis/status` reachable / unreachable / disabled / no-url /
+  no-token (token never echoed), the deployments list + catalog join (matched
+  by packaged-model name with the `.v<N>` suffix stripped, `""` when
+  unmatched, a missing state block still renders), `/api/mlis/models`, the
+  POST/PUT/DELETE happy paths with the camelCase body captured upstream
+  (canary 0 preserved), the 400s (missing name, non-object body, empty update,
+  invalid id), 403 with writes off and no upstream request, 401 without a
+  token, 503 unconfigured, 502 on an upstream failure, and the `/deployments`
+  page hooks (nav link + the element ids its script binds to).
+- `test_packaged_models.py` — the Packaged Models tab, same stubbing style as
+  the deployments wiring test but with the AIOLI table faked at `md.aioli_db`
+  and its `push_batch` running the REAL `versioning.plan_push`: the list shape
+  and the deployment association (by packaged-model id, by the `name.v<N>`
+  spelling, and `deployed: null` + `association_known: false` when the
+  deployment list is unreadable — unknown is NOT undeployed), `created_at`
+  normalisation (datetime / NULL / text), the 502 on a DB read failure, the edit
+  path (a changed row lands as `max(version)+1` with the untouched columns
+  carried from the row, an unchanged one is skipped, a description-only edit is
+  written in place, name and version are never taken from the body), the delete
+  guard (409 before any upstream DELETE, and 409 when the association cannot be
+  verified), the `DELETE /api/v1/models/{id}` happy path, bulk delete (per-id
+  verdicts, the deleted/blocked/errors counts, the server-side re-check, the
+  100-id cap), the write gates (403 writes off, 401 without a token, 503
+  unconfigured, verified-SSO-subject when an IdP is configured), and the
+  `/packaged-models` page (nav link + every element id the script binds to).
 - `test_gpu_count_filter.py` — the catalog's GPU-count min/max window: the
   count is derived from `resource_limit_gpu`/`resource_request_gpu` (limit
   first, numbers and strings both, garbage degrades to 0, `0` is a shared

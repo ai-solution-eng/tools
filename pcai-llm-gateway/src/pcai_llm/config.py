@@ -113,6 +113,22 @@ class Settings(BaseSettings):
     # tokens exposed to MITM); make "verify against the SITE CA" the easy
     # RIGHT path instead. There is deliberately NO verify=False knob.
     upstream_ca_bundle: str = ""
+    # --- remote (external) endpoints: explicit egress proxy ----------------
+    # EXPLICIT egress proxy for upstream targets that are NOT in-cluster
+    # (another PCAI box's serving route, a public model API). Empty (default)
+    # = direct egress, byte-identical to the pre-2026-12 behavior. This is
+    # NOT HTTP_PROXY: every upstream client is built with trust_env=False
+    # (audit L-1), so ambient proxy env never applies — THIS is the supported
+    # way to reach a remote endpoint from a pod whose only path out is a
+    # proxy. user:pass@ in the URL is supported.
+    upstream_external_proxy: str = ""
+    # Comma-separated host suffixes and CIDRs that stay DIRECT when the
+    # external proxy is set. Empty = the built-in list in core.egress
+    # (cluster suffixes + loopback/link-local/RFC1918). Matching is on the
+    # URL HOST, not the resolved address: a remote endpoint registered by
+    # DNS name is proxied even if it resolves into a private range, and an
+    # in-cluster endpoint registered by ClusterIP stays direct.
+    upstream_external_no_proxy: str = ""
     # Max request body size for proxied calls (bytes).
     max_body_bytes: int = 32 * 1024 * 1024
 
@@ -338,6 +354,20 @@ class Settings(BaseSettings):
     # Grants are still re-checked on every request (load_grants is uncached),
     # so a remembered server that was de-granted simply contributes no tools.
     tool_promote_ttl_s: float = 900.0
+    # --- relay-surface hint (2026-12-02) ---------------------------------
+    # In "hybrid" the harness prompt devotes hundreds of lines to teaching its
+    # own `run_code` program entry (a generated SDK section) and says NOTHING
+    # about the relayed <server>__<tool> definitions, which are merely present
+    # in the request's tools array. Measured live 2026-12-02: a model that had
+    # just called k8s-ops tools successfully for several steps emitted
+    # `inspect(await tools.bash({description:'placeholder', command:'true'}))`
+    # — a no-op program — instead of the relay call it had just reasoned about,
+    # then recovered on the next step. The relay surface has no salience budget
+    # of its own, so this appends ONE compact line naming what is directly
+    # callable right now (recomputed per model call, so a mid-turn promotion is
+    # reflected immediately). Purely additive prompt text; False restores the
+    # pre-change prompt byte-for-byte.
+    tool_relay_surface_hint: bool = True
     # 16 MODEL rounds (not tool calls — a round may batch several parallel
     # calls): a serial research turn (search, then a fetch per page, then
     # synthesize) burns ~1 round per call and exhausted 8 mid-research. The

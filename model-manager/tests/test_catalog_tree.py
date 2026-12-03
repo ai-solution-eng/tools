@@ -18,15 +18,19 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src" / "model_manager"))
 
 from app.catalog import (  # noqa: E402
+    HUGE_PAGES_DOC_URL,
     Catalog,
     config_label,
     entry_caveats,
+    entry_cu12_vllm_pin,
+    entry_engram_host_table,
     entry_framework,
     entry_hicache,
     entry_hicache_storage_backend,
     entry_lab,
     entry_mooncake,
     entry_quant,
+    entry_requires_cuda13,
     entry_shared_gpu,
     extract_model_id,
     model_key,
@@ -421,7 +425,10 @@ def test_seed_mooncake_entries_are_labelled_and_caveated():
                     continue
                 seen.add(cfg["entry"]["catalog_id"])
                 assert "Mooncake" in cfg["label"], cfg["label"]
-                assert [c["id"] for c in cfg["caveats"]] == ["mooncake-rdma"]
+                # A second, unrelated caveat may legitimately sit beside the
+                # RDMA note (the Engram huge-pages one on the DeepSeek entry);
+                # what this test pins is that the RDMA note is never missing.
+                assert "mooncake-rdma" in [c["id"] for c in cfg["caveats"]]
     assert seen == mooncake_ids
 
 
@@ -431,8 +438,7 @@ def test_seed_local_inference_entry_carries_the_pod_caveat():
     writable /cache -- none of which the AIOLI packaged_models row can carry,
     so the requirement has to surface as a caveat instead."""
     entry = next(e for e in SEED if e["catalog_id"] == "seed-rtx-glm53-flash")
-    (caveat,) = entry_caveats(entry)
-    assert caveat["id"] == "local-inference-pod"
+    caveat = next(c for c in entry_caveats(entry) if c["id"] == "local-inference-pod")
     assert "/dev/shm" in caveat["body"] and "/cache" in caveat["body"]
     commands = " ".join(cmd["command"] for cmd in caveat["commands"])
     assert "/dev/shm" in commands
@@ -441,11 +447,14 @@ def test_seed_local_inference_entry_carries_the_pod_caveat():
 
 
 def test_local_inference_pod_caveat_absent_for_stock_vllm():
+    # A cu13-era stock tag on purpose: a cu12-tagged image legitimately carries
+    # the "vLLM latest after PCAI 1.12.0" info note, which is a different
+    # caveat and would hide the one this test is about.
     entry = {
         "catalog_id": "t-stock",
         "tier": "rtx-pro-6000",
         "name": "x",
-        "image": "vllm/vllm-openai:v0.23.0-cu129",
+        "image": "vllm/vllm-openai:v0.34.0",
         "arguments": [],
         "environment": {},
     }
@@ -460,6 +469,128 @@ def test_local_inference_pod_caveat_is_ui_only_and_copied():
     second = entry_caveats(entry)
     assert second[0]["chip"] == "shm + /cache"
     assert second[0]["commands"][0]["command"] != "mutated"
+
+
+# ---- Engram host table: node-level huge pages ----
+#
+# The table is served from host memory, and SGLang's madvise(MADV_HUGEPAGE) is a
+# silent no-op on a node whose transparent_hugepage/shmem_enabled is "never".
+# Nothing in the catalog or the chart can set that knob, so the entries that
+# depend on it must point at the runbook before the first benchmark.
+
+
+def test_seed_engram_entries_carry_the_hugepages_caveat_and_the_runbook_link():
+    engram = [e for e in SEED if entry_engram_host_table(e)]
+    assert engram, "seed carries no Engram host-table configuration"
+    for entry in engram:
+        caveat = next(c for c in entry_caveats(entry) if c["id"] == "engram-hugepages")
+        assert caveat["chip"] == "hugepages"
+        # Actionable: the knob, the restart requirement, the success marker.
+        assert "shmem_enabled" in caveat["body"]
+        assert "restart" in caveat["body"].lower()
+        assert "100% huge pages" in caveat["body"]
+        # The link is the whole point of this caveat.
+        assert caveat["link"]["url"] == HUGE_PAGES_DOC_URL
+        assert caveat["link"]["url"].endswith("documentation/gpu-node-hugepages.md")
+        assert "huge pages" in caveat["link"]["label"].lower()
+
+
+def test_hugepages_caveat_absent_without_a_host_table():
+    """A device-resident Engram table never touches the kernel page allocator,
+    so badging it would point the user at a knob that cannot change anything."""
+    assert entry_engram_host_table(_entry(environment={"SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0"})) is False
+    assert entry_engram_host_table(_entry(arguments=["--enable-hierarchical-cache"])) is False
+    assert entry_caveats(_entry(arguments=["--enable-hierarchical-cache"])) == []
+    # The negative env value must not earn the chip either.
+    off = _entry(environment={"SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "false"})
+    assert "engram-hugepages" not in [c["id"] for c in entry_caveats(off)]
+
+
+def test_engram_hugepages_caveat_is_ui_only_and_copied():
+    entry = next(e for e in SEED if e["catalog_id"] == "seed-h200-deepseek-v41-flash-1017")
+    first = next(c for c in entry_caveats(entry) if c["id"] == "engram-hugepages")
+    first["link"]["url"] = "mutated"
+    first["commands"][0]["command"] = "mutated"
+    second = next(c for c in entry_caveats(entry) if c["id"] == "engram-hugepages")
+    assert second["link"]["url"] == HUGE_PAGES_DOC_URL
+    assert second["commands"][0]["command"] != "mutated"
+    assert "engram-hugepages" not in json.dumps(entry)
+
+
+# ---- CUDA 13 floor: PCAI 1.12.1+ ----
+#
+# The Local Inference Lab runtime is built against CUDA 13 for the SM120
+# (RTX Pro 6000 Blackwell) kernels; a PCAI unit at 1.11 or earlier ships CUDA
+# 12.9, so the predictor cannot initialise there.  That is a property of the
+# UNIT, which is exactly why it can only be a caveat.
+
+
+def test_seed_rtx_glm53_carries_the_pcai_version_caveat():
+    entry = next(e for e in SEED if e["catalog_id"] == "seed-rtx-glm53-flash")
+    caveat = next(c for c in entry_caveats(entry) if c["id"] == "cuda13-pcai")
+    assert caveat["chip"] == "PCAI 1.12.1+"
+    sentence = "PCAI 1.12.1+ only. CUDA 13+ is required and only 12.9 is available on 1.11-"
+    # The operator-facing sentence, verbatim, both as the hover text and as the
+    # first line of the expanded panel.
+    assert caveat["hover"] == sentence
+    assert caveat["body"].startswith(sentence)
+    # And it must not have displaced the pod caveat the row already carried.
+    assert [c["id"] for c in entry_caveats(entry)] == ["local-inference-pod", "cuda13-pcai"]
+
+
+def test_cuda13_caveat_absent_for_a_cu12_stock_vllm():
+    """A cu129 image runs on the unit we have today, so it is not the CUDA 13
+    caveat -- it carries the upgrade note instead (see below)."""
+    entry = _entry(image="vllm/vllm-openai:v0.23.0-cu129")
+    assert entry_requires_cuda13(entry) is False
+    assert [c["id"] for c in entry_caveats(entry)] == ["vllm-latest-after-pcai-112"]
+
+
+def test_cuda13_caveat_from_the_sm120_arch_target():
+    """An explicit SM120 target is what actually fails on an older unit, so it
+    is sufficient on its own -- even for an image that is not the LIL runtime."""
+    for env in ({"CUTE_DSL_ARCH": "sm_120a"}, {"TORCH_CUDA_ARCH_LIST": "12.0a"}):
+        entry = _entry(image="vllm/vllm-openai:v0.23.0-cu130", environment=env)
+        assert entry_requires_cuda13(entry) is True
+        assert "cuda13-pcai" in [c["id"] for c in entry_caveats(entry)]
+
+
+# ---- cu12.9 pins: vllm/vllm-openai:latest once the unit is 1.12.0+ ----
+#
+# The L40S configurations pin vllm/vllm-openai:v0.23.0-cu129 because PCAI 1.11
+# and earlier ship CUDA 12.9 -- the cu13 images cannot start there.  That is a
+# platform floor, not a preference, and it lifts on 1.12.0; unsaid, the pin
+# reads as the catalog being behind upstream.
+
+
+def test_seed_cu12_pins_carry_the_vllm_latest_note():
+    pinned = [e for e in SEED if entry_cu12_vllm_pin(e)]
+    assert pinned, "seed carries no cu12-pinned vLLM configuration"
+    for entry in pinned:
+        caveat = next(c for c in entry_caveats(entry) if c["id"] == "vllm-latest-after-pcai-112")
+        # INFO: nothing is wrong with these entries, so they must not wear the
+        # hazard styling the RDMA / pod / CUDA-13 caveats carry.
+        assert caveat["kind"] == "info"
+        assert "PCAI 1.12.0 or later" in caveat["body"]
+        assert "vllm/vllm-openai:latest" in caveat["body"]
+        # The hover is the one-liner the user reads without clicking.
+        assert "PCAI 1.12.0 or later" in caveat["hover"]
+
+
+def test_vllm_latest_note_absent_outside_the_cu12_pin():
+    """Only a STOCK vLLM image on a cu12 tag earns the note."""
+    assert entry_cu12_vllm_pin(_entry(image="vllm/vllm-openai:v0.34.0")) is False
+    assert entry_cu12_vllm_pin(_entry(image="lmsysorg/sglang:v0.5.23-cu130")) is False
+    # A downstream rebuild carries its own CUDA constraint; telling the user to
+    # swap it for vllm/vllm-openai would be wrong.
+    assert entry_cu12_vllm_pin(_entry(image="andrewbydlon/vllmaudio:v0.22.1")) is False
+    # A registry port is not a tag separator.
+    assert entry_cu12_vllm_pin(_entry(image="registry.local:5000/vllm/vllm-openai:v0.23.0-cu129")) is True
+
+
+def test_vllm_latest_note_is_ui_only():
+    entry = next(e for e in SEED if entry_cu12_vllm_pin(e))
+    assert "vllm-latest-after-pcai-112" not in json.dumps(entry)
 
 
 # ---- collision handling ----

@@ -253,6 +253,39 @@ spec:
         - name: MLIS_URL
           value: {{ .Values.catalog.mlisUrl | quote }}
         {{- end }}
+        # MLIS deployment control (values: mlis.*). The switch itself renders
+        # in both positions because the app defaults it to true: omitting it
+        # on a values flip would leave the feature on. The rest are only
+        # meaningful with the gate open.
+        {{- with .Values.mlis }}
+        - name: MLIS_ENABLED
+          value: {{ .enabled | quote }}
+        {{- if .enabled }}
+        # In-cluster API service, not the https://mlis.${DOMAIN_NAME} ingress:
+        # no corporate-proxy hop and no platform-CA TLS gap (the same reason
+        # oidc.jwksUrl targets the in-cluster Keycloak headless service).
+        - name: MLIS_API_URL
+          value: {{ .apiUrl | quote }}
+        - name: MLIS_VERIFY_TLS
+          value: {{ .verifyTls | quote }}
+        - name: MLIS_TIMEOUT_SECONDS
+          value: {{ .timeoutSeconds | quote }}
+        # Separate write gate: false keeps the deployment list read-only.
+        - name: MLIS_WRITES_ENABLED
+          value: {{ .writes.enabled | quote }}
+        # caller forwards the signed-in user's token (MLIS RBAC and its audit
+        # trail name the real user); secret reads the static token from below.
+        - name: MLIS_TOKEN_SOURCE
+          value: {{ .tokenSource | quote }}
+        - name: MLIS_TOKEN_SECRET_NAME
+          value: {{ .tokenSecret.name | quote }}
+        # Empty namespace = the release namespace.
+        - name: MLIS_TOKEN_SECRET_NAMESPACE
+          value: {{ .tokenSecret.namespace | default $.Release.Namespace | quote }}
+        - name: MLIS_TOKEN_SECRET_KEY
+          value: {{ .tokenSecret.key | quote }}
+        {{- end }}
+        {{- end }}
         livenessProbe:
           httpGet:
             path: /api/healthz

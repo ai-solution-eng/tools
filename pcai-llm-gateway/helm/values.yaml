@@ -39,10 +39,22 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.6.0
+  tag: v4.6.3
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
+
+# Pod /etc/hosts overrides (Kubernetes hostAliases). The supported workaround
+# for SPLIT-HORIZON DNS on a remote model endpoint: the pod may resolve a name
+# to an internal address that does not serve the route (TLS reset) while the
+# node/laptop resolves the public address that does. Pin the name here.
+#   hostAliases:
+#     - ip: 203.0.113.10
+#       hostnames: ["model.example.net"]
+# Pod-scoped and DNS-free: the app's resolution of these names bypasses
+# CoreDNS and the Istio DNS proxy. Re-check the address if the remote ingress
+# is recreated (cloud LBs rotate IPs).
+hostAliases: []
 
 # ============================================================================
 # Secrets — every credential arrives BY REFERENCE; nothing here is material
@@ -133,6 +145,19 @@ settings:
   upstream:
     timeoutS: 900
     caBundle: ""            # private-CA bundle path; empty = httpx trust store. No verify=False knob.
+    # EXPLICIT egress proxy for REMOTE (non-cluster) upstream endpoints — another
+    # PCAI box's serving route, a public model API. Empty (default) = direct egress,
+    # byte-identical to the pre-2026-12 behavior. This is NOT HTTP_PROXY: upstream
+    # clients pin trust_env=False (audit L-1), so ambient proxy env never applies —
+    # THIS is the supported way to reach a remote endpoint from a pod whose only
+    # path out is a proxy. user:pass@ in the URL is supported.
+    externalProxy: ""
+    # Comma-separated host suffixes and CIDRs that stay DIRECT when externalProxy
+    # is set. Empty = the app's built-in list (cluster suffixes + loopback /
+    # link-local / RFC1918). Matching is on the URL HOST, not the resolved address:
+    # a remote endpoint registered by DNS name is proxied even if it resolves into
+    # a private range; an in-cluster endpoint registered by ClusterIP stays direct.
+    externalNoProxy: ""
     breakerFailureThreshold: 5             # consecutive failures before an endpoint cools down
     breakerCooldownS: 60
     failoverTtftS: 45       # 2xx stream must produce its FIRST SSE line within this, else fail over; 0 disables
@@ -202,6 +227,13 @@ settings:
     # per-request behaviour, byte for byte. Grants are re-read per request, so
     # a remembered server that was de-granted contributes no tools.
     promoteTtlS: 900
+    # Append one line to the gateway system prefix naming the relayed tools that
+    # are directly callable in this request. The harness prompt teaches its own
+    # run_code SDK in hundreds of lines and says nothing about them; without this
+    # a model that has been calling them can still emit a no-op program instead
+    # (measured 2026-12-02: four wasted steps in one turn). false = byte-for-byte
+    # the pre-change prompt.
+    surfaceHint: true
     grantMode: explicit
     # Cap on the `search` action of the pcai_tools discovery tool (BM25 over the
     # in-memory catalogue). Discovery, not enforcement: the default is a sane
