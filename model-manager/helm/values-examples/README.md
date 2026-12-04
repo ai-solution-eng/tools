@@ -28,7 +28,7 @@ values.
 
 | File | Target | Highlights |
 |---|---|---|
-| [`values.g2.yaml`](values.g2.yaml) | Proxied corporate PCAI site (placeholder addresses) | `proxy:` dict wired (corporate egress proxy + `noProxy`), PVC + MinIO (`mlis-models` bucket), `project-user-*` namespaces, `downloader.hf.verifyTls: false` (MITM proxy with an untrusted cert — secure default is verify-on), `pcai.enabled: true` explicit, the `oidc:` issuer/JWKS pair the admin deletion gate verifies tokens against, and the `mlis:` deployment-control block (in-cluster API URL, `writes.enabled: true` for the trial). |
+| [`values.g2.yaml`](values.g2.yaml) | Proxied corporate PCAI site (placeholder addresses) | `proxy:` dict wired (corporate egress proxy + `noProxy`), PVC + MinIO (`mlis-models` bucket), `project-user-*` namespaces, `downloader.hf.verifyTls: false` (MITM proxy with an untrusted cert — secure default is verify-on), the `oidc:` issuer/JWKS pair the admin deletion gate verifies tokens against, and the `mlis:` deployment-control block (in-cluster API URL, `writes.enabled: true` for the trial). |
 | [`values.hosted-trial.yaml`](values.hosted-trial.yaml) | Customer-hosted PCAI (hosted trial) | `${DOMAIN_NAME}` placeholders for EZUA ingress, direct egress (`proxy: {}`), storage backend choice, the `oidc:` issuer/JWKS pair for admin-gate token verification, the `mlis:` deployment-control block left read-only (`writes.enabled: false`) until the customer confirms their gateway forwards a token MLIS accepts, Kyverno gate called out in the header. |
 
 ## Using a file on PCAI

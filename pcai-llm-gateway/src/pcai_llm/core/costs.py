@@ -61,8 +61,12 @@ async def _load() -> dict[str, dict[str, Any]]:
 
 
 async def invalidate() -> None:
-    global _loaded_at
+    # BOTH tables: an admin write to either surface must take effect on the
+    # next request, not after the TTL (a price edit and a default-rate edit are
+    # the same operator action from the console's point of view).
+    global _loaded_at, _defaults_loaded_at
     _loaded_at = float("-inf")
+    _defaults_loaded_at = float("-inf")
 
 
 # --- unpriced-model fallback rate (cost_fallback_per_m) --------------------
@@ -110,15 +114,191 @@ def _fallback_cost(prompt: int, completion: int) -> Decimal | None:
         return None
 
 
+# --- per-model-type default rates (settings.cost_defaults_enabled) ----------
+# The gap this closes: a model gets registered, nobody remembers the price row,
+# and it ledgers NULL forever - invisible to every USD budget. cost_fallback_per_m
+# is ONE flat rate for every unpriced model, but a fleet mixes chat, embedding,
+# reranker and voice pools whose honest rates differ by an order of magnitude:
+# a single rate is a large over-bill on an embedder or a rounding error on a
+# chat model. So the fallback is per model TYPE, and it prices the three token
+# tiers separately instead of one blended rate.
+#
+# LAYERING (the routing_config idiom, not a second source of truth): the shipped
+# rates live in CODE (DEFAULT_RATES_BY_TYPE), the model_cost_defaults table
+# holds only OPERATOR OVERRIDES, and the effective table is code-over-row. Three
+# consequences, each of which a seed-row design gets wrong: the console always
+# has a complete table to show; deleting an override falls back to the shipped
+# rate (never to "unpriced"); and a fresh database needs no INSERT at boot, so
+# an operator who deletes a default does not find it resurrected on restart.
+#
+# OFF BY DEFAULT (settings.cost_defaults_enabled = false). This is a BILLING
+# behaviour change - it starts consuming USD budgets for models that consumed
+# none, which can 429 a tenant after an upgrade - so the repo's opt-in rule
+# applies (offpeak, routing, decision_mode, cost_fallback_per_m all ship off).
+# With the knob off, compute()/compute_units() fall through to the legacy
+# unpriced/fallback paths byte-identically.
+#
+# PRECEDENCE (most specific first): an exact model_costs row, then this type
+# default, then cost_fallback_per_m (a flat token rate, the pre-existing knob),
+# then NULL (honestly unpriced).
+_COST_DEFAULTS_KNOB = "cost_defaults_enabled"
+_DEFAULTS_TTL = 60.0
+_defaults_cache: dict[str, dict[str, Any]] = {}
+_defaults_loaded_at = float("-inf")
+# True only once the OVERRIDE table has been read successfully. Billing is
+# gated on it: with the table unreadable the shipped rates might not be what
+# this operator configured, and billing a GUESSED rate is worse than billing
+# none (the same rule the unit-mismatch guard enforces). The admin display
+# still renders the shipped table so the panel is not blank — it says
+# source=shipped, which is exactly what is known.
+_defaults_verified = False
+# One refresh at a time, for the same thundering-herd reason as _load_lock: the
+# settle path reads this table on every unpriced row.
+_defaults_lock = asyncio.Lock()
+
+# The SHIPPED rates. Deliberately the middle of what this fleet already pays
+# rather than the cheapest row: a default that under-bills is the failure this
+# feature exists to prevent, and a default that over-bills is visible in the
+# console (the row says source=shipped) and one edit away. Chat: 0.15 in /
+# 1.0 out / 0.03 cached - the median of the fleet's live chat rows. Embedding
+# and reranker bill prompt tokens only (no completion), so their output rate is
+# 0; a rerank hop reads a query plus every document, which is why it sits above
+# an embedder. Decision models emit no tokens at all (output_tokens is always
+# 0), so only input matters. Voice is the one non-token type: per SECOND of
+# audio, matching the only unit a voice route actually bills.
+DEFAULT_RATES_BY_TYPE: dict[str, dict[str, Any]] = {
+    "chat": {"input_per_m": 0.15, "output_per_m": 1.0, "cached_per_m": 0.03, "unit": "token"},
+    "embedding": {"input_per_m": 0.02, "output_per_m": 0.0, "cached_per_m": 0.0, "unit": "token"},
+    "reranker": {"input_per_m": 0.10, "output_per_m": 0.0, "cached_per_m": 0.0, "unit": "token"},
+    "decision": {"input_per_m": 0.05, "output_per_m": 0.0, "cached_per_m": 0.005, "unit": "token"},
+    "voice": {"input_per_m": 20.0, "output_per_m": 0.0, "cached_per_m": 0.0, "unit": "second"},
+}
+
+# A MIXED pool (one virtual name backed by several model types) has no single
+# honest type, so the default is taken from this fixed order rather than from
+# set iteration (which would make the billed rate differ between processes).
+# Chat first because a mixed pool that serves chat IS a chat pool for pricing.
+_DEFAULT_TYPE_ORDER: tuple[str, ...] = ("chat", "embedding", "reranker", "decision", "voice")
+
+
+def defaults_enabled() -> bool:
+    """True when the operator turned per-type default pricing ON.
+
+    Read through getattr so this module keeps working on a deployment whose
+    Settings predates the field (absent = off = the historical behaviour).
+    """
+    try:
+        return bool(getattr(settings, _COST_DEFAULTS_KNOB, False))
+    except Exception:  # pragma: no cover - settings are static per process
+        return False
+
+
+def shipped_rates() -> dict[str, dict[str, Any]]:
+    """A COPY of the shipped per-type rates (callers may mutate the result)."""
+    return {t: dict(r) for t, r in DEFAULT_RATES_BY_TYPE.items()}
+
+
+async def _load_defaults() -> dict[str, dict[str, Any]]:
+    """The EFFECTIVE per-type table: shipped rates overlaid by operator overrides.
+
+    Degrade-not-fail, and (the routing_config P2-17 lesson) a fault is never
+    CACHED: a warm cache keeps the last known table, a cold one returns the
+    shipped-only table WITHOUT pinning it for a TTL. Silently re-reading a
+    failed override table as "shipped rates" for a minute is a billing change
+    the operator did not make.
+    """
+    global _defaults_cache, _defaults_loaded_at
+    if time.monotonic() - _defaults_loaded_at > _DEFAULTS_TTL:
+        async with _defaults_lock:
+            if time.monotonic() - _defaults_loaded_at > _DEFAULTS_TTL:
+                global _defaults_verified
+                effective = {t: {**r, "source": "shipped"} for t, r in DEFAULT_RATES_BY_TYPE.items()}
+                try:
+                    rows = await db.fetch(
+                        "SELECT model_type, input_per_m, output_per_m, cached_per_m, unit FROM model_cost_defaults"
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "costs: default-rate table unreadable (%s) - %s",
+                        type(exc).__name__,
+                        "keeping the last known table" if _defaults_cache else "shipped rates, not cached",
+                    )
+                    if _defaults_cache:
+                        _defaults_loaded_at = time.monotonic()
+                        return _defaults_cache
+                    return effective
+                for row in rows:
+                    t = str(row.get("model_type") or "")
+                    if t in effective:
+                        effective[t] = {
+                            "input_per_m": row.get("input_per_m"),
+                            "output_per_m": row.get("output_per_m"),
+                            "cached_per_m": row.get("cached_per_m"),
+                            "unit": row.get("unit") or "token",
+                            "source": "override",
+                        }
+                _defaults_cache = effective
+                _defaults_loaded_at = time.monotonic()
+                _defaults_verified = True
+    return _defaults_cache
+
+
+def _model_types(model: str) -> list[str]:
+    """Registry model_types serving `model` ([] when unknown or unreadable)."""
+    lookup = types_lookup
+    if lookup is None:
+        return []
+    try:
+        return [str(t) for t in lookup(model)]
+    except Exception:
+        return []
+
+
+async def default_for(model: str) -> dict[str, Any] | None:
+    """The effective default rate row for `model`'s type, or None.
+
+    None covers every "no answer": the feature is off, the registry has no type
+    for this name (a ghost or decommissioned model), or the type has no default.
+    The caller decides whether that means the flat fallback rate or NULL.
+    """
+    if not defaults_enabled():
+        return None
+    types = set(_model_types(model))
+    if not types:
+        return None
+    table = await _load_defaults()
+    if not _defaults_verified:
+        # The override table could not be read, so the shipped rates may not be
+        # this operator's configuration. Refuse to price on a guess; the caller
+        # falls through to the flat fallback / NULL, and the next request
+        # retries the read (nothing is cached on the fault path).
+        return None
+    for t in _DEFAULT_TYPE_ORDER:
+        if t in types and t in table:
+            return table[t]
+    return None
+
+
 async def compute(model: str, prompt: int, completion: int, cached: int) -> Decimal | None:
     """USD cost for one request; None when the model is unpriced.
 
-    An unpriced model prices at the FALLBACK rate when cost_fallback_per_m is
-    configured (default off -> None, the historical behaviour).
+    Resolution order: the model's own model_costs row, then its MODEL TYPE's
+    default rate when settings.cost_defaults_enabled is on (the "somebody
+    registered this model and forgot the price" backstop), then the flat
+    cost_fallback_per_m rate, then None (the historical unpriced behaviour).
+
+    The type default is only accepted when its unit is 'token': a per-second or
+    per-char default riding the token arithmetic is exactly the wrong-rate bill
+    the unit guard exists to prevent, so it is skipped and the flat fallback
+    (also a token rate) decides instead.
     """
     costs = (await _load()).get(model)
     if costs is None:
-        return _fallback_cost(prompt, completion)
+        default = await default_for(model)
+        if default is not None and str(default.get("unit") or "token") == "token":
+            costs = default
+        else:
+            return _fallback_cost(prompt, completion)
     uncached_prompt = max(0, prompt - cached)
     # Defense in depth (audit P1-1): a poisoned rate (NaN/Infinity leaked in
     # before the pydantic guard, or a row written by an older build) must never
@@ -158,7 +338,14 @@ async def stored_unit(model: str) -> str | None:
     """
     costs = (await _load()).get(model)
     if costs is None:
-        return None
+        # A model covered by its type's DEFAULT rate bills through that row's
+        # unit, so the settle path must see the same unit a stored row would
+        # report - otherwise a token-estimate row on a defaulted model takes
+        # the unit path and ledgers NULL (the blind spot this feature closes).
+        default = await default_for(model)
+        if default is None:
+            return None
+        return str(default.get("unit") or "token")
     return costs.get("unit") or "token"
 
 
@@ -267,12 +454,26 @@ async def warn_unpriced(models: Iterable[str]) -> list[str]:
     """
     missing = await unpriced(models)
     if missing:
-        log.warning(
-            "costs: %d model(s) have no model_costs row and bill as UNPRICED"
-            " (USD budgets cannot bound them; set a price or cost_fallback_per_m): %s",
-            len(missing),
-            ", ".join(missing),
-        )
+        # SPLIT the report: with cost_defaults_enabled on, a model with no row
+        # is NOT necessarily invisible to the USD gates - it bills at its type
+        # default. Calling those "UNPRICED" would be the same lie in the other
+        # direction (the operator would go hunting for a gap that is covered).
+        covered = {c["model"]: c["model_type"] for c in await covered_by_default(missing)}
+        still_null = [m for m in missing if m not in covered]
+        if covered:
+            log.warning(
+                "costs: %d model(s) have no model_costs row and bill at their model-type"
+                " DEFAULT rate (cost_defaults_enabled): %s - set a price row to override",
+                len(covered),
+                ", ".join(f"{m}={covered[m]}" for m in sorted(covered)),
+            )
+        if still_null:
+            log.warning(
+                "costs: %d model(s) have no model_costs row and bill as UNPRICED"
+                " (USD budgets cannot bound them; set a price or cost_fallback_per_m): %s",
+                len(still_null),
+                ", ".join(still_null),
+            )
     if types_lookup is not None:
         try:
             mismatched = await unit_mismatches(models, types_lookup)
@@ -363,11 +564,15 @@ async def compute_units(model: str, units: float, unit: str) -> Decimal | None:
     (ledger cost NULL) AND logs a WARNING (once per model/unit per cache
     generation) rather than silently converting through the wrong rate.
 
-    No fallback-rate path: cost_fallback_per_m is a per-1M-TOKEN rate; applying
+    No FALLBACK-rate path: cost_fallback_per_m is a per-1M-TOKEN rate; applying
     it to seconds or images would fabricate a conversion the operator never
-    configured. An unpriced unit-aware row stays honestly NULL.
+    configured. A per-TYPE default IS allowed here because it is denominated in
+    its own unit and must match the billed one - that is a configured rate for
+    this unit, not a conversion. Anything else stays honestly NULL.
     """
     costs = (await _load()).get(model)
+    if costs is None:
+        costs = await default_for(model)
     if costs is None:
         return None
     stored = costs.get("unit") or "token"
@@ -432,3 +637,109 @@ async def list_costs() -> list[dict]:
             "FROM model_costs ORDER BY model_name"
         )
     ]
+
+
+# --- per-type default rates: read/write surface -----------------------------
+
+
+async def default_rates() -> list[dict[str, Any]]:
+    """The EFFECTIVE per-type table, one row per type, for the admin console.
+
+    Every row carries source='shipped' or 'override' so the panel can tell an
+    operator's edit from the shipped rate: deleting an override returns the row
+    to 'shipped', which is a different statement from "no default at all".
+    """
+    table = await _load_defaults()
+    out: list[dict[str, Any]] = []
+    for t in _DEFAULT_TYPE_ORDER:
+        row = table.get(t)
+        if row is None:  # pragma: no cover - DEFAULT_RATES_BY_TYPE covers every type
+            continue
+        out.append(
+            {
+                "model_type": t,
+                "input_per_m": row.get("input_per_m"),
+                "output_per_m": row.get("output_per_m"),
+                "cached_per_m": row.get("cached_per_m"),
+                "unit": row.get("unit") or "token",
+                "source": row.get("source") or "shipped",
+            }
+        )
+    return out
+
+
+async def set_default_rate(
+    model_type: str,
+    input_per_m: float,
+    output_per_m: float,
+    cached_per_m: float,
+    unit: str = "token",
+) -> None:
+    """Upsert one model TYPE's default rate (an OPERATOR OVERRIDE).
+
+    Unknown types are refused here as well as in the routes layer: the table is
+    keyed by the type vocabulary, and a row for a type no route bills would sit
+    in the console forever pretending to cover something.
+    """
+    if model_type not in DEFAULT_RATES_BY_TYPE:
+        raise ValueError(f"unknown model_type {model_type!r}")
+    if unit not in UNITS:
+        raise ValueError(f"unknown unit {unit!r}")
+    await db.execute(
+        "INSERT INTO model_cost_defaults (model_type, input_per_m, output_per_m, cached_per_m, unit) "
+        "VALUES ($1, $2, $3, $4, $5) "
+        "ON CONFLICT (model_type) DO UPDATE SET input_per_m = $2, output_per_m = $3, "
+        "cached_per_m = $4, unit = $5, updated_at = now()",
+        model_type,
+        input_per_m,
+        output_per_m,
+        cached_per_m,
+        unit,
+    )
+    await invalidate()
+
+
+async def delete_default_rate(model_type: str) -> bool:
+    """Remove one type's OVERRIDE (the shipped rate applies again).
+
+    Deliberately not "delete the default": the shipped rate is code, and an
+    operator clearing an override means "go back to the shipped number", never
+    "leave this type unpriced" - which is the state this whole feature exists to
+    abolish.
+    """
+    tag = await db.execute("DELETE FROM model_cost_defaults WHERE model_type = $1", model_type)
+    await invalidate()
+    return tag == "DELETE 1"
+
+
+async def covered_by_default(models: Iterable[str]) -> list[dict[str, str]]:
+    """The models in `models` with NO price row that a type default covers.
+
+    The companion report to unpriced(): with the feature ON these models DO
+    consume USD budget, so the console must stop calling them unpriced and the
+    startup warning must say which rate they bill at. Fail-safe like every other
+    report here - an unreadable table returns [] rather than inventing rows.
+    """
+    if not defaults_enabled():
+        return []
+    try:
+        rates = await _load()
+    except Exception as exc:
+        log.warning("costs.covered_by_default: cost table unreadable (%s) - cannot report", type(exc).__name__)
+        return []
+    out: list[dict[str, str]] = []
+    for name in sorted({str(m) for m in models}):
+        if name in rates:
+            continue
+        row = await default_for(name)
+        if row is None:
+            continue
+        types = [t for t in _DEFAULT_TYPE_ORDER if t in set(_model_types(name))]
+        out.append(
+            {
+                "model": name,
+                "model_type": types[0] if types else "",
+                "unit": str(row.get("unit") or "token"),
+            }
+        )
+    return out

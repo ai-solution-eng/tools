@@ -18,7 +18,7 @@
 #   Storage: storage.backend (pvc|s3|both) / downloader.s3Work* / catalog.*
 #   Gates: provenance / gate (ModelScan) / preflight + quota / gc
 #   Egress: proxy.http|https|noProxy — each key wired only when non-empty
-#   PCAI: pcai.enabled / kyverno.enabled / ezua.authorizationPolicy
+#   PCAI: kyverno.enabled / ezua.authorizationPolicy
 
 # ============================================================================
 # Application
@@ -30,7 +30,7 @@ fullnameOverride: ""
 # Tags are packaged with the chart — change only if you build your own images.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v3.0.5
+  tag: v3.0.7
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -56,14 +56,6 @@ resources:
 # Hosted trials are usually direct-egress: keep proxy: {} and fill the keys
 # only when the cluster egresses through a proxy (each key wired when non-empty).
 proxy: {}
-
-# ============================================================================
-# PCAI Feature Gate
-# ============================================================================
-
-# Set explicitly — PCAI features no longer follow proxy config.
-pcai:
-  enabled: true
 
 # ============================================================================
 # Download storage

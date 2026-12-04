@@ -93,6 +93,22 @@ DEFAULTS: dict[str, Any] = {
     # matching the ladder convention; empty = no global floor (the shipped
     # "no floor -> no downgrade" behaviour, unchanged).
     "routing_min_model": "",
+    # --- cost preference (2026-12-03) --------------------------------------
+    # How much a candidate's PRICE matters when routing: 'none' (default - cost
+    # is not a routing input, the pre-existing behaviour), 'low', 'medium',
+    # 'high'. One knob, two consumers, so the two engines cannot disagree:
+    #   * the HEURISTICS scale the complexity score before the tier mapping
+    #     (model_routing.COST_WEIGHT_SCALE), which biases the pick toward the
+    #     cheap end of the floor..ceiling window without ever leaving it;
+    #   * the DECISION MODEL receives it as request.cost_preference in the
+    #     state, and the shipped prompt tells it what to do with it.
+    # A per-request header (X-PCAI-Cost-Weight) overrides this for one call -
+    # the fleet default is what a client that says nothing gets.
+    #
+    # WHY default 'none' rather than 'low': a cost preference changes WHICH
+    # model serves, and this repo's rule for every behaviour-changing knob is
+    # that the shipped posture is byte-identical until an operator opts in.
+    "cost_weight": "none",
     # ON by default: the shipped prompt has a "## Current GPU load" section that
     # asks the model to weigh load, and with injection off that section renders
     # as the literal string "(gpu load injection is off)" -- the prompt and the
@@ -449,6 +465,14 @@ async def decision_settings() -> dict[str, Any]:
     except (TypeError, ValueError):
         margin = _mr.DEFAULT_SWITCH_MARGIN
     margin = min(1.0, max(0.0, margin))
+    # Cost preference: a closed vocabulary, coerced here for the same reason as
+    # decision_mode above - a hand-edited/legacy row must not be able to inject
+    # an unknown level into the router or the prompt. An unknown value degrades
+    # to 'none' (the shipped behaviour), never to a guessed scale factor.
+    cost_weight = str(cfg.get("cost_weight") or "none").strip().lower()
+    if cost_weight not in _mr.COST_WEIGHTS:
+        log.warning("routing: unknown cost_weight %r treated as none", cost_weight)
+        cost_weight = "none"
     mods_raw = cfg.get("model_modalities")
     modalities: dict[str, list[str]] = {}
     if isinstance(mods_raw, dict):
@@ -476,6 +500,7 @@ async def decision_settings() -> dict[str, Any]:
         "prompt": str(cfg.get("prompt") or ""),
         "modalities": modalities,
         "cards": cards,
+        "cost_weight": cost_weight,
     }
 
 

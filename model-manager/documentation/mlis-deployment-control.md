@@ -42,7 +42,7 @@ Two objects, one owner.
 
 | | PackagedModel | Deployment |
 |---|---|---|
-| What it is | the recipe: image, arguments, environment, resource shape, project | the running service: a packaged model + a target namespace + replicas + traffic |
+| What it is | the recipe: image, arguments, environment, resource shape, project | the running service: a packaged model + a target namespace + replicas + traffic (+ optional per-deployment argument/env *additions*) |
 | Created by | the catalog's **Push to MLIS**, and as a new version by the `/packaged-models` tab — both a direct `packaged_models` insert | this page, via `POST /api/v1/deployments` |
 | Stored in | `packaged_models` (AIOLI) | `deployments` (MLIS) |
 | Kubernetes face | none | a KServe `InferenceService` in the target project namespace, created by the aioli-master controller |
@@ -100,7 +100,7 @@ can pin it.
 
 | Our field | MLIS field | Meaning |
 |---|---|---|
-| `name` | `name` | Deployment name. Required. |
+| `name` | `name` | Deployment name. Required, and a **DNS-1123 label**: lowercase letters, digits and dashes, starting and ending with a letter or digit, 63 characters at most — MLIS names the InferenceService after it and it becomes the endpoint's first label. Enforced in the dialog as it is typed and again in `build_create_payload`, because a name outside that alphabet is accepted by MLIS and then fails in the controller with nothing in the UI to explain it. |
 | `namespace` | `namespace` | Target PCAI namespace, `project-user-<name>` — where the InferenceService runs. Required. |
 | `model_id` / `model` | `model` | The packaged model to serve. `model_id` (a UUID from `GET /api/v1/models`) wins over `model` (the `name.v<N>` form); one of them is required, else 400. |
 | `project` | `project` | MLIS project name (the namespace without its `project-` prefix). |
@@ -108,9 +108,29 @@ can pin it.
 | `auto_scaling` | `autoScaling` | Replica window and metric: `{min_replicas, max_replicas, metric, target}`, defaulting to MLIS's fixed-1 window (`min = max = 1`, metric `rps`, target 0). |
 | `canary_traffic_percent` | `canaryTrafficPercent` | 0–100 (§4). Create default 100. |
 | `goal_status` | `goalStatus` | `Ready` or `Paused`. Create default `Ready`; this is pause/resume. |
-| `environment` | `environment` | Environment for the serving container. |
-| `arguments` | `arguments` | argv for the serving container. |
+| `environment` | `environment` | Environment variables **added** for this deployment, on top of the packaged model's own. |
+| `arguments` | `arguments` | Arguments **added** to the serving command line, on top of the packaged model's own. |
 | `pipeline_parallel_size` | `pipelineParallelSize` | Model-parallel width; only sent when `> 1` (a value of 1 would select the multi-node path), and `> 1` spans nodes (§8). |
+
+**Arguments and environment have two homes, and they are not the same thing.**
+The packaged model carries the recipe — argv and env, written by the catalog push
+and versioned by the Packaged Models tab. The deployment carries *additions*: MLIS
+appends `arguments` to the service command line and merges `environment` into the
+container's env, which is what its own Advanced tab says ("Arguments to be added to
+the service command line", e.g. `["--debug"]`). Both are normally empty — this
+fleet configures the recipe on the model and adds nothing per deployment — so the
+deploy dialog does **not** prefill them from the catalog entry: the entry's recipe
+already travelled into the packaged model at push time, and copying it here would
+send every flag twice.
+
+Two fields are **integer literals in the body, not floats**: `autoScaling.target`
+and `canaryTrafficPercent`. MLIS's request reader takes integers for them, and a
+float literal is a JSON *parse* failure there: `0.0` yields "Invalid JSON input
+after '"target":' and at '0.0},...': expected comma after object element", which
+reads like a malformed request rather than a bad value, and the whole body is
+rejected before any field check runs. `mlis_api._as_whole_number` emits the int
+and answers a fractional target with a 400 that names the field, rather than
+rounding a policy the operator did not ask for.
 
 The read model also echoes the requested `goal_status` back, so the page can
 show the intent (Paused) before the rollout has caught up.
@@ -231,6 +251,17 @@ consequences:
 - Reads use the same token, so the deployment list is exactly what that user may
   see in MLIS.
 
+**Reads only — `mlis.readTokenSecret`.** That last property cuts both ways: on
+a unit whose MLIS scopes `GET /deployments` to the caller's project
+membership, an operator sees nothing outside their own projects — a deployment
+they just created can be missing from the very table meant to show it, and from
+MLIS's own UI. Pointing `mlis.readTokenSecret.name/namespace/key` at a token
+that can see the whole unit makes GETs run as that identity while every
+POST/PUT/DELETE keeps the caller's token, so the list is complete and MLIS's
+audit trail still names the person who asked. Empty name (the default) means
+reads use the same token as writes. A Secret that cannot be read logs a warning
+and falls back to the caller token rather than failing the page.
+
 **Fallback — `mlis.tokenSource: secret`.** The client reads the token from an
 existing Kubernetes Secret (`mlis.tokenSecret.name/namespace/key`) through the
 Kubernetes API, like `aioli-db-password`; the chart names the Secret and never
@@ -308,6 +339,9 @@ verified-subject requirement in §10.5 is the authorization instead.
 | Packaged Models: delete refused with 409 `cannot verify whether v16 is in use` | the delete dialog stays open with the server's detail | MLIS is unreachable, so the deployment association cannot be read and the guard fails closed rather than treating unknown as undeployed. This is the designed outcome, not a transient error to retry blindly: fix MLIS reachability (the banner names the value), refresh, and retry (§10.4). |
 | Packaged Models: write returns 503 | error on the action | MLIS control is unconfigured (`mlis.enabled` / `mlis.apiUrl`), so the write guard refuses before touching the table. Fix the values; the read-only list still answers without MLIS. |
 | Packaged Models: 403 `packaged-model edits require a verified SSO token` | error on the action | An IdP is configured and the caller's token could not be verified. An edit writes the AIOLI row directly, so this app — not MLIS — authorizes it (§10.5). Reach the UI through oauth2-proxy and sign in again. |
+| Deployment created, then no pod and no GPUs used | nothing on this page (the row is not in MLIS's list), or a row whose failure text names the quota | The namespace's `project-quotas` ResourceQuota refused the predictor's pod (`exceeded quota: project-quotas, requested: requests.nvidia.com/gpu=4 … limited: 0`). The deployment row and its InferenceService exist; the pod does not, so nothing consumes GPUs. Raise the project's GPU quota. |
+| Deploy refused with `the <namespace> project has 0 GPU(s) free …` | the dialog's error, before MLIS is called | The deploy preflight read the namespace ResourceQuota and compared it with the GPU count on the packaged model's catalog entry — the failure above, caught before the round trip. Raise the quota, or deploy into a project that has the GPUs. |
+| Created, but the table stays empty | status line: `MLIS created <name> but does not list it for this token` | MLIS answered 201, so the row exists, but `GET /deployments` for this token does not contain it: the token cannot see that project. Add the caller to the project, or configure `mlis.readTokenSecret` (§6). |
 | Packaged Models: saving an edit reports no changes | status line says `skipped` | The merged configuration is identical to an existing version and the description did not change. Change a deployment-defining field (image, uri, arguments, environment, resources, project) to mint a version; a description-only edit is saved in place as `updated` (§10.2). |
 
 A deployment's status is MLIS's string, not ours: the page renders what it is
@@ -327,6 +361,9 @@ still displays instead of crashing.
 | `mlis.tokenSecret.name` | `MLIS_TOKEN_SECRET_NAME` | `""` | `secret` only; the chart never creates it. |
 | `mlis.tokenSecret.namespace` | `MLIS_TOKEN_SECRET_NAMESPACE` | release namespace | Rendered by the template, like `manualDelete.auth.secret.namespace`. |
 | `mlis.tokenSecret.key` | `MLIS_TOKEN_SECRET_KEY` | `AUTH_TOKEN` | The key inside that Secret. |
+| `mlis.readTokenSecret.name` | `MLIS_READ_TOKEN_SECRET_NAME` | `""` | Optional read-only service identity (§6): GETs use it when set, writes never do. Empty = reads use the caller token. |
+| `mlis.readTokenSecret.namespace` | `MLIS_READ_TOKEN_SECRET_NAMESPACE` | release namespace | Where that Secret lives. |
+| `mlis.readTokenSecret.key` | `MLIS_READ_TOKEN_SECRET_KEY` | `AUTH_TOKEN` | The key inside it. |
 
 `catalog.mlisUrl` is unchanged and unrelated: it is the human-facing link to
 the MLIS UI on the catalog page. `mlis.apiUrl` is the API.

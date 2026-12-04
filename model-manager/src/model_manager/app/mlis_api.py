@@ -133,6 +133,18 @@ class MlisConfig:
     token_secret_name: str = ""
     token_secret_namespace: str = ""
     token_secret_key: str = "AUTH_TOKEN"
+    # Optional SECOND identity, used for reads only.  A unit whose MLIS scopes
+    # GET /deployments to the caller's project membership shows an operator
+    # nothing outside their own projects; a service token here fixes the view
+    # while writes keep forwarding the caller token, so MLIS's audit trail
+    # still names the person who asked for the change.
+    read_token_secret_name: str = ""
+    read_token_secret_namespace: str = ""
+    read_token_secret_key: str = "AUTH_TOKEN"
+
+    @property
+    def read_token_configured(self) -> bool:
+        return bool(self.read_token_secret_name)
 
     @property
     def configured(self) -> bool:
@@ -172,6 +184,9 @@ class MlisConfig:
             token_secret_name=get("MLIS_TOKEN_SECRET_NAME"),
             token_secret_namespace=get("MLIS_TOKEN_SECRET_NAMESPACE"),
             token_secret_key=get("MLIS_TOKEN_SECRET_KEY", "AUTH_TOKEN") or "AUTH_TOKEN",
+            read_token_secret_name=get("MLIS_READ_TOKEN_SECRET_NAME"),
+            read_token_secret_namespace=get("MLIS_READ_TOKEN_SECRET_NAMESPACE"),
+            read_token_secret_key=get("MLIS_READ_TOKEN_SECRET_KEY", "AUTH_TOKEN") or "AUTH_TOKEN",
         )
 
 
@@ -314,6 +329,27 @@ def _as_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _as_whole_number(value: Any, field: str) -> int | None:
+    """A whole number, or None when the value is absent.
+
+    MLIS's request reader accepts integer literals only.  A float literal such
+    as 0.0 is a JSON *parse* failure there -- 'expected comma after object
+    element', reported at the fractional number -- so the body never reaches
+    MLIS's own field validation and the 400 blames the syntax instead of the
+    value.  json.dumps writes every Python float with a mandatory .0, so the
+    coercion has to happen before encoding.
+
+    Fractional input is refused rather than rounded: rounding would silently
+    change a policy the operator asked for.
+    """
+    number = _as_float(value)
+    if number is None:
+        return None
+    if not number.is_integer():
+        raise ValueError(f"{field} must be a whole number: MLIS cannot parse a fractional one")
+    return int(number)
 
 
 def normalize_deployment(raw: dict) -> dict:
@@ -490,10 +526,32 @@ def resolve_models(deployments: list[dict], models: list[dict]) -> list[dict]:
     return resolved
 
 
+# DNS-1123 label: what a Kubernetes object name and a hostname label may be.
+_DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?\Z")
+
+
 def _require(spec: dict, key: str) -> str:
     value = str(spec.get(key) or "").strip()
     if not value:
         raise ValueError(f"{key} is required")
+    return value
+
+
+def _dns_label(spec: dict, key: str) -> str:
+    """A required field that must also be a legal DNS-1123 label.
+
+    MLIS names the InferenceService after the deployment and puts the namespace
+    in the endpoint hostname, so a value outside this alphabet is accepted by the
+    API and then fails in the controller with nothing in the UI to explain it --
+    a trailing dash is the easy mistake.  Refusing it here turns that into a 400
+    that names the field and the rule, before MLIS is called at all.
+    """
+    value = _require(spec, key)
+    if len(value) > 63 or not _DNS_LABEL.match(value):
+        raise ValueError(
+            f"{key} must be lowercase letters, digits and dashes, starting and ending "
+            f"with a letter or digit (max 63 characters): {value!r}"
+        )
     return value
 
 
@@ -510,7 +568,8 @@ def _scaling(spec: dict) -> dict:
         "minReplicas": _as_int(_pick(raw, "min_replicas", "minReplicas")),
         "maxReplicas": _as_int(_pick(raw, "max_replicas", "maxReplicas")),
         "metric": str(_pick(raw, "metric", default="") or "").strip(),
-        "target": _as_float(_pick(raw, "target")),
+        # Integer literal: MLIS's reader stops at a fractional number here.
+        "target": _as_whole_number(_pick(raw, "target"), "autoscaling target"),
     }
     if (
         block["minReplicas"] is None
@@ -556,8 +615,8 @@ def build_create_payload(spec: dict) -> dict:
     if not target:
         raise ValueError("model_id (or model) is required")
     payload: dict[str, Any] = {
-        "name": _require(spec, "name"),
-        "namespace": _require(spec, "namespace"),
+        "name": _dns_label(spec, "name"),
+        "namespace": _dns_label(spec, "namespace"),
         "model": target,
     }
     project = str(spec.get("project") or "").strip()
@@ -567,7 +626,7 @@ def build_create_payload(spec: dict) -> dict:
     scaling = _scaling(spec)
     if scaling:
         payload["autoScaling"] = scaling
-    canary = _as_float(spec.get("canary_traffic_percent"))
+    canary = _as_whole_number(spec.get("canary_traffic_percent"), "canary traffic percent")
     payload["canaryTrafficPercent"] = 100 if canary is None else canary
     payload["goalStatus"] = str(spec.get("goal_status") or "Ready").strip() or "Ready"
     environment = _environment(spec)
@@ -612,7 +671,7 @@ def build_update_payload(spec: dict, current: dict | None = None) -> dict:
     scaling = _scaling(spec)
     if scaling:
         payload["autoScaling"] = scaling
-    canary = _as_float(spec.get("canary_traffic_percent"))
+    canary = _as_whole_number(spec.get("canary_traffic_percent"), "canary traffic percent")
     if canary is not None:
         payload["canaryTrafficPercent"] = canary
     goal = str(spec.get("goal_status") or "").strip()
@@ -651,6 +710,22 @@ def build_update_payload(spec: dict, current: dict | None = None) -> dict:
     return payload
 
 
+def _write_identity(body: Any) -> str:
+    """Identity fields of a write response, for the log.
+
+    The access log records only the status code, so a deployment MLIS accepts
+    but never lists is undiagnosable from the pod log without this: the id and
+    the namespace/project it was filed under are the only things that say
+    WHERE it went.  Never includes the token or the body itself.
+    """
+    if not isinstance(body, dict):
+        return ""
+    inner = body.get("deployment")
+    item = inner if isinstance(inner, dict) else body
+    parts = [f"{key}={item[key]}" for key in ("id", "name", "namespace", "project", "status") if item.get(key)]
+    return " ".join(parts)
+
+
 def _error_detail(response: httpx.Response) -> str:
     """The explanation MLIS returns, flattened and truncated for the UI."""
     try:
@@ -672,10 +747,27 @@ class MlisClient:
     A client is cheap and per-request: it carries the caller token, and a
     shared client would leak one identity into another call."""
 
-    def __init__(self, config: MlisConfig, token: str, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(
+        self,
+        config: MlisConfig,
+        token: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+        read_token: str = "",
+    ):
         self.config = config
         self.token = (token or "").strip()
+        # Empty means reads use the caller token like every other call.
+        self.read_token = (read_token or "").strip()
         self._transport = transport
+
+    def _token_for(self, method: str) -> str:
+        """The bearer for this call: reads may use the configured read token.
+
+        Writes never do: MLIS authorizes them against the caller, and its audit
+        trail has to name the person who asked."""
+        if method == "GET" and self.read_token:
+            return self.read_token
+        return self.token
 
     # -- plumbing ---------------------------------------------------------
 
@@ -697,7 +789,8 @@ class MlisClient:
     async def _request(self, method: str, path: str, body: dict | None = None) -> Any:
         if not self.config.configured:
             raise MlisNotConfigured()
-        if not self.token:
+        token = self._token_for(method)
+        if not token:
             raise MlisUnauthorized("no token was forwarded to the app")
         url = f"{self.config.api_url}{API_PREFIX}{path}"
         try:
@@ -706,7 +799,7 @@ class MlisClient:
                     method,
                     f"{API_PREFIX}{path}",
                     json=body,
-                    headers={"Authorization": f"Bearer {self.token}"},
+                    headers={"Authorization": f"Bearer {token}"},
                 )
         except httpx.HTTPError as exc:
             # Connection, DNS, TLS and timeout failures all land here.  The
@@ -722,6 +815,8 @@ class MlisClient:
             raise MlisUnauthorized(_error_detail(response))
         if response.status_code >= 400:
             detail = _error_detail(response)
+            if method != "GET":
+                log.warning("MLIS %s %s -> %s: %s", method, path, response.status_code, detail)
             raise MlisError(
                 f"MLIS returned HTTP {response.status_code} for {method} {API_PREFIX}{path}: {detail}",
                 status=response.status_code if 400 <= response.status_code < 500 else 502,
@@ -729,12 +824,15 @@ class MlisClient:
         if response.status_code == 204 or not (response.content or b"").strip():
             return {}
         try:
-            return response.json()
+            body = response.json()
         except ValueError as exc:
             raise MlisError(
                 f"MLIS returned a non-JSON body for {method} {API_PREFIX}{path}",
                 status=502,
             ) from exc
+        if method != "GET":
+            log.info("MLIS %s %s -> %s %s", method, path, response.status_code, _write_identity(body))
+        return body
 
     @staticmethod
     def _list(body: Any, *keys: str) -> list[dict]:

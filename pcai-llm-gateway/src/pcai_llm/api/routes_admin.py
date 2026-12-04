@@ -224,7 +224,7 @@ AdminDep = Annotated[None, Depends(require_admin)]
 # routes_mcp_self.py, the /v1/self surface, never an admin actor).
 AUDIT_ACTIONS_DOC = (
     "key.create key.patch key.revoke key.rotate key.self_mint_eligibility key.profile.apply "
-    "budget.set costs.set costs.delete "
+    "budget.set costs.set costs.delete costs.defaults.set costs.defaults.delete "
     "model.upsert model.delete model.fallbacks.set "
     "model_group.create model_group.update model_group.delete "
     "mcp.server.upsert mcp.server.patch mcp.acl.set mcp.acl.server.set mcp.acl.copy "
@@ -886,6 +886,9 @@ async def admin_index(_: AdminDep) -> dict[str, Any]:
             "POST   /admin/costs",
             "GET    /admin/costs",
             "DELETE /admin/costs/{model_name}",
+            "GET    /admin/costs/defaults",
+            "POST   /admin/costs/defaults",
+            "DELETE /admin/costs/defaults/{model_type}",
             "POST   /admin/profiles",
             "GET    /admin/profiles",
             "DELETE /admin/profiles/{profile_id}",
@@ -3883,6 +3886,98 @@ async def list_model_costs(_: AdminDep) -> dict[str, Any]:
     return {"costs": rows, "unpriced": unpriced_models, "unit_mismatch": unit_mismatch}
 
 
+# --- per-model-TYPE default prices (cost_defaults_enabled) ------------------
+
+
+class ModelCostDefault(BaseModel):
+    """Body of POST /costs/defaults — one model TYPE's default rate.
+
+    Same numeric bounds as ModelCost: NaN passes every comparison, and a stored
+    NaN would poison every row it priced (the ledger is append-only). The upper
+    bound is the NUMERIC(12,8) column max, so an out-of-range value is a 422
+    here rather than a Postgres overflow 500 at write time.
+    """
+
+    model_type: Literal["chat", "embedding", "reranker", "decision", "voice"]
+    input_per_m: float = Field(0.0, ge=0, allow_inf_nan=False, le=9999.99999999)
+    output_per_m: float = Field(0.0, ge=0, allow_inf_nan=False, le=9999.99999999)
+    cached_per_m: float = Field(0.0, ge=0, allow_inf_nan=False, le=9999.99999999)
+    unit: Literal["token", "char", "second", "image", "request"] = "token"
+
+
+@router.get("/costs/defaults")
+async def list_cost_defaults(_: AdminDep) -> dict[str, Any]:
+    """The effective per-type default rates, the knob state, and coverage.
+
+    WHY a separate endpoint from GET /costs: that shape ({costs, unpriced,
+    unit_mismatch}) is pinned by the console and by tests, and the defaults
+    table is a DIFFERENT question ("what does a forgotten price bill at?") from
+    the price list. One endpoint per question also means the console can render
+    the defaults block on its own without re-reading every price row.
+
+    "covered" is the answer to the operator's actual worry — WHICH models are
+    billing at a default right now. It is empty when the knob is off, because
+    then nothing is covered and the unpriced list is the whole truth.
+    """
+    rows = await costs.default_rates()
+    return {
+        "enabled": costs.defaults_enabled(),
+        "defaults": rows,
+        "covered": await costs.covered_by_default(model_router.models()),
+    }
+
+
+@router.post("/costs/defaults")
+async def set_cost_default(body: ModelCostDefault, request: Request, _: AdminDep) -> dict[str, Any]:
+    """Upsert one model TYPE's default rate (an override of the shipped rate).
+
+    Deliberately does NOT flip the master switch: whether a default bills at all
+    is a deployment decision (PCAI_LLM_COST_DEFAULTS_ENABLED), and a console
+    write silently starting to consume tenants' USD budgets would be the kind of
+    remote-control billing change this gateway refuses everywhere else.
+    """
+    await costs.set_default_rate(
+        body.model_type, body.input_per_m, body.output_per_m, body.cached_per_m, unit=body.unit
+    )
+    await _audit(
+        request,
+        action="costs.defaults.set",
+        resource_type="model_type",
+        resource_id=body.model_type,
+        details={
+            "input_per_m": body.input_per_m,
+            "output_per_m": body.output_per_m,
+            "cached_per_m": body.cached_per_m,
+            "unit": body.unit,
+        },
+    )
+    return {"model_type": body.model_type, "saved": True, "unit": body.unit}
+
+
+@router.delete("/costs/defaults/{model_type}")
+async def delete_cost_default(model_type: str, request: Request, _: AdminDep) -> dict[str, Any]:
+    """Clear one type's OVERRIDE — the shipped rate applies again.
+
+    A 404 means "there was no override", not "the type is now unpriced": the
+    shipped rate is code, so this endpoint can only ever remove an edit.
+    """
+    if model_type not in costs.DEFAULT_RATES_BY_TYPE:
+        raise HTTPException(404, f"unknown model type {model_type!r}")
+    if not await costs.delete_default_rate(model_type):
+        raise HTTPException(404, f"model type {model_type!r} has no default-rate override")
+    await _audit(
+        request,
+        action="costs.defaults.delete",
+        resource_type="model_type",
+        resource_id=model_type,
+    )
+    return {"deleted": True, "model_type": model_type}
+
+
+# ORDERING IS LOAD-BEARING: this route is declared AFTER /costs/defaults/*
+# because {model_name:path} matches ANY suffix — a defaults DELETE declared
+# below it would never be reached (it would be parsed as a model name with a
+# slash). Any future /costs/<something> DELETE route must go ABOVE this one.
 @router.delete("/costs/{model_name:path}")
 async def delete_model_cost(model_name: str, request: Request, _: AdminDep) -> dict[str, Any]:
     """Remove a model's price row — a renamed/decommissioned model leaves the
@@ -6374,8 +6469,15 @@ class RoutingConfigPatch(BaseModel):
     # arming routing never silently changes what an existing client's
     # request does; the explicit routing / routing__X names always route.
     route_default_model: bool | None = None
+    # COST PREFERENCE (2026-12-03): how much the cost of the candidate matters
+    # when routing. "none" (default) = the pre-existing behaviour, cost is not
+    # a routing input; low/medium/high bias the pick toward the cheap end of the
+    # ladder (a score scale for the heuristics, a state field for the decision
+    # model). A per-request header (X-PCAI-Cost-Weight) overrides this value for
+    # ONE request; the value here is the fleet default.
+    cost_weight: str | None = None
     # Never-downgrade stickiness: a routed conversation holds a capability
-    # floor and may escalate above it but never fall below it. Off by default.
+    # floor and may escalate above it but never falls below it. Off by default.
     sticky_routing: bool | None = None
     # Idle reset for that floor (s). 0 = never reset. Bounded so a typo cannot
     # park a floor for years nor thrash it on every turn.
@@ -6709,6 +6811,19 @@ async def put_routing_config(body: RoutingConfigPatch, request: Request, _: Admi
             raise HTTPException(
                 400,
                 f"decision_mode must be one of {list(decision_routing.DECISION_MODES)}, got {mode!r}",
+            )
+    # cost_weight is a closed vocabulary, not free prose: it selects a scale
+    # factor in model_routing and a state field for the decision model, so an
+    # unknown value would be silently inert. Refuse it where the operator can
+    # see why (the same rule as decision_mode above).
+    cost_weight = provided.get("cost_weight")
+    if cost_weight is not None:
+        from ..core import model_routing
+
+        if cost_weight not in model_routing.COST_WEIGHTS:
+            raise HTTPException(
+                400,
+                f"cost_weight must be one of {list(model_routing.COST_WEIGHTS)}, got {cost_weight!r}",
             )
     allowed = provided.get("allowed_models")
     if isinstance(allowed, list):

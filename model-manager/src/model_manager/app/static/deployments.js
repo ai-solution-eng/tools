@@ -569,6 +569,7 @@ const deployForm = document.getElementById('deploy-form');
 const deployCatalog = document.getElementById('deploy-catalog');
 const deployModel = document.getElementById('deploy-model');
 const deployName = document.getElementById('deploy-name');
+const deployNameHint = document.getElementById('deploy-name-hint');
 const deployNamespace = document.getElementById('deploy-namespace');
 const deployProject = document.getElementById('deploy-project');
 const deployAuth = document.getElementById('deploy-auth');
@@ -596,6 +597,58 @@ const editModal = document.getElementById('edit-modal');
 const editError = document.getElementById('edit-error');
 const editModelSelect = document.getElementById('edit-model');
 const editGo = document.getElementById('edit-go');
+
+// ---- Deployment name rules ----
+//
+// The name becomes the InferenceService name and the endpoint's first label, so
+// it must be a DNS-1123 label. Anything else is accepted by MLIS and then fails
+// in the controller with nothing in the UI to explain it, so it is enforced here
+// while the operator types -- and again on the server, which is the real gate.
+const DNS_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+
+function slugName(raw) {
+  return String(raw === null || raw === undefined ? '' : raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+/, '')
+    .slice(0, 63);
+}
+
+function nameProblem(value) {
+  if (!value) return '';
+  if (value.length > 63) return 'Name must be 63 characters or fewer.';
+  if (!DNS_LABEL.test(value)) return 'Name must end with a letter or digit: a trailing dash is not allowed.';
+  return '';
+}
+
+function refreshNameHint() {
+  const problem = nameProblem(deployName.value);
+  deployNameHint.textContent = problem
+    || 'Lowercase letters, digits and dashes. This becomes the endpoint\'s first label.';
+  deployNameHint.className = 'field-note' + (problem ? ' field-note-error' : '');
+  // Native validation carries the same sentence, so pressing Enter shows it
+  // instead of the browser's generic pattern message.
+  deployName.setCustomValidity(problem);
+}
+
+deployName.addEventListener('input', () => {
+  const atEnd = deployName.selectionStart === deployName.value.length;
+  const next = slugName(deployName.value);
+  if (next !== deployName.value) {
+    deployName.value = next;
+    if (atEnd) deployName.setSelectionRange(next.length, next.length);
+  }
+  refreshNameHint();
+});
+
+deployName.addEventListener('blur', () => {
+  // A dash is fine inside the name but never at the end, so finish the field
+  // rather than flagging it.
+  const trimmed = deployName.value.replace(/-+$/, '');
+  if (trimmed !== deployName.value) deployName.value = trimmed;
+  refreshNameHint();
+});
 
 let scaleTarget = null;
 let deleteTarget = null;
@@ -634,13 +687,6 @@ function integerOrNull(value) {
   if (raw === '') return null;
   const n = Number(raw);
   return Number.isInteger(n) ? n : null;
-}
-
-function numberOrNull(value) {
-  const raw = String(value === null || value === undefined ? '' : value).trim();
-  if (raw === '') return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
 }
 
 // ---- Pause / Resume ----
@@ -687,12 +733,12 @@ async function applyScale() {
   if (!dep) return;
   const min = integerOrNull(document.getElementById('scale-min').value);
   const max = integerOrNull(document.getElementById('scale-max').value);
-  const target = numberOrNull(document.getElementById('scale-target').value);
+  const target = integerOrNull(document.getElementById('scale-target').value);
   const metric = document.getElementById('scale-metric').value.trim() || 'rps';
   if (min === null || min < 0) { showError(scaleError, 'Min replicas must be a whole number (0 or more).'); return; }
   if (max === null || max < 0) { showError(scaleError, 'Max replicas must be a whole number (0 or more).'); return; }
   if (max < min) { showError(scaleError, 'Max replicas cannot be smaller than min replicas.'); return; }
-  if (target === null) { showError(scaleError, 'Autoscaling target must be a number (0 for none).'); return; }
+  if (target === null) { showError(scaleError, 'Autoscaling target must be a whole number (0 for none).'); return; }
   const label = dep.name || dep.id;
   scaleGo.disabled = true;
   hideError(scaleError);
@@ -741,7 +787,7 @@ function readEditForm() {
     min_replicas: integerOrNull(document.getElementById('edit-min').value),
     max_replicas: integerOrNull(document.getElementById('edit-max').value),
     metric: document.getElementById('edit-metric').value.trim(),
-    target: numberOrNull(document.getElementById('edit-target').value),
+    target: integerOrNull(document.getElementById('edit-target').value),
     arguments: linesToList(document.getElementById('edit-args').value),
     environment: parseKv(document.getElementById('edit-env').value),
   };
@@ -822,7 +868,7 @@ async function applyEdit() {
     return;
   }
   if (form.target === null) {
-    showError(editError, 'Autoscaling target must be a number (0 for none).');
+    showError(editError, 'Autoscaling target must be a whole number (0 for none).');
     return;
   }
   const body = {};
@@ -1038,14 +1084,18 @@ function selectModelFor(name) {
   deployModel.value = chosen ? (chosen.id || '') : '';
   // Remember which model the name came from, so a later manual model change
   // still renames an auto-filled name (a typed name is left alone).
-  lastModelName = chosen ? (chosen.name || '') : '';
+  lastModelName = chosen ? slugName(chosen.name) : '';
 }
 
 function prefillFromEntry(entry) {
-  deployName.value = entry.name || '';
-  deployArgs.value = (entry.arguments || []).join('\n');
-  const environment = entry.environment || {};
-  deployEnv.value = Object.keys(environment).map((key) => key + '=' + environment[key]).join('\n');
+  // The entry name is a human label ("DeepSeek-V4.1-Flash-sglang"), not a DNS
+  // label: slug it so the prefilled name is one MLIS can actually create.
+  deployName.value = slugName(entry.name);
+  // Arguments and environment are deliberately NOT prefilled from the entry:
+  // they already travelled into the packaged model at push time, and the
+  // deployment's own fields are ADDITIONS to that recipe (MLIS's Advanced tab
+  // appends them to the service command line). Copying the entry here would
+  // send every flag twice.
   // PCAI files a project as project-<name>; MLIS wants the bare name. Accept
   // either spelling from the catalog and derive the other, the same rule the
   // catalog push applies server-side.
@@ -1059,6 +1109,7 @@ function prefillFromEntry(entry) {
   }
   derivedProject = deployProject.value;
   selectModelFor(entry.name);
+  refreshNameHint();
 }
 
 async function openDeploy() {
@@ -1067,6 +1118,7 @@ async function openDeploy() {
   deployModel.disabled = true;
   deployCatalog.disabled = true;
   hideError(deployError);
+  refreshNameHint();
   openModal(deployModal);
   await Promise.all([loadCatalogPicker(), loadModelPicker()]);
 }
@@ -1081,9 +1133,13 @@ deployModel.addEventListener('change', () => {
   if (!model) return;
   // Follow the model only while the name is empty or still the previous
   // model's name: a name the operator typed is theirs.
+  // The packaged-model name is a label, not a DNS label, so slug it on the way
+  // in; a name the operator typed is theirs and is left alone.
+  const slug = slugName(model.name);
   const current = deployName.value.trim();
-  if (!current || current === lastModelName) deployName.value = model.name || '';
-  lastModelName = model.name || '';
+  if (!current || current === lastModelName) deployName.value = slug;
+  lastModelName = slug;
+  refreshNameHint();
 });
 
 deployNamespace.addEventListener('input', () => {
@@ -1106,6 +1162,10 @@ deployForm.addEventListener('submit', async (e) => {
   }
   const name = deployName.value.trim();
   if (!name) { showError(deployError, 'Name is required.'); return; }
+  // The dialog blocks this natively too; the check stays because the form can
+  // be submitted programmatically and because this message names the rule.
+  const nameIssue = nameProblem(name);
+  if (nameIssue) { showError(deployError, nameIssue); return; }
   const min = integerOrNull(deployMin.value);
   const max = integerOrNull(deployMax.value);
   if (min === null || min < 0 || max === null || max < 0) {
@@ -1113,8 +1173,8 @@ deployForm.addEventListener('submit', async (e) => {
     return;
   }
   if (max < min) { showError(deployError, 'Max replicas cannot be smaller than min replicas.'); return; }
-  const target = numberOrNull(deployTarget.value);
-  if (target === null) { showError(deployError, 'Autoscaling target must be a number (0 for none).'); return; }
+  const target = integerOrNull(deployTarget.value);
+  if (target === null) { showError(deployError, 'Autoscaling target must be a whole number (0 for none).'); return; }
   const canary = integerOrNull(deployCanary.value);
   if (canary === null || canary < 0 || canary > 100) {
     showError(deployError, 'Canary traffic must be a whole percentage between 0 and 100.');
@@ -1126,6 +1186,10 @@ deployForm.addEventListener('submit', async (e) => {
     return;
   }
   const namespace = deployNamespace.value.trim();
+  if (!DNS_LABEL.test(namespace) || namespace.length > 63) {
+    showError(deployError, 'Namespace must be lowercase letters, digits and dashes, starting and ending with a letter or digit (max 63 characters).');
+    return;
+  }
   const project = deployProject.value.trim() || (namespace.indexOf('project-') === 0 ? namespace.slice('project-'.length) : '');
   const body = {
     model_id: model.id,
@@ -1157,7 +1221,15 @@ deployForm.addEventListener('submit', async (e) => {
     const created = (data && data.deployment) || {};
     closeModal(deployModal);
     await refresh();
-    setStatus('Deployment ' + (created.name || name) + ' requested \u2014 MLIS will start it as the model image is pulled.', 'ok');
+    const label = created.name || name;
+    if (created.id && !deployments.some((dep) => dep.id === created.id)) {
+      // MLIS answered 201, so the row exists -- but the list it returns for this
+      // token does not contain it, because a token only sees the projects it
+      // belongs to. Saying so beats an empty table that reads as "nothing happened".
+      setStatus('MLIS created ' + label + ' but does not list it for this token \u2014 the deployment exists; check the project membership or the MLIS database.', 'warn');
+    } else {
+      setStatus('Deployment ' + label + ' requested \u2014 MLIS will start it as the model image is pulled.', 'ok');
+    }
   } catch (err) {
     showError(deployError, 'Deploy failed: ' + (err.message || err));
     deploySubmit.disabled = false;

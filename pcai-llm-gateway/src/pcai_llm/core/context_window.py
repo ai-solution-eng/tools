@@ -80,6 +80,14 @@ _LAST_ATTEMPT: dict[str, float] = {}
 # _LAST_ATTEMPT because the two mean different things: "it failed" (retry
 # shortly) versus "it does not publish one" (retry rarely).
 _NO_WINDOW: dict[str, float] = {}
+# base_url -> the SERVED model id advertised by its /v1/models card. Learned by
+# the SAME probe as the window (one extra call would be waste), and used by the
+# /v1/responses passthrough: the gateway registers POOL names, but SGLang's
+# Responses handler validates strictly against the served id (verified live
+# 2026-12-03: chat accepts the pool name, responses 404s it). Keyed by URL, not
+# endpoint id, for the same reason as _WINDOWS: two endpoints on one server
+# share it, and a re-registered endpoint must not lose it.
+_SERVED: dict[str, str] = {}
 
 # Minimum gap between attempts for one upstream, whatever the outcome.
 PROBE_RETRY_SECONDS = 60.0
@@ -111,6 +119,64 @@ def cached(base_url: str | None) -> int | None:
     if not base_url:
         return None
     return _WINDOWS.get(_norm(base_url))
+
+
+def served_id(base_url: str | None) -> str | None:
+    """The served model id advertised by this upstream, or None when unknown.
+
+    PURE. The /v1/responses passthrough needs it because the gateway registers
+    POOL names while the upstream validates against the SERVED id; the card is
+    read by the same probe that learns max_model_len, so a deployment that never
+    served /v1/models (or a cold cache before the first registry refresh) simply
+    answers None and the caller falls back to the pool name.
+    """
+    if not base_url:
+        return None
+    return _SERVED.get(_norm(base_url))
+
+
+def remember_served_id(base_url: str | None, value: Any) -> str | None:
+    """Record a served id read from a card (or seeded by a test). Ignores junk."""
+    if not base_url or not isinstance(value, str) or not value.strip():
+        return None
+    key = _norm(base_url)
+    _SERVED[key] = value.strip()
+    return _SERVED[key]
+
+
+def forget_served_id(base_url: str | None) -> None:
+    """Drop a learned served id (the /v1/responses 404 self-heal).
+
+    A redeployed upstream can start serving a different name; the window probe
+    would not notice until its TTL, so the route forgets the id on a 404 and
+    re-learns it through refresh_served_id().
+    """
+    if not base_url:
+        return
+    _SERVED.pop(_norm(base_url), None)
+
+
+async def refresh_served_id(client: Any, base_url: str, headers: dict[str, str]) -> str | None:
+    """GET {base_url}/models and re-learn the served id. NEVER raises.
+
+    Separate from probe() because probe() early-returns on a FRESH window: after
+    a 404 self-heal the stale id would otherwise survive for WINDOW_TTL_S and
+    every /v1/responses request on that model would 404 in the meantime.
+    """
+    if not base_url:
+        return None
+    key = _norm(base_url)
+    try:
+        resp = await client.get(f"{key}/models", headers=headers, timeout=MAX_PROBE_SECONDS)
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+        learned = remember_served_id(key, read_served_id(resp.json()))
+        if learned:
+            log.info("served model: re-learned %r for %s", learned, key)
+        return learned
+    except Exception as exc:
+        log.warning("served model: re-learn of %s failed (%s)", key, type(exc).__name__)
+        return None
 
 
 def remember(base_url: str, limit: Any) -> int | None:
@@ -153,6 +219,7 @@ def forget_all() -> None:
     _INFLIGHT.clear()
     _LAST_ATTEMPT.clear()
     _NO_WINDOW.clear()
+    _SERVED.clear()
 
 
 def read_card(card: Any) -> int | None:
@@ -183,6 +250,34 @@ def read_card(card: Any) -> int | None:
         if best is None or value > best:
             best = value
     return best
+
+
+def read_served_id(card: Any) -> str | None:
+    """The served model id from one /v1/models reply. PURE, never raises.
+
+    Returns the id only when the card names EXACTLY ONE model. A card listing
+    several (a base model plus LoRA adapters) cannot tell the caller which one
+    the pool was registered for, and guessing the first would send — and bill —
+    the wrong model; the caller falls back to the pool name instead, which is
+    the name the operator registered (often exactly the adapter's served id).
+    A card with no usable id is a FACT, not a failure: same fallback.
+    """
+    if not isinstance(card, dict):
+        return None
+    ids: list[str] = []
+    data = card.get("data")
+    if isinstance(data, list):
+        for row in data:
+            if isinstance(row, dict):
+                value = row.get("id")
+                if isinstance(value, str) and value.strip():
+                    ids.append(value.strip())
+    else:
+        models = card.get("models")
+        if isinstance(models, dict):
+            ids.extend(name.strip() for name in models if isinstance(name, str) and name.strip())
+    distinct = sorted(set(ids))
+    return distinct[0] if len(distinct) == 1 else None
 
 
 async def probe(client: Any, base_url: str, headers: dict[str, str]) -> int | None:
@@ -240,7 +335,12 @@ async def probe(client: Any, base_url: str, headers: dict[str, str]) -> int | No
                 getattr(resp, "status_code", "?"),
             )
             return known
-        limit = read_card(resp.json())
+        card = resp.json()
+        previous_served = _SERVED.get(key)
+        learned_served = remember_served_id(key, read_served_id(card))
+        if learned_served and learned_served != previous_served:
+            log.info("served model: learned %r for %s", learned_served, key)
+        limit = read_card(card)
         if limit is None:
             # A fact, not a failure: remember it so the retry sweep stops
             # asking (see NO_WINDOW_RETRY_SECONDS).

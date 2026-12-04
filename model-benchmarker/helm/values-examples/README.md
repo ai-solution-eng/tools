@@ -12,8 +12,7 @@ Credentials are always role-named fillers (`<BENCH_API_KEY>` style).
 Both files are FULL copies of this chart's values.yaml (not override
 snippets) with site-specific lines marked `# SITE:`. The proxy env is wired
 per-key from the top-level `proxy:` dict (`http`/`https`/`noProxy` — each key
-only when non-empty; direct egress keeps `proxy: {}`), and `pcai.enabled` is
-set explicitly (it no longer follows proxy config). See the MultimodalRAG
+only when non-empty; direct egress keeps `proxy: {}`). See the MultimodalRAG
 chart's values-examples/README.md for the shared placeholder convention.
 
 # The one required decision: the benchmark pages' API key

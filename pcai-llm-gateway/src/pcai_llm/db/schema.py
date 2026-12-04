@@ -449,6 +449,25 @@ BEGIN
     END IF;
 END $$;
 
+-- Per-model-TYPE default prices (cost_defaults_enabled, 2026-12-03). The
+-- operator's "somebody registered this model and forgot the price row" backstop:
+-- a model with no model_costs row bills at its registry model_type's rate
+-- instead of NULL. ONE row per type, never per model - the shipped rates live in
+-- core.costs.DEFAULT_RATES_BY_TYPE and this table holds only OPERATOR
+-- OVERRIDES, so deleting a row returns that type to the shipped rate rather
+-- than leaving it unpriced (no seed INSERT at boot, so a deleted override is
+-- never resurrected on restart). Absent row + knob off = the historical
+-- unpriced behaviour. Bounded like model_costs: the NUMERIC(12,8) ceiling is
+-- the API's le= bound, and a rate that cannot be priced degrades to NULL.
+CREATE TABLE IF NOT EXISTS model_cost_defaults (
+    model_type        TEXT PRIMARY KEY,
+    input_per_m       NUMERIC(12,8) NOT NULL DEFAULT 0,
+    output_per_m      NUMERIC(12,8) NOT NULL DEFAULT 0,
+    cached_per_m      NUMERIC(12,8) NOT NULL DEFAULT 0,
+    unit              TEXT NOT NULL DEFAULT 'token',
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Per-model off-peak pricing-ratio overrides (console-editable, the Off-peak
 -- panel). Absent row = the model bills at its profile's fraction, else the
 -- gateway default (settings.offpeak_fraction). Ratio in (0, 1]: 0.5 bills

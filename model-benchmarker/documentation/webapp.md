@@ -320,7 +320,6 @@ window -- the hosted-trial scaling curve -- exactly as the CLI's --prom-url.
 | persistence.* | Run-artifact PVC (kept on release delete: resource-policy: keep). |
 | extraEnv | Pass-through: BENCH_MAX_CONCURRENT_RUNS, BENCH_MAX_RUN_SECONDS. |
 | proxy.http/.https/.noProxy | Per-key corporate-proxy wiring for the estimator's outbound fetches — only `.noProxy` (no_proxy/NO_PROXY) and `.https` (https_proxy/HTTPS_PROXY + http_proxy/HTTP_PROXY) render; `.http` is not read by the chart (drift, flagged in the wave report). Each key injected only when non-empty; `proxy: {}` = direct egress, nothing rendered. |
-| pcai.enabled | PCAI feature gate; defaults to false — set it explicitly (it no longer follows proxy config). |
 
 ## Runs and artifacts
 

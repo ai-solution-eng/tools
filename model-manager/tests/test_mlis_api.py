@@ -11,6 +11,7 @@ red test means the contract changed, not the environment.
 """
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -27,7 +28,7 @@ def _config(**over):
     return m.MlisConfig(**base)
 
 
-def _call(handler, operation, *, config=None, token="test-token"):
+def _call(handler, operation, *, config=None, token="test-token", read_token=""):
     """Drive one client operation over a MockTransport; return (result, requests).
 
     The requests list is what lets a gate test prove no request was even
@@ -40,7 +41,9 @@ def _call(handler, operation, *, config=None, token="test-token"):
         return handler(request)
 
     async def _go():
-        client = m.MlisClient(config or _config(), token, transport=httpx.MockTransport(_handle))
+        client = m.MlisClient(
+            config or _config(), token, transport=httpx.MockTransport(_handle), read_token=read_token
+        )
         return await operation(client)
 
     return asyncio.run(_go()), seen
@@ -181,7 +184,7 @@ def test_from_env_blank_api_url_disables_the_client():
 
 
 def _create(**over):
-    spec = {"name": "qwen3.8-27b", "namespace": "project-user-x", "model": "qwen3.8-27b.v16"}
+    spec = {"name": "qwen-38-27b", "namespace": "project-user-x", "model": "qwen3.8-27b.v16"}
     spec.update(over)
     return m.build_create_payload(spec)
 
@@ -202,6 +205,26 @@ def test_create_payload_requires_name_and_namespace():
         _create(namespace="  ")
     with pytest.raises(ValueError, match="model_id"):
         m.build_create_payload({"name": "n", "namespace": "ns"})
+
+
+def test_create_payload_rejects_a_name_that_is_not_a_dns_label():
+    # The name becomes the InferenceService name and the endpoint's first
+    # label.  Anything else is accepted by MLIS and then fails in the
+    # controller with nothing in the UI to explain it, so it is refused here
+    # -- before MLIS is called at all.
+    for bad in ("deepseek-v41-flash-", "-leading", "Qwen-27b", "qwen.27b", "qwen_27b", "qwen 27b", "a" * 64):
+        with pytest.raises(ValueError, match="lowercase letters, digits and dashes"):
+            _create(name=bad)
+
+
+def test_create_payload_keeps_digits_in_the_name():
+    # Digits are legal in a DNS label, and every real deployment here has them.
+    assert _create(name="llama-3-1-8b-instruct")["name"] == "llama-3-1-8b-instruct"
+
+
+def test_create_payload_rejects_a_namespace_that_is_not_a_dns_label():
+    with pytest.raises(ValueError, match="namespace must be lowercase letters, digits and dashes"):
+        _create(namespace="project-user-X")
 
 
 def test_create_payload_omits_a_blank_project():
@@ -228,7 +251,7 @@ def test_create_payload_fills_autoscaling_from_the_fixed_one_defaults():
 
 def test_create_payload_keeps_an_explicit_autoscaling_block():
     payload = _create(auto_scaling={"min_replicas": 1, "max_replicas": 4, "metric": "cpu", "target": 55})
-    assert payload["autoScaling"] == {"minReplicas": 1, "maxReplicas": 4, "metric": "cpu", "target": 55.0}
+    assert payload["autoScaling"] == {"minReplicas": 1, "maxReplicas": 4, "metric": "cpu", "target": 55}
 
 
 def test_create_payload_omits_autoscaling_when_not_requested():
@@ -246,8 +269,38 @@ def test_create_payload_defaults_canary_and_goal_status():
 
 def test_create_payload_keeps_canary_zero():
     # 0 is falsy: an `or 100` here would silently undo "no canary traffic".
-    assert _create(canary_traffic_percent=0)["canaryTrafficPercent"] == 0.0
-    assert _create(canary_traffic_percent=25)["canaryTrafficPercent"] == 25.0
+    assert _create(canary_traffic_percent=0)["canaryTrafficPercent"] == 0
+    assert _create(canary_traffic_percent=25)["canaryTrafficPercent"] == 25
+
+
+def test_create_payload_sends_numbers_as_integer_literals():
+    # MLIS's request reader parses integer literals only: a float literal
+    # such as 0.0 is a *parse* error there ("expected comma after object
+    # element"), so the body never reaches MLIS's field checks and the 400
+    # blames the syntax.  json.dumps writes every Python float with a
+    # mandatory .0, which is how a correct form became an unreadable request.
+    payload = _create(
+        auto_scaling={"min_replicas": 1, "max_replicas": 2, "metric": "rps", "target": 0},
+        canary_traffic_percent=100,
+    )
+    assert isinstance(payload["autoScaling"]["target"], int)
+    assert isinstance(payload["canaryTrafficPercent"], int)
+    body = json.dumps(payload, separators=(",", ":"))
+    assert '"target":0.0' not in body
+    assert '"canaryTrafficPercent":100.0' not in body
+
+
+def test_create_payload_refuses_a_fractional_target():
+    # A fractional target cannot be expressed to MLIS at all, so it is
+    # refused with the field named rather than rounded (which would change
+    # the policy) or sent (which MLIS cannot parse).
+    with pytest.raises(ValueError, match="autoscaling target must be a whole number"):
+        _create(auto_scaling={"min_replicas": 1, "max_replicas": 2, "target": 0.5})
+
+
+def test_create_payload_refuses_a_fractional_canary():
+    with pytest.raises(ValueError, match="canary traffic percent must be a whole number"):
+        _create(canary_traffic_percent=12.5)
 
 
 def test_create_payload_keeps_an_explicit_goal_status():
@@ -298,7 +351,7 @@ def test_update_payload_stays_partial():
 def test_update_payload_preserves_canary_zero():
     # The regression this pins: an `if canary:` drops 0, so the caller can
     # never turn a canary off again.
-    assert m.build_update_payload({"canary_traffic_percent": 0}) == {"canaryTrafficPercent": 0.0}
+    assert m.build_update_payload({"canary_traffic_percent": 0}) == {"canaryTrafficPercent": 0}
 
 
 def test_update_payload_rejects_an_empty_body():
@@ -545,6 +598,46 @@ def test_normalize_model_is_total():
 # ---------------------------------------------------------------------------
 
 
+def test_config_reads_the_read_token_secret_from_env():
+    # A project-scoped MLIS hides other users' deployments from the caller's
+    # token; the read token is the documented way to see the whole unit
+    # without moving the write identity.
+    cfg = m.MlisConfig.from_env(
+        {
+            "MLIS_READ_TOKEN_SECRET_NAME": "mlis-reader",
+            "MLIS_READ_TOKEN_SECRET_NAMESPACE": "model-manager",
+            "MLIS_READ_TOKEN_SECRET_KEY": "TOKEN",
+        }
+    )
+    assert cfg.read_token_configured is True
+    assert cfg.read_token_secret_name == "mlis-reader"
+    assert cfg.read_token_secret_namespace == "model-manager"
+    assert cfg.read_token_secret_key == "TOKEN"
+
+
+def test_config_without_a_read_token_is_not_configured():
+    # Empty name means reads keep using the caller token: the default must
+    # not silently require a second Secret.
+    assert m.MlisConfig.from_env({}).read_token_configured is False
+
+
+def test_client_reads_with_the_read_token_and_writes_with_the_caller_token():
+    # Reads may run as the service identity so the whole unit is visible;
+    # writes must not, because MLIS's audit trail has to name the caller.
+
+    def listed(request):
+        return httpx.Response(200, json={"deployments": []})
+
+    _, reads = _call(listed, lambda c: c.list_deployments(), read_token="reader-token")
+    assert reads[0].headers["authorization"] == "Bearer reader-token"
+
+    def created(request):
+        return httpx.Response(201, json={"id": "dep-1"})
+
+    _, writes = _call(created, lambda c: c.create_deployment({"name": "n"}), read_token="reader-token")
+    assert writes[0].headers["authorization"] == "Bearer test-token"
+
+
 def test_client_sends_the_bearer_token_and_json_accept():
     # MLIS authorizes with the CALLER token, so the header is the whole auth
     # story: without it every call is an anonymous 401.
@@ -719,7 +812,7 @@ def test_update_payload_lets_the_request_win_over_the_current_object():
         current={**CURRENT_DEPLOYMENT, "goalStatus": "Paused"},
     )
     assert payload["goalStatus"] == "Ready"
-    assert payload["canaryTrafficPercent"] == 0.0
+    assert payload["canaryTrafficPercent"] == 0
     assert payload["environment"] == {"A": "1"}
 
 

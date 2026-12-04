@@ -3276,6 +3276,38 @@ class _SlotReleasingStreamingResponse(StreamingResponse):
                 self._release_slot()
 
 
+class _ResponsesStreamingResponse(_SlotReleasingStreamingResponse):
+    """Slot backstop PLUS a finalizer for a NEVER-STARTED body generator.
+
+    Starlette sends http.response.start BEFORE the body iterator's first
+    __anext__; a cancellation in that window means an async generator's body
+    never runs, so its finally never settles the ledger or closes the upstream
+    response. _SlotReleasingStreamingResponse already returns the concurrency
+    slot; this subclass also runs the stream's finalizer exactly once when the
+    generator never started (the finalizer is idempotent, so the generator's
+    own call stays authoritative).
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        finalize: Callable[[], Awaitable[None]] | None = None,
+        was_started: Callable[[], bool] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._finalize = finalize
+        self._was_started = was_started
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._finalize is not None and self._was_started is not None and not self._was_started():
+                with anyio.CancelScope(shield=True):
+                    await self._finalize()
+
+
 async def _guarded_sse(
     inner: AsyncIterator[bytes],
     ledger: _StreamLedger | None,
@@ -4544,6 +4576,23 @@ async def _capture_chat_canonical(key: KeyRecord, body: dict[str, Any], raw_head
         )
 
 
+# One WARNING per bad header VALUE per process: a client that sets
+# X-PCAI-Cost-Weight: highest would otherwise log on every single turn, which is
+# the log flood this file's other per-request warnings are all shaped to avoid.
+_bad_cost_weight_warned: set[str] = set()
+
+
+def _warn_bad_cost_weight(value: str) -> None:
+    if value in _bad_cost_weight_warned or len(_bad_cost_weight_warned) > 32:
+        return
+    _bad_cost_weight_warned.add(value)
+    log.warning(
+        "chat: X-PCAI-Cost-Weight %r is not one of %s - ignored (fleet default applies)",
+        value,
+        list(model_routing.COST_WEIGHTS),
+    )
+
+
 @router.post("/chat/completions")
 async def chat_completions(
     request: Request,
@@ -4558,6 +4607,22 @@ async def chat_completions(
     if not isinstance(body, dict) or "model" not in body or "messages" not in body:
         raise fastapi.HTTPException(400, "chat request must be a JSON object with 'model' and 'messages'")
     model = str(body["model"])
+
+    # --- per-request cost preference (X-PCAI-Cost-Weight) ------------------
+    # The header is the CLIENT's standing on price for this one call; the
+    # routing config's cost_weight is the fleet default when it is absent. Read
+    # here (not in the router) because this is the only place the Request object
+    # is in scope — the routing layer takes plain data, and passing the header
+    # down would drag FastAPI into core.model_routing.
+    #
+    # An unknown value is IGNORED with one WARNING per process rather than a
+    # 400: a header typo must not fail a chat request (the fail-safe rule this
+    # whole path follows), but silently treating it as 'none' would hide the
+    # typo from the client that set it.
+    _cost_header = (request.headers.get("x-pcai-cost-weight") or "").strip().lower()
+    if _cost_header and _cost_header not in model_routing.COST_WEIGHTS:
+        _warn_bad_cost_weight(_cost_header)
+        _cost_header = ""
 
     # --- model resolution: direct (pinned) or budget-driven cascade ---
     # resolve_cascade handles the allowed-models gate (403), registration
@@ -4676,6 +4741,11 @@ async def chat_completions(
         _incumbent: str | None = None
         _sticky_floor: str | None = None
         _sticky_write: Any = None
+        # Cost preference for THIS request: the header wins, else the routing
+        # config's fleet default (resolved below when the policy is read). The
+        # 'none' initialiser is what a non-routing request gets, which is
+        # correct: a direct/pinned request never consults the router.
+        _cost_level: str = "none"
         if _routable:
             _incumbent, _sticky_floor, _sticky_write = await _routing_incumbent_state(key, body)
 
@@ -4691,6 +4761,10 @@ async def chat_completions(
             from ..core import routing_config as _rc
 
             _policy = await _rc.decision_settings()
+            # Header > fleet default. One resolved level feeds BOTH engines, so
+            # the heuristic pick and the decision model can never be told
+            # different preferences for the same request.
+            _cost_level = _cost_header or str(_policy.get("cost_weight") or "none")
             if _policy["mode"] in ("shadow", "active") and _policy["model"]:
                 # P10: the calling key + this request's id ride along so the
                 # decision call can settle its own status='routing' row under
@@ -4724,6 +4798,9 @@ async def chat_completions(
                             # the model can weigh the re-prefill a switch costs.
                             current_model=_inc,
                             include_candidates=False,
+                            # The caller's cost standing (header or fleet
+                            # default); omitted from the state at 'none'.
+                            cost_weight=_cost_level,
                         )
                         # The decision is otherwise unobservable after the
                         # fact: nothing logs what the model was shown, so a
@@ -4820,6 +4897,10 @@ async def chat_completions(
             # Per-key agents join the window at the cheap end (undeclared
             # capability must not outrank the operator's ladder).
             extra_candidates=[a.name for a in _routing_agents] or None,
+            # Cost preference for the heuristic tier mapping (see
+            # model_routing.COST_WEIGHT_SCALE). It re-ranks INSIDE the
+            # floor..ceiling window and never overrides the operator's floor.
+            cost_weight=_cost_level,
         )
         # ACTIVE mode: the routed model IS the request's effective pinned
         # model — the admission failover below must classify it as pinned.
@@ -6791,46 +6872,663 @@ async def audio_transcriptions(
         _release_in_flight(key.id)
 
 
-@router.post("/responses")
-async def responses_not_implemented() -> None:
-    """The OpenAI Responses API is deliberately NOT implemented — a self-
-    explaining 501 instead of a confusing 404.
+# ---------------------------------------------------------------------------
+# POST /v1/responses — Responses API passthrough (2026-12-03)
+# ---------------------------------------------------------------------------
+#
+# WHAT THIS ROUTE IS: the OpenAI Responses API relayed to an SGLang upstream
+# that implements it, with the gateway's CONTROL PLANE intact (key auth, model
+# ACL, budget/rate/concurrency gates, endpoint pick, breaker, immutable ledger)
+# and WITHOUT the chat-shaped machinery (relay, guardrails, canonical capture,
+# response cache, X-PCAI-Continue, agent profiles). The omission is deliberate:
+# all of that is built on chat.completion chunk shapes, and pretending
+# otherwise would be a second implementation of every one of them.
+#
+# TWO VERIFIED FACTS DRIVE THE DESIGN (live probe, SGLang v0.5.23 on G2,
+# 2026-12-03):
+#   1. The upstream validates `model` STRICTLY on /v1/responses (unknown name ->
+#      404) while /v1/chat/completions accepts the pool name. The gateway
+#      registers POOL names and the upstream serves the SERVED id, so the wire
+#      body must name the served id, learned from the endpoint's own /models
+#      card by core.context_window (the same probe that learns max_model_len).
+#      An unlearned card falls back to the pool name and warns once.
+#   2. The upstream response store is DISABLED (store:true is accepted and
+#      silently ignored; previous_response_id -> 400). This route therefore
+#      REFUSES stateful fields up front: a 200 that pretends to store a
+#      conversation and dies on turn two is the worst possible posture.
+#
+# The route is STATELESS and wire-faithful: request and response bytes are
+# relayed untouched apart from the model name, and the ledger settles from the
+# upstream's own usage (JSON body or the terminal response.completed event).
 
-    WHY (2026-10-11): two blockers, one each side of the proxy.
-    UPSTREAM (SGLang): the plain `sglang serve` HTTP server exposes
-    /v1/responses with limited compatibility — array-form input (the standard
-    Responses shape) fails validation (sgl-project/sglang#17853), and custom
-    function tools are unsupported (sgl-project/sglang#13292: only built-in
-    tools + MCP). Every registered upstream here is SGLang, so a translated
-    request with tools would break at the model call — the exact surface the
-    relay exists to serve.
-    GATEWAY: the relay machinery (SSE chunk parser, settle-once ledger,
-    guardrail events, PCAI stream events, handback continuation) is built
-    on chat.completions chunk shapes; a Responses facade is a translation
-    project (Responses in -> chat/completions out -> Responses events back),
-    planned, not yet built.
+_RESPONSES_STATEFUL_FIELDS = ("previous_response_id", "background")
 
-    The rejection is LOUD and route-shaped on purpose: an Agents-SDK client
-    gets a machine-readable "use /v1/chat/completions" instead of a 404 that
-    reads as "wrong URL". No ledger row: nothing was admitted, nothing was
-    spent (the settle-once discipline counts refusals only at gates this
-    request actually passed — auth has not even run here).
+# The ONLY Responses tool types this passthrough relays: client-executed tools.
+# An ALLOWLIST, deliberately — hosted tools execute on the upstream under the
+# gateway's credential (outside every key-level control) and OpenAI keeps
+# minting types and dated variants (computer_use_preview, web_search_2025_08_26,
+# ...), so a denylist lags the thing it is supposed to stop.
+_RESPONSES_ALLOWED_TOOL_TYPES = frozenset({"function", "custom"})
+
+# One WARNING per endpoint per process when the served id is not learned yet.
+_SERVED_ID_WARNED: set[str] = set()
+
+
+def _refuse_unsupported_responses(body: dict[str, Any]) -> None:
+    """400 the Responses features this passthrough cannot honour, up front.
+
+    Honest refusal beats a half-working route: stateful fields would 400 on the
+    NEXT turn (the upstream store is off), and hosted tools would execute on the
+    upstream under the gateway's credential, outside the key's ACL.
     """
-    raise fastapi.HTTPException(
-        501,
-        detail={
-            "type": "not_implemented",
-            "code": "responses_api_unsupported",
-            "message": (
-                "The OpenAI Responses API is not implemented by this gateway. "
-                "Use POST /v1/chat/completions (fully supported, including "
-                "streaming and tool calls). The Responses facade is planned; "
-                "it is blocked upstream on SGLang /v1/responses parity "
-                "(sgl-project/sglang#17853 array-input validation, #13292 "
-                "custom function tools)."
-            ),
-        },
+    for field in _RESPONSES_STATEFUL_FIELDS:
+        if body.get(field):
+            raise fastapi.HTTPException(
+                400,
+                detail={
+                    "type": "invalid_request_error",
+                    "code": "responses_stateful_unsupported",
+                    "param": field,
+                    "message": (
+                        f"{field!r} is not supported by this gateway: the upstream response "
+                        "store is disabled, so a stored conversation could never be resumed. "
+                        "Send the full conversation in 'input' instead."
+                    ),
+                },
+            )
+    if body.get("store"):
+        raise fastapi.HTTPException(
+            400,
+            detail={
+                "type": "invalid_request_error",
+                "code": "responses_stateful_unsupported",
+                "param": "store",
+                "message": (
+                    "'store: true' is not supported by this gateway: the upstream response "
+                    "store is disabled and the 200 would be a lie. Use 'store: false'."
+                ),
+            },
+        )
+    tools = body.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            raise fastapi.HTTPException(
+                400,
+                detail={
+                    "type": "invalid_request_error",
+                    "code": "responses_tool_unsupported",
+                    "param": "tools",
+                    "message": "'tools' must be a list of tool objects.",
+                },
+            )
+        for tool in tools:
+            tool_type = tool.get("type") if isinstance(tool, dict) else None
+            if not isinstance(tool_type, str) or tool_type not in _RESPONSES_ALLOWED_TOOL_TYPES:
+                raise fastapi.HTTPException(
+                    400,
+                    detail={
+                        "type": "invalid_request_error",
+                        "code": "responses_tool_unsupported",
+                        "param": "tools",
+                        "message": (
+                            f"tool type {tool_type!r} is not supported: the gateway relays "
+                            "client-executed 'function' and 'custom' tools only (a hosted "
+                            "tool would run on the upstream outside the key's ACL)."
+                        ),
+                    },
+                )
+
+
+def _responses_texts(body: dict[str, Any]) -> list[str]:
+    """Every text blob a Responses request will charge. PURE, never raises."""
+    texts: list[str] = []
+    instructions = body.get("instructions")
+    if isinstance(instructions, str):
+        texts.append(instructions)
+    inp = body.get("input")
+    if isinstance(inp, str):
+        texts.append(inp)
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                texts.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        texts.append(part["text"])
+            for key in ("output", "arguments"):
+                if isinstance(item.get(key), str):
+                    texts.append(item[key])
+    return texts
+
+
+def _responses_prompt_tokens(body: dict[str, Any]) -> int:
+    """Prompt-side charge. PURE, never raises.
+
+    Same charge the chat estimator uses (context_window.text_tokens: ASCII at
+    len//4, at least one token per non-ASCII character) over the Responses text
+    fields plus the serialized tool schemas. This half is ALSO the settle
+    fallback for a response with no usable usage, so an estimated ledger row
+    never labels generated tokens as prompt.
+    """
+    total = sum(context_window.text_tokens(text) for text in _responses_texts(body))
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools:
+        try:
+            total += context_window.text_tokens(json.dumps(tools, default=str))
+        except (TypeError, ValueError):
+            total += 256 * len(tools)
+    return max(total, 0)
+
+
+def _estimate_responses_tokens(body: dict[str, Any]) -> int:
+    """Admission estimate for the budget/rate gates: prompt + capped completion.
+
+    Mirrors the chat estimator's completion EXPECTATION (never the request's
+    max_output_tokens cap: charging the cap at admission 429s keys long before
+    the real spend; the settle records actual usage afterward). PURE, never
+    raises.
+    """
+    max_out = body.get("max_output_tokens")
+    completion_est = 1024
+    if max_out:
+        try:
+            completion_est = max(0, min(int(max_out), 8192))
+        except (TypeError, ValueError, OverflowError):
+            completion_est = 1024
+    return max(0, _responses_prompt_tokens(body) + completion_est)
+
+
+def _responses_usage(payload: Any) -> tuple[int, int, int]:
+    """(input, output, cached) tokens from a Responses object. PURE, guarded.
+
+    Missing or garbage usage reads as zeros: the caller settles what it knows
+    rather than inventing spend.
+    """
+    if not isinstance(payload, dict):
+        return 0, 0, 0
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    details = usage.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else 0
+
+    def _nonneg(value: Any) -> int:
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    return _nonneg(usage.get("input_tokens")), _nonneg(usage.get("output_tokens")), _nonneg(cached)
+
+
+class _ResponsesSseUsage:
+    """Incremental usage reader for a relayed Responses SSE stream.
+
+    Bytes are yielded to the client untouched; this only watches for the
+    terminal `response.completed` event, whose `response.usage` is the ledger
+    truth (the streaming twin of _responses_usage). Never raises, never mutates
+    the stream.
+    """
+
+    _MAX_PARTIAL = 1 << 20  # a single SSE line larger than this is not a line
+
+    def __init__(self) -> None:
+        self._buf = b""
+        self.completed = False
+        self.failed = False
+        self.usage: tuple[int, int, int] | None = None
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._buf += chunk
+        while True:
+            # SSE admits CRLF, LF and CR line endings (audit C-7 twin: _relay_sse
+            # was fixed for exactly this). Splitting on LF only would make a
+            # CR-only stream invisible — no terminal event, so real usage would
+            # be replaced by the estimate and the row labelled an error. A lone
+            # CR is treated as a terminator; the LF of a CRLF pair then yields
+            # an empty line, which _line ignores.
+            candidates = [index for index in (self._buf.find(b"\n"), self._buf.find(b"\r")) if index >= 0]
+            if not candidates:
+                break
+            index = min(candidates)
+            line = self._buf[:index]
+            skip = 2 if self._buf[index : index + 2] == b"\r\n" else 1
+            self._buf = self._buf[index + skip :]
+            self._line(line)
+        if len(self._buf) > self._MAX_PARTIAL:
+            self._buf = self._buf[-65536:]
+
+    def _line(self, line: bytes) -> None:
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            return
+        raw = line[5:].strip()
+        if not raw or raw == b"[DONE]":
+            return
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(obj, dict):
+            return
+        event_type = obj.get("type")
+        if event_type not in ("response.completed", "response.incomplete", "response.failed"):
+            return
+        response = obj.get("response")
+        self.usage = _responses_usage(response if isinstance(response, dict) else obj)
+        if event_type == "response.failed":
+            self.failed = True
+        else:
+            # response.completed AND response.incomplete are both TERMINAL
+            # SUCCESS outcomes of a 200 stream (incomplete = max_output_tokens /
+            # content filter): the usage is real spend and the request must not
+            # be labelled an error.
+            self.completed = True
+
+
+def _responses_served_model(ep: Endpoint, model: str) -> str:
+    """The model string to send on the wire for THIS endpoint.
+
+    SGLang validates /v1/responses strictly against the served id while the
+    gateway registers POOL names; the id is learned from the endpoint's own
+    /models card. An unlearned cache falls back to the pool name and warns once
+    per endpoint (the upstream's 404 then says exactly what is wrong).
+    """
+    served = context_window.served_id(ep.base_url)
+    if served:
+        return served
+    if ep.base_url not in _SERVED_ID_WARNED:
+        _SERVED_ID_WARNED.add(ep.base_url)
+        log.warning(
+            "responses: no served model id learned for %s yet - sending pool name %r "
+            "(the upstream validates /v1/responses strictly; a 404 here means its "
+            "/models card has not been probed)",
+            ep.base_url,
+            model,
+        )
+    return model
+
+
+def _responses_self_heal_served_id(ep: Endpoint, headers: dict[str, str]) -> None:
+    """A /v1/responses 404 is a MODEL-NAME mismatch, not an endpoint fault.
+
+    SGLang validates strictly against the served id, so a redeployed upstream
+    that renamed its model 404s every request until the id is re-learned (the
+    window probe's TTL would take an hour). Forget the id and re-learn it in
+    the background; do NOT cool the endpoint — a 404 here says nothing about
+    its health, and cooling it would take chat traffic down with it.
+    """
+    context_window.forget_served_id(ep.base_url)
+    _SERVED_ID_WARNED.discard(ep.base_url)
+
+    async def _refresh() -> None:
+        await context_window.refresh_served_id(model_router.client, ep.base_url, headers)
+
+    try:
+        task = asyncio.get_running_loop().create_task(_refresh())
+    except RuntimeError:  # no running loop (direct unit call): nothing to schedule
+        return
+    # Retrieve the outcome so a failed re-learn never logs "exception never
+    # retrieved"; refresh_served_id already swallows its own faults.
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+
+def _responses_out_headers(
+    upstream_headers: dict[str, str],
+    request_id: str,
+    gate: _GateOutcome,
+    model: str,
+    endpoint_id: str,
+    off_base: float,
+) -> dict[str, str]:
+    """Response headers: relay metadata plus the gate's rate/budget visibility.
+
+    The off-peak fraction is read HERE (fresh) and announced as X-PCAI-Billing,
+    exactly like the chat path: the ledger settles with its own fresh read, and
+    a mid-request flip is allowed to differ — the header describes the moment
+    the response was assembled.
+    """
+    out = _relay_headers(
+        upstream_headers,
+        request_id,
+        offpeak.effective_for(model, off_base),
+        served_model=model,
+        endpoint_id=endpoint_id,
     )
+    out.update(gate.rate_headers)
+    if gate.warn_level:
+        out["X-Budget-Warning"] = f"{gate.warn_level}% of a period budget consumed"
+    return out
+
+
+async def _forward_responses_json(
+    pool: Pool,
+    ep: Endpoint,
+    body: dict[str, Any],
+    key: KeyRecord,
+    model: str,
+    est_prompt: int,
+    request_id: str,
+    started: float,
+    gate: _GateOutcome,
+    off_base: float,
+) -> Response:
+    """One non-streaming Responses call: relay, settle once, report the breaker.
+
+    A transport failure (never a 4xx/5xx answer) is retried ONCE on another
+    healthy endpoint of the same pool: no byte has been produced, so the retry
+    cannot duplicate a stream. A non-2xx answer is relayed untouched — the
+    caller's SDK sees the upstream's real error.
+    """
+    attempt = 0
+    cur_ep = ep
+    while True:
+        attempt += 1
+        url = f"{cur_ep.base_url.rstrip('/')}/responses"
+        headers = _upstream_headers(cur_ep, request_id)
+        send_body = {**body, "model": _responses_served_model(cur_ep, model)}
+        try:
+            resp = await model_router.client.post(url, json=send_body, headers=headers)
+        except httpx2.HTTPError:
+            latency = _latency_ms(started)
+            await pool.report(cur_ep, False, error="HTTPError")
+            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
+            nxt = next((e for e in pool.healthy() if e.id != cur_ep.id), None) if attempt < 2 else None
+            if nxt is None:
+                raise fastapi.HTTPException(502, "upstream request failed") from None
+            cur_ep = nxt
+            continue
+
+        latency = _latency_ms(started)
+        out_headers = _responses_out_headers(headers, request_id, gate, model, cur_ep.id, off_base)
+        if not _is_2xx(resp.status_code):
+            if resp.status_code == 404:
+                _responses_self_heal_served_id(cur_ep, headers)
+            else:
+                await pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
+            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+                headers=out_headers,
+            )
+
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+        usage_present = isinstance(payload, dict) and isinstance(payload.get("usage"), dict)
+        prompt_tokens, completion_tokens, cached_tokens = _responses_usage(payload)
+        estimated = not usage_present or prompt_tokens == 0
+        if estimated:
+            # A 2xx with no usable usage must not be a FREE ledger row (the
+            # stream twin already bills the prompt estimate). Tag it as an
+            # estimate, exactly like the chat path's token_estimate rows.
+            prompt_tokens, completion_tokens, cached_tokens = est_prompt, 0, 0
+        await pool.report(cur_ep, True)
+        await settle(
+            key.id,
+            model,
+            "responses",
+            prompt_tokens,
+            completion_tokens,
+            "ok",
+            latency,
+            request_id,
+            cached_tokens=cached_tokens,
+            billing_fraction=offpeak.effective_for(model, off_base),
+            billable_units=float(prompt_tokens + completion_tokens) if estimated else None,
+            unit_kind="token_estimate" if estimated else None,
+        )
+        _log_request(key.key_prefix, model, cur_ep, "ok", latency, request_id)
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+            headers=out_headers,
+        )
+
+
+async def _forward_responses_stream(
+    pool: Pool,
+    ep: Endpoint,
+    body: dict[str, Any],
+    key: KeyRecord,
+    model: str,
+    est_prompt: int,
+    request_id: str,
+    started: float,
+    gate: _GateOutcome,
+    off_base: float,
+    release: Callable[[], None],
+) -> Response:
+    """One streaming Responses call: relay SSE bytes, settle once, breaker.
+
+    The ledger row is written in the generator's finally block — the only hook
+    that fires on completion, upstream failure AND client disconnect. Usage
+    comes from the terminal response.completed event; an incomplete stream
+    settles on the pre-call estimate so the row is never silently free.
+    """
+    attempt = 0
+    cur_ep = ep
+    while True:
+        attempt += 1
+        url = f"{cur_ep.base_url.rstrip('/')}/responses"
+        headers = _upstream_headers(cur_ep, request_id)
+        headers["Accept"] = "text/event-stream"
+        send_body = {**body, "model": _responses_served_model(cur_ep, model)}
+        req = model_router.client.build_request("POST", url, json=send_body, headers=headers)
+        try:
+            resp = await model_router.client.send(req, stream=True)
+        except httpx2.HTTPError:
+            latency = _latency_ms(started)
+            await pool.report(cur_ep, False, error="HTTPError")
+            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
+            nxt = next((e for e in pool.healthy() if e.id != cur_ep.id), None) if attempt < 2 else None
+            if nxt is None:
+                raise fastapi.HTTPException(502, "upstream request failed") from None
+            cur_ep = nxt
+            continue
+
+        if not _is_2xx(resp.status_code):
+            raw = await resp.aread()
+            await resp.aclose()
+            latency = _latency_ms(started)
+            if resp.status_code == 404:
+                _responses_self_heal_served_id(cur_ep, headers)
+            else:
+                await pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
+            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
+            # No generator will ever run for an error body: the slot is ours.
+            release()
+            return Response(
+                content=raw,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+                headers=_responses_out_headers(headers, request_id, gate, model, cur_ep.id, off_base),
+            )
+        break
+
+    parser = _ResponsesSseUsage()
+    served_ep = cur_ep
+    out_headers = _responses_out_headers(headers, request_id, gate, model, served_ep.id, off_base)
+    out_headers.setdefault("Cache-Control", "no-cache")
+    breaker_ok: bool | None = None
+    body_started = False
+    finalized = False
+
+    async def finalize() -> None:
+        """Close the upstream and write the ledger row EXACTLY once.
+
+        Called from the relay's finally AND from the response-layer backstop
+        when the generator never started (Starlette sends http.response.start
+        before the first __anext__, so a cancellation in that window runs no
+        generator body at all). Idempotent.
+        """
+        nonlocal finalized
+        if finalized:
+            return
+        finalized = True
+        status = "ok" if (parser.completed and not parser.failed) else "error"
+        prompt_tokens, completion_tokens, cached_tokens = parser.usage or (est_prompt, 0, 0)
+        latency = _latency_ms(started)
+        # Cancellation-proofing (same reason and shape as _guarded_sse): on a
+        # client disconnect Starlette CANCELS this task, and a plain await at
+        # the first checkpoint would raise immediately — skipping the ledger
+        # row for upstream spend that already happened.
+        with anyio.CancelScope(shield=True):
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+            if breaker_ok is not None:
+                await pool.report(served_ep, breaker_ok)
+            await settle(
+                key.id,
+                model,
+                "responses",
+                prompt_tokens,
+                completion_tokens,
+                status,
+                latency,
+                request_id,
+                cached_tokens=cached_tokens,
+                billing_fraction=offpeak.effective_for(model, off_base),
+            )
+            _log_request(key.key_prefix, model, served_ep, status, latency, request_id)
+
+    async def relay() -> AsyncIterator[bytes]:
+        nonlocal body_started, breaker_ok
+        body_started = True
+        try:
+            async for chunk in resp.aiter_bytes():
+                parser.feed(chunk)
+                yield chunk
+            if parser.completed and not parser.failed:
+                breaker_ok = True
+        except httpx2.HTTPError:
+            breaker_ok = False
+            raise
+        finally:
+            # The SYNC slot release runs first, outside any shield: it cannot be
+            # interrupted, and a long stream must hold its concurrency slot for
+            # the whole body (the chat path's release_slot contract).
+            release()
+            await finalize()
+
+    # The response-layer backstop: (a) the slot is returned on EVERY exit,
+    # including a cancellation during http.response.start; (b) when the body
+    # generator never started, finalize() still closes the upstream and writes
+    # the ledger row — otherwise the spend would be invisible and the upstream
+    # connection leaked. The finalizer is idempotent, so the generator's own
+    # call stays authoritative.
+    return _ResponsesStreamingResponse(
+        relay(),
+        status_code=resp.status_code,
+        media_type="text/event-stream",
+        headers=out_headers,
+        release_slot=release,
+        finalize=finalize,
+        was_started=lambda: body_started,
+    )
+
+
+@router.post("/responses")
+async def responses_passthrough(
+    request: Request,
+    key: KeyRecord = fastapi.Depends(require_scope("proxy")),
+) -> Response:
+    """OpenAI Responses API passthrough (stateless subset; see the module notes).
+
+    Control plane: key auth, model ACL, budget/rate/concurrency gates, endpoint
+    pick with the breaker, and the immutable usage ledger — settled from the
+    upstream's own usage. Not provided (chat-shaped machinery): the relay,
+    guardrails, canonical capture, response cache, X-PCAI-Continue and agent
+    profiles. Model groups and the `routing` pseudo-models are chat-only paths
+    and are not resolved here.
+    """
+    request_id = uuid.uuid4().hex
+    started = time.monotonic()
+    off_base = offpeak.key_fraction(key)  # profile fraction ?? env default
+
+    body = await _json_body(request)  # bounded read (413) + JSON parse (400)
+    if not isinstance(body, dict) or "model" not in body or "input" not in body:
+        raise fastapi.HTTPException(400, "responses request must be a JSON object with 'model' and 'input'")
+    model = str(body["model"])
+    _check_model_allowed(key, model)
+    _refuse_unsupported_responses(body)
+
+    pool = model_router.pool(model)
+    if pool is None:
+        raise fastapi.HTTPException(404, f"model {model!r} is not registered")
+    if not serves_chat(model):
+        raise fastapi.HTTPException(400, f"model {model!r} is not a chat endpoint")
+
+    est_prompt = _responses_prompt_tokens(body)
+    est_tokens = _estimate_responses_tokens(body)
+    gate = await _run_gates(key, model, est_tokens, "responses", request_id, started)
+    # The concurrency slot is released ONCE. Non-streaming: after the call.
+    # Streaming: ownership passes to the generator's finally, because this
+    # handler returns long before the body is consumed — releasing here would
+    # let a long-lived stream bypass max_concurrent (the chat path's
+    # release_slot contract). A failure BEFORE the StreamingResponse exists
+    # releases here.
+    release = _once(lambda: _release_in_flight(key.id))
+    ep = pool.pick()
+    if ep is None:
+        # Same posture as the chat path: an admitted request that finds no
+        # healthy endpoint still writes a zero-token error row — a refusal
+        # must be visible in the ledger, not silently dropped — and releases
+        # the concurrency slot it took at the gate.
+        latency = _latency_ms(started)
+        await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+        _log_request(key.key_prefix, model, None, "error", latency, request_id)
+        release()
+        raise fastapi.HTTPException(503, f"no healthy upstream for model {model!r}")
+    if body.get("stream"):
+        try:
+            return await _forward_responses_stream(
+                pool,
+                ep,
+                body,
+                key,
+                model,
+                est_prompt,
+                request_id,
+                started,
+                gate,
+                off_base,
+                release,
+            )
+        except BaseException:
+            release()
+            raise
+    try:
+        return await _forward_responses_json(
+            pool,
+            ep,
+            body,
+            key,
+            model,
+            est_prompt,
+            request_id,
+            started,
+            gate,
+            off_base,
+        )
+    finally:
+        release()
 
 
 @router.get("/models")

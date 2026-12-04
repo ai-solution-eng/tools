@@ -21,7 +21,7 @@
 #   Run storage: persistence.* (PVC keeps run artifacts across pod updates)
 #   Targets: bench.suggestions / bench.prometheusUrl (GPU telemetry join)
 #   Egress: proxy.http|https|noProxy — each key wired only when non-empty
-#   PCAI: pcai.enabled / kyverno.enabled / ezua.authorizationPolicy
+#   PCAI: kyverno.enabled / ezua.authorizationPolicy
 
 # ============================================================================
 # Deployment
@@ -119,14 +119,6 @@ resources:
 # Controls proxy / no_proxy for the estimator's outbound fetches (huggingface.co
 # config.json); each key is injected only when non-empty, like ModelDownloader.
 proxy: {}
-
-# ============================================================================
-# PCAI Feature Gate
-# ============================================================================
-
-# Set explicitly — PCAI features no longer follow proxy config.
-pcai:
-  enabled: false
 
 # Pass-through env: BENCH_MAX_CONCURRENT_RUNS, BENCH_MAX_RUN_SECONDS,
 # BENCH_CATALOG_PATH, HF_TOKEN (gated repos like CohereLabs).

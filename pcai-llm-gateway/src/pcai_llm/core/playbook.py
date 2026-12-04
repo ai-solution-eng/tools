@@ -990,13 +990,7 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
             # procedure are exactly what must not reach the preamble, but the
             # block has to say that something was withheld and why, or an
             # operator sees a known playbook simply never appear.
-            lines.append(
-                "- TASK: "
-                + signature
-                + _evidence_label(record)
-                + _id_label(record)
-                + _stale_label(record)
-            )
+            lines.append("- TASK: " + signature + _evidence_label(record) + _id_label(record) + _stale_label(record))
             rendered += 1
             continue
         lines.append("- TASK: " + signature + _evidence_label(record) + _id_label(record))

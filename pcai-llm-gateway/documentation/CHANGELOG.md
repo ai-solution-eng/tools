@@ -5,6 +5,183 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-03 — /v1/responses: stateless passthrough
+
+`POST /v1/responses` answered a deliberate `501` (`responses_api_unsupported`)
+because the upstream could not serve the surface: SGLang's array-form input
+validation (sglang#17853) and custom function tools (sglang#13292) were open,
+so a facade would have translated every request into a shape the model server
+rejected. SGLang v0.5.23 closed both. The route is now a STATELESS
+PASSTHROUGH to an upstream that implements the Responses API, with the
+gateway's control plane intact — key auth, `allowed_models` ACL,
+budget/rate/concurrency gates, endpoint pick with the breaker, one immutable
+ledger row — and WITHOUT the chat-shaped machinery, which is built on
+chat.completion chunk shapes and is deliberately not re-implemented here.
+Request and response bytes are relayed untouched apart from the model name.
+
+### Live verification (SGLang v0.5.23 on G2, 2026-12-03)
+
+Probed through the gateway's own registered endpoints, presenting the
+endpoint credential the forward path presents (the KServe front 403s a bare
+probe), across all three registered chat models:
+
+- minimal `{"model", "input": "..."}`; array input in BOTH forms
+  (`input_text` content parts and `{"role", "content": "<str>"}`);
+  `instructions` + `max_output_tokens`;
+- a client-executed `function` tool returns a `function_call`, and the
+  `function_call` + `function_call_output` round-trip answers in text;
+- streaming emits `response.created` … `response.completed` with `usage`;
+- `store: true` is accepted and IGNORED (the returned id is not resumable)
+  and `previous_response_id` answers 400 — the upstream response store is
+  off;
+- the same host accepts the registered POOL name on
+  `/v1/chat/completions` but 404s it on `/v1/responses`, which validates
+  strictly against the SERVED id.
+
+### The served-id rewrite (pool name vs served id)
+
+The gateway registers POOL names; SGLang serves the SERVED id. Because
+`/v1/responses` validates `model` strictly, the wire body is rewritten to the
+served id learned from the endpoint's own `/models` card —
+`core.context_window` now also reads `data[].id` (`read_served_id` /
+`served_id` / `remember_served_id`) in the SAME probe that learns
+`max_model_len`, so the id is learned by the registry refresh (and the
+housekeeping stale sweep) the deployment already runs. An unlearned card
+falls back to the pool name and warns once per endpoint per process; the
+upstream's 404 then names the mismatch instead of being masked.
+
+### Refusals: stateful fields and hosted tools
+
+- `store: true`, `previous_response_id`, `background` → **400**
+  `detail.code = "responses_stateful_unsupported"` (`detail.param` names the
+  field). The upstream store is disabled: a 200 that pretends to store a
+  conversation and dies on turn two is the worst possible posture.
+- tools — an ALLOWLIST of client-executed `function` and `custom` tools.
+  Every other type (hosted: `web_search`, `computer_use_preview`,
+  `file_search`, `image_generation`, `code_interpreter`, `local_shell`,
+  `mcp`, and dated variants) and any non-list `tools` value → **400**
+  `responses_tool_unsupported`. A hosted tool would execute on the upstream
+  under the gateway's credential, outside the key's ACL; an allowlist is used
+  because new hosted types keep appearing.
+- Both fire before the upstream call and before any ledger row: a pre-
+  admission refusal must not look like spend.
+
+### Ledger settle
+
+One row per ATTEMPT, `endpoint='responses'` — a transport failure settles a
+zero-token `error` row before the single retry, exactly like the chat
+failover walk, and the served attempt settles the usage row — settled from the
+upstream's own usage: the JSON `usage` object or the terminal
+`response.completed` / `response.incomplete` SSE
+event (`input_tokens`, `output_tokens`,
+`input_tokens_details.cached_tokens`). An incomplete stream (client
+disconnect, mid-stream upstream error) settles the pre-call prompt estimate
+with `status='error'`, so a cut stream is never silently free; `cached_tokens`
+and the off-peak `billing_fraction` ride the row. A transport failure is
+retried once on another healthy endpoint (no bytes produced yet); a non-2xx
+answer is relayed untouched with its real status and body, and the breaker
+records the real outcome. The streaming relay is byte-faithful and sets
+`Cache-Control: no-cache`.
+
+### Deliberately not provided
+
+The tool relay, guardrails, canonical capture, the response cache,
+`X-PCAI-Continue` (result-only continuation), agent profiles, and model
+groups / `routing` pseudo-models. All of them are built on chat.completion
+chunk shapes; re-implementing each for a second wire format would be a second
+implementation, not a passthrough.
+
+### Tests and docs
+
+`tests/test_responses_proxy.py` (37 tests) and `tests/test_responses_proxy_adversarial.py`
+(77 independent contract tests, written from the contract) pin the behaviour: served-id
+rewrite and pool-name fallback, both refusal families, ACL/registration/
+breaker, JSON and SSE settle, the estimate floor on an incomplete stream, and
+the pure helpers (estimator, usage guard, chunk-boundary-safe SSE parser, both
+`/models` card shapes). The old 501 test became
+`test_responses_api_requires_auth` in `tests/test_proxy.py`: the real route is
+a normal proxy route and 401s without a key (the 501 fired before auth).
+Docs: `documentation/API.md` § 2.11, `documentation/FEATURES.md` § Responses
+API passthrough.
+
+## 2026-12-03 — cost as a routing input, and a default price for the model nobody priced
+
+Two gaps, one theme: the gateway could price a request but could not REASON
+about price, and a model registered without a price row billed nothing at all.
+
+### Cost preference — `cost_weight` (none | low | medium | high)
+
+The router could see a candidate's price (it has been appended to the decision
+model's option text since the criteria channel landed) but nothing told it how
+much that price mattered, and the HEURISTIC path — the one every deployment runs
+by default — had no cost term at all.
+
+- **`routing_config.cost_weight`** (Routing panel → "Cost preference", default
+  `none` = the pre-existing behaviour, byte-identical). One level, two
+  consumers, so the two engines cannot be told different preferences for the
+  same request:
+  - **heuristics**: `model_routing.COST_WEIGHT_SCALE` scales the complexity
+    score BEFORE the tier mapping (none 1.0, low 0.85, medium 0.6, high 0.4).
+    Scaling the score — rather than shifting the chosen position — keeps every
+    invariant: the pick stays inside the profile's floor..ceiling window, the
+    availability walk is unchanged, and a genuinely huge request stays at the
+    ceiling (0.4× of 200k tokens is still far above tier2). The operator's
+    `routing_min_model` floor is never violated.
+  - **decision model**: the level rides the state as
+    `request.cost_preference` (omitted at `none`, so a model can tell "the
+    caller asked for something" from "no preference expressed"), and the
+    shipped prompt gains rule 7 telling it what to do with it. The rule is a
+    PREFERENCE, never a licence to serve a model that cannot do the work.
+- **`X-PCAI-Cost-Weight` request header** overrides the fleet default for ONE
+  chat request. An unknown value is ignored with one WARNING per process
+  (a header typo must not fail a request) and falls back to the fleet default.
+- The ledger reason names the bias (`prompt_tokens<tier2+cost_high`), so a
+  model that looks "too cheap" for its prompt is explained by the row instead
+  of being indistinguishable from a heuristic bug.
+- It needs PRICED models: an unpriced candidate carries no cost for the router
+  to weigh, which is the second half of this cut.
+
+### Per-model-TYPE default prices — `cost_defaults_enabled`
+
+A model with no `model_costs` row ledgers `cost_usd` NULL, and every USD
+budget SUM ignores NULL — so the model consumes no budget at all. The existing
+`cost_fallback_per_m` answers that with ONE flat token rate, which a mixed
+fleet cannot use: a chat model and an embedder differ by an order of magnitude,
+and a voice model is priced per second.
+
+- **`settings.models.costDefaultsEnabled`**
+  (`PCAI_LLM_COST_DEFAULTS_ENABLED`, chart `settings.models.costDefaultsEnabled`,
+  **default false**). OFF is the historical NULL/fallback path byte-identically;
+  this is a billing-behaviour change (models that consumed no USD budget start
+  consuming one, which can 429 a tenant after an upgrade), so it is opt-in like
+  every other behaviour knob.
+- **`model_cost_defaults` table + shipped rates in code**
+  (`core.costs.DEFAULT_RATES_BY_TYPE`): chat 0.15 in / 1.0 out / 0.03 cached
+  per 1M tokens, embedding 0.02 in, reranker 0.10 in, decision 0.05 in /
+  0.005 cached, voice 20 per 1M seconds. The DB holds OVERRIDES only, so the
+  console always shows a complete table, deleting an override returns that type
+  to the SHIPPED rate (never to "unpriced"), and no seed INSERT at boot means a
+  deleted override is not resurrected on restart.
+- **Precedence, most specific first:** exact `model_costs` row → the model's
+  registry model_type default → `cost_fallback_per_m` → NULL.
+- **Units are honoured, never converted**: a `second`-priced default is applied
+  only by `compute_units` when the billed unit matches; the token path skips it
+  rather than fabricating a conversion. `stored_unit()` reports the DEFAULT's
+  unit, so the settle path's token-estimate branch keeps billing a defaulted
+  model instead of taking the unit path and NULLing it.
+- **Admin**: `GET|POST /admin/costs/defaults`, `DELETE
+  /admin/costs/defaults/{model_type}` (clears an override), console "Default
+  prices by model type" with a source column (shipped|override) and the live
+  list of models currently covered. `GET /admin/costs` keeps its pinned shape.
+- **Reporting**: the startup unpriced WARNING now SPLITS the two cases — models
+  covered by a default are named with the type they bill at, and only the
+  genuinely NULL ones are called UNPRICED.
+- **Route-ordering fix**: `DELETE /admin/costs/{model_name:path}` matches any
+  suffix, so it is now declared AFTER `/costs/defaults/*` — the defaults DELETE
+  was otherwise unreachable (it parsed as a model name). Pinned by a test.
+- Tests: `tests/test_cost_defaults.py` (30 cases), `tests/test_cost_weight.py`
+  (26), plus the admin round-trip cases in `tests/test_routing_config.py`.
+
 ## 2026-12-02 — remote model endpoints: an explicit egress proxy (audit L-1 amendment)
 
 The gateway could not use a model endpoint outside its own cluster when the
@@ -2021,7 +2198,8 @@ them bind, covers the path that carries the traffic, and puts refusals in the ev
   gateway's chat-completions-shaped relay machinery). An Agents-SDK client gets a
   machine-readable pointer to `/v1/chat/completions`; the refusal fires before auth so
   the shape is identical for every client. Responses facade = planned translation
-  project.
+  project. **SUPERSEDED 2026-12-03** — the route is now a stateless passthrough
+  (see the top entry); SGLang v0.5.23 closed both upstream gaps.
 
 - **Distiller reliability knobs (2026-10-10): `distillerGateBackoffS` (skip
   backoff) and `distillerRawFallback` (raw-transcript fallback on a failed

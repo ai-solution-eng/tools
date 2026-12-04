@@ -90,7 +90,7 @@ Optional groups — the default is already sane; touch a group when your site ne
 - **Serving control** — `mlis.*`: the MLIS API URL, TLS verification, the writes gate and the token source for the Packaged Models and Deployments tabs (§2.1).
 - **Inventory** — `downloadList.*`: scanner image, auto-scan switch and interval.
 - **Debug** — `debugPod.*`: the inspection shell's image, PVC override, TTL.
-- **PCAI gates** — `pcai.enabled` (**defaults to false — set it true explicitly on PCAI**; it no longer follows any other flag), `kyverno.enabled` (keep true), `ezua.authorizationPolicy.*`.
+- **PCAI gates** — `kyverno.enabled` (keep true), `ezua.authorizationPolicy.*`.
 - **Boilerplate** — `resources`, `service.*`, `nameOverride`/`fullnameOverride`: standard Kubernetes knobs, same meaning as in any chart.
 
 ### 2.1 The `mlis:` block
@@ -137,7 +137,8 @@ Notes:
 - **Resource names follow the chart name.** Rendered objects are `<release>-model-manager*` (they were `<release>-model-downloader*`). An in-place upgrade prunes the old-name objects, and the catalog PVC is chart-owned with no keep annotation: export the catalog JSON first if you edited it — the new PVC re-seeds from `catalog.githubUrl`.
 - **Rollback:** re-import the previous chart version and re-apply your values. Downloaded models live on `models-pvc` / S3 and survive app downgrades. Two caveats after the rename: an older app selects `managed-by=model-downloader` only, so Jobs created by this release are invisible to it until it is rolled forward again; and the old chart points at the old image repo (`ghcr.io/ai-solution-eng/model-downloader`), which the rename does not delete — keep that package published for rollback.
 - **Uninstall:** delete the app in PCAI. The release's Deployment, Service, VirtualService, AuthorizationPolicy, RBAC, ConfigMaps and CronJob go with it. **Downloaded models stay** on `models-pvc` and in S3 — intentional; deleting weights is a separate, audited act. The `aioli-db-password` Secret is untouched. Finished Jobs have already self-cleaned via `ttlSecondsAfterFinished`. The catalog PVC and its entries go with the release — export the catalog JSON first if you need it elsewhere.
-- **Migrating from `hpe_proxies` (removed flag):** proxy env is now the per-key `proxy:` dict — each key wired only when non-empty; `pcai.enabled` no longer follows any proxy flag and **defaults to false — set it explicitly**; `downloader.hf.verifyTls` defaults to verify-on, so the TLS bypass happens only with an explicit `false`.
+- **Migrating from `hpe_proxies` (removed flag):** proxy env is now the per-key `proxy:` dict — each key wired only when non-empty; `downloader.hf.verifyTls` defaults to verify-on, so the TLS bypass happens only with an explicit `false`.
+- **`pcai.enabled` removed:** the flag was inert — no template, helper or app code read it once proxy detection was dropped. A values document that still sets it is harmless (unknown keys are ignored); delete the key when convenient.
 
 ### Plain Helm (developer path — not the PCAI path)
 

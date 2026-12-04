@@ -17,7 +17,7 @@
 #   Run storage: persistence.* (an RWX class enables replicaCount > 1)
 #   Targets: bench.suggestions (the UI combobox) / bench.prometheusUrl
 #   Egress: proxy.* — proxied site; in-cluster targets stay in noProxy
-#   PCAI: pcai.enabled / kyverno.enabled (off here) / ezua.authorizationPolicy
+#   PCAI: kyverno.enabled (off here) / ezua.authorizationPolicy
 
 replicaCount: 1
 
@@ -147,14 +147,6 @@ proxy:
   http: http://proxy.corp.example:8080
   https: http://proxy.corp.example:8080
   noProxy: .cluster.local,.svc,.svc.cluster,.svc.cluster.local,10.0.0.0/8,127.0.0.1,localhost
-
-# ============================================================================
-# PCAI Feature Gate
-# ============================================================================
-
-# Set explicitly — PCAI features no longer follow proxy config.
-pcai:
-  enabled: true
 
 extraEnv: {}
 

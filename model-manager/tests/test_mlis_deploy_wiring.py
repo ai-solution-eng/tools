@@ -76,7 +76,7 @@ DEPLOYMENTS = [
 CREATE_BODY = {
     "model_id": "model-uuid",
     "model": "qwen3.8-27b.v16",
-    "name": "qwen3.8-27b",
+    "name": "qwen-38-27b",
     "namespace": "project-user-x",
     "project": "user-x",
     "authentication_required": False,
@@ -123,8 +123,10 @@ def _wire(monkeypatch, upstream, *, writes=True, enabled=True, api_url=API):
     """
     monkeypatch.setattr(md, "MLIS", replace(md.MLIS, enabled=enabled, api_url=api_url, writes_enabled=writes))
 
-    def factory(config, token, transport=None):
-        return RealMlisClient(config, token, transport=httpx.MockTransport(upstream))
+    def factory(config, token, transport=None, read_token=""):
+        return RealMlisClient(
+            config, token, transport=httpx.MockTransport(upstream), read_token=read_token
+        )
 
     monkeypatch.setattr(md, "MlisClient", factory)
     return upstream
@@ -427,13 +429,18 @@ def test_create_sends_the_camel_case_body_upstream(client, monkeypatch, upstream
     assert request.method == "POST"
     assert str(request.url) == f"{API}/api/v1/deployments"
     sent = upstream.bodies[0]
-    assert sent["name"] == "qwen3.8-27b"
+    assert sent["name"] == "qwen-38-27b"
     assert sent["namespace"] == "project-user-x"
     # model_id wins over the name: only the id pins WHICH version deploys.
     assert sent["model"] == "model-uuid"
     assert sent["security"] == {"authenticationRequired": False}
     assert sent["autoScaling"] == {"minReplicas": 1, "maxReplicas": 2, "metric": "rps", "target": 0}
-    assert sent["canaryTrafficPercent"] == 100.0
+    assert sent["canaryTrafficPercent"] == 100
+    # MLIS's reader parses integer literals only, so the raw bytes must carry
+    # no float literal for either number: 0.0 there is a parse error, not a
+    # bad value, and it reads as 'expected comma after object element'.
+    assert b'"target":0.0' not in request.content
+    assert b'"canaryTrafficPercent":100.0' not in request.content
     assert sent["goalStatus"] == "Ready"
     assert sent["environment"] == {"HF_HOME": "/mnt/hf"}
     assert sent["arguments"] == ["--max-model-len", "8192"]
@@ -448,6 +455,90 @@ def test_create_rejects_a_missing_name(client, monkeypatch, upstream):
     response = client.post("/api/mlis/deployments", json={"model_id": "m1", "namespace": "ns"}, headers=AUTH)
     assert response.status_code == 400
     assert "name is required" in response.json()["detail"]
+    assert upstream.calls == []
+
+
+def test_create_rejects_a_fractional_target(client, monkeypatch, upstream):
+    # MLIS cannot parse a fractional number at all, so the app refuses it with
+    # the field named instead of sending a body MLIS reads as malformed JSON.
+    _wire(monkeypatch, upstream)
+    body = {**CREATE_BODY, "auto_scaling": {"min_replicas": 1, "max_replicas": 2, "target": 0.5}}
+    response = client.post("/api/mlis/deployments", json=body, headers=AUTH)
+    assert response.status_code == 400
+    assert "autoscaling target must be a whole number" in response.json()["detail"]
+    assert upstream.calls == []
+
+
+def test_required_gpus_reads_the_catalog_entry():
+    # The catalog entry is the only place that records how many GPUs the recipe
+    # reserves; the deployment's model string is "<entry name>.v<N>".
+    entry = md.catalog.add({"name": "preflight-model", "resource_request_gpu": "4"})
+    try:
+        assert md._required_gpus({"model": "preflight-model.v7"}) == 4
+        assert md._required_gpus({"model": "unknown-model.v1"}) == 0
+    finally:
+        md.catalog.remove(entry["catalog_id"])
+
+
+def test_create_refuses_a_project_with_no_gpus_free(client, monkeypatch, upstream):
+    # MLIS accepts the deployment and the controller's pod is refused by the
+    # namespace quota: empty namespace, no failure text in the table.  Both
+    # halves are known before the call, so the deploy is refused here.
+    _wire(monkeypatch, upstream)
+    monkeypatch.setattr(md, "_required_gpus", lambda spec: 4)
+
+    async def quota(namespace):
+        return [{"name": "project-quotas", "hard": {"requests.nvidia.com/gpu": "0"}, "used": {}}]
+
+    monkeypatch.setattr(md.k8s_client, "read_resource_quota", quota)
+    response = client.post("/api/mlis/deployments", json=CREATE_BODY, headers=AUTH)
+    assert response.status_code == 400
+    assert "0 GPU(s) free" in response.json()["detail"]
+    assert upstream.calls == []
+
+
+def test_create_allows_a_project_with_enough_gpus(client, monkeypatch, upstream):
+    upstream.handler = _json({"id": "dep-9"}, status=201)
+    _wire(monkeypatch, upstream)
+    monkeypatch.setattr(md, "_required_gpus", lambda spec: 4)
+
+    async def quota(namespace):
+        return [
+            {
+                "name": "project-quotas",
+                "hard": {"requests.nvidia.com/gpu": "8"},
+                "used": {"requests.nvidia.com/gpu": "4"},
+            }
+        ]
+
+    monkeypatch.setattr(md.k8s_client, "read_resource_quota", quota)
+    response = client.post("/api/mlis/deployments", json=CREATE_BODY, headers=AUTH)
+    assert response.status_code == 201
+    assert upstream.calls != []
+
+
+def test_create_fails_open_when_the_quota_cannot_be_read(client, monkeypatch, upstream):
+    # A quota this app cannot read must never block a deploy.
+    upstream.handler = _json({"id": "dep-9"}, status=201)
+    _wire(monkeypatch, upstream)
+    monkeypatch.setattr(md, "_required_gpus", lambda spec: 4)
+
+    async def quota(namespace):
+        raise md.ApiException(status=403)
+
+    monkeypatch.setattr(md.k8s_client, "read_resource_quota", quota)
+    response = client.post("/api/mlis/deployments", json=CREATE_BODY, headers=AUTH)
+    assert response.status_code == 201
+
+
+def test_create_rejects_a_name_that_is_not_a_dns_label(client, monkeypatch, upstream):
+    # A trailing dash is the mistake that produced a deployment MLIS accepted
+    # and the controller could never create; it is a 400 here, before the call.
+    _wire(monkeypatch, upstream)
+    body = {**CREATE_BODY, "name": "deepseek-v41-flash-"}
+    response = client.post("/api/mlis/deployments", json=body, headers=AUTH)
+    assert response.status_code == 400
+    assert "lowercase letters, digits and dashes" in response.json()["detail"]
     assert upstream.calls == []
 
 
@@ -538,7 +629,7 @@ def test_update_keeps_a_zero_canary(client, monkeypatch, upstream):
     response = client.put("/api/mlis/deployments/dep-1", json={"canary_traffic_percent": 0}, headers=AUTH)
     assert response.status_code == 200
     body = upstream.bodies[-1]
-    assert body["canaryTrafficPercent"] == 0.0
+    assert body["canaryTrafficPercent"] == 0
     assert body["namespace"] == "project-user-x"
 
 
@@ -618,6 +709,24 @@ def test_deployments_page_renders_the_inventory_hooks(client, monkeypatch):
     for element_id in ("mlis-banner", "mlis-table", "mlis-readonly", "deploy-btn"):
         assert f'id="{element_id}"' in body, element_id
     assert "deployments.js" in body
+
+
+def test_catalog_prefill_does_not_copy_the_model_recipe_into_the_deployment():
+    # The entry's arguments/environment already travelled into the packaged
+    # model at push time.  The deployment's own fields are ADDITIONS to that
+    # recipe (MLIS's Advanced tab appends them to the service command line),
+    # so prefilling them from the entry would send every flag twice.
+    if not PAGE_TEMPLATE.is_file():
+        pytest.skip("templates/deployments.html not written yet (ui zone)")
+    script = (md.BASE_DIR / "static" / "deployments.js").read_text(encoding="utf-8")
+    prefill = script[script.index("function prefillFromEntry") :]
+    prefill = prefill[: prefill.index("\n}")]
+    assert "deployArgs" not in prefill
+    assert "deployEnv" not in prefill
+    # The fields themselves stay: they mirror MLIS's Advanced tab, as additions.
+    page = PAGE_TEMPLATE.read_text(encoding="utf-8")
+    assert "Arguments to add (one per line)" in page
+    assert "Environment to add (KEY=VALUE per line)" in page
 
 
 def test_deployments_table_columns_are_sortable(client, monkeypatch):

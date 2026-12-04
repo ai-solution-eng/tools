@@ -81,6 +81,41 @@ a request was billed IN.
   visible in chargeback, and deliberately OUTSIDE every budget SUM — the
   router's cost of choosing is fleet overhead, not a tenant's spend.
 
+## Default prices for un-priced models (opt-in)
+
+A model with no `model_costs` row ledgers `cost_usd` NULL, and every USD budget
+SUM ignores NULL — so a model nobody priced consumes no budget at all. That is
+the gap `cost_fallback_per_m` half-closes with ONE flat token rate, which a mixed
+fleet cannot use: a chat model and an embedder differ by an order of magnitude,
+and a voice model is priced per second.
+
+- **`settings.models.costDefaultsEnabled`** (env
+  `PCAI_LLM_COST_DEFAULTS_ENABLED`, **default false**): when ON, a model with no
+  price row bills at its registry **model_type**'s default rate. OFF is the
+  historical NULL/fallback path byte-identically — this is a billing-behaviour
+  change (models that consumed no USD budget start consuming one, which can 429
+  a tenant after an upgrade), so it is opt-in like every other behaviour knob.
+- **Shipped rates** (`core.costs.DEFAULT_RATES_BY_TYPE`, per 1M units):
+  chat 0.15 in / 1.0 out / 0.03 cached; embedding 0.02 in; reranker 0.10 in;
+  decision 0.05 in / 0.005 cached; voice 20 per 1M **seconds**. Embedding,
+  rerank and decision models emit no completion tokens, so their output rate is
+  0 — no fabricated completion charge.
+- **The table holds OVERRIDES, the code holds the rates.** The console
+  (Usage & cost → "Default prices by model type") shows the EFFECTIVE table with
+  a `source` column (`shipped` | `override`); clearing an override returns that
+  type to the shipped rate — it never leaves the type unpriced, and no seed
+  INSERT at boot means a cleared override is not resurrected on restart.
+- **Precedence, most specific first**: exact `model_costs` row → the model's
+  type default → `cost_fallback_per_m` → NULL.
+- **Units are honoured, never converted**: a `second`-priced default is applied
+  only when the billed unit matches (the same guard a real row gets);
+  `stored_unit()` reports the default's unit, so the settle path's
+  token-estimate branch keeps billing a defaulted model instead of NULLing it.
+- **Visibility**: the startup warning splits the two cases — models covered by a
+  default are named with the type they bill at, and only the genuinely NULL ones
+  are called UNPRICED. `GET /admin/costs/defaults` reports `enabled`, the
+  effective table and the live `covered` list.
+
 ## Rate limits
 
 Independent of budgets: **fixed-window RPM/TPM per key** in the
@@ -1747,6 +1782,23 @@ get wrong, and the failure mode is silent (an unauthenticated probe just
   for that virtual model (never raises) — the static complement of live
   context-window discovery (§ below).
 
+- **Cost preference** (`routing_config.cost_weight`: `none` default |
+  `low` | `medium` | `high`; per-request override
+  `X-PCAI-Cost-Weight`): how much a candidate's PRICE weighs in the pick. One
+  level feeds both engines so they cannot disagree for one request — the
+  heuristics scale the complexity score before the tier mapping
+  (1.0 / 0.85 / 0.6 / 0.4, so `high` lands a request one or two rungs cheaper),
+  and the decision model receives `request.cost_preference` in its state
+  (omitted at `none`) with a rule in the shipped prompt. It re-ranks INSIDE the
+  profile's floor..ceiling window: it can never route below `routing_min_model`,
+  never pulls a genuinely huge request off the ceiling (0.4× of 200k tokens is
+  still far above the tier-2 cut), and never bypasses the availability walk.
+  It needs PRICED candidates — an unpriced model carries no cost to weigh — and
+  the served row's routing reason names the bias
+  (`prompt_tokens<tier2+cost_high`) so the ledger explains a pick that looks
+  cheaper than its prompt. An unrecognised header value is ignored with one
+  WARNING (a header typo must not fail a request) and the fleet default applies.
+
 ## Session memory distiller
 
 > **Configuring memory?** Start with [MEMORY.md](MEMORY.md) — the end-to-end
@@ -2204,6 +2256,64 @@ existing contracts so every hop is governed the same way.
   call settles one `endpoint='rerank'` ledger row. No response cache — a
   score vector is tied to one (query, doc-set) pair.
 
+## Responses API passthrough (`POST /v1/responses`)
+
+The OpenAI Responses API is served by SGLang, but it was not reachable
+through the gateway: the route answered a deliberate `501` because the two
+upstream blockers of the day — array-form input validation (sglang#17853)
+and custom function tools (sglang#13292) — were open. SGLang v0.5.23 closed
+both, so the route is now a stateless passthrough to an upstream that
+implements the Responses API, with the gateway's control plane intact (key
+auth, `allowed_models` ACL, budget/rate/concurrency gates, endpoint pick with
+the breaker, one immutable ledger row) and WITHOUT the chat-shaped machinery.
+What is relayed is the caller's own body and the upstream's own bytes: the
+only rewrite is the model name.
+
+- **Served-id rewrite (why `model` cannot simply be forwarded)**: SGLang
+  validates `/v1/responses` strictly against the SERVED id — an unknown name
+  is a 404 — while `/v1/chat/completions` accepts the registered POOL name.
+  The route sends the served id learned from the endpoint's own `/models`
+  card (`core.context_window.read_served_id`, the same probe that learns
+  `max_model_len`), falling back to the pool name with one WARNING per
+  endpoint per process until a card has been probed — the upstream's 404 then
+  names the mismatch instead of being masked.
+- **Stateful requests are refused, never half-served**: the upstream response
+  store is disabled (`store: true` is accepted and ignored;
+  `previous_response_id` is a 400), so `store: true`, `previous_response_id`
+  and `background` are **400** `responses_stateful_unsupported` before the
+  upstream is called. A 200 that pretends to store a conversation and dies
+  on turn two is the worst posture available.
+- **Only client-executed tools are relayed — an ALLOWLIST**: `function`
+  and `custom` tools pass through; every other `tools` entry (hosted tools —
+  `web_search`, `computer_use_preview`, `file_search`, `image_generation`,
+  `code_interpreter`, `local_shell`, `mcp`, and their dated variants) is
+  **400** `responses_tool_unsupported`, as is a `tools` value that is not a
+  list of tool objects. A hosted tool would execute on the UPSTREAM under the
+  gateway's credential, outside every key-level control, and new types keep
+  appearing — a denylist would lag. A `function` tool's `function_call`
+  goes back to the client and its `function_call_output` back up, exactly as
+  the stateless API defines.
+- **Ledger settle**: one `endpoint='responses'` row per ATTEMPT — a
+  transport failure settles a zero-token `error` row before the single retry
+  (the chat failover walk's precedent); the served attempt is priced from
+  the upstream's own usage — the JSON `usage` object or the terminal
+  `response.completed` / `response.incomplete` SSE event (`input_tokens` / `output_tokens` /
+  `input_tokens_details.cached_tokens`). An incomplete stream (client
+  disconnect, mid-stream failure) settles the pre-call prompt estimate with
+  `status='error'`, so a cut stream is never silently free; `cached_tokens`
+  and the off-peak `billing_fraction` ride the row.
+- **Deliberately not provided**: the tool relay, guardrails, canonical
+  capture, the response cache, `X-PCAI-Continue` (result-only continuation),
+  agent profiles, and model groups / `routing` pseudo-models. Every one of
+  them is built on chat.completion chunk shapes; re-implementing each for a
+  second wire format would be a second implementation, not a passthrough.
+- **Transport honesty**: a transport failure (never a 4xx/5xx answer) is
+  retried once on another healthy endpoint — no bytes have been produced, so
+  the retry cannot duplicate a stream; a non-2xx answer is relayed untouched
+  so the caller's SDK sees the upstream's real error. Streaming is
+  byte-faithful with `Cache-Control: no-cache`, and the breaker records the
+  real outcome. Contract detail: [API.md](API.md) § 2.11.
+
 ## Admin mutation audit trail
 
 The control-plane twin of the usage ledger: the ledger answers "what did
@@ -2239,7 +2349,7 @@ prior release), existing tables untouched.
 | `budgets` | Token budgets: (key, model-or-`'*'`, period ∈ day/week/month/quarter/year, `limit_tokens`) — UNIQUE per triple. |
 | `cost_budgets` | USD cost budgets, parallel shape (`limit_usd`); gate-checked POST-PAID alongside the token budgets (`spent >= limit` — the in-flight request's cost is only known after the response, so overshoot is bounded by one response), and INERT for an unpriced model (`cost_usd` NULL contributes nothing to the SUM). |
 | `model_costs` | Per-model USD prices (input/output/cached per 1M tokens) that price `usage_ledger.cost_usd` at request time; absent row = unpriced (cost NULL). |
-| `usage_ledger` | One immutable row per request outcome: key, model, `endpoint` (`chat|embeddings|mcp:<server>:<tool>|chat:guardrail`), prompt/completion/total/cached tokens, `cost_usd`, `status` (`ok|error|cache_hit|budget_exceeded|rate_limited|guardrail_blocked`), latency, request id, `billing_fraction`, `guardrail_events` JSONB, complexity-routing audit columns (`routing_policy/ceiling/served/reason`, stamped on pseudo-model requests under shadow/active only). Indexed `(key_id, ts DESC)` and `(key_id, model, ts DESC)`. |
+| `usage_ledger` | One immutable row per request outcome: key, model, `endpoint` (`chat|embeddings|responses|mcp:<server>:<tool>|chat:guardrail`), prompt/completion/total/cached tokens, `cost_usd`, `status` (`ok|error|cache_hit|budget_exceeded|rate_limited|guardrail_blocked`), latency, request id, `billing_fraction`, `guardrail_events` JSONB, complexity-routing audit columns (`routing_policy/ceiling/served/reason`, stamped on pseudo-model requests under shadow/active only). Indexed `(key_id, ts DESC)` and `(key_id, model, ts DESC)`. |
 | `rate_windows` | Fixed-window RPM/TPM counters (PK key + window_start); pruned opportunistically. |
 | `model_endpoints` | Pool entries per virtual model name (priority/weight/`model_type`, by-ref `api_key_secret` or Fernet `auth_token_enc`). |
 | `mcp_servers` | Federated server registry (name, URL, static headers by-ref, auth modes, `tool_policy` + allowlist, `priority` — lower = preferred, orders listing + failover, enabled). |
@@ -2275,7 +2385,7 @@ The full method/path/auth/body/response reference now lives in
 
 | Group | Endpoints | Auth |
 |---|---|---|
-| Proxy | `POST /v1/chat/completions` (+ relay), `POST /v1/embeddings`, `GET /v1/models`, `GET /v1/usage`; `POST /v1/responses` = deliberate **501** (not implemented; SGLang upstream gaps #17853/#13292 — facade planned) | virtual key, `proxy` (501 needs none) |
+| Proxy | `POST /v1/chat/completions` (+ relay), `POST /v1/embeddings`, `GET /v1/models`, `GET /v1/usage`, `POST /v1/responses` (stateless passthrough — § Responses API passthrough) | virtual key, `proxy` |
 | Conversations | `/v1/conversations` CRUD (5 routes) | virtual key |
 | Client tool dispatch | `POST /v1/dispatch/register`, `GET /v1/dispatch/poll`, `POST /v1/dispatch/result`, `GET /v1/dispatch/offer` | virtual key; routes exist only when `PCAI_LLM_CLIENT_TOOL_DISPATCH=true` (404 while off) |
 | Enrollment | `POST /v1/enroll` | none (the code IS the credential) |

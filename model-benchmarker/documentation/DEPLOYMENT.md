@@ -213,7 +213,6 @@ the pod fails without it; the rest degrade to the stated default.
 | Key | Default | Meaning |
 |---|---|---|
 | `kyverno.enabled` | `false` | Optional ClusterPolicy restamping the `hpe-ezua` labels at admission (`background: false`); needs cluster-admin and changes nothing the static labels already do |
-| `pcai.enabled` | `false` | Explicit flag for PCAI-flavoured integrations; no longer follows proxy config (per-key, see below) |
 | `proxy.http` / `proxy.https` / `proxy.noProxy` | empty | Corporate egress proxy, wired per-key into the ConfigMap — but only `.noProxy` (→ `no_proxy`/`NO_PROXY`) and `.https` (→ `https_proxy`/`HTTPS_PROXY` *and* `http_proxy`/`HTTP_PROXY`) render; **`.http` is accepted in values but no template reads it** (drift, flagged in the wave report). Each key renders only when non-empty — direct egress leaves `proxy: {}` and no proxy env exists. `noProxy` pre-seeds in-cluster ranges so benchmark traffic never traverses the proxy |
 | `extraEnv` | `{}` | Arbitrary extra env for the container, rendered into the ConfigMap — the sanctioned place for the tuning vars below (`BENCH_MAX_CONCURRENT_RUNS`, `BENCH_MAX_RUN_SECONDS`, `BENCH_CATALOG_PATH`, `HF_TOKEN`) |
 | `podAnnotations` / `nodeSelector` / `tolerations` / `affinity` | empty | Standard scheduling knobs |

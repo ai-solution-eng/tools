@@ -21,7 +21,7 @@
 #   Storage: storage.backend (pvc|s3|both) / downloader.s3Work* / catalog.*
 #   Gates: provenance / gate (ModelScan) / preflight + quota / gc
 #   Egress: proxy.http|https|noProxy — each key wired only when non-empty
-#   PCAI: pcai.enabled / kyverno.enabled / ezua.authorizationPolicy
+#   PCAI: kyverno.enabled / ezua.authorizationPolicy
 
 # ============================================================================
 # Application
@@ -33,7 +33,7 @@ fullnameOverride: ""
 # FastAPI service that serves the UI and submits downloader Jobs.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v3.0.5
+  tag: v3.0.7
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -59,14 +59,6 @@ resources:
 # Each key is wired into the downloader/debug pods and the app only when
 # non-empty; a direct-egress site leaves proxy: {} and renders nothing.
 proxy: {}
-
-# ============================================================================
-# PCAI Feature Gate
-# ============================================================================
-
-# Set explicitly — PCAI features no longer follow proxy config.
-pcai:
-  enabled: false
 
 # ============================================================================
 # Download storage
@@ -402,6 +394,18 @@ mlis:
     name: ""
     namespace: ""
     # Key inside that Secret holding the token.
+    key: "AUTH_TOKEN"
+  # Optional SECOND identity, used for READS only (GETs). A unit whose MLIS
+  # scopes GET /deployments to the caller's project membership shows an
+  # operator nothing outside their own projects -- a deployment they just
+  # created can be missing from the very table that should show it. Point
+  # this at a token that can see the whole unit and the list is complete,
+  # while writes keep forwarding the caller's token so MLIS's audit trail
+  # still names the person who asked. Empty name = reads use the same token
+  # as writes.
+  readTokenSecret:
+    name: ""
+    namespace: ""
     key: "AUTH_TOKEN"
 
 # ============================================================================

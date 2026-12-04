@@ -18,7 +18,7 @@
 #   Storage: storage.backend (pvc|s3|both) / downloader.s3Work* / catalog.*
 #   Gates: provenance / gate (ModelScan) / preflight + quota / gc
 #   Egress: proxy.http|https|noProxy — each key wired only when non-empty
-#   PCAI: pcai.enabled / kyverno.enabled / ezua.authorizationPolicy
+#   PCAI: kyverno.enabled / ezua.authorizationPolicy
 
 # ============================================================================
 # Application
@@ -30,7 +30,7 @@ fullnameOverride: ""
 # FastAPI service that serves the UI and submits downloader Jobs.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v3.0.5
+  tag: v3.0.7
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -60,14 +60,6 @@ proxy:
   https: http://proxy.corp.example:8080
   # Keep cluster-internal traffic (MinIO, MLIS/AIOLI DB, kube API) off the proxy.
   noProxy: ".cluster.local,.svc,.svc.cluster,.svc.cluster.local,10.0.0.0/8,127.0.0.1,localhost"
-
-# ============================================================================
-# PCAI Feature Gate
-# ============================================================================
-
-# Set explicitly — PCAI features no longer follow proxy config.
-pcai:
-  enabled: true
 
 # ============================================================================
 # Download storage

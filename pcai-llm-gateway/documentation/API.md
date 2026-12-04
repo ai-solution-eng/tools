@@ -594,6 +594,82 @@ clients that speak the native shape strip the trailing `/v1` from their
 base_url before posting — the RAG pipeline's `MultiModalReranker` does exactly
 that, and a 404 there would push it back to calling the upstream directly.
 
+### 2.11 `POST /v1/responses` — OpenAI Responses passthrough
+
+Stateless, wire-faithful passthrough of the OpenAI Responses API to an SGLang
+upstream that implements it: the request leaves unchanged apart from `model`
+(below), and the upstream's JSON or SSE bytes come back untouched. The
+control plane is intact — key auth, `allowed_models` ACL, budget / RPM-TPM /
+concurrency gates, endpoint pick with the breaker, and one immutable ledger
+row. NOT provided (all of it built on chat.completion chunk shapes): the tool
+relay, guardrails, canonical capture, the response cache, `X-PCAI-Continue`,
+agent profiles, and model groups / `routing` pseudo-models.
+
+Body must be a JSON object with `model` + `input` (**400** otherwise); body
+cap `PCAI_LLM_MAX_BODY_BYTES` (32 MiB default, 413). `input` may be a string
+or an item array (both forms verified live); `instructions`,
+`max_output_tokens`, `tool_choice` and the other stateless knobs pass through
+untouched. `"stream": true` relays the SSE stream byte-for-byte (terminal
+`response.completed` included) with `Cache-Control: no-cache`.
+
+**Served-id rewrite.** The gateway registers POOL names, but SGLang validates
+`/v1/responses` strictly against the SERVED id (an unknown name is a 404,
+where `/v1/chat/completions` accepts the pool name). The wire body therefore
+carries the served id learned from the endpoint's own `/models` card by
+`core.context_window` (`read_served_id` / `served_id`), in the SAME probe that
+learns `max_model_len` (registry refresh + the housekeeping stale sweep).
+Until a card has been probed the pool name is sent and one WARNING per
+endpoint per process is logged — the upstream's own 404 then names the
+mismatch instead of being masked.
+
+**Refusals (400, before the upstream call and before any ledger row).** The
+upstream response store is DISABLED (`store: true` is accepted and ignored;
+`previous_response_id` is a 400), so stateful requests are refused up front
+rather than half-served:
+
+| Body | `detail.code` | `detail.param` |
+|---|---|---|
+| `store: true`, `previous_response_id`, `background` | `responses_stateful_unsupported` | the offending field |
+| any `tools` entry that is not a `function` or `custom` tool (hosted tools: `web_search`, `computer_use_preview`, `file_search`, `image_generation`, `code_interpreter`, `local_shell`, `mcp`, and any dated variant), or `tools` not being a list of tool objects | `responses_tool_unsupported` | `tools` |
+
+Only client-executed `function` and `custom` tools are relayed. The check is
+an ALLOWLIST, deliberately: hosted tools execute on the upstream under the
+gateway's credential, outside every key-level control, and new hosted types
+(and dated variants) keep appearing — a denylist would lag the thing it is
+supposed to stop.
+
+| Status | When |
+|---|---|
+| 200 | Served (JSON), or the SSE stream opened |
+| 400 | Body not JSON / missing `model`+`input` / stateful field / hosted tool |
+| 403 | Key lacks `proxy`, or model not in `allowed_models` |
+| 404 | Model not registered (an upstream 404 — a wrong served id, for one — is relayed with its own body) |
+| 413 | Body over the cap (declared or chunked) |
+| 429 | Budget exhausted / RPM-TPM exceeded / concurrency cap (`Retry-After` on rate/concurrency) |
+| 502 | Upstream connection failed on the attempt and its one retry |
+| 503 | No healthy endpoint (all in breaker cooldown) / database busy |
+
+**Ledger.** One row per ATTEMPT, `endpoint='responses'`: a transport
+failure settles a zero-token `error` row before the single retry (exactly like
+the chat failover walk), and the served attempt settles from the upstream's own
+usage: the JSON body's `usage` (`input_tokens`,
+`output_tokens`, `input_tokens_details.cached_tokens`) or the terminal
+`response.completed` / `response.incomplete` SSE event's `response.usage`
+(`response.incomplete` is a SUCCESS outcome — `max_output_tokens` / content
+filter — and is billed as such; `response.failed` settles `error` and still
+takes its usage when present). An incomplete stream
+(client disconnect, mid-stream upstream failure) settles the pre-call prompt
+estimate with `status='error'`, so a stream is never silently free; the row
+also carries `cached_tokens` and the off-peak `billing_fraction`. A transport
+failure is retried ONCE on another healthy endpoint (no bytes have been
+produced, so the retry cannot duplicate a stream); a non-2xx answer is
+relayed untouched with its real status and body, and the breaker records the
+real outcome. Response headers: `X-Request-ID`, `X-PCAI-Served-Model` (the
+registered model that answered — the pool name; the upstream served id is not
+exposed), `X-PCAI-Endpoint`, `X-PCAI-Billing: offpeak-<fraction>` when the
+request settles at a discounted fraction, and the gate's
+`X-RateLimit-Remaining-*` / `X-Budget-Warning`.
+
 ---
 
 ## 3. MCP surface (`/mcp`)
@@ -735,7 +811,10 @@ All routes AdminDep-gated.
 | POST | `/admin/costs` | `{model_name, input_per_m, output_per_m, cached_per_m, unit?}` — USD per 1M **units**, where `unit` defaults to `token` and may be `token\|char\|second\|image\|request` (out-of-vocabulary is a 422). A voice model billed by duration is `unit: "second"`. | `{model_name, priced: true}` |
 | GET | `/admin/costs` | — | `{costs: [...all configured prices...], unpriced: [model names with NO price row], unit_mismatch: [...]}` — an OBJECT since 2026-11-10 (it was a bare array; the console accepts both shapes during a rolling upgrade). `unpriced` is the spend-control warning: a model with no `model_costs` row ledgers `cost_usd` NULL, and `SUM(cost_usd * billing_fraction)` ignores NULL — so an unpriced model consumes ZERO of every USD budget. `unit_mismatch` is empty until the unit column exists (see below). |
 | — | `model_costs.unit` | `token\|char\|second\|image\|request` (default `token`) | **Landed 2026-11-10.** `input_per_m`/`output_per_m`/cached_per_m read as USD per 1M **units**, so a TTS model priced per second is `unit='second'`. `token` keeps the legacy per-1M-token arithmetic byte-identical, so every existing row is unaffected. A row whose `unit` does not match the unit its route bills ledgers `cost_usd` **NULL** and is reported (never billed at the wrong rate). `usage_ledger.billable_units`/`unit_kind` record the measured quantity and its provenance (`second`, `char_estimate`, `second_estimate`, `token_estimate`). The routing/decision model now settles its own row with `status='routing'` — priced and visible in chargeback, but deliberately **outside** every token/completion budget SUM. |
-| DELETE | `/admin/costs/{model_name}` | — | `{deleted: bool}` (404 when not priced) — removes the price row; ledger history stays put (costs were computed AND stored per row at request time; removal affects future requests only, which ledger NULL = unpriced). `{model_name:path}` carries slash-containing names ("Qwen/Qwen3.8-27B-FP8") |
+| DELETE | `/admin/costs/{model_name}` | — | `{deleted: bool}` (404 when not priced) — removes the price row; ledger history stays put (costs were computed AND stored per row at request time; removal affects future requests only, which ledger NULL = unpriced). `{model_name:path}` carries slash-containing names ("Qwen/Qwen3.8-27B-FP8"). Declared AFTER `/costs/defaults/*`: the path converter matches any suffix, so a defaults DELETE placed below it would be parsed as a model name |
+| GET | `/admin/costs/defaults` | — | `{enabled, defaults: [{model_type, input_per_m, output_per_m, cached_per_m, unit, source: shipped\|override}], covered: [{model, model_type, unit}]}` — the per-TYPE default price table (what a model with NO price row bills at) plus the live list of models currently billed by it. `enabled` is the deployment knob `PCAI_LLM_COST_DEFAULTS_ENABLED`; `covered` is empty when it is off |
+| POST | `/admin/costs/defaults` | `{model_type: chat\|embedding\|reranker\|decision\|voice, input_per_m, output_per_m, cached_per_m, unit?}` — upserts an OVERRIDE of the shipped rate (same numeric bounds as `/admin/costs`; out-of-vocabulary type/unit is a 422). Never flips the master switch: whether a default bills at all is a deployment decision, so a console write cannot silently start consuming tenants' USD budgets | `{model_type, saved: true, unit}` |
+| DELETE | `/admin/costs/defaults/{model_type}` | — | `{deleted: true}` (404 = unknown type or no override) — clears the override so the SHIPPED rate applies again; it never leaves a type unpriced, which is the state the feature exists to abolish |
 | POST | `/admin/profiles` | `{name, model_order?, budgets? [{model, period, limit_tokens\|limit_usd}], mcp_grants? [{server, tool}], offpeak_fraction? (0–1, null = inherit), routing_policy? (off\|shadow\|active, default off — anything else 422), routing_min_model? (default "" = no downgrade; must be "" or name a model IN `model_order`, else 400), memory? ({provision: bool} — the enrollment-memory preset; null = undeclared), agents? ([agent names] — THREE-STATE: omitted = leave the selection untouched, [] = clear, [names] = replace; an unknown name is a 400)}` — upsert by name, and a **MERGE**: a field the caller OMITS keeps its stored value (this used to rebuild every preset from the body, so a partial POST silently wiped the model order, budgets and grants). Sending an explicit `[]` or `null` still REPLACES or CLEARS that field, and unknown keys already in `defaults_json` survive; each `budgets` entry carries exactly ONE limit kind (`limit_tokens` = token budget → `budgets`, `limit_usd` = dollar budget → `cost_budgets`), period `day\|week\|month`, positive | profile incl. expanded presets (both budget kinds round-trip) + both routing fields + the memory preset |
 | GET | `/admin/profiles` | — | all profiles (cascade + presets + fraction + `routing_policy`/`routing_min_model`); `budgets` round-trips both limit kinds (`limit_tokens` and `limit_usd`) exactly as POST accepted them |
 | POST | `/admin/profiles/{profile_id}/propagate-limits` | — (no body) — EXPLICIT "apply now" for a profile whose limit presets changed: pushes `defaults_json.limits` (`rate_limit_rpm`, `rate_limit_tpm`, `max_concurrent`) onto EVERY non-revoked key of attached users. Only the fields the profile actually presets are written (one it does not declare is left alone), and keys are read per request, so the change is live immediately. 404 unknown profile; 400 when the profile presets no limits at all. Audit `profile.limits.propagate` | `{propagated: <pg tag>, fields: [<written columns>]}` |
@@ -850,7 +929,7 @@ is what `/admin/routing/config` reports as `effective_enabled`.
 |---|---|---|---|
 | GET | `/admin/routing/config` | — | `{config, defaults, overridden: [keys present in DB], registered, chat_models, env_enabled, effective_enabled, placeholders, criteria_placeholders, card_coverage, gpu}` |
 | GET | `/admin/routing/stats` | — | live routing counters for the panel, read off the SAME Prometheus registry `/metrics` exports, so the panel and the scrape cannot disagree — plus where the decision-model PROMPT came from (an empty `routing_config` row falls back to the built-in template silently, so `prompt.source` is the only place "is it using my prompt?" is answerable). Counters are **PER PROCESS**: a multi-replica deployment shows one pod at a time (`pod` names which), which is why every rate is reported beside the raw counts it came from: `{pod, counters: {decision, switches, cascade_head_picks}, decision_latency_ms: {count, mean, p50, p95}, derived: {decision_calls, served_rate, abstain_rate, switch_rate}, config: {decision_mode, decision_model, min_confidence, switch_margin, inject_gpu_load}, prompt: {source: operator\|default, chars, preview}}` |
-| PUT | `/admin/routing/config` | any of `{enabled, decision_model, allowed_models, prompt, model_cards, inject_gpu_load, gpu_load_source, max_prompt_chars}`; a field explicitly `null` CLEARS its row back to the default; an OMITTED field is untouched (the console sends `null` when the operator unticks every model); unknown keys 400. `decision_model` must be `""` or a registered **chat** pool; every `allowed_models` entry must be a registered **chat** pool (an embedding/reranker pool can never be a routing candidate, and an allowlist of them would intersect to empty — which reads as "every chat model", the opposite of the intent); `gpu_load_source` is `offpeak` only; `max_prompt_chars` 200–60000; `prompt` ≤ 20 000 chars. The audit row records the prompt's LENGTH, not its body (the trail is append-only and never pruned) | `{config}` (merged, effective) |
+| PUT | `/admin/routing/config` | any of `{enabled, decision_model, allowed_models, prompt, model_cards, inject_gpu_load, gpu_load_source, max_prompt_chars, cost_weight}`; a field explicitly `null` CLEARS its row back to the default; an OMITTED field is untouched (the console sends `null` when the operator unticks every model); unknown keys 400. `decision_model` must be `""` or a registered **chat** pool; every `allowed_models` entry must be a registered **chat** pool (an embedding/reranker pool can never be a routing candidate, and an allowlist of them would intersect to empty — which reads as "every chat model", the opposite of the intent); `gpu_load_source` is `offpeak` only; `max_prompt_chars` 200–60000; `prompt` ≤ 20 000 chars. The audit row records the prompt's LENGTH, not its body (the trail is append-only and never pruned) | `{config}` (merged, effective) |
 | POST | `/admin/routing/prompt-preview` | `{prompt?, decision_model?, inject_gpu_load?, model_cards?}` — renders with the SAVED config plus these in-memory overrides. **Writes nothing**, no audit row | `{rendered, truncated, chars, gpu, models, used_placeholders, criteria, used_criteria_placeholders, card_coverage}` |
 
 `model_cards` is `{model: {description: str}}` — one card per routable
@@ -870,6 +949,20 @@ decision call), and an entry naming an unregistered chat pool is a 400.
 registered chat model); it is deliberately separate from a key's
 `allowed_models` ACL, which remains a hard per-key boundary the router can
 never widen.
+
+**`cost_weight` — how much a candidate's price matters** (`none` default |
+`low` | `medium` | `high`; anything else is a 400). `none` is the
+pre-existing behaviour, byte-identical. One level feeds both engines so they
+cannot be told different preferences for one request: the heuristics scale the
+complexity score before the tier mapping (1.0 / 0.85 / 0.6 / 0.4), which
+re-ranks inside the profile's floor..ceiling window without ever violating the
+floor; the decision model receives it as `request.cost_preference` in the state
+(omitted at `none`) and the shipped prompt's rule 7 tells it what to do with it.
+A per-request `X-PCAI-Cost-Weight` header overrides the fleet default for one
+chat call (an unknown value is ignored with one WARNING and the fleet default
+applies). It only bites on PRICED candidates: an unpriced model carries no cost
+for the router to weigh. The served row's routing reason names the bias
+(`prompt_tokens<tier2+cost_high`).
 
 **Prompt templating.** The decision-model prompt is a template, not a
 `str.format` string — no `eval`, no attribute access, and an unknown

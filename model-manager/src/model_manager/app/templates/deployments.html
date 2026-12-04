@@ -140,9 +140,9 @@
           <form id="deploy-form" autocomplete="off">
             <p class="hint">
               A deployment is a packaged MLIS model plus a name, a project and an autoscaling policy.
-              Pick a catalog entry to prefill the arguments and environment it was pushed with; the
-              packaged model below is what MLIS actually serves. Writes must be enabled for this to
-              reach MLIS.
+              Pick a catalog entry to prefill the name, project and packaged model; the packaged model
+              carries the serving arguments and environment, so they are not copied here. Writes must
+              be enabled for this to reach MLIS.
             </p>
             <div class="form-grid">
               <label class="full-width">
@@ -159,16 +159,35 @@
               </label>
               <label>
                 <span>Name *</span>
-                <input id="deploy-name" required placeholder="qwen3.8-27b">
+                <input id="deploy-name" required placeholder="qwen-38-27b" maxlength="63"
+                       pattern="[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+                       title="Lowercase letters, digits and dashes, starting and ending with a letter or digit (max 63 characters).">
+                <small id="deploy-name-hint" class="field-note"></small>
               </label>
               <label>
                 <span>Namespace *</span>
-                <input id="deploy-namespace" placeholder="project-user-..." pattern="[a-z0-9]([-a-z0-9]*[a-z0-9])?">
+                <input id="deploy-namespace" placeholder="project-user-..." maxlength="63"
+                       pattern="[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+                       title="Lowercase letters, digits and dashes, starting and ending with a letter or digit (max 63 characters).">
               </label>
               <label>
                 <span>Project</span>
                 <input id="deploy-project" placeholder="user-... (defaults to the namespace minus project-)">
               </label>
+              <p class="field-note full-width">
+                <strong>Name</strong> becomes the endpoint's first label, so it follows Kubernetes
+                rules: lowercase letters, digits and dashes, starting and ending with a letter or
+                digit, 63 characters at most. It must be unique within the project, not the whole
+                unit.
+              </p>
+              <p class="field-note full-width">
+                <strong>Namespace</strong> decides who can reach it: <code>project-shared</code>
+                deploys it for the whole unit, a <code>project-user-&hellip;</code> namespace only
+                for that project's members. This table shows what MLIS returns for your token, so
+                a deployment in another user's project can exist without appearing here. The
+                project's GPU quota must also cover the model, or MLIS accepts the deployment and
+                the pod never starts.
+              </p>
               <label class="checkbox-label">
                 <input id="deploy-auth" type="checkbox" checked>
                 <span>Authentication required</span>
@@ -187,7 +206,7 @@
               </label>
               <label>
                 <span>Autoscaling target</span>
-                <input id="deploy-target" type="number" step="any" value="0">
+                <input id="deploy-target" type="number" min="0" step="1" value="0">
               </label>
               <label>
                 <span>Canary traffic %</span>
@@ -198,13 +217,18 @@
                 <input id="deploy-pipeline" type="number" min="1" step="1" value="1">
               </label>
               <label class="full-width">
-                <span>Arguments (one per line)</span>
-                <textarea id="deploy-args" rows="5" placeholder="--tensor-parallel-size&#10;4"></textarea>
+                <span>Arguments to add (one per line)</span>
+                <textarea id="deploy-args" rows="3" placeholder="--debug"></textarea>
               </label>
               <label class="full-width">
-                <span>Environment (KEY=VALUE per line)</span>
-                <textarea id="deploy-env" rows="4" placeholder="HF_TOKEN=hf_..."></textarea>
+                <span>Environment to add (KEY=VALUE per line)</span>
+                <textarea id="deploy-env" rows="3" placeholder="NCCL_DEBUG=INFO"></textarea>
               </label>
+              <p class="field-note full-width">
+                Optional, and normally empty: MLIS appends these to the packaged model's service
+                command line and environment. The model's own arguments and environment are its
+                recipe, edited on the Packaged Models tab, and are not repeated here.
+              </p>
             </div>
             <p id="deploy-error" class="md-modal-error" role="alert" hidden></p>
             <button type="submit" id="deploy-submit">Deploy</button>
@@ -237,7 +261,7 @@
             </label>
             <label>
               <span>Autoscaling target</span>
-              <input id="scale-target" type="number" step="any">
+              <input id="scale-target" type="number" min="0" step="1">
             </label>
           </div>
           <p class="field-note">These are the values MLIS currently reports for this deployment; changing any of them replaces the autoscaling policy.</p>
@@ -289,16 +313,21 @@
             </label>
             <label>
               <span>Autoscaling target</span>
-              <input id="edit-target" type="number" step="any">
+              <input id="edit-target" type="number" min="0" step="1">
             </label>
             <label class="full-width">
-              <span>Arguments (one per line)</span>
-              <textarea id="edit-args" rows="5"></textarea>
+              <span>Arguments to add (one per line)</span>
+              <textarea id="edit-args" rows="3" placeholder="--debug"></textarea>
             </label>
             <label class="full-width">
-              <span>Environment (KEY=VALUE per line)</span>
-              <textarea id="edit-env" rows="4"></textarea>
+              <span>Environment to add (KEY=VALUE per line)</span>
+              <textarea id="edit-env" rows="3" placeholder="NCCL_DEBUG=INFO"></textarea>
             </label>
+            <p class="field-note full-width">
+              Only this deployment's additions are shown here; empty means it adds nothing to the
+              packaged model. The model's own arguments and environment are edited on the Packaged
+              Models tab, which mints a new model version.
+            </p>
           </div>
           <p class="field-note">
             Changing the packaged model is a rollout: keep canary at 100 for an immediate cutover,

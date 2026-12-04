@@ -635,6 +635,12 @@ spec:
             - name: PCAI_LLM_MAX_TOKENS_CEILING
               value: {{ . | toJson | quote }}
             {{- end }}
+            # Default prices for un-priced models (opt-in). Rendered ALWAYS so
+            # chart-off means app-off: the app default is false, and a
+            # conditional here would let a site's "off" leak back to the code
+            # default the moment the key was omitted.
+            - name: PCAI_LLM_COST_DEFAULTS_ENABLED
+              value: {{ .Values.settings.models.costDefaultsEnabled | default false | quote }}
             # /metrics gate — rendered ALWAYS so chart-off means app-off
             # (the app default is true; a conditional here would leak it
             # through when the chart says off). The ServiceMonitor below

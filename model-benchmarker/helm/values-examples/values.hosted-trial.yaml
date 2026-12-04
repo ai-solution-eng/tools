@@ -16,7 +16,7 @@
 #   Targets: bench.endpointApiKeys / bench.prometheusUrl (empty = latency only)
 #   Run storage: persistence.* (size + storage class per the customer cluster)
 #   Egress: proxy.* — customer clusters usually have their own egress path
-#   PCAI: pcai.enabled / kyverno.enabled (on here) / ezua.authorizationPolicy
+#   PCAI: kyverno.enabled (on here) / ezua.authorizationPolicy
 
 replicaCount: 1
 
@@ -77,14 +77,6 @@ resources:
 # Customer clusters usually have their OWN egress path — keep proxy: {}. Fill
 # the keys only if this PCAI reaches the internet through a corporate proxy.
 proxy: {}
-
-# ============================================================================
-# PCAI Feature Gate
-# ============================================================================
-
-# Set explicitly — PCAI features no longer follow proxy config.
-pcai:
-  enabled: true
 
 extraEnv: {}
 

@@ -320,6 +320,23 @@ class Settings(BaseSettings):
     # historical NULL/unpriced behaviour.
     cost_fallback_per_m: float = 0.0
 
+    # --- per-model-TYPE default rates (cost_defaults_enabled) --------------
+    # The other half of the same gap: cost_fallback_per_m is ONE flat rate for
+    # every unpriced model, while a fleet mixes chat, embedding, reranker and
+    # voice pools whose honest rates differ by an order of magnitude. With this
+    # ON, a model with no model_costs row bills at its registry model_type's
+    # default rate (core.costs.DEFAULT_RATES_BY_TYPE, overridable per type in
+    # the console via model_cost_defaults), which prices the token tiers
+    # separately instead of blending them.
+    #
+    # OFF by default ON PURPOSE: it is a BILLING behaviour change - models that
+    # consumed no USD budget start consuming one, which can 429 a tenant after
+    # an upgrade - so it is opt-in like every other behaviour-changing knob.
+    # Off = the historical unpriced/fallback path, byte-identically. Resolution
+    # order when on: exact model_costs row, then the type default, then
+    # cost_fallback_per_m, then NULL.
+    cost_defaults_enabled: bool = False
+
     # --- tool-use relay (server-side model<->MCP loop) ---
     # Client opts in with header X-PCAI-Execute-Tools. The loop runs
     # in-cluster; guards below are the AgentBuilder lessons ported.

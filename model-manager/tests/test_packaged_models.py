@@ -226,8 +226,10 @@ def _wire(monkeypatch, upstream, *, writes=True, enabled=True, api_url=API):
         ),
     )
 
-    def factory(config, token, transport=None):
-        return RealMlisClient(config, token, transport=httpx.MockTransport(upstream))
+    def factory(config, token, transport=None, read_token=""):
+        return RealMlisClient(
+            config, token, transport=httpx.MockTransport(upstream), read_token=read_token
+        )
 
     monkeypatch.setattr(md, "MlisClient", factory)
     return upstream

@@ -88,6 +88,24 @@ _MAX_TOKENS_DIVISOR = 8
 # flips while leaving a decisive 0.85-vs-0.15 free to switch.
 DEFAULT_SWITCH_MARGIN = 0.10
 
+# Cost preference levels (routing_config.cost_weight / X-PCAI-Cost-Weight).
+# A closed vocabulary shared by the config layer, the admin validation, the
+# heuristic scale and the decision state: one definition, so a level can never
+# mean different things in different layers.
+COST_WEIGHTS: tuple[str, ...] = ("none", "low", "medium", "high")
+
+# How each level scales the COMPLEXITY SCORE before the tier mapping. Scaling
+# the SCORE (rather than shifting the chosen position afterwards) is what keeps
+# every existing invariant intact: the result is still one position inside
+# floor..ceiling, the availability walk is untouched, and a genuinely huge
+# request stays at the ceiling under 'high' because 0.4x of 200k tokens is still
+# far above tier2. 'none' is exactly 1.0 — the shipped behaviour, byte-identical
+# for every deployment that never sets the knob.
+# The step sizes are deliberately coarse: this is a preference, not a bid. A
+# request must be materially below a tier boundary before a lower level moves
+# it, so the knob cannot thrash a borderline request between turns.
+COST_WEIGHT_SCALE: dict[str, float] = {"none": 1.0, "low": 0.85, "medium": 0.6, "high": 0.4}
+
 # Flat per-image complexity charge. Vision is genuinely heavier than the same
 # text alone, but scoring it by base64 length was a real bug: a 1.5MB PNG once
 # contributed ~500K "tokens" and force-routed every vision request to the
@@ -297,6 +315,7 @@ def pick_serving_model(
     floor_model: str,
     score: int,
     available: Callable[[str], bool] | None = None,
+    cost_weight: str = "none",
 ) -> RoutingChoice:
     """Map the complexity score onto the cheap-first ladder. PURE.
 
@@ -314,6 +333,11 @@ def pick_serving_model(
     the ceiling. The mapped position IS the start of the request's tier
     segment — the cheapest model whose complexity tier the request fits.
 
+    `cost_weight` scales the score BEFORE that mapping (COST_WEIGHT_SCALE), so
+    a cost-preferring request lands in a cheaper tier. It cannot escape the
+    window: the cut points still map onto floor_pos..ceil_pos, which is the
+    operator's policy, and the availability walk below still has the last word.
+
     `available` (optional predicate: registered + key-allowed + healthy
     chat pool, built by the caller): when the mapped model can't serve,
     walk UP toward the ceiling — a request that needs tier-N capability
@@ -329,6 +353,12 @@ def pick_serving_model(
     floor; what happens when it is exhausted is policy.
     """
     t1, t2 = _cut_points()
+    # COST PREFERENCE (see COST_WEIGHT_SCALE): a lower effective score maps to a
+    # cheaper tier. An unknown level reads as 'none' rather than being guessed
+    # at — this function is also called directly by tests and by callers that
+    # predate the knob, and a typo must not silently change what serves.
+    scale = COST_WEIGHT_SCALE.get(cost_weight, 1.0)
+    eff_score = score if scale == 1.0 else max(0, int(score * scale))
     if ceiling not in cheap_first:
         # Ceiling off the ladder (e.g. routing__X pointing at a registered
         # model the profile never ordered): no ladder → no downgrade → the
@@ -342,15 +372,22 @@ def pick_serving_model(
     floor_pos = min(floor_pos, ceil_pos)
     span = ceil_pos - floor_pos
 
-    if score < t1:
+    if eff_score < t1:
         pos, reason = floor_pos, "prompt_tokens<tier1"
-    elif score < t2:
+    elif eff_score < t2:
         # XV-4 (cross-validation): a span==0 special case here was DEAD CODE —
         # floor+(0+1)//2 == floor == ceil, byte-identical to the plain
         # formula on the whole score grid (proved by A/B against 8a4a329).
         pos, reason = floor_pos + (span + 1) // 2, "prompt_tokens<tier2"
     else:
         pos, reason = ceil_pos, "prompt_tokens>=tier2"
+    # The ledger/reason string is the operator's only per-request evidence of
+    # WHICH cut fired. A cost-biased pick names the preference, so a served
+    # model that looks "too cheap" for the prompt is explained by the row
+    # instead of being indistinguishable from a heuristic bug. 'none' adds
+    # nothing: the pre-existing reason strings stay byte-identical.
+    if scale != 1.0:
+        reason = f"{reason}+cost_{cost_weight}"
 
     chosen = cheap_first[pos]
     if available is not None and not available(chosen):
@@ -785,6 +822,7 @@ async def resolve_routed_model(
     incumbent: str | None = None,
     switch_margin: float = 0.0,
     extra_candidates: list[str] | None = None,
+    cost_weight: str = "none",
 ) -> tuple[str, RouteDecision]:
     """Resolve one (pseudo-)model request to the model name to serve next.
 
@@ -812,6 +850,14 @@ async def resolve_routed_model(
     served at, and `sticky_write` is invoked with the model actually chosen
     so the caller can persist it. A write is only attempted when a floor was
     supplied at all (the feature is on) and the request actually routed.
+
+    `cost_weight` (none|low|medium|high, from routing_config.cost_weight with a
+    per-request header override) is the operator's/clients' cost preference. It
+    is applied to the HEURISTIC pick only (COST_WEIGHT_SCALE scales the score
+    before the tier mapping) and is never allowed to leave the floor..ceiling
+    window, override the operator's floor, or bypass the availability walk. The
+    decision-model path carries the same level into the state (see
+    decision_routing.build_state) so both engines are told the same preference.
     """
     pseudo = detect_pseudo_model(requested)
     # route_default_model promotes the legacy 'auto' alias into a BARE routing
@@ -988,7 +1034,9 @@ async def resolve_routed_model(
                 _floor_warned.clear()
 
         score = complexity_score(body)
-        choice = pick_serving_model(cheap_first, eff_ceiling, min_model, score, available=available)
+        choice = pick_serving_model(
+            cheap_first, eff_ceiling, min_model, score, available=available, cost_weight=cost_weight
+        )
         if not choice.model:
             # XV-2 (cross-validation): the sentinel fires on TRANSIENT
             # unavailability too — `available` conflates policy (key ACL),

@@ -39,7 +39,7 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.6.3
+  tag: v4.6.4
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -382,6 +382,17 @@ settings:
     # raises). 0/negative = ignored; empty = no cap.
     #   maxTokensCeiling: {Qwen3.8-27B: 32768}
     maxTokensCeiling: {}
+    # --- Default prices for un-priced models (opt-in) ----------------------
+    # A model with no model_costs row ledgers NO cost, so no USD budget can see
+    # it. With this ON it bills at its registry model_type's DEFAULT rate
+    # instead: chat/embedding/reranker/decision per 1M tokens (input, output and
+    # cached priced separately), voice per 1M seconds of audio.
+    # The shipped rates live in core.costs.DEFAULT_RATES_BY_TYPE; every type is
+    # editable in the console (Usage & cost -> Default prices by model type),
+    # and an exact price row always wins over a default.
+    # OFF by default: it starts consuming tenants' USD budgets for models that
+    # consumed none, which can 429 them after an upgrade. Rollback = false.
+    costDefaultsEnabled: false
 
   # --- Endpoint health probe (active) --------------------------------------
   # GETs {base_url}/models per endpoint and excludes one that fails N consecutive

@@ -284,6 +284,14 @@ spec:
           value: {{ .tokenSecret.namespace | default $.Release.Namespace | quote }}
         - name: MLIS_TOKEN_SECRET_KEY
           value: {{ .tokenSecret.key | quote }}
+        # Optional read-only identity: GETs use it when set, writes never do.
+        {{- $readToken := .readTokenSecret | default dict }}
+        - name: MLIS_READ_TOKEN_SECRET_NAME
+          value: {{ $readToken.name | default "" | quote }}
+        - name: MLIS_READ_TOKEN_SECRET_NAMESPACE
+          value: {{ $readToken.namespace | default $.Release.Namespace | quote }}
+        - name: MLIS_READ_TOKEN_SECRET_KEY
+          value: {{ $readToken.key | default "AUTH_TOKEN" | quote }}
         {{- end }}
         {{- end }}
         livenessProbe:

@@ -738,6 +738,27 @@ class K8sClient:
         secret = await asyncio.to_thread(self.core.read_namespaced_secret, name=name, namespace=namespace)
         return {k: base64.b64decode(v).decode(errors="replace") for k, v in (secret.data or {}).items()}
 
+    async def read_resource_quota(self, namespace: str) -> list[dict]:
+        """The namespace's ResourceQuota hard/used maps, as plain dicts.
+
+        Returned raw (Quantity strings) so the caller owns the arithmetic: the
+        deploy preflight compares the GPU allowance against what the model asks
+        for, and that comparison belongs next to the catalog, not here.
+        """
+        quotas = await asyncio.to_thread(self.core.list_namespaced_resource_quota, namespace=namespace)
+        out: list[dict] = []
+        for item in quotas.items or []:
+            status = getattr(item, "status", None)
+            metadata = getattr(item, "metadata", None)
+            out.append(
+                {
+                    "name": str(getattr(metadata, "name", "") or ""),
+                    "hard": dict(getattr(status, "hard", None) or {}),
+                    "used": dict(getattr(status, "used", None) or {}),
+                }
+            )
+        return out
+
     async def delete_secret(self, namespace: str, secret_name: str) -> None:
         try:
             await asyncio.to_thread(

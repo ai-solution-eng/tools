@@ -31,6 +31,7 @@ from .catalog import (
     TIER_LABELS,
     TIERS,
     Catalog,
+    entry_gpu_count,
     entry_pinned,
     entry_quant,
     entry_unvalidated,
@@ -55,6 +56,7 @@ from .mlis_api import (
     MlisWritesDisabled,
     build_create_payload,
     build_update_payload,
+    model_name,
     normalize_deployment,
     normalize_model,
     probe_endpoint,
@@ -1804,9 +1806,35 @@ async def _mlis_token(request: Request) -> str:
     return _caller_token(request)
 
 
+async def _mlis_read_token() -> str:
+    """Token for MLIS READS: the configured read token, or "" for the caller.
+
+    A project-scoped MLIS hides other users' deployments from the caller's
+    token, which makes a deployment an operator just created invisible in the
+    very table that is supposed to show it.  Only GETs take this token: every
+    POST/PUT/DELETE still runs as the caller, so MLIS's audit trail names the
+    person who asked.  An unreadable Secret logs and falls back -- a broken
+    read token must not take the page down.
+    """
+    if not MLIS.read_token_configured:
+        return ""
+    namespace = MLIS.read_token_secret_namespace or APP_NAMESPACE
+    try:
+        data = await k8s_client.read_secret(namespace, MLIS.read_token_secret_name)
+    except ApiException as exc:
+        log.warning(
+            "could not read mlis.readTokenSecret %s/%s (%s) -- reads fall back to the caller token",
+            namespace,
+            MLIS.read_token_secret_name,
+            exc.reason,
+        )
+        return ""
+    return (data.get(MLIS.read_token_secret_key) or "").strip()
+
+
 async def _mlis_client(request: Request) -> MlisClient:
     """A client carrying this caller token (or the configured service token)."""
-    return MlisClient(MLIS, await _mlis_token(request))
+    return MlisClient(MLIS, await _mlis_token(request), read_token=await _mlis_read_token())
 
 
 async def _mlis_call(request: Request, operation):
@@ -1871,6 +1899,63 @@ def _deployment_id(raw: str) -> str:
     return raw
 
 
+_GPU_QUOTA_KEY = "requests.nvidia.com/gpu"
+
+
+def _required_gpus(spec: dict) -> int:
+    """GPUs the packaged model's catalog entry reserves, or 0 when unknown.
+
+    The deployment's model string is ``<entry name>.v<N>`` and the catalog entry
+    is the only place that records the tested recipe, so the count is derivable
+    without a database round trip.
+    """
+    name = model_name(str(spec.get("model") or "").strip())
+    if not name:
+        return 0
+    for entry in catalog.all():
+        if str(entry.get("name") or "") == name:
+            return entry_gpu_count(entry)
+    return 0
+
+
+async def _deploy_preflight(spec: dict) -> None:
+    """Refuse a deploy the target project's GPU quota cannot fit.
+
+    MLIS accepts the deployment, the controller creates the InferenceService and
+    then the pod is refused by the namespace quota: no endpoint, no failure text
+    in the table, and nothing that says "this project has 0 GPUs".  Both halves
+    are known before the call -- the catalog entry says how many GPUs the recipe
+    asks for, the namespace ResourceQuota says how many are free.
+
+    Fails OPEN on purpose: a quota this app cannot read must never block a
+    deploy, and a model the catalog does not know has nothing to compare.
+    """
+    required = _required_gpus(spec)
+    namespace = str(spec.get("namespace") or "").strip()
+    if required <= 0 or not namespace:
+        return
+    try:
+        quotas = await k8s_client.read_resource_quota(namespace)
+    except ApiException as exc:
+        log.debug("deploy preflight: could not read ResourceQuota in %s: %s", namespace, exc)
+        return
+    allowance: int | None = None
+    for quota in quotas:
+        hard = parse_k8s_quantity(quota.get("hard", {}).get(_GPU_QUOTA_KEY))
+        if hard is None:
+            continue
+        used = parse_k8s_quantity(quota.get("used", {}).get(_GPU_QUOTA_KEY)) or 0
+        free = max(hard - used, 0)
+        allowance = free if allowance is None else min(allowance, free)
+    if allowance is None or allowance >= required:
+        return
+    raise HTTPException(
+        400,
+        f"the {namespace} project has {allowance} GPU(s) free but this model's configuration "
+        f"asks for {required}; raise the project's GPU quota before deploying",
+    )
+
+
 def _catalog_by_model_name() -> dict[str, str]:
     """packaged-model name -> catalog_id, for the join the UI renders.
 
@@ -1906,6 +1991,7 @@ async def mlis_status(request: Request):
         "api_url": MLIS.api_url,
         "writes_enabled": MLIS.writes_enabled,
         "token_source": MLIS.token_source,
+        "read_token_configured": MLIS.read_token_configured,
         "token_present": False,
         "reachable": False,
         "deployment_count": None,
@@ -1972,6 +2058,9 @@ async def mlis_create_deployment(request: Request):
         payload = build_create_payload(spec)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    # Cheap local check before spending a round trip on a deploy that cannot
+    # start: MLIS accepts it and the controller's pod is refused by quota.
+    await _deploy_preflight(spec)
     created = await _mlis_write(request, lambda client: client.create_deployment(payload))
     return JSONResponse(status_code=201, content={"deployment": normalize_deployment(created)})
 

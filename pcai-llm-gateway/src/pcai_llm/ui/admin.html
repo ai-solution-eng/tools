@@ -1208,6 +1208,37 @@
         <button class="btn" id="c-save">Save price</button>
       </div>
     </div>
+    <h2 style="margin-top:18px">Default prices by model type <span class="muted">— what a model with NO price row bills at (opt-in)</span></h2>
+    <p class="muted" id="cost-defaults-note" style="margin:0 0 6px"></p>
+    <div class="card">
+      <div class="row">
+        <label>Model type
+          <select id="cd-type">
+            <option value="chat">chat</option>
+            <option value="embedding">embedding</option>
+            <option value="reranker">reranker</option>
+            <option value="decision">decision</option>
+            <option value="voice">voice</option>
+          </select>
+        </label>
+        <label title="token | char | second | image | request — what the per-1M rates are denominated in. A default only prices a row whose billed unit matches, so a 'second' default never rides token arithmetic.">Unit
+          <select id="cd-unit">
+            <option value="token" selected>token</option>
+            <option value="char">char</option>
+            <option value="second">second</option>
+            <option value="image">image</option>
+            <option value="request">request</option>
+          </select>
+        </label>
+        <label>Input $/1M <input id="cd-in" type="number" step="0.000001" value="0" style="width:110px"></label>
+        <label>Output $/1M <input id="cd-out" type="number" step="0.000001" value="0" style="width:110px"></label>
+        <label>Cached $/1M <input id="cd-cached" type="number" step="0.000001" value="0" style="width:110px"></label>
+        <button class="btn" id="cd-save">Save default</button>
+      </div>
+    </div>
+    <table id="costs-defaults"><thead>
+      <tr><th>Model type</th><th>Unit</th><th>Input $/1M</th><th>Output $/1M</th><th>Cached $/1M</th><th>Source</th><th></th></tr>
+    </thead><tbody></tbody></table>
     <p id="costs-unpriced" style="margin:8px 0 2px;font-size:12.5px;color:var(--warn,#e6aa28)" hidden></p>
     <table id="costs-table"><thead>
       <tr><th>Model</th><th>Unit</th><th>Input $/1M</th><th>Output $/1M</th><th>Cached $/1M</th><th>Updated</th><th></th></tr>
@@ -1583,6 +1614,20 @@
           <td>
             <label class="chk"><input type="checkbox" id="rt-routedefault"> also route requests that name <span class="mono">auto</span></label>
             <div class="hint">Off: <span class="mono">auto</span> keeps the profile-order cascade. <span class="mono">routing</span> and <span class="mono">routing__&lt;model&gt;</span> always route.</div>
+          </td></tr>
+        <tr><th>Cost preference</th>
+          <td>
+            <select id="rt-costweight" style="width:320px">
+              <option value="none">none — cost is not a routing input</option>
+              <option value="low">low — price breaks a tie after capability</option>
+              <option value="medium">medium — prefer the cheaper option that fits</option>
+              <option value="high">high — cheapest option that still fits the work</option>
+            </select>
+            <div class="hint"><ul>
+              <li>The bias is applied <b>inside</b> the profile's floor..ceiling window, so it can never route below the operator's floor or above the ceiling.</li>
+              <li>A per-request <span class="mono">X-PCAI-Cost-Weight</span> header overrides this for one call.</li>
+              <li>It needs <b>priced</b> models: an unpriced candidate carries no cost for the router to weigh (see the Usage &amp; cost tab).</li>
+            </ul></div>
           </td></tr>
         <tr><th>Sticky routing</th>
           <td>
@@ -4985,6 +5030,9 @@ async function loadCostsEditor() {
   $('costs-table').querySelector('tbody').innerHTML = renderCostsTable(costRows,
     '<tr><td colspan="7" class="muted">no prices configured</td></tr>');
   paintUnpricedModels(costs);
+  // The per-type DEFAULT table rides the same load: one operator action
+  // ("what does an un-priced model bill at?") should not need two refreshes.
+  await loadCostDefaults();
   // P10: preselect the selected model's CURRENT unit (default 'token' — the
   // vocabulary every pre-existing row carries) so an edit cannot silently
   // flip a 'second'-priced voice model back to tokens.
@@ -5019,6 +5067,77 @@ window.deletePrice = async el => {
     const j = await api(`/costs/${encodeURIComponent(name)}`, { method: 'DELETE' });
     banner(`price removed for <b>${esc(j.model)}</b>`, '', 4000, true);
     await loadCostsEditor();
+  } catch (e) { banner(e.message, 'error', 6000); }
+};
+
+// ---- per-type DEFAULT prices (cost_defaults_enabled) ---------------------
+// What a model with NO price row bills at. The shipped rates live in the
+// gateway's code; this table is the EFFECTIVE view (shipped <- override), and
+// "clear" on an override returns that type to the shipped rate - it never
+// leaves the type unpriced, which is the state this block exists to abolish.
+async function loadCostDefaults() {
+  const d = await api('/costs/defaults');
+  const rows = Array.isArray(d.defaults) ? d.defaults : [];
+  state.lastDefaultRows = rows;
+  const note = $('cost-defaults-note');
+  if (note) {
+    const covered = Array.isArray(d.covered) ? d.covered : [];
+    note.innerHTML = d.enabled
+      ? '<b>ON</b> - a model with no price row bills at its type default. ' +
+        (covered.length
+          ? 'covered now: ' + covered.map(c => esc(c.model) + ' (' + esc(c.model_type) + ')').join(', ')
+          : 'every registered model already has its own price row.')
+      : '<b>OFF</b> - a model with no price row ledgers no cost and consumes no USD budget. ' +
+        'Enable with <span class="mono">PCAI_LLM_COST_DEFAULTS_ENABLED=true</span>; the table below is what would then apply.';
+  }
+  const body = $('costs-defaults').querySelector('tbody');
+  if (body) {
+    body.innerHTML = rows.map(r =>
+      `<tr><td class="mono">${esc(r.model_type)}</td><td class="mono">${esc(r.unit || 'token')}</td><td>${fmtPrice(r.input_per_m)}</td>
+       <td>${fmtPrice(r.output_per_m)}</td><td>${fmtPrice(r.cached_per_m)}</td>
+       <td class="muted">${esc(r.source || 'shipped')}</td>
+       <td>${r.source === 'override'
+         ? `<button class="ghost mini danger" data-type="${esc(r.model_type)}" onclick="deleteCostDefault(this)">clear</button>`
+         : ''}</td></tr>`).join('')
+      || '<tr><td colspan="7" class="muted">no defaults</td></tr>';
+  }
+  // Prefill the editor from the CURRENT row, so an edit starts from the number
+  // in force rather than from a stale 0 (the same discipline as c-unit).
+  const sel = $('cd-type').value;
+  const cur = rows.find(r => r.model_type === sel);
+  if (cur) {
+    $('cd-unit').value = cur.unit || 'token';
+    $('cd-in').value = cur.input_per_m;
+    $('cd-out').value = cur.output_per_m;
+    $('cd-cached').value = cur.cached_per_m;
+  }
+}
+$('cd-type').addEventListener('change', () => {
+  const row = (state.lastDefaultRows || []).find(r => r.model_type === $('cd-type').value);
+  if (!row) return;
+  $('cd-unit').value = row.unit || 'token';
+  $('cd-in').value = row.input_per_m;
+  $('cd-out').value = row.output_per_m;
+  $('cd-cached').value = row.cached_per_m;
+});
+$('cd-save').onclick = guarded('cd-save', async () => {
+  try {
+    await api('/costs/defaults', { method: 'POST', body: {
+      model_type: $('cd-type').value, unit: $('cd-unit').value,
+      input_per_m: +$('cd-in').value, output_per_m: +$('cd-out').value,
+      cached_per_m: +$('cd-cached').value } });
+    banner('default saved', '', 2500);
+    await loadCostDefaults();
+  } catch (e) { banner(e.message, 'error', 6000); }
+});
+window.deleteCostDefault = async el => {
+  const t = el && el.dataset ? el.dataset.type : '';
+  if (!t) return;
+  if (!confirm(`Clear the ${t} default override?\n\nThe shipped rate applies again - this never leaves the type unpriced.`)) return;
+  try {
+    await api(`/costs/defaults/${encodeURIComponent(t)}`, { method: 'DELETE' });
+    banner(`override cleared for ${esc(t)}`, '', 4000, true);
+    await loadCostDefaults();
   } catch (e) { banner(e.message, 'error', 6000); }
 };
 
@@ -7323,6 +7442,10 @@ async function loadRouting() {
   $('rt-inject').checked = c.inject_gpu_load === true;
   $('rt-maxchars').value = c.max_prompt_chars != null ? c.max_prompt_chars : 8000;
   $('rt-routedefault').checked = c.route_default_model === true;
+  // Closed vocabulary: an older/hand-edited row renders the shipped posture
+  // rather than leaving the select on an option that no longer exists (which
+  // would then SAVE that value back).
+  $('rt-costweight').value = ['none', 'low', 'medium', 'high'].includes(c.cost_weight) ? c.cost_weight : 'none';
   $('rt-sticky').checked = c.sticky_routing === true;
   $('rt-stickyidle').value = c.sticky_routing_idle_reset_s != null ? c.sticky_routing_idle_reset_s : 1800;
   const ov = (d.overridden || []);
@@ -7418,6 +7541,8 @@ async function saveRouting() {
     // Checkboxes are always explicit booleans (a checkbox cannot express
     // "unset", and the operator's untick IS a decision to store false).
     route_default_model: $('rt-routedefault').checked,
+    // A plain enum: the select can never be empty, so send it as-is.
+    cost_weight: $('rt-costweight').value,
     sticky_routing: $('rt-sticky').checked,
     // Same null-on-empty discipline as the numeric knobs above: a cleared
     // input must not be written as 0 (which would mean "never reset").

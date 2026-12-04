@@ -167,39 +167,22 @@ def test_missing_bearer_401(env) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The Responses API is deliberately NOT implemented (2026-10-11): SGLang
-# /v1/responses has array-input validation failures (sglang#17853) and no
-# custom function tools (sglang#13292) - a translated relay request would
-# break at the model call. The gateway refuses LOUDLY with 501 so an
-# Agents-SDK client gets a route-shaped refusal, not a 404.
+# /v1/responses is IMPLEMENTED (2026-12-03) as a stateless passthrough: SGLang
+# v0.5.23 serves the full stateless surface (verified live), so the old
+# "deliberately 501" posture is retired. The route-level contract — served-id
+# rewrite, stateful/hosted-tool refusals, ledger settle, SSE relay — lives in
+# tests/test_responses_proxy.py. What belongs HERE is the auth posture: the old
+# 501 fired before auth; the real route is a normal proxy route and must 401
+# without a key.
 # ---------------------------------------------------------------------------
 
 
-def test_responses_api_is_loud_501() -> None:
-    app = FastAPI()
-    app.include_router(routes_proxy.router)
-    tc = TestClient(app, raise_server_exceptions=False)
-    r = tc.post(
-        "/v1/responses",
-        json={"model": "whatever", "input": [{"role": "user", "content": "hi"}]},
-    )
-    assert r.status_code == 501
-    body = r.json()
-    err = body.get("error") or body.get("detail")
-    assert err, body
-    assert err.get("code") == "responses_api_unsupported"
-    assert "chat/completions" in err.get("message", "")
-
-
-def test_responses_api_refuses_before_auth() -> None:
-    """The 501 fires WITHOUT an API key: the route itself refuses, so the shape
-    is identical for every client regardless of credentials."""
+def test_responses_api_requires_auth() -> None:
     app = FastAPI()
     app.include_router(routes_proxy.router)
     tc = TestClient(app, raise_server_exceptions=False)
     r = tc.post("/v1/responses", json={"model": "m", "input": "hi"})
-    assert r.status_code == 501
-    assert r.json()["detail"]["code"] == "responses_api_unsupported"
+    assert r.status_code == 401
 
 
 # ---------------------------------------------------------------------------

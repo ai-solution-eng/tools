@@ -964,3 +964,29 @@ def test_preview_of_a_cleared_prompt_shows_the_shipped_default(admin_env) -> Non
     # and with the field OMITTED the saved prompt still wins (unchanged rule)
     d2 = tc.post("/admin/routing/prompt-preview", json={}, headers=ADMIN_H).json()
     assert d2["rendered"] == "OLD SAVED PROMPT"
+
+
+# ---------------------------------------------------------------------------
+# cost_weight (2026-12-03) — a CLOSED vocabulary, validated at save time
+# ---------------------------------------------------------------------------
+
+
+def test_put_rejects_an_unknown_cost_weight(admin_env) -> None:
+    """An unknown level would be silently inert (the scale map has no entry),
+    so the panel must refuse it where the operator can see why — the same rule
+    decision_mode already follows."""
+    tc, _fake, _r, _audited = admin_env
+    r = tc.put("/admin/routing/config", json={"cost_weight": "highest"}, headers=ADMIN_H)
+    assert r.status_code == 400, r.text
+    assert "cost_weight" in r.text
+
+
+def test_put_accepts_and_round_trips_cost_weight(admin_env) -> None:
+    tc, _fake, _r, _audited = admin_env
+    r = tc.put("/admin/routing/config", json={"cost_weight": "high"}, headers=ADMIN_H)
+    assert r.status_code == 200, r.text
+    assert r.json()["config"]["cost_weight"] == "high"
+    # the GET the panel reads reports the same value, and names the override
+    d = tc.get("/admin/routing/config", headers=ADMIN_H).json()
+    assert d["config"]["cost_weight"] == "high"
+    assert "cost_weight" in d["overridden"]

@@ -21,8 +21,9 @@ Verified against the 4.2.1 working tree (2026-11-20).
 | `X-PCAI-Relay-Deltas` | relay stream rendering | exactly `1` | off (also needs a deployment flag) | relayed turns only |
 | `X-PCAI-Stream-Events` | relay stream telemetry | `1` / `0` only | key's `stream_pcai_events` | relayed turns only |
 | `X-PCAI-Conversation` | conversation bookkeeping | `raw` (case-insensitive) | canonical handling on (fleet switch `canonical_conversations`) | all chat requests |
+| `X-PCAI-Cost-Weight` | routing cost preference | `none` / `low` / `medium` / `high` (case-insensitive) | `routing_config.cost_weight` (shipped: `none`) | routed chat requests (`routing` / `routing__X`, or `auto` when `route_default_model` is on) |
 
-Three rules apply to all five:
+Three rules apply to all of them:
 
 1. **The header always wins over the default it overrides** (key default or
    deployment default), except where a global kill switch sits above both.
@@ -226,11 +227,54 @@ continuable thread.
 
 **Scope:** all chat requests (relay and plain).
 
+### 1.6 `X-PCAI-Cost-Weight` — how much price matters for this routing decision
+
+Tells the model router how much a candidate's PRICE should weigh when it picks
+a model for this one request. The fleet default is the Routing panel's
+"Cost preference" (`routing_config.cost_weight`, shipped `none`); this header
+overrides it per call
+([routes_proxy.py](../src/pcai_llm/api/routes_proxy.py#L4567-L4583)).
+
+| Value | Meaning |
+|---|---|
+| `none` | cost is not a routing input (the shipped behaviour, byte-identical) |
+| `low` | price breaks a tie after capability |
+| `medium` | between two options that fit equally, take the cheaper |
+| `high` | the cheapest option that still fits the work |
+
+One level feeds BOTH routing engines, so they cannot be told different
+preferences for the same request: the heuristics scale the complexity score
+before the tier mapping (1.0 / 0.85 / 0.6 / 0.4 —
+[model_routing.py](../src/pcai_llm/core/model_routing.py)), and the decision
+model receives it as `request.cost_preference` in its state (omitted at
+`none` — [decision_routing.py](../src/pcai_llm/core/decision_routing.py)).
+
+Three limits worth knowing:
+
+1. **It cannot escape the ladder.** The bias re-ranks inside the calling
+   profile's `routing_min_model`..ceiling window. `high` never routes below the
+   operator's floor, and a genuinely huge request stays at the ceiling (0.4× of
+   200k tokens is still far above the tier-2 cut).
+2. **It needs prices.** A candidate with no `model_costs` row (and no
+   model-type default — see the Costs panel) carries no cost to weigh, so the
+   preference has nothing to act on.
+3. **The routing reason names the bias** (`prompt_tokens<tier2+cost_high`), so
+   the served row explains a pick that looks cheaper than its prompt.
+
+An unrecognised value is **ignored, not an error** (rule 2 above): it logs one
+WARNING per process and the fleet default applies, because a header typo must
+not fail a chat request. The header is inert on a direct/pinned request — the
+router is never consulted there.
+
+**Scope:** routed chat requests only (`routing`, `routing__<model>`, or `auto`
+with `route_default_model` on) on a profile whose routing policy is shadow or
+active.
+
 ---
 
 ## 2. Combining them
 
-They are independent per-request knobs; sending all five is valid. The real
+They are independent per-request knobs; sending all of them is valid. The real
 constraint is **dependency**, not conflict:
 
 | Combination | Result |
