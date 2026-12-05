@@ -15,6 +15,10 @@ spec:
   - match:
     - uri:
         prefix: /
+    # A notebook cell may run for up to notebook.timeoutMs (1 h). Without an
+    # explicit route timeout the gateway's default (15 s in Envoy) would cut it
+    # long before the in-pod nginx (3900 s) does.
+    timeout: 3900s
     route:
     - destination:
         host: {{ .Release.Name }}-svc.{{ .Release.Namespace }}.svc.cluster.local
