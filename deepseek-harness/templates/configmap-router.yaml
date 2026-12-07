@@ -245,7 +245,7 @@ data:
     // Mouse reporting stays OFF, so selecting text with the mouse still copies
     // (ttyd copies on selection) and the scrollbar never steals a drag. A
     // re-stamp, because terminal_manager.{js,html} are ConfigMap subPath mounts.
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 64 }}'
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 65 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,
