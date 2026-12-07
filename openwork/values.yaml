@@ -162,7 +162,7 @@ openwork:
 # v10: webBootstrapToken=true (browser gets the injected client token; welcome-screen strand fix)
 # r25: workspace convergence — the supervisor converges server.json to the chart's workspaces
 #      (personal + shared, plus platform-shared/platform-user on mounted SSO units).
-RUNTIME_REV: 68
+RUNTIME_REV: 72
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

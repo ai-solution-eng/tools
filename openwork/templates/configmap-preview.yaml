@@ -3657,6 +3657,29 @@ data:
       json(res, 200, { ok: true, running: true, env: handle.env, impl: handle.impl, kernel: ping })
     }
 
+    // Completion for the cell editors: answered by the kernel that is already
+    // running (it has the live namespace). It never starts a kernel — typing must
+    // not spawn a 512 MB process.
+    async function handleNbComplete(req, res, body) {
+      const safePath = await resolveSafe(body.path)
+      if (!safePath) {
+        sendError(res, 403, await forbiddenReason(body.path))
+        return
+      }
+      const env = body.env || 'global'
+      const handle = nbKernels.get(nbKey(safePath, env))
+      if (!handle || handle.proc.exitCode !== null) {
+        json(res, 200, { ok: false, matches: [], reason: 'no running kernel' })
+        return
+      }
+      const result = await nbRequest(handle.sockPath, {
+        op: 'complete',
+        code: String(body.code || ''),
+        cursor: Number(body.cursor) || 0,
+      }, 8000)
+      json(res, 200, result)
+    }
+
     async function handleNbExec(req, res, body) {
       if (!NB_EXEC_ENABLED) {
         json(res, 403, {
@@ -3928,6 +3951,15 @@ data:
         for await (const chunk of req) chunks.push(chunk)
         const payload = JSON.parse(Buffer.concat(chunks).toString() || '{}')
         return handleNbKernel(req, res, payload)
+      }
+
+      // Completion for the cell editors (answered by the running kernel, never by a
+      // freshly spawned one).
+      if (subPath === '/api/nb/complete' && req.method === 'POST') {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const payload = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+        return handleNbComplete(req, res, payload)
       }
 
       if (subPath === '/api/nb/exec' && req.method === 'POST') {
@@ -6596,6 +6628,9 @@ data:
           automaticLayout: true,
           wordWrap: 'on',
           tabSize: 4,
+          // The cell clips its content (rounded corners); without this the suggest
+          // dropdown is cut off at the cell border and you cannot read it.
+          fixedOverflowWidgets: true,
           scrollbar: { vertical: 'auto', horizontalScrollbarSize: 8, verticalScrollbarSize: 8,
             // Without this Monaco eats the wheel even when the cell cannot scroll,
             // which is what made the notebook feel frozen: hovering a code cell
@@ -6604,7 +6639,8 @@ data:
           mouseWheelZoom: false,
         });
         if (onRun || onRunAdvance) {
-          // Shift+Enter runs and advances (Jupyter); Cmd/Ctrl+Enter runs in place.
+          // Tab completes (IPython's binding), Shift+Enter runs and advances.
+          ed.addCommand(monaco.KeyCode.Tab, function () { nbTab(ed); });
           if (onRunAdvance) ed.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Enter, onRunAdvance);
           if (onRun) ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
           // Belt and braces: a DOM-level capture listener fires before Monaco's own
@@ -6840,6 +6876,103 @@ data:
       nbMarkDirty();
       nbDraw(container);
       nbSetStatus(type === 'markdown' ? 'markdown cell added' : 'code cell added');
+    }
+
+    // Completion: Monaco's Python support is syntax only, so suggestions come from
+    // the running kernel (ipykernel answers complete_request, the Tier A kernel
+    // answers from its own namespace). Registered once, for the open notebook.
+    let nbCompletionRegistered = false;
+
+    function nbCompletionKind(type) {
+      const t = String(type || '').toLowerCase();
+      if (!monaco || !monaco.languages || !monaco.languages.CompletionItemKind) return 0;
+      const K = monaco.languages.CompletionItemKind;
+      if (t === 'function') return K.Function;
+      if (t === 'class') return K.Class;
+      if (t === 'module') return K.Module;
+      if (t === 'method') return K.Method;
+      if (t === 'property' || t === 'attribute') return K.Property;
+      if (t === 'keyword') return K.Keyword;
+      if (t === 'statement') return K.Snippet;
+      return K.Variable;
+    }
+
+    function nbRegisterCompletion() {
+      if (nbCompletionRegistered) return;
+      if (typeof monaco === 'undefined' || !monaco.languages || !monaco.languages.registerCompletionItemProvider) return;
+      nbCompletionRegistered = true;
+      monaco.languages.registerCompletionItemProvider('python', {
+        triggerCharacters: ['.'],
+        provideCompletionItems: function (model, position) {
+          if (!nbState) return { suggestions: [] };
+          const code = model.getValue();
+          const cursor = model.getOffsetAt(position);
+          return api('/nb/complete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: nbState.path, env: nbState.env, code: code, cursor: cursor }),
+          }).then(function (res) {
+            if (!res || !res.ok || !Array.isArray(res.matches) || !res.matches.length) return { suggestions: [] };
+            const startPos = model.getPositionAt(typeof res.start === 'number' ? res.start : cursor);
+            const endPos = model.getPositionAt(typeof res.end === 'number' ? res.end : cursor);
+            const range = {
+              startLineNumber: startPos.lineNumber, startColumn: startPos.column,
+              endLineNumber: endPos.lineNumber, endColumn: endPos.column,
+            };
+            const types = Array.isArray(res.types) ? res.types : [];
+            const kindOf = {};
+            types.forEach(function (entry) {
+              if (entry && entry.text) kindOf[entry.text] = entry.type;
+            });
+            return {
+              suggestions: res.matches.slice(0, 500).map(function (name) {
+                return {
+                  label: name,
+                  kind: nbCompletionKind(kindOf[name]),
+                  insertText: name,
+                  range: range,
+                  detail: kindOf[name] || '',
+                };
+              }),
+            };
+          }).catch(function () {
+            return { suggestions: [] };
+          });
+        },
+      });
+    }
+
+    // Tab completes, like IPython:
+    //   * the menu is open            -> Tab accepts the highlighted entry
+    //   * a partial word before the cursor -> Tab opens the menu
+    //   * nothing to complete, or a selection -> Tab indents (Monaco's own command)
+    //   * Tab Tab with an empty prefix -> show everything (IPython's double-tab)
+    function nbSuggestVisible() {
+      try {
+        return !!document.querySelector('.suggest-widget.visible');
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function nbTab(ed) {
+      const model = ed.getModel();
+      const sel = ed.getSelection();
+      if (!model || !sel) return;
+      if (nbSuggestVisible()) {
+        ed.trigger('keyboard', 'acceptSelectedSuggestion', {});
+        return;
+      }
+      const word = model.getWordUntilPosition(sel.getStartPosition());
+      const hasPrefix = !!(word && word.word && word.word.length > 0);
+      const now = Date.now();
+      const doubleTap = ed.__nbLastTab ? now - ed.__nbLastTab < 500 : false;
+      ed.__nbLastTab = now;
+      if (!sel.isEmpty() || (!hasPrefix && !doubleTap)) {
+        ed.trigger('keyboard', 'tab', null);
+        return;
+      }
+      ed.trigger('editor', 'editor.action.triggerSuggest', {});
     }
 
     function nbExecDisabled() {
@@ -7260,6 +7393,7 @@ data:
       }
       nbImpl = impl;
       nbLimits = limits;
+      nbRegisterCompletion();
       if (problem) {
         nbRecover(container, filePath, problem, raw);
         return;
@@ -7394,9 +7528,10 @@ data:
         if (monacoReady) {
           if (monacoEditor) monacoEditor.dispose();
           monacoEditor = monaco.editor.create(container, {
+            fixedOverflowWidgets: true,
             value: data.content,
             language: lang,
-            theme: 'vs-dark',
+            theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'vs-dark' : 'vs',
             automaticLayout: true,
             fontSize: 13,
             minimap: { enabled: false },
@@ -7940,6 +8075,23 @@ data:
         return value if isinstance(value, str) else str(value)
 
 
+    def drain_shell(timeout=0.3, limit=20):
+        """Consume queued shell replies.
+
+        Every execute leaves an execute_reply on the shell channel; run() only reads
+        iopub, so without draining, the NEXT shell request (a complete_request) reads
+        a stale reply and reports nothing. This is what made completion return an
+        empty list (and then desynchronised the channel).
+        """
+        if CLIENT is None:
+            return
+        for _ in range(limit):
+            try:
+                CLIENT.get_shell_msg(timeout=timeout)
+            except Exception:
+                return
+
+
     def collect(msg_id, deadline):
         """Read iopub until this execution goes idle; return nbformat outputs."""
         outputs = []
@@ -8001,6 +8153,11 @@ data:
         msg_id = CLIENT.execute(code, allow_stdin=False, stop_on_error=False)
         EXEC_COUNT += 1
         collected = collect(msg_id, started + timeout_s)
+        # take this execution's execute_reply off the shell channel
+        try:
+            CLIENT.get_shell_msg(timeout=2)
+        except Exception:
+            pass
         if not collected.get('saw_idle') and collected.get('timed_out'):
             # Still running: stop it, so the next cell is not queued behind a cell
             # the caller already gave up on.
@@ -8048,6 +8205,36 @@ data:
             start_kernel(python, cwd)
             EXEC_COUNT = 0
             return {'ok': True, 'count': 0, 'kernel': 'jupyter', 'ready': KERNEL_READY.is_set()}
+        if op == 'complete':
+            # Same request the notebook UIs send: ipykernel answers from the live
+            # namespace, so attributes, names and magics complete like in IPython.
+            if not KERNEL_READY.wait(timeout=30) or not kernel_alive():
+                return {'ok': False, 'matches': [], 'error': {'ename': 'KernelUnavailable',
+                                                              'evalue': 'the kernel is not running',
+                                                              'traceback': []}}
+            code = request.get('code') or ''
+            try:
+                cursor = int(request.get('cursor') if request.get('cursor') is not None else len(code))
+            except (TypeError, ValueError):
+                cursor = len(code)
+            try:
+                drain_shell()
+                # jupyter_client's complete() returns the msg_id (like execute); the
+                # reply has to be read from the shell channel ourselves.
+                msg_id = CLIENT.complete(code, cursor)
+                reply = CLIENT.get_shell_msg(timeout=15)
+                if reply.get('parent_header', {}).get('msg_id') != msg_id:
+                    reply = CLIENT.get_shell_msg(timeout=15)
+                content = reply.get('content') or {}
+                meta = content.get('metadata') or {}
+                return {'ok': True,
+                        'matches': content.get('matches') or [],
+                        'start': content.get('cursor_start', cursor),
+                        'end': content.get('cursor_end', cursor),
+                        'types': meta.get('_jupyter_types_experimental') or []}
+            except Exception as exc:  # a completion must never kill the bridge
+                return {'ok': False, 'matches': [],
+                        'error': {'ename': type(exc).__name__, 'evalue': str(exc), 'traceback': []}}
         if op == 'exec':
             if not KERNEL_READY.wait(timeout=120):
                 reason = '; '.join(KERNEL_ERROR) or 'timed out waiting for ipykernel'
@@ -8246,6 +8433,7 @@ data:
         instead of failing with a SyntaxError.
     """
     import ast
+    import builtins
     import io
     import signal
     import json
@@ -8335,6 +8523,36 @@ data:
         return result
 
 
+    def complete(code, cursor):
+        """Prefix completion over the live namespace, without evaluating user code.
+
+        Only a plain dotted name is looked at (obj.attr), so nothing is executed
+        beyond attribute lookup on an object that already exists.
+        """
+        import re
+        head = code[:cursor]
+        match = re.search(r'([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.([A-Za-z0-9_]*)$', head)
+        start = cursor
+        if match:
+            base, prefix = match.group(1), match.group(2)
+            start = cursor - len(prefix)
+            try:
+                obj = eval(base, NAMESPACE)  # noqa: S307 - dotted names only, regex-guarded
+            except Exception:
+                return {'ok': True, 'matches': [], 'start': start, 'end': cursor, 'types': []}
+            try:
+                names = [n for n in dir(obj) if n.startswith(prefix) and not n.startswith('__')]
+            except Exception:
+                names = []
+            return {'ok': True, 'matches': names, 'start': start, 'end': cursor, 'types': []}
+        word = re.search(r'([A-Za-z_][A-Za-z0-9_]*)$', head)
+        prefix = word.group(1) if word else ''
+        start = cursor - len(prefix)
+        names = sorted(n for n in list(NAMESPACE.keys()) + list(builtins.__dict__.keys())
+                       if n.startswith(prefix) and not n.startswith('__'))
+        return {'ok': True, 'matches': names, 'start': start, 'end': cursor, 'types': []}
+
+
     def handle(request):
         global NAMESPACE
         op = request.get('op')
@@ -8345,6 +8563,17 @@ data:
         if op == 'reset':
             NAMESPACE = new_namespace()
             return {'ok': True, 'count': 0}
+        if op == 'complete':
+            code = request.get('code') or ''
+            try:
+                cursor = int(request.get('cursor') if request.get('cursor') is not None else len(code))
+            except (TypeError, ValueError):
+                cursor = len(code)
+            try:
+                return complete(code, cursor)
+            except Exception as exc:  # a completion must never kill the kernel
+                return {'ok': False, 'matches': [],
+                        'error': {'ename': type(exc).__name__, 'evalue': str(exc), 'traceback': []}}
         if op != 'exec':
             return {'ok': False, 'error': {'ename': 'ProtocolError', 'evalue': 'unknown op ' + str(op), 'traceback': []}}
 
