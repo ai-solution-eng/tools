@@ -307,5 +307,33 @@ if [ -n "$http" ] || [ -n "$https" ]; then
 fi
 exec docker buildx build "${args[@]}" "$@"
 EOF
+# --- Monaco (the editor inside VS Code) ---
+# The Data Manager's file editor and the notebook cell editor are Monaco. Baking
+# it here instead of pulling it from jsdelivr makes the unit work air-gapped and
+# stops the first notebook open from waiting on a CDN. The page probes
+# /data-manager/vendor/monaco/min/vs/loader.js and falls back to the CDN only
+# when this directory is missing (i.e. an older image).
+# NOTE: /opt/openwork/vendor is the data manager's default vendor root; the path
+# is deliberately identical across the openwork / opencode / dsh charts so the
+# page code is shared verbatim.
+ARG MONACO_VERSION=0.45.0
+RUN mkdir -p /opt/openwork/vendor/monaco \
+     && npm pack "monaco-editor@${MONACO_VERSION}" --pack-destination /tmp >/dev/null \
+     && tar -xzf "/tmp/monaco-editor-${MONACO_VERSION}.tgz" -C /opt/openwork/vendor/monaco --strip-components=1 \
+     && rm -f "/tmp/monaco-editor-${MONACO_VERSION}.tgz" \
+     && test -f /opt/openwork/vendor/monaco/min/vs/loader.js \
+     && echo "${MONACO_VERSION}" > /opt/openwork-monaco-version
+
+# --- Jupyter kernel for the Data Manager notebooks (Tier B) ---
+# nbkernel.py (Tier A) needs nothing; nbjupyter.py drives a real ipykernel and
+# therefore needs jupyter_client + pyzmq, and the KERNEL needs ipykernel in the
+# interpreter it runs under. numpy/pandas/matplotlib make a notebook useful out
+# of the box; extra packages belong in a venv, which the picker offers.
+ARG JUPYTER_PACKAGES="jupyter_client ipykernel pyzmq numpy pandas matplotlib"
+RUN rm -f /usr/lib/python*/EXTERNALLY-MANAGED \
+     && python3 -m pip install --no-cache-dir --break-system-packages ${JUPYTER_PACKAGES} \
+     && python3 -c "import jupyter_client, ipykernel, zmq, numpy, pandas, matplotlib; print('jupyter stack ok')" \
+     && echo "${JUPYTER_PACKAGES}" > /opt/openwork-jupyter-version
+
 RUN chmod 0755 /opt/dsh/bin/dockerbuild \
  && ln -sf /opt/dsh/bin/dockerbuild /usr/local/bin/dockerbuild
