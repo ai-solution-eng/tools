@@ -213,6 +213,18 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
+    // r56 (RUNTIME_REV): restore the /vendor/ route too — without it the page could
+    // not load Monaco from the image, so cells fell back to a plain textarea and
+    // completion never existed. The API suite now asserts the vendored tree is
+    // served (and that traversal is refused).
+    // r55 (RUNTIME_REV): restore the data manager routes (/api/roots, /api/list,
+    // /api/read, /api/upload, ...) that r54 deleted when the notebook route sync
+    // replaced the span between the nb routes and /api/write. The sync is additive
+    // now, and the API suite asserts those routes are served.
+    // r54 (RUNTIME_REV): notebook cells autocomplete from the live kernel and Tab
+    // completes like IPython (accept / complete / Tab-Tab / indent), the suggest
+    // dropdown escapes the cell via fixedOverflowWidgets, and the file editor
+    // follows the page theme.
     // r53 (RUNTIME_REV): the theme pill is clipped by its track (see openwork r68).
     // r52 (RUNTIME_REV): the login / setup pages carry the Auto / Light / Dark control.
     // r51 (RUNTIME_REV): oom_score_adj=1000 on the kernel, per-cell headroom cap,
@@ -255,7 +267,7 @@ data:
     // Mouse reporting stays OFF, so selecting text with the mouse still copies
     // (ttyd copies on selection) and the scrollbar never steals a drag. A
     // re-stamp, because terminal_manager.{js,html} are ConfigMap subPath mounts.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 53 }}'
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 56 }}'
     const userTemplateVersion = `terminal-tab-v25-opencode-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenChamberVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------
