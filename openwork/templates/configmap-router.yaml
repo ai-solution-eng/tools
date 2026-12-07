@@ -178,6 +178,10 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
+    // r73 (RUNTIME_REV): the preview proxy no longer drops query strings — the
+    // __preview location now proxies to $preview_rest$is_args$args and holds an
+    // SSE stream open (proxy_read_timeout/proxy_send_timeout 3600s). The nginx.conf
+    // is a subPath mount, so every unit has to re-stamp to pick it up.
     // r72 (RUNTIME_REV): the suggest dropdown is no longer clipped by the cell —
     // Monaco renders overflow widgets in a fixed overlay (fixedOverflowWidgets) in
     // the cells and the file editor, which also follows the page theme now.

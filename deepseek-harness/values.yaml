@@ -112,7 +112,9 @@ dataManager:
 # changes, the router patches each Deployment and the unit rolls.
 # Historical values live as comments on the template constant (RUNTIME_REV in
 # templates/configmap-router.yaml); keep this in sync with the shipped default.
-RUNTIME_REV: 65
+# r66: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and
+#      holds long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
+RUNTIME_REV: 66
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

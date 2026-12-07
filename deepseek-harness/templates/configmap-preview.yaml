@@ -127,13 +127,19 @@ data:
           if ($preview_port !~ '^[1-9][0-9]{3,4}$') {
             return 403;
           }
-          proxy_pass http://127.0.0.1:$preview_port$preview_rest;
+          # A variable-containing proxy_pass does not inherit the query string:
+          # re-append it explicitly or every ?a=b is silently dropped.
+          proxy_pass http://127.0.0.1:$preview_port$preview_rest$is_args$args;
           proxy_http_version 1.1;
           proxy_set_header Upgrade $http_upgrade;
           proxy_set_header Connection $connection_upgrade;
           proxy_set_header X-Forwarded-Proto $scheme;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
           proxy_buffering off;
+          # SSE previews: nginx defaults to a 60s read timeout, which cuts a
+          # long-lived stream (Gradio /queue/data, /heartbeat) mid-flight.
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
         }
 
         # --- Fallback / main app -------------------------------------------

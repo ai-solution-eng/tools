@@ -213,6 +213,10 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
+    // r57 (RUNTIME_REV): the preview proxy no longer drops query strings — the
+    // __preview location now proxies to $preview_rest$is_args$args and holds an
+    // SSE stream open (proxy_read_timeout/proxy_send_timeout 3600s). The nginx.conf
+    // is a subPath mount, so every unit has to re-stamp to pick it up.
     // r56 (RUNTIME_REV): restore the /vendor/ route too — without it the page could
     // not load Monaco from the image, so cells fell back to a plain textarea and
     // completion never existed. The API suite now asserts the vendored tree is

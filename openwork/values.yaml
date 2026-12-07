@@ -162,7 +162,9 @@ openwork:
 # v10: webBootstrapToken=true (browser gets the injected client token; welcome-screen strand fix)
 # r25: workspace convergence — the supervisor converges server.json to the chart's workspaces
 #      (personal + shared, plus platform-shared/platform-user on mounted SSO units).
-RUNTIME_REV: 72
+# r73: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and holds
+#      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
+RUNTIME_REV: 73
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

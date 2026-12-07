@@ -128,7 +128,9 @@ dataManager:
 # changes the router patches each Deployment and the unit rolls.
 # Always rendered into the marker as the '-r<value>' suffix (same contract as
 # the dsh and openwork charts). Bump it whenever the pod template changes.
-RUNTIME_REV: 56
+# r57: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and holds
+#      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
+RUNTIME_REV: 57
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
