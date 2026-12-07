@@ -114,7 +114,9 @@ dataManager:
 # templates/configmap-router.yaml); keep this in sync with the shipped default.
 # r66: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and
 #      holds long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
-RUNTIME_REV: 66
+# r67: notebook cells get an insert menu (+ → markdown/code, above/below) in
+#      data_manager.html, a subPath mount — units re-stamp to pick it up.
+RUNTIME_REV: 67
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

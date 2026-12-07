@@ -4579,6 +4579,19 @@ data:
         .nb-md-loading, .nb-loading { padding: 10px; color: var(--text-muted, #6b7280); font-size: 12px; }
         .nb-running { padding: 6px 10px; color: var(--accent, #01a982); font-size: 12px; }
         .nb-add { display: flex; gap: 8px; }
+        /* Per-cell insert menu: "+" opens markdown/code, above/below. The menu is
+           fixed-positioned and lives on <body>: .nb-cell has overflow:hidden, which
+           would clip an in-cell popover as soon as the cell is short. */
+        .nb-add-menu { position: fixed; z-index: 80; display: flex; flex-direction: column;
+          min-width: 158px; padding: 4px; background: var(--surface, #fff);
+          border: 1px solid var(--border, #d1d5db); border-radius: 6px;
+          box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
+        .nb-add-menu button { text-align: left; border: 0; background: transparent;
+          color: var(--text, #1f2937); font-size: 12px; padding: 6px 8px; border-radius: 4px;
+          cursor: pointer; }
+        .nb-add-menu button:hover, .nb-add-menu button:focus-visible {
+          background: var(--surface-2, #eef0f5); color: var(--accent, #01a982); outline: none; }
+        .nb-add-menu .nb-add-sep { height: 1px; margin: 4px 2px; background: var(--border, #d1d5db); }
         /* Not-a-notebook recovery panel (empty or broken .ipynb) */
         .nb-recover { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
         .nb-recover-title { font-size: 15px; font-weight: 600; }
@@ -7092,7 +7105,65 @@ data:
       }
     }
 
+    // The per-cell "+" opens a small insert menu (markdown/code, above/below).
+    // The menu lives on <body> with fixed positioning: .nb-cell has
+    // overflow:hidden, which would clip an in-cell popover on a short cell.
+    let nbAddMenuEl = null;
+    let nbAddMenuFor = '';
+
+    function nbCloseAddMenus() {
+      if (nbAddMenuEl && nbAddMenuEl.parentNode) nbAddMenuEl.parentNode.removeChild(nbAddMenuEl);
+      nbAddMenuEl = null;
+      nbAddMenuFor = '';
+      document.querySelectorAll('[data-nb-add]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
+    }
+
+    function nbOpenAddMenu(anchor, index, container) {
+      const menu = nbEl('div', 'nb-add-menu');
+      menu.setAttribute('role', 'menu');
+      const addOption = function (text, at, type) {
+        const opt = nbEl('button', '', text);
+        opt.type = 'button';
+        opt.setAttribute('role', 'menuitem');
+        opt.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          nbCloseAddMenus();
+          nbInsertCell(at, type, container);
+        });
+        menu.appendChild(opt);
+      };
+      addOption('Markdown above', index, 'markdown');
+      addOption('Markdown below', index + 1, 'markdown');
+      menu.appendChild(nbEl('div', 'nb-add-sep'));
+      addOption('Code above', index, 'code');
+      addOption('Code below', index + 1, 'code');
+      // The editor is a <dialog> opened with showModal(), i.e. the top layer:
+      // a menu appended to <body> would render behind it. Attach it to the
+      // dialog instead — position:fixed still escapes the dialog's clipping.
+      (anchor.closest('dialog') || document.body).appendChild(menu);
+      const r = anchor.getBoundingClientRect();
+      menu.style.top = Math.round(r.bottom + 4) + 'px';
+      menu.style.left = Math.round(r.left) + 'px';
+      const m = menu.getBoundingClientRect();
+      if (m.right > window.innerWidth - 8) menu.style.left = Math.max(8, Math.round(window.innerWidth - m.width - 8)) + 'px';
+      if (m.bottom > window.innerHeight - 8) menu.style.top = Math.max(8, Math.round(r.top - m.height - 4)) + 'px';
+      nbAddMenuEl = menu;
+      nbAddMenuFor = String(index);
+      anchor.setAttribute('aria-expanded', 'true');
+    }
+
+    document.addEventListener('click', nbCloseAddMenus);
+    document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') nbCloseAddMenus(); });
+    // Closing the editor must not leave a menu floating over the page.
+    const nbEditorDialog = document.getElementById('edit-dialog');
+    if (nbEditorDialog) nbEditorDialog.addEventListener('close', nbCloseAddMenus);
+    // The notebook scrolls inside #editor-container: a fixed menu would detach
+    // from its button, so close it instead of letting it float.
+    document.addEventListener('scroll', nbCloseAddMenus, true);
+    window.addEventListener('resize', nbCloseAddMenus);
+
     function nbDraw(container) {
+      nbCloseAddMenus();
       nbDisposeEditors();
       container.innerHTML = '';
       const shell = nbEl('div', 'nb-shell');
@@ -7200,10 +7271,15 @@ data:
         }
         const add = nbEl('button', 'nb-btn nb-btn-add', '+');
         add.type = 'button';
-        add.title = cell.type === 'markdown' ? 'Insert a markdown cell below' : 'Insert a code cell below';
+        add.title = 'Insert a cell above or below this one';
         add.setAttribute('data-nb-add', String(index));
-        add.addEventListener('click', function () {
-          nbInsertCell(index + 1, cell.type === 'markdown' ? 'markdown' : 'code', container);
+        add.setAttribute('aria-haspopup', 'menu');
+        add.setAttribute('aria-expanded', 'false');
+        add.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          const isOpen = nbAddMenuFor === String(index);
+          nbCloseAddMenus();
+          if (!isOpen) nbOpenAddMenu(add, index, container);
         });
         head.appendChild(add);
 

@@ -164,7 +164,9 @@ openwork:
 #      (personal + shared, plus platform-shared/platform-user on mounted SSO units).
 # r73: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and holds
 #      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
-RUNTIME_REV: 73
+# r74: notebook cells get an insert menu (+ → markdown/code, above/below) in
+#      data_manager.html, a subPath mount — units re-stamp to pick it up.
+RUNTIME_REV: 74
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

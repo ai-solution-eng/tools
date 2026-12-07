@@ -178,6 +178,9 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
+    // r74 (RUNTIME_REV): the notebook cell "+" is now an insert menu — markdown or
+    // code, above or below the cell. data_manager.html is a subPath mount, so
+    // every unit re-stamps to pick the new page up.
     // r73 (RUNTIME_REV): the preview proxy no longer drops query strings — the
     // __preview location now proxies to $preview_rest$is_args$args and holds an
     // SSE stream open (proxy_read_timeout/proxy_send_timeout 3600s). The nginx.conf
