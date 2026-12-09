@@ -227,6 +227,29 @@ h2 { margin-top: 36px; font-size: 18px; }
 }
 /* A field-note that is reporting a rule violation, not just explaining one. */
 .field-note.field-note-error { color: var(--hpe-critical); font-weight: 600; }
+
+/* The one-time API token: monospace, wrapped, and easy to select by hand if
+   the clipboard API is unavailable (it needs a secure context). */
+.token-value {
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--hpe-border-soft);
+  border-radius: 3px;
+  background: var(--hpe-surface-alt, rgba(0,0,0,0.04));
+  font-family: "SF Mono", "Fira Code", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+.token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 3px 0;
+}
 .field-note code {
   font-size: 11px;
   background: var(--hpe-surface-alt, rgba(0,0,0,0.04));

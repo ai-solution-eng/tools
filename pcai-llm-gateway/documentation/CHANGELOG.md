@@ -104,6 +104,164 @@ a normal proxy route and 401s without a key (the 501 fired before auth).
 Docs: `documentation/API.md` § 2.11, `documentation/FEATURES.md` § Responses
 API passthrough.
 
+## 2026-12-04 — Responses API: routing pseudo-models + gateway-side state
+
+Two things the route was still missing, both of them client-visible.
+
+- **`routing` / `routing__X`** now resolve on this route through the SAME
+  resolver the chat path uses (`core.model_routing.resolve_routed_model`), so
+  the ladder, the ACL, the availability walk, the sticky floor and the cost
+  preference behave identically on both. The scorer reads a chat `messages`
+  list, so the item array is scored through its role-bearing view; a routing
+  fault degrades to the named ceiling (a bare `routing` answers 503), which is
+  the router's own contract.
+- **The decision-model seam IS wired** (the same one the chat path uses): with
+  `decision_mode` shadow or active and a decision model configured, THAT model
+  chooses the candidate — subject to the confidence floor, the switch margin
+  against the conversation's incumbent and the never-downgrade floor. Before
+  this, a fleet that routes with d3-turbo would silently have been served
+  heuristic routing on /v1/responses: a different quality of decision that
+  still looks like it works. Pinned by
+  `test_the_decision_model_is_consulted_when_routing_this_route`.
+- **`store` / `previous_response_id` are now HONOURED**, not refused: the
+  gateway holds the output items itself (`core.responses_store`, a key-scoped,
+  TTL'd table) because the upstream store is disabled. `store: true` saves the
+  response's output items on both the JSON and the streaming path (the terminal
+  event carries the whole response object); `previous_response_id` loads the
+  stored items, prepends them to `input` and STRIPS the field before forwarding
+  (SGLang 400s it). A response id the calling key does not own is
+  indistinguishable from an unknown one — 404 `previous_response_not_found`,
+  never a cross-key read. `background` is still refused: there is no job runner
+  behind this route.
+- Tests: three state cases + the routing path in
+  `tests/test_responses_slice_a.py`, and the refusal suite updated where it
+  asserted the old posture. Full suite 4998 green.
+- Remaining: `X-PCAI-Continue` (chat-shaped by construction) and the
+  decision-model seam for routing on this route.
+
+## 2026-12-04 — Responses API, Slice D: the server-side tool relay
+
+With `X-PCAI-Execute-Tools: 1` (or the key's `relay_default`), `POST
+/v1/responses` now runs the tool loop in the gateway: it offers the key's
+granted MCP catalogue as flat Responses `function` tools, executes each
+`function_call` with the SAME executor the chat relay uses (ACL, argument
+policy, approvals, ledgering), appends the results as `function_call_output`
+items and calls again until the model answers without a tool call.
+
+- **`core/responses_relay.py`** — the loop as PURE orchestration over two
+  injected callables (`call_model`, `execute`), so its semantics are unit
+  tested without HTTP or a DB: append order (assistant items, then the calls,
+  then one output per `call_id`), JSON-argument errors surfaced as `ERROR: ...`
+  results instead of exceptions, unknown tool names refused, and three guards —
+  iteration cap, wall clock, repeated identical call — each raising
+  `RelayExhausted` carrying the last response.
+- **Route wiring** — one upstream `/v1/responses` POST per iteration (served-id
+  rewrite preserved), ONE ledger row from the final turn's usage,
+  `X-PCAI-Relay: iterations=N`, and the endpoint pin refreshed on success.
+- **Non-streaming only**: a streamed relay request is **400
+  `relay_stream_unsupported`** — the loop needs whole turns, and synthesizing
+  the upstream's event stream from a finished body would be a second wire
+  format to keep correct.
+- Tests: `tests/test_responses_relay_loop.py` (14, pure loop) plus two
+  route-level cases in `tests/test_responses_slice_a.py`. Full suite 4999
+  green. Still not provided: `X-PCAI-Continue` and the `routing` pseudo-models.
+
+## 2026-12-04 — Responses API, Slices B/C: guardrails and canonical capture
+
+Same runners the chat path uses; what is new is the Responses adapter and one
+honest refusal.
+
+- **Guardrails**: pre-call guards run before the cache and the gates (a block
+  settles `guardrail_blocked` and 400s, no upstream call; a mask rewrites the
+  `input` text the upstream receives, and the cache key is computed after the
+  rewrite so masked and unmasked text can never share an entry). Post-call
+  guards run on the whole answer: a mask rewrites the `output_text` parts and
+  sets `X-PCAI-Guardrail-Modified`; a block is a 400 `guardrail_blocked` with
+  its ledger row.
+- **A streamed request on a model carrying a post_call guard is REFUSED**
+  (400 `guardrail_stream_unsupported`): this route relays upstream SSE bytes
+  and cannot inspect them mid-flight, and streaming an unfiltered answer past
+  a compliance guard is worse than refusing. A Responses twin of
+  `_guarded_sse` is the follow-up that lifts it.
+- **Canonical capture**: INPUT-only, like the chat path's plain capture — the
+  stored row converges on the client's next full-history turn, with no
+  response-side coupling. Captured through the role-bearing view of `input`,
+  so `function_call` / `function_call_output` plumbing never enters the
+  stored conversation (the distiller already renders `input_text` /
+  `output_text` parts).
+- Tests: `tests/test_responses_guardrails.py` (7). Full suite 4983 green.
+  Still not provided: the tool relay, `X-PCAI-Continue`, and the `routing`
+  pseudo-models.
+
+## 2026-12-04 — Responses API, Slice A: resolution, fit, cache, affinity
+
+`POST /v1/responses` was a pure passthrough: it went from the body's `model`
+straight to a pool lookup, so `auto` and agent names 404'd, a 200k-token input
+reached the upstream to be 400'd there, and a repeated deterministic request
+paid for the model every time. This slice ports the chat path's pre-upstream
+machinery — the SAME helpers, not a second implementation of any of them.
+
+- **Name resolution**: agent profile → cascade/alias → model-group member,
+  before the pool lookup. `auto` (and any unregistered alias) now walks the
+  key's profile ordering instead of 404ing; an agent the profile does not
+  offer is 403 `agent_not_offered`, a case-only agent near miss is 404
+  `agent_name_case`; a group with no eligible member is 503.
+- **`resolve_cascade` is the ACL**: the route's literal-name
+  `_check_model_allowed` is gone (it would 403 an agent or group name), and a
+  model outside `allowed_models` still answers 403. The group ACL bridge can
+  add the GROUP name only when one of its members is reachable — it never
+  widens the member set.
+- **Context fit**: an input the learned window cannot hold is 400
+  `context_length_exceeded` before the upstream call and before any ledger row.
+- **Output clamp**: `max_output_tokens` is lowered to fit
+  (`context_window.completion_cap`, the same arithmetic as the chat clamp),
+  because `config.clamp_max_tokens` only knows `max_tokens` /
+  `max_completion_tokens` and was a no-op here. Billing still sees the
+  client's numbers (the estimate is taken before the clamp).
+- **Exact-match response cache**: `temperature: 0`, non-streaming, unrewritten
+  model → `X-Cache: HIT` + a `cache_hit` ledger row + no upstream call; a
+  miss stores the final bytes. Streamed answers are never stored.
+- **Session affinity**: the conversation's endpoint pin is read before the
+  pick, refreshed on a 2xx / completed stream, and dropped on a transport or
+  upstream failure — and on a pool with no healthy endpoint (the chat path's
+  seam; caught by the cross-verify review, pinned by a test).
+- Two Responses-specific adapters carry it: `_responses_messages` (the item
+  array → chat-messages view the thread key needs; tool plumbing carries no
+  user text and is dropped) and `_clamp_responses_output`.
+- Tests: `tests/test_responses_slice_a.py` (14). Full suite 4960 green.
+  Still not provided: the tool relay, guardrails, canonical capture,
+  `X-PCAI-Continue`, and the `routing` pseudo-models.
+
+## 2026-12-04 — Responses API: the tool loop is documented and pinned
+
+No behaviour change — this records what the live upstream actually does, so the
+next person does not have to re-probe it (and so an upstream schema change
+fails a test instead of a client).
+
+- **API.md §2.11** gains "Tool calling (client-executed)": the three-step loop,
+  the `function_call` / `function_call_output` item shapes, verbatim
+  `call_id` round-tripping (echoing the FULL item, `id` and `status`
+  included, is accepted — an SDK needs no field stripping),
+  `parallel_tool_calls` yielding N calls per response, and the streamed
+  taxonomy (`output_item.added` → `function_call_arguments.delta`/`.done` →
+  `output_item.done` → `response.completed`) with its explicit
+  `output_index` / `sequence_number` / `item_id`. There is **no
+  `data: [DONE]`** on this route: `response.completed` is terminal.
+- **Upstream quirks recorded rather than repaired** (byte fidelity is the
+  contract): the `"store": true` echo on a request that never asked, SGLang's
+  extra `tools` / `defer_loading` / `format` nulls in the echoed tool, the
+  non-schema `phase` on message items, and `text` being `null` on a
+  tool-call-only response but `{"format": {"type": "text"}}` when a message
+  item is present.
+- **Contract tests** (`tests/test_responses_proxy.py`): a recorded
+  `function_call` body and a recorded tool-call SSE stream are relayed
+  BYTE-FOR-BYTE with usage settled from the upstream (284/39), the client's
+  `input` item list and flat `function`/`custom` tool array reach the wire
+  unchanged, and no chat-style `[DONE]` is emitted.
+- Verified against the live deployment (SGLang upstream) on 2026-12-04,
+  including parallel calls, N `function_call_output` items, and a third turn
+  carrying the accumulated item history.
+
 ## 2026-12-03 — cost as a routing input, and a default price for the model nobody priced
 
 Two gaps, one theme: the gateway could price a request but could not REASON

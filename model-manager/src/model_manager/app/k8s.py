@@ -21,6 +21,19 @@ from kubernetes.client.rest import ApiException
 
 log = logging.getLogger(__name__)
 
+
+def _iso(value: object) -> str:
+    """A Kubernetes timestamp as ISO text ("" when absent).
+
+    The typed client hands back ``datetime`` for most fields and a string for
+    a few; both must reach the UI in one shape.
+    """
+    if value is None:
+        return ""
+    isoformat = getattr(value, "isoformat", None)
+    return isoformat() if callable(isoformat) else str(value)
+
+
 MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
 
 # ---------------------------------------------------------------------------
@@ -168,6 +181,7 @@ class K8sClient:
         self._template: str | None = None
         self._batch: client.BatchV1Api | None = None
         self._core: client.CoreV1Api | None = None
+        self._custom: client.CustomObjectsApi | None = None
 
     @property
     def batch(self) -> client.BatchV1Api:
@@ -181,6 +195,14 @@ class K8sClient:
             raise RuntimeError("K8sClient not started")
         return self._core
 
+    @property
+    def custom(self) -> client.CustomObjectsApi:
+        # CRDs (the endpoint-token EzPolicy/EzPolicyBinding pair) are not in
+        # the typed API, so they go through the dynamic objects client.
+        if self._custom is None:
+            raise RuntimeError("K8sClient not started")
+        return self._custom
+
     async def start(self) -> None:
         try:
             from kubernetes.config import load_incluster_config
@@ -193,6 +215,7 @@ class K8sClient:
         api_client = client.ApiClient()
         self._batch = client.BatchV1Api(api_client)
         self._core = client.CoreV1Api(api_client)
+        self._custom = client.CustomObjectsApi(api_client)
 
         # A client that only needs the API (the in-pod delete Job reads the
         # AIOLI Secret and lists Jobs) names no template ConfigMap. Reading one
@@ -758,6 +781,108 @@ class K8sClient:
                 }
             )
         return out
+
+    # -- endpoint tokens (see endpoint_tokens.py) --------------------------
+
+    async def create_service_account(self, namespace: str, body: dict) -> dict:
+        """Create a ServiceAccount from a manifest dict; return its identity."""
+        created = await asyncio.to_thread(self.core.create_namespaced_service_account, namespace=namespace, body=body)
+        return self._service_account_dict(created)
+
+    async def get_service_account(self, namespace: str, name: str) -> dict | None:
+        """One ServiceAccount as a plain dict, or None when it does not exist."""
+        try:
+            found = await asyncio.to_thread(self.core.read_namespaced_service_account, name=name, namespace=namespace)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return self._service_account_dict(found)
+
+    async def list_service_accounts(self, namespace: str, label_selector: str = "") -> list[dict]:
+        """ServiceAccounts in one namespace, optionally by label.
+
+        The endpoint-token list is a label query on purpose: a long-lived unit
+        accumulates hundreds of them, so listing everything and filtering in
+        Python would move that cost to the app for no reason.
+        """
+        result = await asyncio.to_thread(
+            self.core.list_namespaced_service_account,
+            namespace=namespace,
+            label_selector=label_selector or None,
+        )
+        return [self._service_account_dict(item) for item in (result.items or [])]
+
+    @staticmethod
+    def _service_account_dict(item) -> dict:
+        metadata = getattr(item, "metadata", None)
+        created = getattr(metadata, "creation_timestamp", None)
+        return {
+            "name": str(getattr(metadata, "name", "") or ""),
+            "labels": dict(getattr(metadata, "labels", None) or {}),
+            "created": _iso(created),
+        }
+
+    async def delete_service_account(self, namespace: str, name: str) -> None:
+        await asyncio.to_thread(self.core.delete_namespaced_service_account, name=name, namespace=namespace)
+
+    async def mint_service_account_token(self, namespace: str, name: str, expiration_seconds: int) -> dict:
+        """A ServiceAccount token via the TokenRequest API.
+
+        TokenRequest is the only mint that carries an expiry (a long-lived
+        legacy Secret token cannot be scoped to 30 days), and the expiry is
+        what the endpoint-token label records for the prune pass.
+
+        The body is a plain dict on purpose: the generated model for this API
+        group is ``AuthenticationV1TokenRequest`` in current clients and
+        ``V1TokenRequest`` in older ones -- binding to either name breaks on
+        the other version, and the failure only shows up at runtime.
+        """
+        body = {
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "spec": {"audiences": ["api"], "expirationSeconds": int(expiration_seconds)},
+        }
+        result = await asyncio.to_thread(
+            self.core.create_namespaced_service_account_token,
+            name=name,
+            namespace=namespace,
+            body=body,
+        )
+        status = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
+        token = status.get("token") if isinstance(status, dict) else getattr(status, "token", "")
+        expiration = (
+            status.get("expirationTimestamp")
+            if isinstance(status, dict)
+            else getattr(status, "expiration_timestamp", None)
+        )
+        if not token:
+            # An empty token would be minted "successfully" and fail at the
+            # endpoint with a 401 that says nothing about why.
+            raise RuntimeError(f"TokenRequest for {namespace}/{name} returned no token")
+        return {"token": str(token), "expiration": _iso(expiration)}
+
+    async def create_custom_object(self, group: str, version: str, namespace: str, plural: str, body: dict) -> dict:
+        """Create one CRD object (the EzPolicy / EzPolicyBinding pair)."""
+        created = await asyncio.to_thread(
+            self.custom.create_namespaced_custom_object,
+            group=group,
+            version=version,
+            namespace=namespace,
+            plural=plural,
+            body=body,
+        )
+        return created if isinstance(created, dict) else {}
+
+    async def delete_custom_object(self, group: str, version: str, namespace: str, plural: str, name: str) -> None:
+        await asyncio.to_thread(
+            self.custom.delete_namespaced_custom_object,
+            group=group,
+            version=version,
+            namespace=namespace,
+            plural=plural,
+            name=name,
+        )
 
     async def delete_secret(self, namespace: str, secret_name: str) -> None:
         try:

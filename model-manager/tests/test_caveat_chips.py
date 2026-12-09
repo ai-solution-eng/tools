@@ -33,6 +33,7 @@ from app.catalog import (  # noqa: E402
     HUGE_PAGES_DOC_URL,
     entry_caveats,
     entry_engram_host_table,
+    entry_mooncake_l3_unsupported,
     entry_requires_cuda13,
 )
 
@@ -70,7 +71,7 @@ def test_every_seed_caveat_carries_the_fields_the_ui_renders():
             assert link["url"].startswith("https://"), link["url"]
             assert link["label"], "a link with no label is an unlabelled URL"
     # The seed must actually exercise the mechanism, including the two newest.
-    assert {"mooncake-rdma", "local-inference-pod", "engram-hugepages", "cuda13-pcai"} <= seen
+    assert {"mooncake-rdma", "local-inference-pod", "engram-hugepages", "cuda13-pcai", "mooncake-l3-mamba"} <= seen
 
 
 def test_one_chip_per_caveat_never_a_collapsed_count():
@@ -123,6 +124,29 @@ def test_only_engram_host_table_configurations_carry_the_hugepages_chip():
     for entry in SEED:
         ids = [c["id"] for c in entry_caveats(entry)]
         assert ("engram-hugepages" in ids) == entry_engram_host_table(entry), entry["catalog_id"]
+
+
+def test_mooncake_l3_mamba_chip_sits_on_the_combinations_that_cannot_back_up():
+    """The chip is a verification prompt on a COMBINATION, not a model badge.
+
+    A Mooncake L3 tier on a hybrid mamba/GDN model cannot fill: the zero-copy
+    store asks the mamba host pool for registered page-buffer metadata and the
+    pool refuses.  Deriving it from the arguments keeps the warning on catalogs
+    that already hold the entry, and keeps it off Mooncake configs that have no
+    recurrent host pool.
+    """
+    for entry in SEED:
+        ids = [c["id"] for c in entry_caveats(entry)]
+        assert ("mooncake-l3-mamba" in ids) == entry_mooncake_l3_unsupported(entry), entry["catalog_id"]
+
+
+def test_mooncake_l3_mamba_chip_needs_both_halves():
+    serve = ["sglang", "serve"]
+    moon = ["--enable-hierarchical-cache", "--hicache-storage-backend", "mooncake"]
+    mamba = ["--mamba-ssm-dtype", "bfloat16"]
+    assert entry_mooncake_l3_unsupported({"arguments": serve + mamba}) is False
+    assert entry_mooncake_l3_unsupported({"arguments": serve + moon}) is False
+    assert entry_mooncake_l3_unsupported({"arguments": serve + moon + mamba}) is True
 
 
 def test_cuda13_chip_sits_on_the_configs_that_need_it():

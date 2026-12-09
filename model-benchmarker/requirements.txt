@@ -5,7 +5,19 @@ openai>=1.40
 # The mcp 2.x SDK uses the separately-packaged httpx2 client for its HTTP transports.
 mcp>=2.0.0
 # Web app (model_benchmarker.webapp): memory estimator + benchmark launchers.
-fastapi>=0.110
+# PINNED, do not widen this to a >= range. fastapi >= 0.142 ships "native
+# telemetry", ON by default with no opt-in from the app: FastAPI.__call__
+# routes every request through fastapi/telemetry/_asgi.py, which calls
+# opentelemetry._logs.get_logger("fastapi", __version__, logger_provider,
+# schema_url=...). The opentelemetry-api that resolves alongside it declares
+# those parameters KEYWORD-ONLY, so the call raises
+#   TypeError: get_logger() takes 1 positional argument but 3 positional
+#   arguments (and 1 keyword-only argument) were given
+# on EVERY request -- including the constant-dict /healthz handler -- so the
+# container is Running with 0 restarts but answers 500 to the startup probe and
+# restart-loops. 0.141.1 has no telemetry module at all; this app never uses
+# telemetry, so pinning below the feature is the fix, not a workaround.
+fastapi==0.141.1
 uvicorn[standard]>=0.29
 # Optional: token-count-aware chunking in utils/token_text_splitter.py
 # (character-based fallback when absent):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-benchmarker"
-version = "1.2.1"
+version = "1.2.3"
 description = "PCAI model benchmarking app: universal endpoint load benchmarker (REST/MCP + GPU scaling curves), chat streaming benchmarker (TTFT / tokens-per-second), deterministic memory estimation, and a deployable web app (memory estimator + API-key-gated benchmark launchers)."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -17,7 +17,10 @@ dependencies = [
     # MCP mode of the universal benchmarker (streamable-http / sse transports)
     "mcp>=2.0.0",
     # The web app (model_benchmarker.webapp): memory estimator + bench launchers
-    "fastapi>=0.110",
+    # Pinned to match requirements.txt (which the Dockerfile installs):
+    # fastapi >= 0.142 enables native telemetry by default and crashes every
+    # request against the resolved opentelemetry-api. See requirements.txt.
+    "fastapi==0.141.1",
     "uvicorn[standard]>=0.29",
 ]
 

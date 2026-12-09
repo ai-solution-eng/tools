@@ -13,7 +13,11 @@ inference engines on different days.  These tests pin down four things:
   (Catalog.add / merge_entries), and surfaced on the config node;
 * the engine block is OUTSIDE the MLIS configuration fingerprint -- recording
   provenance must never mint an MLIS version on its own; changing the image is
-  what does that.
+  what does that;
+* the seed fleet is on ONE official release (v1.0.0-cu130 since 2026-12-08),
+  apart from the day-0 custom images named in CUSTOM_SGLANG_IMAGES: nothing
+  slips back to the superseded engine, and no entry on the 1.0 image keeps a
+  flag spelling 1.0 removed or narrowed.
 """
 
 from __future__ import annotations
@@ -41,14 +45,38 @@ from app.versioning import FINGERPRINT_COLUMNS, config_fingerprint  # noqa: E402
 
 SEED = json.loads((REPO / "src" / "model_manager" / "app" / "seed_catalog.json").read_text())
 
-PINNED_IMAGE = "lmsysorg/sglang:v0.5.23-cu130"
-SGLANG_DIGEST = "sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f"
+PINNED_IMAGE = "lmsysorg/sglang:v1.0.0-cu130"
+SGLANG_DIGEST = "sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97"
 VALID_ENGINE = {
-    "version": "v0.5.23-cu130",
+    "version": "v1.0.0-cu130",
     "digest": SGLANG_DIGEST,
-    "validated": "2026-11-02",
-    "source": "live-pod",
+    "validated": "2026-12-08",
+    "source": "registry-manifest",
 }
+
+# The engine the seed catalog was moved off on 2026-12-08.  Kept as a named
+# constant so "nothing slipped back to it" is a test, not a grep.
+SUPERSEDED_IMAGE = "lmsysorg/sglang:v0.5.23-cu130"
+SUPERSEDED_DIGEST = "sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f"
+
+# Images that are DELIBERATELY not the official 1.0 release tag: day-0 model
+# builds whose support is not in an upstream release yet.  An entry leaves this
+# set only when upstream ships the model, not because the tag looks stale.
+CUSTOM_SGLANG_IMAGES = {
+    # Qwen4 support is sgl-project/sglang PR #55182 (open, unreleased), so the
+    # Qwen4 entries carry a day-0 tag instead of v1.0.0-cu130.
+    "lmsysorg/sglang:qwen4",
+    # Inkling-2-Small is a custom build published by its author, not upstream.
+    "jeffoxenberg/sglang:dev-inkling-2-small-pcie1",
+}
+
+# Flag spellings the 1.0 argument definitions removed or narrowed.  A seed
+# entry on the 1.0 image that still passes one fails at startup -- argparse
+# rejects --cuda-graph-max-bs as ambiguous between the -decode/-prefill
+# forms, and --tp is not a declared alias (abbreviation-only at best).
+# --ep IS still a declared alias in 1.0; it is in this set only because the
+# canonical --ep-size is what the catalog should carry.
+CANONICAL_FLAG_SPELLINGS = {"--cuda-graph-max-bs", "--tp", "--ep"}
 
 # Floating tags that are DELIBERATE, not oversights.  This set is a decision
 # record, not a backlog: an entry lands here only when someone decided that
@@ -103,7 +131,7 @@ def _config_node(entry):
 @pytest.mark.parametrize(
     "image",
     [
-        "lmsysorg/sglang:v0.5.23-cu130",
+        "lmsysorg/sglang:v1.0.0-cu130",
         "vllm/vllm-openai:v0.23.0-cu129",
         "andrewbydlon/vllmaudio:omni-v24.0",
         "vllm/vllm-openai:gemma4-cu130",
@@ -159,16 +187,55 @@ def test_allowlist_entries_still_exist_and_still_float():
         assert entry_pinned(by_id[catalog_id]) is False, f"{catalog_id!r} is now pinned -- drop it from KNOWN_UNPINNED"
 
 
-def test_pinned_sglang_entries_record_engine_provenance():
-    pinned = [e for e in SEED if e.get("image") == PINNED_IMAGE]
-    assert pinned, "expected the sglang entries to be pinned"
-    for entry in pinned:
+def test_every_official_sglang_entry_is_on_the_1_0_engine():
+    """The fleet runs ONE official SGLang release; a partial upgrade is a bug.
+
+    Every seed entry on an lmsysorg/sglang image must carry the same release tag
+    and digest, apart from the documented day-0 builds in CUSTOM_SGLANG_IMAGES.
+    """
+    official = [
+        e for e in SEED if "sglang" in str(e.get("image") or "").lower() and e.get("image") not in CUSTOM_SGLANG_IMAGES
+    ]
+    assert official, "expected the official sglang entries in the seed"
+    for entry in official:
+        assert entry["image"] == PINNED_IMAGE, f"{entry['catalog_id']!r}: not on {PINNED_IMAGE}"
         engine = entry_engine(entry)
         assert engine is not None, f"{entry['catalog_id']!r}: pinned without an engine block"
-        assert engine["version"] == "v0.5.23-cu130"
+        assert engine["version"] == "v1.0.0-cu130"
         assert engine["digest"] == SGLANG_DIGEST
-        # validated is either an ISO date (boot-verified) or empty (not yet)
+        # validated is either an ISO date (boot-verified) or empty (not yet).
+
+        # Only the boot-tested entries carry a date (the DeepSeek-V4.1 Mooncake
+        # one since 2026-12-08); everything else is resolved provenance only --
+        # see each entry's notes.
         assert engine["validated"] == "" or len(engine["validated"]) == 10
+
+
+def test_custom_sglang_images_still_exist_and_stay_off_the_release_pin():
+    """CUSTOM_SGLANG_IMAGES is a decision record, not a backlog: a stale entry
+    (the image left the catalog) has to fail here so it gets removed."""
+    images = {e.get("image") for e in SEED}
+    for image in CUSTOM_SGLANG_IMAGES:
+        assert image in images, f"stale CUSTOM_SGLANG_IMAGES entry {image!r}"
+
+
+def test_seed_carries_no_superseded_sglang_engine():
+    """Nothing may slip back to the engine the 2026-12-08 upgrade replaced."""
+    for entry in SEED:
+        assert entry.get("image") != SUPERSEDED_IMAGE, f"{entry['catalog_id']!r}: superseded image"
+        engine = entry_engine(entry) or {}
+        assert engine.get("digest") != SUPERSEDED_DIGEST, f"{entry['catalog_id']!r}: superseded digest"
+
+
+def test_seed_1_0_entries_use_canonical_flag_spellings():
+    """1.0 removed/narrowed these spellings; a seed entry that still passes one
+    would fail at startup (argparse: unknown or ambiguous option)."""
+    for entry in SEED:
+        if entry.get("image") != PINNED_IMAGE:
+            continue
+        args = [str(a) for a in entry.get("arguments") or []]
+        offenders = CANONICAL_FLAG_SPELLINGS.intersection(args)
+        assert not offenders, f"{entry['catalog_id']!r}: removed 1.0 spelling(s) {sorted(offenders)}"
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +247,7 @@ def test_validate_engine_accepts_none_and_valid_blocks():
     validate_engine(None)
     validate_engine(dict(VALID_ENGINE))
     # an unvalidated pin records empty strings, not None
-    validate_engine({"version": "v0.5.23-cu130", "digest": SGLANG_DIGEST, "validated": "", "source": "unvalidated"})
+    validate_engine({"version": "v1.0.0-cu130", "digest": SGLANG_DIGEST, "validated": "", "source": "unvalidated"})
     # unknown extra keys are forward-compatible
     validate_engine(dict(VALID_ENGINE, future_key=1))
 

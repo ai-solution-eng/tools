@@ -204,7 +204,7 @@ def image_is_pinned(image: str) -> bool:
     """True when the image reference names an immutable artifact.
 
     A digest (repo@sha256:...) is pinned by definition.  A tag is pinned when
-    it is anything other than a floating alias -- v0.5.23-cu130 yes, latest no
+    it is anything other than a floating alias -- v1.0.0-cu130 yes, latest no
     -- and an untagged reference is latest by convention.
 
     Only the LAST path component is inspected, so a registry port
@@ -313,6 +313,53 @@ MOONCAKE_RDMA_CAVEAT: dict = {
     ],
 }
 
+# Catalog-only caveat for the combination that CANNOT work: a Mooncake L3 tier
+# on a hybrid mamba/GDN/KDA model.  DERIVED like the RDMA chip, and for the same
+# reasons (a stored caveat never reaches a catalog that already holds the entry,
+# and it would ride into the Push-to-MLIS payload).
+#
+# Observed 2026-12-04 on lmsysorg/sglang:qwen4 with Qwen4-35B-A3B: the Mooncake
+# store transfers zero-copy, so it asks each host pool for registered page
+# buffer metadata -- and the mamba host pool raises NotImplementedError("Mamba
+# storage zero-copy does not carry registered slot side states; use a
+# whole-page storage backend").  A hybrid cache page carries KV *and* recurrent
+# state, so every transfer hits that pool and the whole batch fails: the L3 tier
+# never fills and each write-through logs a traceback.  L2 is untouched.
+MOONCAKE_L3_MAMBA_CAVEAT: dict = {
+    "id": "mooncake-l3-mamba",
+    "chip": "Mooncake L3 no-op",
+    "title": "Mooncake L3 cannot back up a mamba/GDN host pool",
+    "body": (
+        "On a hybrid mamba/GDN/KDA model a HiCache page carries both KV and "
+        "recurrent state, and the Mooncake store transfers zero-copy: it asks "
+        "each host pool for registered page-buffer metadata. The mamba host "
+        "pool cannot provide it (NotImplementedError: Mamba storage zero-copy "
+        "does not carry registered slot side states; use a whole-page storage "
+        "backend), so the whole transfer fails and the L3 tier NEVER fills -- "
+        "every write-through logs HiCache backup failed after 0 tokens / wrote "
+        "0 of N tokens. Serving and the L2 host pool are unaffected: L2 is an "
+        "in-process copy and never takes this path. Confirmed 2026-12-04 on "
+        "lmsysorg/sglang:qwen4 with Qwen4-35B-A3B. The v0.5.23-era Mooncake "
+        "entries used the older copy path, and the Mooncake entries moved to "
+        "lmsysorg/sglang:v1.0.0-cu130 on 2026-12-08 are still UNVERIFIED for "
+        "this, so check the log line before trusting L3 on any hybrid model. "
+        "Fix: a whole-page backend "
+        "(--hicache-storage-backend file or hf3fs) or drop the L3 tier."
+    ),
+    "commands": [
+        {
+            "label": "is L3 actually failing?",
+            "command": ('kubectl -n <ns> logs <predictor-pod> -c kserve-container | grep -c "HiCache backup failed"'),
+        },
+        {
+            "label": "is L2 still filling?",
+            "command": (
+                "kubectl -n <ns> exec <predictor-pod> -- curl -s localhost:8080/metrics | "
+                'grep -E "hicache_host_(used|total)_tokens"'
+            ),
+        },
+    ],
+}
 
 # Catalog-only caveat attached to the Local Inference Lab vLLM containers.
 # DERIVED for the same reason as the Mooncake caveat: one authored into
@@ -379,16 +426,19 @@ ENGRAM_HUGEPAGES_CAVEAT: dict = {
     ),
     "title": "Engram host table needs huge pages on the serving node",
     "body": (
-        "This configuration serves the Engram table from host memory "
-        "(SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1). SGLang asks the kernel for "
-        "2 MiB pages via madvise(MADV_HUGEPAGE); on a node whose "
+        "This configuration serves the Engram table from host memory: SGLang "
+        "1.0 spells that --engram-config {'placement':'cpu'}, while 0.5.x "
+        "used SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1 (removed in 1.0). "
+        "SGLang asks the kernel for 2 MiB pages via madvise(MADV_HUGEPAGE); "
+        "on a node whose "
         "/sys/kernel/mm/transparent_hugepage/shmem_enabled is 'never' that "
         "request is a NO-OP -- no error, no warning -- and the ~97 GiB table "
         "runs on 4 KiB pages. The model still serves; the lookup path is the "
         "part that pays, and any benchmark taken there is not comparable. "
         "The table is allocated at boot, so set the knob and then RESTART the "
         "serving pod. Success is the pod's own boot line: 'engram host table "
-        "layer 1: layout=shared, ... 100% huge pages'."
+        "layer 1: ... 100% huge pages' (0.5.x printed layout=shared; 1.0 "
+        "derives the layout from --engram-config, so match the tail)."
     ),
     "link": {
         "url": HUGE_PAGES_DOC_URL,
@@ -424,10 +474,32 @@ def entry_engram_host_table(entry: dict) -> bool:
         name = str(key).upper()
         if "ENGRAM" in name and "HOST_TABLE" in name and _env_truthy(value):
             return True
-    for arg in entry.get("arguments") or []:
-        if "engram-host-table" in str(arg).lower():
+    args = [str(a) for a in (entry.get("arguments") or [])]
+    for i, arg in enumerate(args):
+        lowered = arg.lower()
+        if "engram-host-table" in lowered:
             return True
+        # SGLang 1.0 removed SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE (the 1.0
+        # resolver rejects it outright) and took the placement as JSON:
+        #   --engram-config {"placement":"cpu"}   or   --engram-config={...}
+        # An omitted key takes the first value, gpu, so only an explicit cpu
+        # means the tables are in host memory and the THP knob applies.
+        if "--engram-config" in lowered:
+            payload = arg.split("=", 1)[1] if "=" in arg else (args[i + 1] if i + 1 < len(args) else "")
+            if _engram_placement_is_host(payload):
+                return True
     return False
+
+
+def _engram_placement_is_host(payload: str) -> bool:
+    """True when a --engram-config JSON payload selects HOST placement."""
+    try:
+        cfg = json.loads(payload)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    return str(cfg.get("placement", "")).strip().lower() in {"cpu", "host"}
 
 
 # Catalog-only caveat attached to configurations whose runtime needs CUDA 13.
@@ -526,6 +598,34 @@ def entry_cu12_vllm_pin(entry: dict) -> bool:
     return bool(_CUDA12_TAG.search(tag))
 
 
+def entry_mamba_model(entry: dict) -> bool:
+    """True when the serving args configure a hybrid recurrent/linear-attention model.
+
+    A mamba/GDN/KDA stack keeps a second host pool for recurrent state next to
+    the KV pool, and that pool is what the Mooncake zero-copy L3 path cannot
+    export (see MOONCAKE_L3_MAMBA_CAVEAT).  Derived from the arguments rather
+    than the model name: SGLang names the group --mamba-* (ssm dtype, radix
+    strategy, full-memory ratio, cache size, track interval) and, in the newer
+    linear-attention spelling, --linear-attn-*.
+    """
+    for arg in entry.get("arguments") or []:
+        text = str(arg).lower()
+        if "mamba" in text or "linear-attn" in text:
+            return True
+    return False
+
+
+def entry_mooncake_l3_unsupported(entry: dict) -> bool:
+    """True when a Mooncake L3 tier sits on a hybrid mamba/GDN model.
+
+    That combination cannot back up: the store asks the mamba host pool for
+    registered page-buffer metadata and the pool raises NotImplementedError, so
+    the L3 tier never fills.  Both halves are derived, so the warning appears on
+    catalogs that already hold the entry.
+    """
+    return entry_mooncake(entry) and entry_mamba_model(entry)
+
+
 def entry_caveats(entry: dict) -> list[dict]:
     """Operational caveats the UI shows for a configuration (never pushed).
 
@@ -536,6 +636,7 @@ def entry_caveats(entry: dict) -> list[dict]:
     caveats: list[dict] = []
     for detected, template in (
         (entry_mooncake(entry), MOONCAKE_RDMA_CAVEAT),
+        (entry_mooncake_l3_unsupported(entry), MOONCAKE_L3_MAMBA_CAVEAT),
         (entry_local_inference_pod(entry), LOCAL_INFERENCE_POD_CAVEAT),
         (entry_engram_host_table(entry), ENGRAM_HUGEPAGES_CAVEAT),
         (entry_requires_cuda13(entry), CUDA13_PCAI_CAVEAT),
@@ -686,15 +787,21 @@ def entry_unvalidated(entry: dict) -> bool:
 #
 # An image tag says which artifact to pull; it does not say which inference
 # engine release that artifact IS, nor whether anyone ever booted the pair.
-# lmsysorg/sglang:latest moving from v0.5.22 to v0.5.23 under a fixed catalog
-# row is exactly the drift this block records:
+# lmsysorg/sglang:latest moving from v0.5.22 to v0.5.23 and then to v1.0.0
+# under a fixed catalog row is exactly the drift this block records:
 #
 #     "engine": {
-#         "version": "v0.5.23-cu130",       # release tag, "" when unknown
-#         "digest": "sha256:f832b5c3...",   # resolved digest, "" when unknown
-#         "validated": "2026-11-02",        # ISO date last boot-verified, "" if never
-#         "source": "live-pod"              # free-text provenance
+#         "version": "v1.0.0-cu130",        # release tag, "" when unknown
+#         "digest": "sha256:02dea624...",   # resolved digest, "" when unknown
+#         "validated": "",                  # ISO date of the last BOOT that
+#                                           # verified it, "" when never
+#         "source": "registry-manifest"     # free-text provenance
 #     }
+#
+# Resolving a tag to a digest is PROVENANCE, not validation: it proves which
+# artifact the row will pull, not that the configuration boots.  Record the
+# resolution date in the entry's notes and leave ``validated`` empty until a
+# boot reproduces the recorded ledger.
 #
 # The block is stored verbatim and is CATALOG-ONLY: it never rides into the
 # Push-to-MLIS payload (db.COLUMNS has no "engine" column) and is not part of
@@ -751,6 +858,19 @@ def entry_engine(entry: dict) -> dict | None:
         if value is not None and not isinstance(value, str):
             return None
     return engine
+
+
+def entry_rust_frontend(entry: dict) -> bool:
+    """True when the entry switches SGLang's HTTP frontend to the Rust server.
+
+    SGLang 1.0 has no CLI flag for it: SGLANG_RUST_SERVER=1 is the only switch.
+    The Rust frontend replaces the request path (tokenizer, chat template,
+    multimodal preprocessing, access log) while the scheduler stays Python, so
+    it is a dimension a user chooses between -- not a detail of the recipe.
+    """
+    environment = {str(key).upper(): str(value) for key, value in (entry.get("environment") or {}).items()}
+    value = environment.get("SGLANG_RUST_SERVER")
+    return value is not None and _env_truthy(value)
 
 
 def entry_shared_gpu(entry: dict) -> bool:
@@ -834,6 +954,10 @@ def config_label(entry: dict, *, with_publisher: bool = False) -> str:
     # carries the RDMA caveat.
     if entry_mooncake(entry):
         parts.append("Mooncake")
+    # Frontend: the Rust server is a different request path (and access log),
+    # so an A/B entry must not render the same label as its Python sibling.
+    if entry_rust_frontend(entry):
+        parts.append("Rust frontend")
     if entry_shared_gpu(entry):
         parts.append("Shared")
     if with_publisher:

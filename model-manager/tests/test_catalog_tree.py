@@ -31,6 +31,7 @@ from app.catalog import (  # noqa: E402
     entry_mooncake,
     entry_quant,
     entry_requires_cuda13,
+    entry_rust_frontend,
     entry_shared_gpu,
     extract_model_id,
     model_key,
@@ -278,6 +279,26 @@ def test_shared_gpu_from_name_or_tag():
     assert entry_shared_gpu(_entry(name="plain", metadata={"tags": ""})) is False
 
 
+def test_rust_frontend_is_derived_from_the_environment():
+    """SGLANG_RUST_SERVER=1 is the only switch (no CLI flag in 1.0), and the
+    Rust frontend is a different request path -- so it earns a label dimension
+    and an A/B entry must not render the same label as its Python sibling."""
+    on = _entry(environment={"SGLANG_RUST_SERVER": "1"})
+    assert entry_rust_frontend(on) is True
+    assert "Rust frontend" in config_label(on)
+    for off_value in ("0", "false", "no", "off", ""):
+        assert entry_rust_frontend(_entry(environment={"SGLANG_RUST_SERVER": off_value})) is False
+    assert entry_rust_frontend(_entry()) is False
+
+    by_id = {e["catalog_id"]: e for e in SEED}
+    rust = by_id["seed-h200-qwen38-27b-dflash2-rust"]
+    parent = by_id["seed-h200-qwen38-27b-dflash2-nohicache"]
+    assert entry_rust_frontend(rust) is True
+    assert entry_rust_frontend(parent) is False
+    # Same recipe, one different dimension: the labels must differ.
+    assert config_label(rust) != config_label(parent)
+
+
 def test_quant_ignores_kv_cache_dtype():
     """--kv-cache-dtype fp8 quantizes the CACHE, not the weights."""
     entry = _entry(
@@ -506,6 +527,91 @@ def test_hugepages_caveat_absent_without_a_host_table():
     assert "engram-hugepages" not in [c["id"] for c in entry_caveats(off)]
 
 
+def test_engram_host_table_is_derived_from_the_1_0_engram_config_too():
+    """SGLang 1.0 removed the env var and took the placement as JSON.
+
+    If the chip only followed the env spelling, every 1.0 entry would
+    silently lose the huge-pages warning -- the failure this test exists to
+    prevent.
+    """
+    cpu = _entry(arguments=["sglang", "serve", "--engram-config", '{"placement":"cpu"}'])
+    assert entry_engram_host_table(cpu) is True
+    assert "engram-hugepages" in [c["id"] for c in entry_caveats(cpu)]
+    # The --flag=value form is equally legal on a command line.
+    assert entry_engram_host_table(_entry(arguments=['--engram-config={"placement":"cpu"}'])) is True
+    # An omitted key takes the first value (gpu), so anything else is NOT host.
+    assert entry_engram_host_table(_entry(arguments=["--engram-config", '{"placement":"gpu"}'])) is False
+    assert entry_engram_host_table(_entry(arguments=["--engram-config", '{"replication":"per_node"}'])) is False
+    # A malformed or missing payload is treated as absent, never as host.
+    assert entry_engram_host_table(_entry(arguments=["--engram-config", "not-json"])) is False
+    assert entry_engram_host_table(_entry(arguments=["--engram-config"])) is False
+
+
+def test_seed_engram_entries_use_the_1_0_spelling_not_the_removed_env():
+    """The removed 0.5.x env var must not reappear on a 1.0 entry: 1.0
+    rejects it at startup even when set to "0"."""
+    engram = [e for e in SEED if entry_engram_host_table(e)]
+    assert engram, "seed carries no Engram host-table configuration"
+    for entry in engram:
+        env = {str(key).upper() for key in (entry.get("environment") or {})}
+        assert not any("ENGRAM_HOST_TABLE" in key for key in env), entry["catalog_id"]
+
+
+# ---- unified memory pool (SGLang 1.0) ----
+#
+# The unified pool replaces the static KV/state split on hybrid models. v1.0.0
+# gates it at startup by model family and backend, so the catalog carries it only
+# where the engine accepts it -- and drops the static-split knobs alongside it,
+# because the pool owns the split (those flags are boot targets at best).
+#
+# An exclusion here is a decision record with its reason, not a backlog: an entry
+# leaves the dict only when the gate that excludes it goes away.
+UNIFIED_MEMORY_EXCLUDED = {
+    # DSA is allowed under the unified pool only via flashmla_kv, and HiCache is
+    # refused with EAGLE -- these entries pin tilelang DSA and EAGLE.
+    "seed-h200-glm53-flash-sglang": "tilelang DSA + EAGLE + HiCache",
+    "seed-h200-glm53-flash-sglang-mooncake": "tilelang DSA + EAGLE + HiCache",
+    # NEXTN resolves to EAGLE, and HiCache is refused with EAGLE/EAGLE3.
+    "seed-rtx-qwen38-flashnext-hicache": "NEXTN-as-EAGLE + HiCache",
+}
+
+
+def _unified_memory_entries():
+    return [e for e in SEED if "--enable-unified-memory" in (e.get("arguments") or [])]
+
+
+def test_unified_memory_sits_only_on_hybrid_models():
+    """The pool replaces the KV-vs-state split, so a non-hybrid entry carrying
+    the flag would be a config the engine refuses at startup."""
+    entries = _unified_memory_entries()
+    assert entries, "expected the unified-memory entries in the seed"
+    for entry in entries:
+        args = [str(a) for a in entry.get("arguments") or []]
+        assert any("mamba" in a or "linear-attn" in a for a in args), (
+            f"{entry['catalog_id']}: --enable-unified-memory on a non-hybrid model"
+        )
+        assert entry["catalog_id"] not in UNIFIED_MEMORY_EXCLUDED
+
+
+def test_unified_memory_entries_do_not_keep_the_static_split_knobs():
+    """The pool owns the split. Keeping a static share/slot pin next to it is
+    the hand-tuning this flag exists to remove (and the knobs change meaning)."""
+    for entry in _unified_memory_entries():
+        args = [str(a) for a in entry.get("arguments") or []]
+        for knob in ("--mamba-full-memory-ratio", "--max-mamba-cache-size"):
+            assert knob not in args, f"{entry['catalog_id']}: {knob} alongside the unified pool"
+
+
+def test_unified_memory_exclusions_are_real_and_reasoned():
+    """A stale exclusion (the entry left the catalog) or an exclusion that now
+    carries the flag has to fail here, so the decision set cannot rot."""
+    on = {e["catalog_id"] for e in _unified_memory_entries()}
+    by_id = {e["catalog_id"]: e for e in SEED}
+    for catalog_id in UNIFIED_MEMORY_EXCLUDED:
+        assert catalog_id in by_id, f"stale UNIFIED_MEMORY_EXCLUDED entry {catalog_id!r}"
+        assert catalog_id not in on, f"{catalog_id!r} is excluded but carries the flag"
+
+
 def test_engram_hugepages_caveat_is_ui_only_and_copied():
     entry = next(e for e in SEED if e["catalog_id"] == "seed-h200-deepseek-v41-flash-1017")
     first = next(c for c in entry_caveats(entry) if c["id"] == "engram-hugepages")
@@ -580,7 +686,7 @@ def test_seed_cu12_pins_carry_the_vllm_latest_note():
 def test_vllm_latest_note_absent_outside_the_cu12_pin():
     """Only a STOCK vLLM image on a cu12 tag earns the note."""
     assert entry_cu12_vllm_pin(_entry(image="vllm/vllm-openai:v0.34.0")) is False
-    assert entry_cu12_vllm_pin(_entry(image="lmsysorg/sglang:v0.5.23-cu130")) is False
+    assert entry_cu12_vllm_pin(_entry(image="lmsysorg/sglang:v1.0.0-cu130")) is False
     # A downstream rebuild carries its own CUDA constraint; telling the user to
     # swap it for vllm/vllm-openai would be wrong.
     assert entry_cu12_vllm_pin(_entry(image="andrewbydlon/vllmaudio:v0.22.1")) is False

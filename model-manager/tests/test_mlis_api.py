@@ -41,9 +41,7 @@ def _call(handler, operation, *, config=None, token="test-token", read_token="")
         return handler(request)
 
     async def _go():
-        client = m.MlisClient(
-            config or _config(), token, transport=httpx.MockTransport(_handle), read_token=read_token
-        )
+        client = m.MlisClient(config or _config(), token, transport=httpx.MockTransport(_handle), read_token=read_token)
         return await operation(client)
 
     return asyncio.run(_go()), seen
@@ -231,7 +229,26 @@ def test_create_payload_omits_a_blank_project():
     # MLIS derives the project from the namespace when it is absent; sending
     # "" would file the deployment under an empty project.
     assert "project" not in _create(project="  ")
-    assert _create(project="user-x")["project"] == "user-x"
+
+
+def test_create_payload_drops_a_project_that_only_restates_the_namespace():
+    # PCAI 1.10 MLIS answers "assigning a resource to project <name> is not
+    # supported. Omit the project specification", and newer builds derive the
+    # project from the namespace anyway -- so the redundant spelling must never
+    # reach the wire.  It is exactly what the deploy dialog used to derive from
+    # the namespace, which is why clearing the field did not help.
+    assert "project" not in _create(namespace="project-user-x", project="user-x")
+    assert "project" not in _create(namespace="project-user-x", project="project-user-x")
+    assert "project" not in _create(namespace="project-user-x", project="  user-x  ")
+
+
+def test_create_payload_still_sends_a_project_that_differs_from_the_namespace():
+    # Filing a deployment under another project is the explicit caller choice;
+    # only a build that supports project assignment can honour it, and MLIS
+    # says which by name.  The prefixed spelling is canonicalised rather than
+    # sent as a namespace, the same rule the catalog push applies.
+    assert _create(namespace="project-user-x", project="shared")["project"] == "shared"
+    assert _create(namespace="project-user-x", project="project-shared")["project"] == "shared"
 
 
 def test_create_payload_defaults_authentication_to_required():

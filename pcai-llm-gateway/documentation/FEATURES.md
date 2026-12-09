@@ -2293,6 +2293,21 @@ only rewrite is the model name.
   appearing — a denylist would lag. A `function` tool's `function_call`
   goes back to the client and its `function_call_output` back up, exactly as
   the stateless API defines.
+- **The tool loop is verified end to end** (live, 2026-12-04): a
+  `function_call` response carries `id` / `call_id` / `name` / `arguments`;
+  echoing the FULL item back plus one `function_call_output` per `call_id`
+  returns the model's answer, and `parallel_tool_calls` (default true) yields
+  N calls in one response, each needing its own output. The streamed taxonomy
+  — `output_item.added` → `function_call_arguments.delta` / `.done` →
+  `output_item.done` → `response.completed` — carries an explicit
+  `output_index` and a monotonic `sequence_number` on every event, and an
+  `item_id` on every argument delta, so item boundaries are STATED rather than
+  inferred. That is what makes "relay parity" a bounded wire adapter instead
+  of a fork. There is no `data: [DONE]` on this route: `response.completed`
+  is terminal. Upstream quirks are relayed verbatim (`store: true` echo,
+  SGLang's extra `tools`/`defer_loading`/`format` nulls, the non-schema
+  `phase`, and `text` being `null` on a tool-call-only response) — byte
+  fidelity is pinned by tests rather than normalized away.
 - **Ledger settle**: one `endpoint='responses'` row per ATTEMPT — a
   transport failure settles a zero-token `error` row before the single retry
   (the chat failover walk's precedent); the served attempt is priced from
@@ -2302,11 +2317,58 @@ only rewrite is the model name.
   disconnect, mid-stream failure) settles the pre-call prompt estimate with
   `status='error'`, so a cut stream is never silently free; `cached_tokens`
   and the off-peak `billing_fraction` ride the row.
-- **Deliberately not provided**: the tool relay, guardrails, canonical
-  capture, the response cache, `X-PCAI-Continue` (result-only continuation),
-  agent profiles, and model groups / `routing` pseudo-models. Every one of
-  them is built on chat.completion chunk shapes; re-implementing each for a
-  second wire format would be a second implementation, not a passthrough.
+- **Name resolution (Slice A, 2026-12-04)**: the route no longer goes
+  straight from the body's `model` to a pool lookup. It resolves through the
+  SAME helpers the chat path uses — agent profile → cascade/alias (`auto`
+  and any unregistered alias walk the key's profile ordering, so they no
+  longer 404) → model-group member — and `resolve_cascade` is now the ACL
+  (a model outside `allowed_models` is a 403, a group name is granted only
+  when one of its members is). The group ACL bridge is the chat path's: it
+  can add the GROUP name, never widen the member set.
+- **Context fit + output clamp (Slice A)**: an input the model's learned
+  window cannot hold is refused **400 `context_length_exceeded`** before the
+  upstream call and before any ledger row, and `max_output_tokens` is lowered
+  to fit when the window is known — the Responses twin of
+  `config.clamp_max_tokens`, which only knows `max_tokens` /
+  `max_completion_tokens` and was therefore a no-op on this body. The clamp
+  never raises what the client asked for, and billing still sees the client's
+  numbers (the estimate is taken before the clamp).
+- **Response cache + session affinity (Slice A)**: a `temperature: 0`,
+  non-streaming request whose model was NOT rewritten is served from the
+  exact-match cache (`X-Cache: HIT`, a `cache_hit` ledger row, no upstream
+  call); a miss stores the final bytes. The conversation's endpoint pin is
+  read before the pick, refreshed on a 2xx / completed stream, and dropped on
+  a transport or upstream failure — and on a pool with no healthy endpoint,
+  the one failure a pin cannot recover from.
+- **Guardrails and canonical capture (Slices B/C, 2026-12-04)**: the SAME
+  runners the chat path uses (`run_pre_call` / `run_post_call`). Pre-call
+  guards run before the cache and the gates — a block settles
+  `guardrail_blocked` and 400s with no upstream call, a mask rewrites the
+  `input` text the upstream receives (the cache key is computed after it, so
+  masked and unmasked text can never share an entry). Post-call guards run on
+  the whole answer: a mask rewrites the `output_text` parts and sets
+  `X-PCAI-Guardrail-Modified`, a block is a 400 `guardrail_blocked` with its
+  ledger row. A STREAMED request on a model carrying a post_call guard is
+  refused **400 `guardrail_stream_unsupported`**: the route relays upstream
+  SSE bytes and cannot inspect them mid-flight, and streaming an unfiltered
+  answer past a compliance guard is worse than refusing. Canonical capture is
+  INPUT-only (like the chat path's plain capture) and captures through the
+  role-bearing view, so tool plumbing never enters the stored conversation.
+- **Server-side tool relay (Slice D, 2026-12-04)**: `X-PCAI-Execute-Tools: 1`
+  (or the key's `relay_default`) makes the GATEWAY run the tool loop — it
+  offers the key's granted MCP catalogue as flat Responses `function` tools,
+  executes each `function_call` the model returns with the SAME executor the
+  chat relay uses (ACL, argument policy, approvals, ledgering), appends the
+  results as `function_call_output` items and calls again until the model
+  answers without a tool call. The loop is `core.responses_relay` (pure
+  orchestration over two injected callables), so its guards — iteration cap,
+  wall clock, repeated-call detection — are unit-tested without I/O. The turn
+  settles ONE ledger row from the FINAL response's usage and reports
+  `X-PCAI-Relay: iterations=N`. Non-streaming only: a streamed relay request
+  is refused **400 `relay_stream_unsupported`** (the loop needs whole turns).
+- **Deliberately not provided**: `X-PCAI-Continue` (result-only continuation)
+  and the `routing` pseudo-models — both built on chat.completion chunk shapes
+  (or, for `routing`, on a `messages` list the decision model classifies).
 - **Transport honesty**: a transport failure (never a 4xx/5xx answer) is
   retried once on another healthy endpoint — no bytes have been produced, so
   the retry cannot duplicate a stream; a non-2xx answer is relayed untouched

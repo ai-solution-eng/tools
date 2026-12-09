@@ -5,6 +5,12 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "model-manager.labels" . | nindent 4 }}
+    {{- if eq (include "model-manager.kyvernoEnabled" .) "true" }}
+    # Same two labels the chart's ClusterPolicy would inject -- see the
+    # Deployment for why they are in the manifest as well.
+    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/type: app-service-core
+    {{- end }}
 spec:
   type: {{ .Values.service.type }}
   ports:

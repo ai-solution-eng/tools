@@ -13,6 +13,7 @@ No cluster and no network: psycopg2 is stubbed for the import, the catalog
 lives in a temp dir, and every upstream request is answered by the transport.
 """
 
+import logging
 import re
 import sys
 import types
@@ -124,9 +125,7 @@ def _wire(monkeypatch, upstream, *, writes=True, enabled=True, api_url=API):
     monkeypatch.setattr(md, "MLIS", replace(md.MLIS, enabled=enabled, api_url=api_url, writes_enabled=writes))
 
     def factory(config, token, transport=None, read_token=""):
-        return RealMlisClient(
-            config, token, transport=httpx.MockTransport(upstream), read_token=read_token
-        )
+        return RealMlisClient(config, token, transport=httpx.MockTransport(upstream), read_token=read_token)
 
     monkeypatch.setattr(md, "MlisClient", factory)
     return upstream
@@ -265,6 +264,7 @@ def test_deployments_join_the_catalog_by_packaged_model_name(client, monkeypatch
     # Unmatched stays empty rather than rendering a dangling link.
     assert unmatched["catalog_id"] == ""
     assert unmatched["catalog_name"] == ""
+
 
 def test_deployments_resolve_the_packaged_model_id_to_a_name(client, monkeypatch, upstream, catalog_entry):
     """The live API sends the packaged-model ID; the table must show the name.
@@ -431,6 +431,11 @@ def test_create_sends_the_camel_case_body_upstream(client, monkeypatch, upstream
     sent = upstream.bodies[0]
     assert sent["name"] == "qwen-38-27b"
     assert sent["namespace"] == "project-user-x"
+    # PCAI 1.10 MLIS rejects an explicit project on create ("assigning a
+    # resource to project ... is not supported. Omit the project
+    # specification"), and it derives the project from the namespace anyway,
+    # so a project that only restates the namespace never reaches the wire.
+    assert "project" not in sent
     # model_id wins over the name: only the id pins WHICH version deploys.
     assert sent["model"] == "model-uuid"
     assert sent["security"] == {"authenticationRequired": False}
@@ -597,6 +602,7 @@ def _update_upstream(upstream, *, current=None, result=None):
     upstream.handler = handler
     return upstream
 
+
 def test_update_pause_echoes_the_current_object(client, monkeypatch, upstream):
     # This PUT is a full-document update on the server side: a body that omits
     # the namespace is rejected with "Changing the deployment namespace is not
@@ -723,6 +729,28 @@ def test_catalog_prefill_does_not_copy_the_model_recipe_into_the_deployment():
     prefill = prefill[: prefill.index("\n}")]
     assert "deployArgs" not in prefill
     assert "deployEnv" not in prefill
+
+
+def test_deploy_dialog_never_derives_the_project_from_the_namespace():
+    """The Project field is a pass-through, and empty means "omit it".
+
+    MLIS files a deployment under the project of its namespace, and PCAI 1.10
+    rejects an explicit project on create ("assigning a resource to project
+    <name> is not supported. Omit the project specification").  The dialog used
+    to prefill Project from the namespace AND re-derive it on submit, so clearing
+    the field changed nothing -- the deployment still failed.  Pin that the field
+    is only ever sent as typed (the server drops a value that merely restates the
+    namespace, so a stale cached script cannot break the deploy either).
+    """
+    if not PAGE_TEMPLATE.is_file():
+        pytest.skip("templates/deployments.html not written yet (ui zone)")
+    script = (md.BASE_DIR / "static" / "deployments.js").read_text(encoding="utf-8")
+    assert "const project = deployProject.value.trim();" in script
+    assert "derivedProject" not in script
+    assert "deployNamespace.addEventListener" not in script
+    page = PAGE_TEMPLATE.read_text(encoding="utf-8")
+    assert "defaults to the namespace minus project-" not in page
+    assert 'placeholder="leave empty"' in page
     # The fields themselves stay: they mirror MLIS's Advanced tab, as additions.
     page = PAGE_TEMPLATE.read_text(encoding="utf-8")
     assert "Arguments to add (one per line)" in page
@@ -844,3 +872,152 @@ def test_deployments_script_is_cache_busted(client, monkeypatch):
     match = re.search(r"deployments\.js\?v=([0-9a-f]+)", body)
     assert match, "deployments.js is referenced without a cache-busting hash"
     assert match.group(1) != "0" * len(match.group(1)), "the hash is the missing-file placeholder"
+
+
+# ---------------------------------------------------------------------------
+# Per-endpoint API tokens
+# ---------------------------------------------------------------------------
+#
+# The mint itself is unit-tested in tests/test_endpoint_tokens.py; these cover
+# the HTTP contract: the gate, the admin check, resolving the deployment, and
+# the one rule that matters most -- the token comes back once and never reaches
+# a log line.
+
+
+class FakeEndpointTokens:
+    """The token service's surface, so these tests never touch Kubernetes."""
+
+    def __init__(self):
+        self.minted: list[tuple] = []
+        self.revoked: list[str] = []
+        self.listed: list[tuple] = []
+        self.pruned: list[bool] = []
+
+    async def mint(self, name, namespace, days=None):
+        self.minted.append((name, namespace, days))
+        return {
+            "token": "tok-secret-value",
+            "service_account": "isvc-ep-123",
+            "resource": f"{name}-predictor-{namespace}",
+            "policy": "sa-isvc-ep-123",
+            "binding": "sa-isvc-ep-123-sa-ui-isvc-ep-123",
+            "days": 30,
+            "expires_at_ms": 1798983203000,
+            "expires_at": "2027-01-03T13:33:23+00:00",
+            "namespace": namespace,
+        }
+
+    async def list_for(self, name, namespace):
+        self.listed.append((name, namespace))
+        return [{"service_account": "isvc-ep-123", "expires_at": "2027-01-03T13:33:23+00:00"}]
+
+    async def revoke(self, sa_name):
+        self.revoked.append(sa_name)
+        return {"service_account": sa_name, "deleted": [sa_name]}
+
+    async def prune_expired(self, *, dry_run=True):
+        self.pruned.append(dry_run)
+        return {"dry_run": dry_run, "expired": [], "deleted": []}
+
+
+ADMIN = {"X-Auth-Request-Preferred-Username": "andrew-bydlon"}
+
+
+@pytest.fixture()
+def token_service(monkeypatch):
+    """Enable endpoint tokens with one admin, and swap in the fake service."""
+    monkeypatch.setattr(md, "ENDPOINT_TOKENS", replace(md.ENDPOINT_TOKENS, enabled=True))
+    monkeypatch.setattr(md, "ENDPOINT_TOKEN_ADMINS", ["andrew-bydlon"])
+    monkeypatch.setattr(md, "ENDPOINT_TOKEN_ADMIN_GROUPS", [])
+    fake = FakeEndpointTokens()
+    monkeypatch.setattr(md, "endpoint_tokens", fake)
+    return fake
+
+
+def test_endpoint_token_config_reports_the_gate_without_auth(client):
+    # The page has to know whether to offer the action before it asks for
+    # anything else, and the answer carries no secret.
+    body = client.get("/api/endpoint-tokens/config").json()
+    assert body["enabled"] is False
+    assert body["default_days"] == 30
+    assert body["max_days"] == 365
+    assert body["service_account_namespace"] == "ui"
+
+
+def test_endpoint_token_routes_are_503_when_the_feature_is_off(client):
+    response = client.get("/api/endpoint-tokens?deployment_id=dep-1", headers={**AUTH, **ADMIN})
+    assert response.status_code == 503
+    assert "endpointTokens.enabled" in response.json()["detail"]
+
+
+def test_endpoint_token_mint_requires_an_admin(client, token_service, monkeypatch, upstream):
+    _update_upstream(upstream)
+    _wire(monkeypatch, upstream)
+    response = client.post("/api/endpoint-tokens", json={"deployment_id": "dep-1"}, headers=AUTH)
+    assert response.status_code == 403
+    assert token_service.minted == []
+
+
+def test_endpoint_token_mint_refuses_when_no_admins_are_configured(client, token_service, monkeypatch, upstream):
+    monkeypatch.setattr(md, "ENDPOINT_TOKEN_ADMINS", [])
+    _update_upstream(upstream)
+    _wire(monkeypatch, upstream)
+    response = client.post("/api/endpoint-tokens", json={"deployment_id": "dep-1"}, headers={**AUTH, **ADMIN})
+    assert response.status_code == 403
+    assert "endpointTokens.admins" in response.json()["detail"]
+    assert token_service.minted == []
+
+
+def test_endpoint_token_mint_returns_the_token_once_and_never_logs_it(
+    client, token_service, monkeypatch, upstream, caplog
+):
+    caplog.set_level(logging.INFO)
+    _update_upstream(upstream)
+    _wire(monkeypatch, upstream)
+    response = client.post(
+        "/api/endpoint-tokens",
+        json={"deployment_id": "dep-1", "days": 7},
+        headers={**AUTH, **ADMIN},
+    )
+    assert response.status_code == 201
+    body = response.json()["token"]
+    assert body["token"] == "tok-secret-value"
+    assert body["service_account"] == "isvc-ep-123"
+    # The audit line names the credential, never its value.
+    assert "isvc-ep-123" in caplog.text
+    assert "tok-secret-value" not in caplog.text
+    assert token_service.minted == [("qwen3.8-27b", "project-user-x", 7)]
+
+
+def test_endpoint_token_list_resolves_the_deployment_from_mlis(client, token_service, monkeypatch, upstream):
+    # The caller names a deployment, never a predictor Service: the target is
+    # resolved from MLIS so a request cannot address an endpoint we cannot see.
+    _update_upstream(upstream)
+    _wire(monkeypatch, upstream)
+    response = client.get("/api/endpoint-tokens?deployment_id=dep-1", headers={**AUTH, **ADMIN})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deployment"] == "qwen3.8-27b"
+    assert body["resource"] == "qwen3.8-27b-predictor-project-user-x"
+    assert body["tokens"][0]["service_account"] == "isvc-ep-123"
+    assert token_service.listed == [("qwen3.8-27b", "project-user-x")]
+
+
+def test_endpoint_token_revoke_passes_the_name_through(client, token_service):
+    response = client.delete("/api/endpoint-tokens/isvc-ep-123", headers={**AUTH, **ADMIN})
+    assert response.status_code == 200
+    assert response.json()["deleted"] == ["isvc-ep-123"]
+    assert token_service.revoked == ["isvc-ep-123"]
+
+
+def test_endpoint_token_prune_defaults_to_a_dry_run(client, token_service):
+    response = client.post("/api/endpoint-tokens/prune", json={}, headers={**AUTH, **ADMIN})
+    assert response.status_code == 200
+    assert response.json()["dry_run"] is True
+    assert token_service.pruned == [True]
+
+
+def test_endpoint_token_prune_can_be_asked_to_delete(client, token_service):
+    response = client.post("/api/endpoint-tokens/prune", json={"dry_run": False}, headers={**AUTH, **ADMIN})
+    assert response.json()["dry_run"] is False
+    assert token_service.pruned == [False]

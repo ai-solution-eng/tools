@@ -5,6 +5,16 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "model-manager.labels" . | nindent 4 }}
+    {{- if eq (include "model-manager.kyvernoEnabled" .) "true" }}
+    # PCAI's app list keys a workload by these two labels. The chart's own
+    # ClusterPolicy injects them, but that is a pre-install hook plus a
+    # mutating webhook: when either is missing (an upgrade does not run
+    # pre-install hooks; a pruned or failed policy, a down webhook) the
+    # Deployment lands unlabeled and PCAI shows the app as "Unknown".
+    # Setting them here makes the app's identity part of the manifest.
+    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/type: app-service-core
+    {{- end }}
 spec:
   replicas: 1
   strategy:
@@ -20,6 +30,10 @@ spec:
       labels:
         app.kubernetes.io/name: {{ include "model-manager.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if eq (include "model-manager.kyvernoEnabled" .) "true" }}
+        hpe-ezua/app: {{ .Chart.Name }}
+        hpe-ezua/type: app-service-core
+        {{- end }}
     spec:
       serviceAccountName: {{ include "model-manager.fullname" . }}
       containers:
@@ -293,6 +307,24 @@ spec:
         - name: MLIS_READ_TOKEN_SECRET_KEY
           value: {{ $readToken.key | default "AUTH_TOKEN" | quote }}
         {{- end }}
+        {{- end }}
+        {{- if .Values.endpointTokens.enabled }}
+        # Per-endpoint API tokens (values: endpointTokens.*). The app defaults
+        # the gate to false, so it renders only when the feature is on.
+        - name: ENDPOINT_TOKENS_ENABLED
+          value: "true"
+        - name: ENDPOINT_TOKENS_SA_NAMESPACE
+          value: {{ .Values.endpointTokens.serviceAccountNamespace | quote }}
+        - name: ENDPOINT_TOKENS_POLICY_NAMESPACE
+          value: {{ .Values.endpointTokens.policyNamespace | quote }}
+        - name: ENDPOINT_TOKENS_DEFAULT_DAYS
+          value: {{ .Values.endpointTokens.defaultDays | quote }}
+        - name: ENDPOINT_TOKENS_MAX_DAYS
+          value: {{ .Values.endpointTokens.maxDays | quote }}
+        - name: ENDPOINT_TOKENS_ADMINS
+          value: {{ join "," .Values.endpointTokens.admins | quote }}
+        - name: ENDPOINT_TOKENS_ADMIN_GROUPS
+          value: {{ join "," .Values.endpointTokens.adminGroups | quote }}
         {{- end }}
         livenessProbe:
           httpGet:

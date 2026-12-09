@@ -600,10 +600,58 @@ Stateless, wire-faithful passthrough of the OpenAI Responses API to an SGLang
 upstream that implements it: the request leaves unchanged apart from `model`
 (below), and the upstream's JSON or SSE bytes come back untouched. The
 control plane is intact — key auth, `allowed_models` ACL, budget / RPM-TPM /
-concurrency gates, endpoint pick with the breaker, and one immutable ledger
-row. NOT provided (all of it built on chat.completion chunk shapes): the tool
-relay, guardrails, canonical capture, the response cache, `X-PCAI-Continue`,
-agent profiles, and model groups / `routing` pseudo-models.
+concurrency gates, endpoint pick with the breaker, one immutable ledger row,
+and (since 2026-12-04) the chat path's **name resolution, context fit,
+exact-match response cache, session affinity, content guardrails and canonical
+capture, the server-side tool relay, the `routing` / `routing__X`
+pseudo-models (decision model included) and gateway-side `store` /
+`previous_response_id`**. `X-PCAI-Continue` is not provided: it exists to
+stitch a chat handback together, and `previous_response_id` is the API's own
+mechanism for the same job.
+
+**Server-side tool relay.** With `X-PCAI-Execute-Tools: 1` (or the key's
+`relay_default`), the gateway runs the tool loop itself: it offers the key's
+granted MCP catalogue as flat `function` tools, executes each `function_call`
+the model returns, appends the results as `function_call_output` items and
+calls again until the model answers without a tool call. The client sends ONE
+request and receives the final answer; the response carries
+`X-PCAI-Relay: iterations=N` and settles a single ledger row from the final
+turn's usage. Guards: the iteration cap
+(`key.tool_relay_budget` else `PCAI_LLM_TOOL_RELAY_MAX_ITERATIONS`), the wall
+clock, and a repeated-call detector — all owned by `core.responses_relay`.
+Non-streaming only: a streamed relay request is **400
+`relay_stream_unsupported`**, because the loop needs whole turns.
+
+**Name resolution.** `model` is resolved through the SAME helpers the chat
+path uses, in this order: an **agent profile** name (a per-key surface; the
+agent's pinned model serves, `offered: false` is 403 `agent_not_offered`, and
+a case-only near miss is 404 `agent_name_case` — never a silent fallback) →
+**cascade/alias** (`auto` and any unregistered alias walk the key's profile
+ordering and serve the first model with budget headroom; no profile ordering
+is still a 404) → **model group** (a group name resolves to a member, 503
+when no member can serve). `resolve_cascade` is also the ACL: a model outside
+`allowed_models` is a 403, and naming a GROUP grants its members only when
+the key's ACL names one (the group bridge can add the group name, never
+widen the member set).
+
+**Context fit and the output clamp.** An input the model's learned window
+cannot hold is **400 `context_length_exceeded`** before the upstream call and
+before any ledger row (a group is sized by its smallest member). When the
+window IS known, `max_output_tokens` is lowered to
+`window - estimated prompt - margin` — the Responses twin of
+`config.clamp_max_tokens`, which only knows `max_tokens` /
+`max_completion_tokens` and is therefore a no-op on this body. The clamp
+never raises what the client asked for, and billing/admission still see the
+client's numbers.
+
+**Response cache and session affinity.** A request with `temperature: 0`,
+non-streaming, whose model was NOT rewritten, is served from the exact-match
+cache when one is live: `X-Cache: HIT`, a `cache_hit` ledger row (billed
+zero — served from our store), and no upstream call. A miss stores the final
+bytes (streamed answers are never stored). The conversation's endpoint pin is
+read before the pick, refreshed on a 2xx / completed stream, and dropped on a
+transport failure, an upstream non-2xx, or a pool with no healthy endpoint —
+the one failure a pin cannot recover from.
 
 Body must be a JSON object with `model` + `input` (**400** otherwise); body
 cap `PCAI_LLM_MAX_BODY_BYTES` (32 MiB default, 413). `input` may be a string
@@ -637,6 +685,54 @@ an ALLOWLIST, deliberately: hosted tools execute on the upstream under the
 gateway's credential, outside every key-level control, and new hosted types
 (and dated variants) keep appearing — a denylist would lag the thing it is
 supposed to stop.
+
+**Tool calling (client-executed).** The gateway relays `tools` and does NOT
+execute them — the loop is the API's own, driven by the client:
+
+1. send `input` + `tools`; `output[]` returns one `function_call` item per
+   requested call (`id`, `call_id`, `name`, `arguments`, `status`);
+2. execute each call client-side;
+3. send a new request whose `input` is the previous `input` plus the
+   `function_call` item(s) plus one `function_call_output` per `call_id`;
+4. repeat until `output[]` holds no `function_call`.
+
+`call_id` is minted by the upstream and must be round-tripped verbatim.
+Echoing the FULL item back (with `id` and `status`) is accepted, so an SDK that
+returns the item as received needs no field stripping. `parallel_tool_calls`
+defaults to true: one response can carry N `function_call` items, and each one
+needs its own `function_call_output` on the next turn.
+
+Streaming emits the standard taxonomy, relayed byte-for-byte (captured from the
+live deployment, 2026-12-04):
+
+```
+response.created -> response.in_progress
+  -> response.output_item.added            (a message item, when the model emits one)
+  -> response.content_part.added -> response.output_text.delta
+  -> response.output_text.done -> response.content_part.done
+  -> response.output_item.done
+  -> response.output_item.added            (the function_call)
+  -> response.function_call_arguments.delta -> ...done
+  -> response.output_item.done
+  -> response.completed
+```
+
+Every event carries `output_index` and a monotonic `sequence_number`, and each
+`function_call_arguments.delta` carries its `item_id`, so item boundaries and
+argument fragments are EXPLICIT — nothing is inferred. There is **no
+`data: [DONE]`** on this route: the terminal event is `response.completed`,
+which also carries the accumulated `output[]` and `usage`.
+
+Upstream quirks the passthrough relays rather than repairs (byte fidelity is
+the contract, pinned by `tests/test_responses_proxy.py`): the response echoes
+`"store": true` although the request never asked and the store is disabled; an
+echoed `tools` entry carries SGLang's own `tools` / `defer_loading` / `format`
+nulls beside `strict`; message items carry a non-schema `phase`
+(`commentary` / `final_answer`); and `text` is `null` when the response has no
+message item but `{"format": {"type": "text"}}` when it has one. A client that
+validates strictly must tolerate these: a normalizer here would change bytes a
+working SDK already parses, and would hide an upstream schema change instead of
+surfacing it.
 
 | Status | When |
 |---|---|

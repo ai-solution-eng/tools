@@ -23,6 +23,30 @@ rules:
 - apiGroups: [""]
   resources: ["pods", "pods/log"]
   verbs: ["get", "list"]
+{{- if .Values.mlis.enabled }}
+# Deploy preflight: read the TARGET project namespace's ResourceQuota so a
+# deploy the GPU quota cannot fit is refused before MLIS is called
+# (_deploy_preflight). Read-only; the quota itself is PCAI's, and the
+# preflight fails open if this is denied.
+- apiGroups: [""]
+  resources: ["resourcequotas"]
+  verbs: ["get", "list"]
+{{- end }}
+{{- if .Values.endpointTokens.enabled }}
+# Per-endpoint API tokens: one ServiceAccount per token in the token
+# namespace, the token itself, and the EzPolicy/EzPolicyBinding pair that
+# authorizes it against one predictor Service. Narrow on purpose -- no other
+# resource in either namespace is reachable with these verbs.
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  verbs: ["create", "get", "list", "delete"]
+- apiGroups: [""]
+  resources: ["serviceaccounts/token"]
+  verbs: ["create"]
+- apiGroups: ["ezconfig.hpe.ezaf.com"]
+  resources: ["ezpolicies", "ezpolicybindings"]
+  verbs: ["create", "get", "list", "delete"]
+{{- end }}
 {{- if .Values.preflight.enabled }}
 # MD-B preflight: read the target namespace's PVC status.capacity (the
 # bytes-free half of the fit check; used-bytes come from the scanner Job's

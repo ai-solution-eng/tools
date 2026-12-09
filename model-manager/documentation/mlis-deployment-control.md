@@ -103,7 +103,7 @@ can pin it.
 | `name` | `name` | Deployment name. Required, and a **DNS-1123 label**: lowercase letters, digits and dashes, starting and ending with a letter or digit, 63 characters at most — MLIS names the InferenceService after it and it becomes the endpoint's first label. Enforced in the dialog as it is typed and again in `build_create_payload`, because a name outside that alphabet is accepted by MLIS and then fails in the controller with nothing in the UI to explain it. |
 | `namespace` | `namespace` | Target PCAI namespace, `project-user-<name>` — where the InferenceService runs. Required. |
 | `model_id` / `model` | `model` | The packaged model to serve. `model_id` (a UUID from `GET /api/v1/models`) wins over `model` (the `name.v<N>` form); one of them is required, else 400. |
-| `project` | `project` | MLIS project name (the namespace without its `project-` prefix). |
+| `project` | `project` | MLIS project name. **Normally omit it:** MLIS derives the project from `namespace`, and PCAI 1.10's MLIS rejects an explicit project on create — `assigning a resource to project '<name>' is not supported. Omit the project specification`. `build_create_payload` therefore drops a project that merely restates the namespace (the value the dialog used to derive from it) and sends only one that differs. |
 | `authentication_required` | `security.authenticationRequired` | Whether the serving endpoint requires a token. Create default `true`. |
 | `auto_scaling` | `autoScaling` | Replica window and metric: `{min_replicas, max_replicas, metric, target}`, defaulting to MLIS's fixed-1 window (`min = max = 1`, metric `rps`, target 0). |
 | `canary_traffic_percent` | `canaryTrafficPercent` | 0–100 (§4). Create default 100. |
@@ -341,6 +341,7 @@ verified-subject requirement in §10.5 is the authorization instead.
 | Packaged Models: 403 `packaged-model edits require a verified SSO token` | error on the action | An IdP is configured and the caller's token could not be verified. An edit writes the AIOLI row directly, so this app — not MLIS — authorizes it (§10.5). Reach the UI through oauth2-proxy and sign in again. |
 | Deployment created, then no pod and no GPUs used | nothing on this page (the row is not in MLIS's list), or a row whose failure text names the quota | The namespace's `project-quotas` ResourceQuota refused the predictor's pod (`exceeded quota: project-quotas, requested: requests.nvidia.com/gpu=4 … limited: 0`). The deployment row and its InferenceService exist; the pod does not, so nothing consumes GPUs. Raise the project's GPU quota. |
 | Deploy refused with `the <namespace> project has 0 GPU(s) free …` | the dialog's error, before MLIS is called | The deploy preflight read the namespace ResourceQuota and compared it with the GPU count on the packaged model's catalog entry — the failure above, caught before the round trip. Raise the quota, or deploy into a project that has the GPUs. |
+| Deploy refused with `assigning a resource to project '<name>' is not supported. Omit the project specification` | the dialog's error, after MLIS is called | The create body carried a `project`. PCAI 1.10's MLIS does not accept one — it files the deployment under the project of the `namespace` — so `build_create_payload` now drops a project that only restates the namespace and the dialog no longer derives it from the namespace. Clear the **Project** field (it is optional) and retry. |
 | Created, but the table stays empty | status line: `MLIS created <name> but does not list it for this token` | MLIS answered 201, so the row exists, but `GET /deployments` for this token does not contain it: the token cannot see that project. Add the caller to the project, or configure `mlis.readTokenSecret` (§6). |
 | Packaged Models: saving an edit reports no changes | status line says `skipped` | The merged configuration is identical to an existing version and the description did not change. Change a deployment-defining field (image, uri, arguments, environment, resources, project) to mint a version; a description-only edit is saved in place as `updated` (§10.2). |
 
@@ -364,6 +365,11 @@ still displays instead of crashing.
 | `mlis.readTokenSecret.name` | `MLIS_READ_TOKEN_SECRET_NAME` | `""` | Optional read-only service identity (§6): GETs use it when set, writes never do. Empty = reads use the caller token. |
 | `mlis.readTokenSecret.namespace` | `MLIS_READ_TOKEN_SECRET_NAMESPACE` | release namespace | Where that Secret lives. |
 | `mlis.readTokenSecret.key` | `MLIS_READ_TOKEN_SECRET_KEY` | `AUTH_TOKEN` | The key inside it. |
+| `endpointTokens.enabled` | `ENDPOINT_TOKENS_ENABLED` | `false` | Per-endpoint API tokens (§13). Off by default: it grants cluster-scoped authority to mint credentials and write authorization policy. |
+| `endpointTokens.serviceAccountNamespace` | `ENDPOINT_TOKENS_SA_NAMESPACE` | `ui` | Where the per-token ServiceAccounts live. |
+| `endpointTokens.policyNamespace` | `ENDPOINT_TOKENS_POLICY_NAMESPACE` | `ezuser-system` | Where the EzPolicy/EzPolicyBinding pair lives. |
+| `endpointTokens.defaultDays` / `maxDays` | `ENDPOINT_TOKENS_DEFAULT_DAYS` / `_MAX_DAYS` | `30` / `365` | The lifetime the dialog offers and the ceiling it enforces. |
+| `endpointTokens.admins` / `adminGroups` | `ENDPOINT_TOKENS_ADMINS` / `_ADMIN_GROUPS` | `[]` | Who may mint. Empty means nobody — the action is admin-only, like PCAI's own page. |
 
 `catalog.mlisUrl` is unchanged and unrelated: it is the human-facing link to
 the MLIS UI on the catalog page. `mlis.apiUrl` is the API.
@@ -596,3 +602,51 @@ passed through. No new values: the tab rides `mlis.enabled` and
   on that site: try pause/resume on a scratch deployment before a canary or a
   delete, and an edit of a scratch model name before deleting a version
   nothing uses.
+
+## 13. Per-endpoint API tokens
+
+**Off by default** (`endpointTokens.enabled`), admin-only, and a bigger privilege
+step than anything else here: it mints credentials and writes authorization
+policy. The ClusterRole gains exactly four rules for it and nothing more.
+
+PCAI's Model Endpoints page offers *Generate API Token* per model. The value it
+hands out is not an opaque key — it is a **Kubernetes ServiceAccount token** for
+a dedicated ServiceAccount, authorized against exactly one predictor Service.
+Four objects, in this order:
+
+| Object | Where | Shape |
+|---|---|---|
+| ServiceAccount | `endpointTokens.serviceAccountNamespace` (default `ui`) | `isvc-ep-<epoch-ms>`; labels `api.token/resourceName=<deployment>-predictor-<namespace>`, `endpoint.token.expirytimestamp=<epoch ms>`, `ezpolicy.ezconfig.hpe.ezaf.com/<policy>: ""`, `hpe-ezua/workload-authz: "true"` |
+| token | — | `POST .../serviceaccounts/<sa>/token` with `expirationSeconds`; a JWT with `iss=https://kubernetes.default.svc.cluster.local` and the SA as `sub` |
+| EzPolicy | `endpointTokens.policyNamespace` (default `ezuser-system`) | `sa-<sa>`; allow `READ`,`WRITE` on `ezrn::solution-accelerator:<deployment>-predictor-<namespace>:/` |
+| EzPolicyBinding | same | `<policy>-sa-<sa-ns>-<sa>`; `policyRef` → the policy, subject → the SA |
+
+`ezai-authz` validates the token (it receives `Authorization` plus `x-sa-name` /
+`x-sa-ezrn`) and asks OPA, which is fed by `ez-policy-server` from those two
+objects. Revocation is the mirror image and **must** delete all three: binding →
+policy → ServiceAccount. Deleting only the ServiceAccount leaves an authorization
+object in force; deleting only the policy leaves a dangling binding. A failed
+mint rolls back, so a half-made token never survives.
+
+Two operational facts this encodes:
+
+- **The platform leaks one ServiceAccount per token it ever issued** — hundreds
+  on a long-lived unit, nothing prunes them — so the feature ships a prune.
+  Expired tokens are listed by default and deleted only when asked.
+- **The token cannot be read back.** The ServiceAccount is the record; the token
+  is minted once, returned once, never logged and never stored. Losing it means
+  minting another and revoking the old one.
+
+Surface: `GET /api/endpoint-tokens/config` (gate and bounds; no auth, no
+secrets), `GET /api/endpoint-tokens?deployment_id=…`, `POST
+/api/endpoint-tokens` (`{deployment_id, days}`), `DELETE
+/api/endpoint-tokens/{service_account}`, `POST /api/endpoint-tokens/prune`
+(`{dry_run}`, dry by default). The target is resolved from MLIS by deployment
+id, so a caller cannot name an arbitrary predictor Service, and the admin check
+runs before any Kubernetes call — a non-admin never causes a ServiceAccount to
+exist.
+
+**Tests:** `tests/test_endpoint_tokens.py` pins the object shapes, the mint
+order, the rollback, the three-delete revoke order and the prune selection;
+`tests/test_mlis_deploy_wiring.py` pins the HTTP contract, including that the
+minted token never appears in a log line.

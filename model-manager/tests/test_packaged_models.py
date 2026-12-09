@@ -227,9 +227,7 @@ def _wire(monkeypatch, upstream, *, writes=True, enabled=True, api_url=API):
     )
 
     def factory(config, token, transport=None, read_token=""):
-        return RealMlisClient(
-            config, token, transport=httpx.MockTransport(upstream), read_token=read_token
-        )
+        return RealMlisClient(config, token, transport=httpx.MockTransport(upstream), read_token=read_token)
 
     monkeypatch.setattr(md, "MlisClient", factory)
     return upstream
@@ -432,17 +430,13 @@ def test_deployment_association_matches_the_packaged_model_id(client, db, monkey
     assert by_id["pm-v3"]["deployed"] is False
 
 
-def test_deployment_association_falls_back_to_the_name_version_spelling(
-    client, db, monkeypatch, upstream
-):
+def test_deployment_association_falls_back_to_the_name_version_spelling(client, db, monkeypatch, upstream):
     """The object model also allows "<name>.v<N>"; both spellings are indexed.
 
     A deployment pushed before the API switched to ids still references its
     version that way, and missing it would let the guard delete a live version.
     """
-    upstream.handler = _json(
-        {"deployments": [{"id": "dep-2", "name": "llama-serving", "model": "llama-x.v3"}]}
-    )
+    upstream.handler = _json({"deployments": [{"id": "dep-2", "name": "llama-serving", "model": "llama-x.v3"}]})
     _wire(monkeypatch, upstream)
     models = client.get("/api/mlis/packaged-models", headers=AUTH).json()["models"]
     by_id = {item["id"]: item for item in models}
@@ -454,9 +448,7 @@ def test_deployment_association_falls_back_to_the_name_version_spelling(
     assert by_id["pm-v16"]["deployed"] is False
 
 
-def test_list_marks_the_association_unknown_when_the_deployment_list_fails(
-    client, db, monkeypatch, upstream
-):
+def test_list_marks_the_association_unknown_when_the_deployment_list_fails(client, db, monkeypatch, upstream):
     """An unreadable deployment list is UNKNOWN, never "undeployed".
 
     deployed=false is the delete guard's "safe to remove" answer, so a failed
@@ -772,9 +764,7 @@ def test_delete_calls_the_mlis_api_for_the_version(client, db, monkeypatch, upst
 
 
 @pytest.mark.parametrize("model_ref", ["pm-v16", "qwen3.8-27b.v16"], ids=["by-id", "by-name-version"])
-def test_delete_is_409_when_a_deployment_uses_the_version(
-    client, db, monkeypatch, upstream, model_ref
-):
+def test_delete_is_409_when_a_deployment_uses_the_version(client, db, monkeypatch, upstream, model_ref):
     """The guard is the whole reason delete is not a plain MLIS call.
 
     MLIS does not refuse a delete for a model in use, it just revokes access,
@@ -884,9 +874,7 @@ def test_bulk_delete_rechecks_the_guard_against_the_snapshot(client, db, monkeyp
     assert [call.method for call in upstream.calls] == ["GET"]
 
 
-def test_bulk_delete_blocks_every_id_when_the_deployment_list_is_unavailable(
-    client, db, monkeypatch, upstream
-):
+def test_bulk_delete_blocks_every_id_when_the_deployment_list_is_unavailable(client, db, monkeypatch, upstream):
     """No deployment list means no proof for ANY id: the batch must not delete.
 
     This is the failure mode the per-id guard exists for: an outage must not
@@ -1005,9 +993,7 @@ def test_bulk_delete_is_401_without_a_token(client, db, monkeypatch, upstream):
     ],
     ids=["edit", "delete", "bulk-delete"],
 )
-def test_write_routes_are_503_when_mlis_is_not_configured(
-    client, db, monkeypatch, upstream, method, path, payload
-):
+def test_write_routes_are_503_when_mlis_is_not_configured(client, db, monkeypatch, upstream, method, path, payload):
     """An unconfigured MLIS is a deployment state, not a request error.
 
     The write paths are defined in terms of the API URL (the delete calls it,
@@ -1024,9 +1010,7 @@ def test_write_routes_are_503_when_mlis_is_not_configured(
     assert db.push_calls == []
 
 
-def test_edit_requires_a_verified_subject_when_an_idp_is_configured(
-    client, db, monkeypatch, upstream
-):
+def test_edit_requires_a_verified_subject_when_an_idp_is_configured(client, db, monkeypatch, upstream):
     """The app writes this row itself, so MLIS is not the authorizer.
 
     When an IdP is configured, a bare Authorization header is forgeable by

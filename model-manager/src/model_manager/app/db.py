@@ -186,6 +186,7 @@ class AioliDB:
                 return [dict(zip(columns, row)) for row in cur.fetchall()]
         finally:
             conn.close()
+
     def _push_sync(
         self, configs: list[dict], password: str, project: str = "", apply_default_project: bool = True
     ) -> list[dict]:

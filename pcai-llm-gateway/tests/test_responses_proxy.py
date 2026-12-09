@@ -211,9 +211,7 @@ def test_responses_falls_back_to_pool_name_when_served_id_unknown(monkeypatch: p
 @pytest.mark.parametrize(
     ("extra", "param"),
     [
-        ({"previous_response_id": "resp_prev"}, "previous_response_id"),
         ({"background": True}, "background"),
-        ({"store": True}, "store"),
     ],
 )
 def test_responses_refuses_stateful_fields(monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any], param: str) -> None:
@@ -626,3 +624,282 @@ def test_probe_learns_served_id_alongside_the_window() -> None:
     assert context_window.served_id(BASE) == "served-from-card"
     context_window.forget_all()
     assert context_window.served_id(BASE) is None
+
+
+# ---------------------------------------------------------------------------
+# tool calling (client-executed) — the RECORDED wire contract (2026-12-04)
+# ---------------------------------------------------------------------------
+# Every payload below is a verbatim capture from the live deployment (SGLang
+# upstream), not an invented shape. They are pinned because this route's whole
+# promise is BYTE FIDELITY: if someone later "cleans up" the body — drops
+# SGLang's extra tool fields, normalizes 'text', rewrites 'store' — these fail
+# and force a decision instead of a silent wire change. See API.md §2.11.
+
+# A response whose ONLY output is a function_call. Note the upstream quirks the
+# passthrough deliberately does NOT repair: the echoed tools carry SGLang's own
+# 'tools'/'defer_loading'/'format' nulls, 'store' is true although the request
+# never asked and the upstream store is disabled, and 'text' is null because
+# this response carries no message item.
+_RECORDED_TOOL_CALL: dict[str, Any] = {
+    "id": "resp_deac3a22b4c247bd881d3966501bc4b8",
+    "object": "response",
+    "created_at": 1796391331,
+    "model": "deepseek-v4.1-flash",
+    "output": [
+        {
+            "arguments": '{"city": "Boston"}',
+            "call_id": "call_5f9a07be04e64ac593a9045c",
+            "name": "get_weather",
+            "type": "function_call",
+            "id": "fc_6f991cdd",
+            "status": "completed",
+        }
+    ],
+    "status": "completed",
+    "usage": {
+        "input_tokens": 284,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": 39,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 323,
+    },
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get the current weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            "strict": False,
+            "tools": None,
+            "defer_loading": None,
+            "format": None,
+        }
+    ],
+    "store": True,
+    "text": None,
+}
+
+# The streamed taxonomy for a tool call, in the order the upstream emits it.
+# Every event carries output_index and a monotonic sequence_number; each
+# function_call_arguments.delta carries the item_id, so item boundaries and
+# argument fragments are EXPLICIT (nothing has to be inferred). There is no
+# 'data: [DONE]' on this route — the terminal event is response.completed.
+_RECORDED_TOOL_EVENTS: list[tuple[str, dict[str, Any]]] = [
+    (
+        "response.created",
+        {
+            "type": "response.created",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "model": "deepseek-v4.1-flash",
+                "output": [],
+                "status": "in_progress",
+            },
+            "sequence_number": 0,
+        },
+    ),
+    (
+        "response.in_progress",
+        {
+            "type": "response.in_progress",
+            "response": {"id": "resp_1", "status": "in_progress"},
+            "sequence_number": 1,
+        },
+    ),
+    (
+        "response.output_item.added",
+        {
+            "item": {
+                "arguments": "",
+                "call_id": "call_5f9a07be04e64ac593a9045c",
+                "name": "get_weather",
+                "type": "function_call",
+                "id": "fc_6f991cdd",
+                "status": "in_progress",
+            },
+            "output_index": 1,
+            "sequence_number": 12,
+            "type": "response.output_item.added",
+        },
+    ),
+    (
+        "response.function_call_arguments.delta",
+        {
+            "delta": '{"city"',
+            "item_id": "fc_6f991cdd",
+            "output_index": 1,
+            "sequence_number": 13,
+            "type": "response.function_call_arguments.delta",
+        },
+    ),
+    (
+        "response.function_call_arguments.done",
+        {
+            "arguments": '{"city": "Boston"}',
+            "item_id": "fc_6f991cdd",
+            "output_index": 1,
+            "sequence_number": 20,
+            "type": "response.function_call_arguments.done",
+        },
+    ),
+    (
+        "response.output_item.done",
+        {
+            "item": {
+                "arguments": '{"city": "Boston"}',
+                "call_id": "call_5f9a07be04e64ac593a9045c",
+                "name": "get_weather",
+                "type": "function_call",
+                "id": "fc_6f991cdd",
+                "status": "completed",
+            },
+            "output_index": 1,
+            "sequence_number": 21,
+            "type": "response.output_item.done",
+        },
+    ),
+    (
+        "response.completed",
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 284,
+                    "output_tokens": 39,
+                    "input_tokens_details": {"cached_tokens": 0},
+                },
+            },
+            "sequence_number": 22,
+        },
+    ),
+]
+_RECORDED_TOOL_STREAM = "".join(
+    "event: " + name + "\ndata: " + json.dumps(payload) + "\n\n" for name, payload in _RECORDED_TOOL_EVENTS
+).encode()
+
+_WEATHER_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": "get_weather",
+    "description": "Get the current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}
+
+
+def test_recorded_tool_call_body_is_relayed_byte_for_byte(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gateway must NOT rewrite a function_call response.
+
+    A 'helpful' normalizer (drop SGLang's extra tool fields, rewrite the
+    'store: true' echo, fill in 'text') would change bytes the client's SDK may
+    already depend on, and would hide an upstream schema change instead of
+    surfacing it. Byte equality is the contract.
+    """
+    recorded = json.dumps(_RECORDED_TOOL_CALL).encode()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/responses"
+        return httpx2.Response(200, content=recorded, headers={"content-type": "application/json"})
+
+    context_window.remember_served_id(BASE, SERVED)
+    tc, fake_db = _install(monkeypatch, handler)
+    r = tc.post(
+        "/v1/responses",
+        json={"model": MODEL, "input": "weather in Boston?", "tools": [_WEATHER_TOOL], "max_output_tokens": 200},
+        headers={"Authorization": "Bearer hllm-x"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.content == recorded, "the passthrough rewrote the upstream body"
+
+    # The item a client must echo back survives untouched, id and call_id included.
+    item = r.json()["output"][0]
+    assert item["type"] == "function_call"
+    assert item["call_id"] == "call_5f9a07be04e64ac593a9045c"
+    assert item["id"] == "fc_6f991cdd"
+    assert json.loads(item["arguments"]) == {"city": "Boston"}
+
+    row = _usage_row(fake_db)
+    assert (row[3], row[4], row[6]) == (284, 39, 0), "usage must come from the upstream's own report"
+    assert row[8] == "ok"
+
+
+def test_recorded_tool_stream_is_relayed_in_order_and_settles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The streaming taxonomy is relayed byte-for-byte, in order, with no [DONE].
+
+    A Responses client waits for response.completed, not for the chat-style
+    'data: [DONE]' terminator — this route never emits one, and a normalizer
+    that added it would break the shape the upstream defines.
+    """
+    recorded = _RECORDED_TOOL_STREAM
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=recorded, headers={"content-type": "text/event-stream"})
+
+    context_window.remember_served_id(BASE, SERVED)
+    tc, fake_db = _install(monkeypatch, handler)
+    r = tc.post(
+        "/v1/responses",
+        json={"model": MODEL, "input": "weather in Boston?", "tools": [_WEATHER_TOOL], "stream": True},
+        headers={"Authorization": "Bearer hllm-x"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.content == recorded, "the stream must be relayed byte-for-byte"
+
+    names = [ln[len("event: ") :] for ln in r.content.decode().splitlines() if ln.startswith("event: ")]
+    assert names == [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    assert b"[DONE]" not in r.content, "the Responses stream has no chat-style terminator"
+
+    row = _usage_row(fake_db)
+    assert (row[3], row[4]) == (284, 39), "usage settles from the terminal response.completed"
+    assert row[8] == "ok"
+
+
+def test_client_tools_and_input_items_reach_the_upstream_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tool LOOP is the client's: the gateway relays the flat tool array and
+    the item list verbatim, so a function_call + function_call_output round trip
+    needs no gateway-side translation."""
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(json.loads(request.content))
+        return httpx2.Response(200, json=_responses_json(model=json.loads(request.content)["model"]))
+
+    context_window.remember_served_id(BASE, SERVED)
+    tc, _ = _install(monkeypatch, handler)
+    items = [
+        {"role": "user", "content": "weather in Boston?"},
+        {
+            "type": "function_call",
+            "call_id": "call_5f9a07be04e64ac593a9045c",
+            "name": "get_weather",
+            "arguments": '{"city": "Boston"}',
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_5f9a07be04e64ac593a9045c",
+            "output": '{"temp_f": 41, "conditions": "rain"}',
+        },
+    ]
+    tools = [_WEATHER_TOOL, {"type": "custom", "name": "grammar", "format": {"type": "grammar", "syntax": "lark"}}]
+    r = tc.post(
+        "/v1/responses",
+        json={"model": MODEL, "input": items, "tools": tools},
+        headers={"Authorization": "Bearer hllm-x"},
+    )
+    assert r.status_code == 200, r.text
+    wire = seen[0]
+    assert wire["input"] == items, "the client's item list must reach the upstream verbatim"
+    assert wire["tools"] == tools, "flat function/custom tools must reach the upstream verbatim"
+    # ...and only the model name is rewritten (pool name -> served id).
+    assert wire["model"] == SERVED

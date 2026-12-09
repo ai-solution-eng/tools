@@ -33,7 +33,7 @@ fullnameOverride: ""
 # FastAPI service that serves the UI and submits downloader Jobs.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v3.0.7
+  tag: v3.1.1
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -407,6 +407,31 @@ mlis:
     name: ""
     namespace: ""
     key: "AUTH_TOKEN"
+
+# ============================================================================
+# Per-endpoint API tokens (PCAI "Generate API Token", taken over)
+# ============================================================================
+# A token is not an opaque key: it is a Kubernetes ServiceAccount token for a
+# dedicated ServiceAccount in serviceAccountNamespace, authorized against
+# exactly one predictor Service by an EzPolicy/EzPolicyBinding pair in
+# policyNamespace (see documentation/mlis-deployment-control.md).
+#
+# OFF by default on purpose: enabling it grants this app cluster-scoped
+# authority to mint credentials and to write authorization policy, which is a
+# bigger privilege step than anything else here. The ClusterRole gains exactly
+# four rules for it (serviceaccounts, serviceaccounts/token, ezpolicies,
+# ezpolicybindings) and nothing more.
+endpointTokens:
+  enabled: false
+  serviceAccountNamespace: ui
+  policyNamespace: ezuser-system
+  # Lifetime the dialog offers first, and the ceiling it enforces (days).
+  defaultDays: 30
+  maxDays: 365
+  # Who may mint. Empty means nobody: the action is admin-only, like PCAI's
+  # own page. Set admins and/or adminGroups to open it.
+  admins: []
+  adminGroups: []
 
 # ============================================================================
 # MLIS database

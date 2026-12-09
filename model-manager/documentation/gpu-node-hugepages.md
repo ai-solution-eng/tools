@@ -1,6 +1,6 @@
 # Huge pages on GPU serving nodes — THP (madvise) enablement
 
-**This is a node-level tuning, not a chart value and not a Model Manager setting.** It is documented here because the `deepseek-v41-flash-1017` catalog entries in `seed_catalog.json` encode a serving configuration whose host-memory tier (the Engram host table) only reaches its intended behaviour when the node's transparent-hugepage knobs are set as below. If you deploy those entries onto an untuned node, the model still serves — it just silently runs its host table on 4 KiB pages, and every performance number you take there is not comparable to ours. Those same catalog configurations carry a **`hugepages`** chip in Model Manager, which links to this page.
+**This is a node-level tuning, not a chart value and not a Model Manager setting.** It is documented here because the `deepseek-v41-flash-1017` catalog entries in `seed_catalog.json` encode a serving configuration whose host-memory tier (the Engram host table) only reaches its intended behaviour when the node's transparent-hugepage knobs are set as below. On **SGLang 1.0** that placement is spelled `--engram-config {"placement":"cpu"}`; on **0.5.x** it was `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` (removed in 1.0). The node-side tuning is identical either way. If you deploy those entries onto an untuned node, the model still serves — it just silently runs its host table on 4 KiB pages, and every performance number you take there is not comparable to ours. Those same catalog configurations carry a **`hugepages`** chip in Model Manager, which links to this page.
 
 Everything below was applied on **`pcai-se-scs04.hst.lab`** (the internal **G2** cluster, 4×H200) on **2026-10-02**, re-verified **2026-10-17**. It is mode-only, needs no memory reservation, and is reversible by deleting one file. Re-read from the host on **2026-11-19** — still in force, no drift (§2).
 
@@ -217,7 +217,9 @@ There is no state to unwind beyond that: no pool was reserved, so nothing is ret
 
 ### The deployment-side alternative, when the node is not yours
 
-`SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank` sidesteps shmem THP entirely: the tables are allocated per rank as anonymous memory and collapsed with `MADV_COLLAPSE` (governed by `enabled`, not `shmem_enabled`), so no shared PID namespace and no shmem tuning is needed. It costs **~22.9 GiB of HBM per rank** and about **0.2 % ITL** in extra all-reduce. Prefer it when you cannot control the node; prefer the shared layout plus this tuning when you can.
+**On 0.5.x**, `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank` sidestepped shmem THP entirely: the tables were allocated per rank as anonymous memory and collapsed with `MADV_COLLAPSE` (governed by `enabled`, not `shmem_enabled`), so no shared PID namespace and no shmem tuning was needed. It cost **~22.9 GiB of HBM per rank** and about **0.2 % ITL** in extra all-reduce. Prefer it when you cannot control the node; prefer the shared layout plus this tuning when you can.
+
+**On SGLang 1.0 that variable is gone** (the engram placement is `--engram-config` JSON now). The same intent has no direct 1.0 spelling: `--engram-config` takes `placement` (`gpu|cpu`), `replication` (`none|per_node|group_shards`) and `lookup` (`auto|all_reduce|reduce_scatter|all_to_all|peer_read`), and an omitted key takes its first value. Re-derive the placement/replication pair on a 1.0 boot (the 0.5.x shared/per_rank knob does not map one-to-one) before quoting the HBM or ITL cost above.
 
 ## 7. Does this explain the DeepSeek-V4.1-Flash speedup? No — the timeline rules it out
 

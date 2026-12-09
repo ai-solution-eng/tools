@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .git/
 .gitignore
+.scratch/
 chart/
 model-manager.yaml
 .dockerignore

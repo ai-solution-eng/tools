@@ -506,6 +506,9 @@ function buildRow(dep) {
     }));
     actions.appendChild(actionButton('Edit', 'action-btn', () => { openEdit(dep); }));
     actions.appendChild(actionButton('Scale', 'action-btn', () => { openScale(dep); }));
+    if (tokenConfig.enabled) {
+      actions.appendChild(actionButton('API token', 'action-btn', () => { openTokens(dep); }));
+    }
     actions.appendChild(actionButton('Delete', 'action-btn delete-btn', () => { openDelete(dep); }));
     tdActions.appendChild(actions);
   } else {
@@ -598,6 +601,24 @@ const editError = document.getElementById('edit-error');
 const editModelSelect = document.getElementById('edit-model');
 const editGo = document.getElementById('edit-go');
 
+// ---- API tokens ----
+//
+// The mint is admin-only and the token is shown exactly once: this dialog never
+// stores it, and the list is re-read from the server every time it opens. The
+// four objects behind it (ServiceAccount, token, EzPolicy, EzPolicyBinding) are
+// documented in endpoint_tokens.py.
+const TOKENS_URL = '/api/endpoint-tokens';
+const tokenModal = document.getElementById('token-modal');
+const tokenError = document.getElementById('token-error');
+const tokenList = document.getElementById('token-list');
+const tokenResult = document.getElementById('token-result');
+const tokenValue = document.getElementById('token-value');
+const tokenMint = document.getElementById('token-mint');
+const tokenCopy = document.getElementById('token-copy');
+const tokenDays = document.getElementById('token-days');
+let tokenTarget = null;
+let tokenConfig = { enabled: false, default_days: 30, max_days: 365 };
+
 // ---- Deployment name rules ----
 //
 // The name becomes the InferenceService name and the endpoint's first label, so
@@ -672,7 +693,7 @@ function hideError(el) {
   el.textContent = '';
 }
 
-const MODALS = [deployModal, scaleModal, deleteModal, editModal];
+const MODALS = [deployModal, scaleModal, deleteModal, editModal, tokenModal];
 for (const modal of MODALS) {
   modal.querySelector('.modal-close').addEventListener('click', () => closeModal(modal));
   modal.querySelector('.modal-backdrop').addEventListener('click', () => closeModal(modal));
@@ -956,7 +977,6 @@ async function deleteDeployment() {
 let catalogPicker = null;
 let packagedModels = null;
 let lastModelName = '';
-let derivedProject = '';
 
 function catalogIndex(tree) {
   const index = new Map();
@@ -1107,7 +1127,6 @@ function prefillFromEntry(entry) {
     deployNamespace.value = 'project-' + project;
     deployProject.value = project;
   }
-  derivedProject = deployProject.value;
   selectModelFor(entry.name);
   refreshNameHint();
 }
@@ -1140,17 +1159,6 @@ deployModel.addEventListener('change', () => {
   if (!current || current === lastModelName) deployName.value = slug;
   lastModelName = slug;
   refreshNameHint();
-});
-
-deployNamespace.addEventListener('input', () => {
-  const namespace = deployNamespace.value.trim();
-  const next = namespace.indexOf('project-') === 0 ? namespace.slice('project-'.length) : '';
-  // Keep the derived project in step with the namespace unless the operator
-  // typed a project of their own.
-  if (!deployProject.value.trim() || deployProject.value === derivedProject) {
-    deployProject.value = next;
-  }
-  derivedProject = next;
 });
 
 deployForm.addEventListener('submit', async (e) => {
@@ -1190,7 +1198,11 @@ deployForm.addEventListener('submit', async (e) => {
     showError(deployError, 'Namespace must be lowercase letters, digits and dashes, starting and ending with a letter or digit (max 63 characters).');
     return;
   }
-  const project = deployProject.value.trim() || (namespace.indexOf('project-') === 0 ? namespace.slice('project-'.length) : '');
+  // Sent verbatim, and normally left empty: MLIS derives the project from the
+  // namespace, and PCAI 1.10 rejects an explicit project on create
+  // ('assigning a resource to project <name> is not supported'). Deriving it
+  // here is what made the dialog fail on 1.10 even after the field was cleared.
+  const project = deployProject.value.trim();
   const body = {
     model_id: model.id,
     model: modelString(model),
@@ -1236,6 +1248,114 @@ deployForm.addEventListener('submit', async (e) => {
   }
 });
 
+// ---- API token dialog ----
+
+async function loadTokenConfig() {
+  // The page must not offer an action this deployment cannot serve, so the
+  // gate is read from the server instead of being baked into the template.
+  try {
+    const data = await apiFetch(TOKENS_URL + '/config');
+    tokenConfig = Object.assign({ enabled: false, default_days: 30, max_days: 365 }, data || {});
+  } catch (e) {
+    tokenConfig = { enabled: false, default_days: 30, max_days: 365 };
+  }
+  tokenDays.max = String(tokenConfig.max_days || 365);
+  tokenDays.value = String(tokenConfig.default_days || 30);
+}
+
+function renderTokens(tokens) {
+  tokenList.innerHTML = '';
+  if (!tokens.length) {
+    tokenList.textContent = 'No tokens for this endpoint.';
+    return;
+  }
+  for (const token of tokens) {
+    const row = document.createElement('div');
+    row.className = 'token-row';
+    const label = document.createElement('span');
+    label.textContent = token.service_account + ' \u2014 expires ' + (token.expires_at || 'unknown');
+    row.appendChild(label);
+    row.appendChild(actionButton('Revoke', 'action-btn delete-btn', () => { revokeToken(token.service_account); }));
+    tokenList.appendChild(row);
+  }
+}
+
+async function loadTokens() {
+  const dep = tokenTarget;
+  if (!dep) return;
+  try {
+    const data = await apiFetch(TOKENS_URL + '?deployment_id=' + encodeURIComponent(dep.id));
+    renderTokens((data && data.tokens) || []);
+  } catch (e) {
+    tokenList.textContent = 'Could not read the token list: ' + (e.message || e);
+  }
+}
+
+async function openTokens(dep) {
+  tokenTarget = dep;
+  document.getElementById('token-endpoint').textContent = dep.name || dep.id || '';
+  hideError(tokenError);
+  tokenResult.hidden = true;
+  tokenValue.textContent = '';
+  tokenMint.disabled = false;
+  tokenList.textContent = 'Loading\u2026';
+  openModal(tokenModal);
+  await loadTokens();
+}
+
+async function mintToken() {
+  const dep = tokenTarget;
+  if (!dep) return;
+  const days = integerOrNull(tokenDays.value);
+  if (days === null || days < 1) {
+    showError(tokenError, 'Lifetime must be a whole number of days (1 or more).');
+    return;
+  }
+  tokenMint.disabled = true;
+  hideError(tokenError);
+  tokenResult.hidden = true;
+  try {
+    const data = await apiFetch(TOKENS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deployment_id: dep.id, days: days }),
+    });
+    const minted = (data && data.token) || {};
+    tokenValue.textContent = minted.token || '';
+    tokenResult.hidden = false;
+    await loadTokens();
+    setStatus('Token minted for ' + (dep.name || dep.id) + ' \u2014 copy it now.', 'ok');
+  } catch (e) {
+    showError(tokenError, 'Generate failed: ' + (e.message || e));
+  } finally {
+    tokenMint.disabled = false;
+  }
+}
+
+async function revokeToken(serviceAccount) {
+  hideError(tokenError);
+  try {
+    await apiFetch(TOKENS_URL + '/' + encodeURIComponent(serviceAccount), { method: 'DELETE' });
+    await loadTokens();
+    setStatus('Revoked ' + serviceAccount + '.', 'ok');
+  } catch (e) {
+    showError(tokenError, 'Revoke failed: ' + (e.message || e));
+  }
+}
+
+tokenMint.addEventListener('click', mintToken);
+document.getElementById('token-cancel').addEventListener('click', () => closeModal(tokenModal));
+tokenCopy.addEventListener('click', () => {
+  const text = tokenValue.textContent || '';
+  if (!text) return;
+  // The clipboard API needs a secure context; the <pre> stays selectable for
+  // the sites that reach this page over plain HTTP.
+  navigator.clipboard.writeText(text).then(() => {
+    tokenCopy.textContent = 'Copied!';
+    setTimeout(() => { tokenCopy.textContent = 'Copy'; }, 1500);
+  });
+});
+
 // ---- Wiring ----
 deployBtn.addEventListener('click', () => {
   if (deployBtn.disabled) return;
@@ -1251,4 +1371,6 @@ editGo.addEventListener('click', applyEdit);
 
 wireSortHeaders();
 applySortHeaders();
-refresh();
+// The token gate comes from the server, so the first render already knows
+// whether to offer the action.
+loadTokenConfig().then(refresh);

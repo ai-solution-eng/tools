@@ -1,3 +1,3 @@
 """PCAI LLM Gateway — multi-tenant LLM + MCP gateway for HPE PCAI."""
 
-__version__ = "4.6.4"
+__version__ = "4.7.0"

@@ -255,6 +255,7 @@ async def probe_endpoint(
         detail = f"{path} answered {status}: the token was accepted (no such path)"
     return {"url": url, "attempts": attempts, "verdict": verdict, "detail": detail}
 
+
 class MlisError(Exception):
     """An MLIS API call failed, with the HTTP status the app should return.
 
@@ -516,9 +517,7 @@ def resolve_models(deployments: list[dict], models: list[dict]) -> list[dict]:
                     **dep,
                     "model_id": entry["id"],
                     "model_name": entry["name"] or dep.get("model_name", ""),
-                    "model_version": (
-                        entry["version"] if entry["version"] is not None else dep.get("model_version")
-                    ),
+                    "model_version": (entry["version"] if entry["version"] is not None else dep.get("model_version")),
                 }
             )
         else:
@@ -601,6 +600,17 @@ def _arguments(spec: dict) -> list[str]:
     return [str(item) for item in raw if str(item).strip()]
 
 
+def _project_name(value) -> str:
+    """Canonical MLIS project name: ``project-user-x`` and ``user-x`` both give ``user-x``.
+
+    PCAI files every project as a ``project-<name>`` namespace, so this is the
+    project MLIS derives for itself when a create body carries none.  Same rule
+    as ``versioning.strip_project_prefix``, kept local so this API boundary stays
+    dependency-free.
+    """
+    return str(value or "").strip().removeprefix("project-")
+
+
 def build_create_payload(spec: dict) -> dict:
     """App request body -> the camelCase POST /api/v1/deployments body.
 
@@ -619,8 +629,17 @@ def build_create_payload(spec: dict) -> dict:
         "namespace": _dns_label(spec, "namespace"),
         "model": target,
     }
-    project = str(spec.get("project") or "").strip()
-    if project:
+    # PCAI 1.10 MLIS does not accept a project on create: it answers
+    # "assigning a resource to project '<name>' is not supported. Omit the
+    # project specification", and newer builds derive the project from the
+    # namespace anyway. So a project that only restates the namespace is
+    # dropped rather than sent -- redundant everywhere, fatal on 1.10, and
+    # exactly what the dialog used to prefill from the namespace. A project
+    # that genuinely differs is still passed through: that is the explicit
+    # caller choice, and only a build that supports project assignment can
+    # honour it.
+    project = _project_name(spec.get("project"))
+    if project and project != _project_name(payload["namespace"]):
         payload["project"] = project
     payload["security"] = {"authenticationRequired": bool(spec.get("authentication_required", True))}
     scaling = _scaling(spec)

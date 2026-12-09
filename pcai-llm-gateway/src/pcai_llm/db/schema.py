@@ -449,6 +449,23 @@ BEGIN
     END IF;
 END $$;
 
+
+-- Gateway-side store for the Responses API (store / previous_response_id).
+-- The upstream store is disabled, so the gateway holds the output items itself:
+-- a follow-up turn prepends them to 'input' and re-sends (the API is stateless
+-- by contract; the id is a convenience handle). KEY-SCOPED by key_id so a
+-- response id can only resume its own key's conversation, and TTL'd so a leaked
+-- id is not a permanent handle. Absent row = unknown or expired -> 404.
+CREATE TABLE IF NOT EXISTS responses_store (
+    response_id       TEXT PRIMARY KEY,
+    key_id            UUID NOT NULL,
+    model             TEXT NOT NULL DEFAULT '',
+    output            JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_responses_store_key ON responses_store (key_id);
+
 -- Per-model-TYPE default prices (cost_defaults_enabled, 2026-12-03). The
 -- operator's "somebody registered this model and forgot the price row" backstop:
 -- a model with no model_costs row bills at its registry model_type's rate

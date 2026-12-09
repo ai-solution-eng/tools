@@ -48,6 +48,7 @@ from typing import Any
 MODEL_NAMES = {
     "deepseek_v4_flash_0731": "DeepSeek-V4-Flash-0731",
     "qwen_38_27b": "Qwen3.8-27B",
+    "qwen_4_35b_a3b": "Qwen4-35B-A3B",
     "gemma_4_31b": "Gemma-4-31B",
     "glm_52_753b": "GLM-5.2-753B",
     "glm-5.2": "GLM-5.2-753B",

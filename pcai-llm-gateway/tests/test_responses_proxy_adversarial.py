@@ -466,9 +466,7 @@ def test_stream_success_settles_exactly_one_ledger_row(monkeypatch: pytest.Monke
 @pytest.mark.parametrize(
     ("extra", "expected_code"),
     [
-        ({"previous_response_id": "resp_prev"}, "responses_stateful_unsupported"),
         ({"background": True}, "responses_stateful_unsupported"),
-        ({"store": True}, "responses_stateful_unsupported"),
         *[({"tools": [{"type": tool}]}, "responses_tool_unsupported") for tool in HOSTED_TOOLS],
     ],
 )
@@ -1075,19 +1073,17 @@ def test_falsy_previous_response_id_is_allowed(monkeypatch: pytest.MonkeyPatch, 
 
 
 @pytest.mark.parametrize("store", [1, "true"])
-def test_truthy_non_boolean_store_is_refused(monkeypatch: pytest.MonkeyPatch, store: Any) -> None:
-    """The refusal is truthiness-based: a JSON 1 (or the string "true") is a
-    truthy store request, and relaying it would produce the same lying 200 the
-    refusal exists to prevent."""
+def test_truthy_non_boolean_store_is_honoured(monkeypatch: pytest.MonkeyPatch, store: Any) -> None:
+    """`store` is truthiness-based, like every other flag. Since 2026-12-04 the
+    gateway HOLDS the response itself (core.responses_store), so a JSON 1 or the
+    string "true" is served and stored rather than refused."""
     upstream = Upstream(lambda request, n: httpx2.Response(200, json=_responses_json()))
-    tc, fake_db, _, _ = _install(monkeypatch, upstream)
+    tc, _fake_db, _, _ = _install(monkeypatch, upstream)
 
     r = _post(tc, {"model": MODEL, "input": "hi", "store": store})
 
-    assert r.status_code == 400, r.text
-    assert r.json()["detail"]["code"] == "responses_stateful_unsupported"
-    assert upstream.bodies() == []
-    assert len(_ledger_rows(fake_db)) == 0
+    assert r.status_code == 200, r.text
+    assert upstream.bodies(), "a store request is served normally"
 
 
 # ---------------------------------------------------------------------------

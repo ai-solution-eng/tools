@@ -37,6 +37,12 @@ from .catalog import (
     entry_unvalidated,
 )
 from .db import COLUMNS, AioliDB
+from .endpoint_tokens import (
+    EndpointTokenConfig,
+    EndpointTokenError,
+    EndpointTokenService,
+    resource_name,
+)
 from .gc import (
     VERDICT_BLOCK,
     VERDICT_DELETABLE,
@@ -147,6 +153,16 @@ MLIS_URL = _resolve_mlis_url(os.environ.get("MLIS_URL", ""))
 # other setting here: a values change is a pod restart, and a per-request read
 # would let a half-applied rollout disagree with itself.
 MLIS = MlisConfig.from_env()
+
+# Per-endpoint API tokens (the PCAI "Generate API Token" flow).  Off by
+# default: it hands this app cluster-scoped authority to mint credentials and
+# to write authorization policy, which is a bigger step than anything else
+# here, so a site opts in deliberately (endpointTokens.enabled).
+ENDPOINT_TOKENS = EndpointTokenConfig.from_env()
+ENDPOINT_TOKEN_ADMINS = [a.strip() for a in os.environ.get("ENDPOINT_TOKENS_ADMINS", "").split(",") if a.strip()]
+ENDPOINT_TOKEN_ADMIN_GROUPS = [
+    g.strip() for g in os.environ.get("ENDPOINT_TOKENS_ADMIN_GROUPS", "").split(",") if g.strip()
+]
 # Namespace dropdown search on the front page: only namespaces with this
 # prefix are offered (empty prefix offers every namespace).
 NAMESPACE_PREFIX = os.environ.get("NAMESPACE_PREFIX", "project-user-")
@@ -262,6 +278,7 @@ k8s_client = K8sClient(
     template_cm_ns=JOB_TEMPLATE_CM_NS,
     default_debug_image=DEBUG_POD_IMAGE,
 )
+endpoint_tokens = EndpointTokenService(k8s_client, ENDPOINT_TOKENS)
 queue = JobQueue(
     max_concurrency=MAX_CONCURRENCY,
     k8s=k8s_client,
@@ -1102,6 +1119,71 @@ async def _verified_subject(request: Request) -> str:
         return ""
     name = str(claims.get(oidc_identity.DEFAULT_IDENTITY_CLAIM) or claims.get("sub") or "").strip()
     return name
+
+
+def _require_endpoint_tokens() -> None:
+    """The feature gate: 503 so the page can say "not enabled here"."""
+    if not ENDPOINT_TOKENS.enabled:
+        raise HTTPException(
+            503,
+            "endpoint API tokens are disabled on this deployment (set endpointTokens.enabled=true)",
+        )
+
+
+async def _endpoint_token_actor(request: Request) -> str:
+    """Who is minting a credential. Admin-only, deliberately.
+
+    An endpoint token is a durable credential: PCAI's own page calls the action
+    admin-only, and this mirrors it.  The check runs before any Kubernetes call,
+    so a non-admin never causes a ServiceAccount to exist.
+    """
+    if oidc_identity.oidc_enabled():
+        user = await _verified_subject(request)
+        if not user:
+            raise HTTPException(
+                403,
+                "SSO token missing or not verifiable — generating API tokens requires a valid OIDC bearer token",
+            )
+    else:
+        user = _sso_subject(request)
+    if not user:
+        raise HTTPException(
+            403,
+            "no identity header on this request — this deployment is not behind the PCAI oauth2-proxy gate",
+        )
+    if not ENDPOINT_TOKEN_ADMINS and not ENDPOINT_TOKEN_ADMIN_GROUPS:
+        raise HTTPException(
+            403,
+            "no endpoint-token admins configured — set endpointTokens.admins or endpointTokens.adminGroups",
+        )
+    if user in ENDPOINT_TOKEN_ADMINS:
+        return user
+    groups: set[str] = set()
+    for header in SSO_GROUP_HEADERS:
+        raw = request.headers.get(header) or ""
+        for part in raw.replace(",", " ").split():
+            part = part.strip()
+            if part:
+                groups.add(part)
+    if groups & set(ENDPOINT_TOKEN_ADMIN_GROUPS):
+        return user
+    raise HTTPException(403, f"admin required: {user} is not in an endpoint-token admin group")
+
+
+async def _endpoint_target(request: Request, deployment_id: str) -> tuple[str, str]:
+    """(deployment name, namespace) for an id, resolved from MLIS.
+
+    Server-side on purpose: the caller names a deployment, not a predictor
+    Service, so a request cannot mint a token for an endpoint this app cannot
+    see.
+    """
+    deployment_id = _deployment_id(deployment_id)
+    raw = await _mlis_call(request, lambda client: _raw_deployment(client, deployment_id))
+    item = normalize_deployment(raw)
+    name, namespace = item["name"], item["namespace"]
+    if not name or not namespace:
+        raise HTTPException(409, "this deployment has no name/namespace yet — it may still be reconciling")
+    return name, namespace
 
 
 async def _actor_from_sso(request: Request) -> str:
@@ -2020,6 +2102,93 @@ async def mlis_status(request: Request):
     return payload
 
 
+# ---- per-endpoint API tokens (PCAI's "Generate API Token", taken over) ----
+#
+# A token is not an opaque key: it is a Kubernetes ServiceAccount token for a
+# dedicated ServiceAccount, authorized against one predictor Service by an
+# EzPolicy/EzPolicyBinding pair (see endpoint_tokens.py).  Everything here is
+# admin-gated, and the token value is returned exactly once and never logged.
+
+
+@app.get("/api/endpoint-tokens/config")
+async def endpoint_token_settings() -> dict:
+    """What the page needs before it offers the action. No auth: no secrets."""
+    return {
+        "enabled": ENDPOINT_TOKENS.enabled,
+        "default_days": ENDPOINT_TOKENS.default_days,
+        "max_days": ENDPOINT_TOKENS.max_days,
+        "service_account_namespace": ENDPOINT_TOKENS.service_account_namespace,
+    }
+
+
+@app.get("/api/endpoint-tokens")
+async def endpoint_token_list(request: Request, deployment_id: str = ""):
+    _require_endpoint_tokens()
+    await _endpoint_token_actor(request)
+    name, namespace = await _endpoint_target(request, deployment_id)
+    tokens = await endpoint_tokens.list_for(name, namespace)
+    return {
+        "deployment": name,
+        "namespace": namespace,
+        "resource": resource_name(name, namespace),
+        "tokens": tokens,
+    }
+
+
+@app.post("/api/endpoint-tokens")
+async def endpoint_token_mint(request: Request):
+    _require_endpoint_tokens()
+    actor = await _endpoint_token_actor(request)
+    spec = await _json_body(request)
+    name, namespace = await _endpoint_target(request, str(spec.get("deployment_id") or ""))
+    try:
+        minted = await endpoint_tokens.mint(name, namespace, spec.get("days"))
+    except EndpointTokenError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    # The identity of the credential, never the credential: this line is the
+    # audit record, and the token itself must not reach a log.
+    log.info(
+        "endpoint token minted by %s for %s/%s: sa=%s days=%s expires=%s",
+        actor,
+        name,
+        namespace,
+        minted["service_account"],
+        minted["days"],
+        minted["expires_at"],
+    )
+    return JSONResponse(status_code=201, content={"token": minted})
+
+
+@app.delete("/api/endpoint-tokens/{service_account}")
+async def endpoint_token_revoke(service_account: str, request: Request):
+    _require_endpoint_tokens()
+    actor = await _endpoint_token_actor(request)
+    try:
+        result = await endpoint_tokens.revoke(service_account)
+    except EndpointTokenError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    log.info("endpoint token revoked by %s: %s", actor, service_account)
+    return {"ok": True, **result}
+
+
+@app.post("/api/endpoint-tokens/prune")
+async def endpoint_token_prune(request: Request):
+    """Delete managed tokens past their expiry. Dry run unless asked otherwise."""
+    _require_endpoint_tokens()
+    actor = await _endpoint_token_actor(request)
+    spec = await _json_body(request)
+    dry_run = bool(spec.get("dry_run", True))
+    result = await endpoint_tokens.prune_expired(dry_run=dry_run)
+    log.info(
+        "endpoint token prune by %s: dry_run=%s expired=%d deleted=%d",
+        actor,
+        dry_run,
+        len(result["expired"]),
+        len(result["deleted"]),
+    )
+    return result
+
+
 @app.get("/api/mlis/deployments")
 async def mlis_list_deployments(request: Request):
     deployments = await _mlis_call(request, lambda client: client.list_deployments())
@@ -2370,8 +2539,7 @@ async def _packaged_write_guard(request: Request) -> str:
     if oidc_identity.oidc_enabled() and not await _verified_subject(request):
         raise HTTPException(
             403,
-            "packaged-model edits require a verified SSO token: this app writes them, "
-            "MLIS does not authorize them",
+            "packaged-model edits require a verified SSO token: this app writes them, MLIS does not authorize them",
         )
     return token
 
@@ -2492,6 +2660,7 @@ async def mlis_bulk_delete_packaged_models(request: Request):
             else:
                 errors += 1
     return {"results": results, "deleted": deleted, "blocked": blocked, "errors": errors}
+
 
 app.mount(
     "/static",
