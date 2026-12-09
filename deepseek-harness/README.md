@@ -4,7 +4,7 @@ Deploy and manage multiple isolated [DeepSeek Harness (`dsh`)](https://github.co
 
 Port of the `opencode` chart (`opencode-web-helm`): same router, admin console, terminal, data manager and preview machinery — with the [`dsh web`](https://github.com/deepseek-ai/deepseek-harness) UI in place of opencode/OpenChamber. **OpenChamber is not used.**
 
-Chart: `dsh-web-helm` · current version **0.4.49** (dsh `0.2.2-rc.3`, Node 24.22.2 image).
+Chart: `dsh-web-helm` · current version **0.4.67** (dsh `0.2.2-rc.5`, Node 24.22.2 image).
 0.4.4 fixes the VAST quota-collision hang for long usernames: quota names are `csi:<ns>:<pvc>`
 **truncated to 64 chars** — with a long namespace (e.g. `project-user-XXX-XXX-XXX`)
 only the first ~20 chars of the PVC name survive, so a version *suffix* was invisible to VAST and
@@ -237,6 +237,44 @@ docker buildx build --platform linux/amd64 \
 ```
 
 Then `helm upgrade` (the values files already point at the matching tag).
+
+---
+
+## dsh 0.2.2-rc.5 (0.4.67)
+
+Bumps `@deepseek-ai/dsh` 0.2.2-rc.3 -> **0.2.2-rc.5** (npm `latest` AND `next`; `alpha` is on the
+untouched 0.2.3 line) and the baked image to `:0.2.2-rc.5-dind`. Node stays `24.22.2` — rc.5 still
+declares `engines.node >= 24.9.0`, so no base-image change. RC 0.2.3-alpha.4 was considered and
+rejected: it needs node `^24.22.3 || >=26.13.1`, is a feature release (session-resume plugin, IM
+adapters), and adds session event types that make a rollback lossy.
+
+**All four gates were checked before the build, not after.** `scripts/verify-dsh-patches.sh
+0.2.2-rc.5` exits 0 with 5/5 guards (the browser bundle is *still* minified — same expression, one
+occurrence per `client*.js`). `known-event-types.js` is **byte-identical** to rc.3, so sessions
+written by rc.5 remain readable if the fleet is rolled back. Every entry id the shipped
+`dshCordisPatch` targets still exists in the rc.5 base bundle, and every plugin it names publishes a
+`0.2.2-rc.5` (only `dsh-base`'s comments changed around `searchProvider`).
+
+**The one upstream behavioural change is a no-op here.** rc.5 stops hard-coding
+`searchProvider: deepseek-search-api` in the base bundle and selects the search provider per model
+route (DeepSeek routes get server-side search). Every model in this deployment runs on the
+`pcai-model-endpoint` route (non-DeepSeek), which still resolves to the DeepSeek Search API, and no
+`DEEPSEEK_API_KEY` is set anywhere in the chart — so web search behaves exactly as before. The
+shipped `- id: web / config: fetchProvider: http` still binds; `fetchProvider` is unchanged
+upstream and the dropped `searchProvider` default was not set by this chart.
+
+**This release also lands the pending gateway config** that had been sitting in `values-g2.yaml`
+undeployed (edited after the last CR reconcile): `X-PCAI-Compress-Tools` flips `0` -> `1`, and
+the model list gains `Qwen4-35B-A3B`. While reviewing it, `Qwen3.8-27B` was repaired: it had lost
+its `input: [text]` restriction (it would have advertised image input it cannot take) and its
+`maxTokensField` had been dedented out of `compat:`, where it is not a valid child key. The
+regenerated blob is verified byte-identical to `values-g2.yaml` and the `dshCordisPatch` block is
+parsed as YAML by the release check, not just copied.
+
+**Rollback.** `0.2.2-rc.3-r3-dind` is left untouched as the baseline; reverting is the previous CR
+manifest (chart 0.4.66, `RUNTIME_REV` 67, old tags). Nothing in this release replaces a PVC, and
+`storage.keepPvcOnDelete` is unchanged. The one-way cost of a rollback is the same as for any
+version bump: plugins a user installs under rc.5 stay behind, and npm pre-trees are not migrated.
 
 ---
 

@@ -245,6 +245,10 @@ data:
     // Mouse reporting stays OFF, so selecting text with the mouse still copies
     // (ttyd copies on selection) and the scrollbar never steals a drag. A
     // re-stamp, because terminal_manager.{js,html} are ConfigMap subPath mounts.
+    // 68 (0.4.67): dsh 0.2.2-rc.3 -> 0.2.2-rc.5 on the baked :0.2.2-rc.5-dind
+    // image (rc.4/rc.5 bug fixes). No chart-template change; the bump re-stamps
+    // anyway because dsh.version and the image tag both join
+    // userTemplateVersion. Same node 24.22.2 base (engines floor unchanged).
     const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 65 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:

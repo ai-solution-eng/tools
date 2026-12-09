@@ -11,7 +11,7 @@
 # Build (canonical invocation, also wrapped by scripts/build-user-image.sh
 # which defaults the tag to dsh.version from values.yaml):
 #   docker buildx build --platform linux/amd64 \
-#     -t ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.3-dind --push docker/user
+#     -t ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-dind --push docker/user
 #
 # IMPORTANT — the chart's runtime install steps remain in place as GUARDED
 # FALLBACKS: on this image they no-op (everything they look for is present),
@@ -34,7 +34,7 @@
 # 24.22.2 = latest 24.x LTS at the 0.2.2-rc.1 bump.
 FROM node:24.22.2-bookworm-slim
 
-ARG DSH_VERSION=0.2.2-rc.3
+ARG DSH_VERSION=0.2.2-rc.5
 ARG TTYD_VERSION=1.7.7
 # helm: OFFLINE ONLY (package/template/lint) — user pods carry no
 # kubeconfig/ServiceAccount, so helm upgrade stays on the deploy host.
@@ -130,6 +130,10 @@ RUN npm install -g --silent "pnpm@${PNPM_VERSION}" --prefix /opt/dsh/npm \
 # - re-introducing the "settings are unavailable in this browser" regression.
 # The match is now whitespace-insensitive, and the guard is inverted: EVERY
 # lib/client*.js carrying an `isLoopback:` assignment must end up marked.
+# 2026-12-08 (0.2.2-rc.5 prep): bundle shape UNCHANGED from rc.3 — still the
+# minified browser bundle, same expression, exactly one occurrence per
+# client*.js. scripts/verify-dsh-patches.sh 0.2.2-rc.5 passes 5/5. The
+# whitespace-insensitive match above is what keeps that true across releases.
 RUN FILES="$(find /opt/dsh/npm/lib/node_modules -path '*@deepseek-ai/dsh-client-connection/lib/client*.js' -print)" \
  && { test -n "$FILES" || { echo "dsh-web-helm: no client*.js under /opt/dsh/npm" >&2; exit 1; }; } \
  && EXPR_RE='isLoopback:[[:space:]]*transport\?\.[[:space:]]*ownsHost[[:space:]]*===[[:space:]]*true[[:space:]]*\|\|[[:space:]]*pageLocation[[:space:]]*===[[:space:]]*void[[:space:]]*0[[:space:]]*\|\|[[:space:]]*isLoopbackHostname\([[:space:]]*pageLocation\.hostname[[:space:]]*\)' \
