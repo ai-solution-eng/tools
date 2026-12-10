@@ -49,7 +49,14 @@ def _thread(value: Any) -> str:
 
 
 async def load(key_id: uuid.UUID | None, thread: Any, ttl_s: float) -> set[str]:
-    """Servers this (key, conversation) already promoted, unexpired.
+    """Servers already promoted for this scope, unexpired — and REFRESH the window.
+
+    The read is an UPDATE ... RETURNING on purpose (2026-12-04). The TTL has to
+    mean "this scope has been active recently", not "someone described a server
+    recently": a model that describes k8s-ops and then spends twenty minutes
+    reading files still needs k8s-ops on the next step. Refreshing on every
+    relayed request makes an ACTIVE scope keep its memory and an abandoned one
+    expire, which is the behaviour the surface needs.
 
     Returns an empty set — never raises — when the request is keyless, the
     feature is off (ttl_s <= 0), the row is older than the TTL, or the database
@@ -60,11 +67,12 @@ async def load(key_id: uuid.UUID | None, thread: Any, ttl_s: float) -> set[str]:
     try:
         row = await db.fetchrow(
             """
-            SELECT servers
-              FROM tool_promotions
+            UPDATE tool_promotions
+               SET updated_at = now()
              WHERE key_id = $1
                AND thread = $2
                AND updated_at > now() - make_interval(secs => $3)
+            RETURNING servers
             """,
             key_id,
             _thread(thread),

@@ -55,8 +55,10 @@ The Job does **not** request a GPU: NVIDIA's own AWS mirror example runs
   local registry and `nim.imagePullSecrets` names that registry's Secret.
 - **NGC API key** with access to the NIM model. Use a personal API key
   (`nvapi-...`), the form NVIDIA documents for `NGC_API_KEY`.
-- **S3 configuration.** The chart's existing `s3.endpointUrl`, `s3.bucket`,
-  `s3.accessKeyId` and `s3.secretAccessKey` are reused. `nim.bucket`
+- **S3 configuration.** The chart's existing `s3.endpointUrl` and `s3.bucket`
+  are reused, and the credentials come from the Secret named by
+  `s3.existingSecret` when set (else the `s3.accessKeyId` /
+  `s3.secretAccessKey` seeds). `nim.bucket`
   defaults to `s3.bucket`; set it when NIM profiles live in a dedicated
   bucket. The mirror writes at the **bucket root** (the CLI takes a bucket name,
   not a prefix), so a dedicated bucket is the clean choice.

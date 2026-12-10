@@ -73,43 +73,51 @@ LIVE_JOB_MANAGED_BY_VALUES = (
     LEGACY_DELETE_MANAGED_BY_VALUE,
 )
 
-JOB_ID_LABEL = "model-manager/job-id"
-LEGACY_JOB_ID_LABEL = "model-downloader/job-id"
-DEBUG_POD_LABEL = "model-manager/debug-pod"
+# Annotation/label key namespaces, spelled once: every key below is one of
+# these two prefixes + its suffix.  The keys are Kubernetes metadata NAMES
+# (annotation keys that point at a Secret), never credential material; the
+# legacy "model-downloader/" namespace stays readable for pre-rename Jobs.
+MODEL_MANAGER_KEY_PREFIX = "model-manager/"
+LEGACY_KEY_PREFIX = "model-downloader/"
+
+JOB_ID_LABEL = MODEL_MANAGER_KEY_PREFIX + "job-id"
+LEGACY_JOB_ID_LABEL = LEGACY_KEY_PREFIX + "job-id"
+DEBUG_POD_LABEL = MODEL_MANAGER_KEY_PREFIX + "debug-pod"
 K8S_JOB_NAME_LABEL = "batch.kubernetes.io/job-name"
 K8S_JOB_NAME_LABEL_LEGACY = "job-name"
-MODEL_NAME_ANNOTATION = "model-manager/model-name"
-LEGACY_MODEL_NAME_ANNOTATION = "model-downloader/model-name"
-STORAGE_ANNOTATION = "model-manager/storage"
-LEGACY_STORAGE_ANNOTATION = "model-downloader/storage"
-S3_PATH_ANNOTATION = "model-manager/s3-path"
-LEGACY_S3_PATH_ANNOTATION = "model-downloader/s3-path"
-CACHE_ROOT_ANNOTATION = "model-manager/cache-root"
-LEGACY_CACHE_ROOT_ANNOTATION = "model-downloader/cache-root"
+MODEL_NAME_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "model-name"
+LEGACY_MODEL_NAME_ANNOTATION = LEGACY_KEY_PREFIX + "model-name"
+STORAGE_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "storage"
+LEGACY_STORAGE_ANNOTATION = LEGACY_KEY_PREFIX + "storage"
+S3_PATH_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "s3-path"
+LEGACY_S3_PATH_ANNOTATION = LEGACY_KEY_PREFIX + "s3-path"
+CACHE_ROOT_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "cache-root"
+LEGACY_CACHE_ROOT_ANNOTATION = LEGACY_KEY_PREFIX + "cache-root"
 # Source discriminator: hf (default when absent, for pre-NIM jobs) | nim.
-SOURCE_ANNOTATION = "model-manager/source"
-LEGACY_SOURCE_ANNOTATION = "model-downloader/source"
-NIM_IMAGE_ANNOTATION = "model-manager/nim-image"
-LEGACY_NIM_IMAGE_ANNOTATION = "model-downloader/nim-image"
-NIM_PROFILES_ANNOTATION = "model-manager/nim-profiles"
-LEGACY_NIM_PROFILES_ANNOTATION = "model-downloader/nim-profiles"
-NIM_BUCKET_ANNOTATION = "model-manager/nim-bucket"
-LEGACY_NIM_BUCKET_ANNOTATION = "model-downloader/nim-bucket"
-NIM_OVERRIDE_ANNOTATION = "model-manager/nim-override"
-LEGACY_NIM_OVERRIDE_ANNOTATION = "model-downloader/nim-override"
-# These three values are Kubernetes annotation NAMES, not credentials; the
-# fleet scanner's ASSIGN pass flags the Secret-suffixed identifiers.
-NGC_SECRET_ANNOTATION = "model-manager/ngc-secret"  # secret-scan:allow (k8s annotation NAME)
-LEGACY_NGC_SECRET_ANNOTATION = "model-downloader/ngc-secret"  # secret-scan:allow (k8s annotation NAME)
-NIM_PULL_SECRET_ANNOTATION = "model-manager/nim-pull-secret"  # secret-scan:allow (k8s annotation NAME)
-LEGACY_NIM_PULL_SECRET_ANNOTATION = "model-downloader/nim-pull-secret"  # secret-scan:allow (k8s annotation NAME)
-HF_SECRET_ANNOTATION = "model-manager/hf-secret"  # secret-scan:allow (k8s annotation NAME)
-LEGACY_HF_SECRET_ANNOTATION = "model-downloader/hf-secret"  # secret-scan:allow (k8s annotation NAME)
-DEBUG_JOB_NAME_ANNOTATION = "model-manager/debug-job-name"
-LEGACY_DEBUG_JOB_NAME_ANNOTATION = "model-downloader/debug-job-name"
-SCAN_LABEL = "model-manager/scan"
-DELETE_LABEL = "model-manager/delete"
-DELETE_ACTOR_ANNOTATION = "model-manager/delete-actor"
+SOURCE_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "source"
+LEGACY_SOURCE_ANNOTATION = LEGACY_KEY_PREFIX + "source"
+NIM_IMAGE_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "nim-image"
+LEGACY_NIM_IMAGE_ANNOTATION = LEGACY_KEY_PREFIX + "nim-image"
+NIM_PROFILES_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "nim-profiles"
+LEGACY_NIM_PROFILES_ANNOTATION = LEGACY_KEY_PREFIX + "nim-profiles"
+NIM_BUCKET_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "nim-bucket"
+LEGACY_NIM_BUCKET_ANNOTATION = LEGACY_KEY_PREFIX + "nim-bucket"
+NIM_OVERRIDE_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "nim-override"
+LEGACY_NIM_OVERRIDE_ANNOTATION = LEGACY_KEY_PREFIX + "nim-override"
+# Kubernetes annotation NAMES, not credentials.  Each key is built from a
+# prefix constant above, so the namespace string is spelled once; the fleet
+# scanner still flags a Secret-suffixed identifier here, hence the allow marks.
+NGC_SECRET_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "ngc-secret"  # secret-scan:allow (k8s annotation NAME)
+LEGACY_NGC_SECRET_ANNOTATION = LEGACY_KEY_PREFIX + "ngc-secret"  # secret-scan:allow (k8s annotation NAME)
+NIM_PULL_SECRET_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "nim-pull-secret"  # secret-scan:allow (k8s annotation NAME)
+LEGACY_NIM_PULL_SECRET_ANNOTATION = LEGACY_KEY_PREFIX + "nim-pull-secret"  # secret-scan:allow (k8s annotation NAME)
+HF_SECRET_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "hf-secret"  # secret-scan:allow (k8s annotation NAME)
+LEGACY_HF_SECRET_ANNOTATION = LEGACY_KEY_PREFIX + "hf-secret"  # secret-scan:allow (k8s annotation NAME)
+DEBUG_JOB_NAME_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "debug-job-name"
+LEGACY_DEBUG_JOB_NAME_ANNOTATION = LEGACY_KEY_PREFIX + "debug-job-name"
+SCAN_LABEL = MODEL_MANAGER_KEY_PREFIX + "scan"
+DELETE_LABEL = MODEL_MANAGER_KEY_PREFIX + "delete"
+DELETE_ACTOR_ANNOTATION = MODEL_MANAGER_KEY_PREFIX + "delete-actor"
 
 # Selectors match BOTH the canonical and the deprecated managed-by values.
 MANAGED_LABEL_SELECTOR = f"{MANAGED_BY_LABEL} in ({MANAGED_BY_VALUE},{LEGACY_MANAGED_BY_VALUE})"

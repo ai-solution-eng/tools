@@ -113,7 +113,11 @@ Run with the repo's app sources importable (no package install needed):
   and the deployment association (by packaged-model id, by the `name.v<N>`
   spelling, and `deployed: null` + `association_known: false` when the
   deployment list is unreadable — unknown is NOT undeployed), `created_at`
-  normalisation (datetime / NULL / text), the 502 on a DB read failure, the edit
+  normalisation (datetime / NULL / text), the 502 on a DB read failure, the
+  create path (a new name lands as v1, an existing name with a different recipe
+  as `max(version)+1`, an identical recipe is a reported skip with nothing
+  written, name/image/project validation happens before any database call, and
+  the default project stays applied for a create), the edit
   path (a changed row lands as `max(version)+1` with the untouched columns
   carried from the row, an unchanged one is skipped, a description-only edit is
   written in place, name and version are never taken from the body), the delete

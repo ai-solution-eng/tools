@@ -14,7 +14,10 @@ split is the risk surface these tests pin:
 * an edit is a NEW VERSION (v<latest+1>), never an in-place mutation, and an
   edit that changes nothing must not mint one;
 * a delete must refuse BEFORE it reaches the upstream API, because MLIS does
-  not refuse a delete for a model in use -- it just revokes access to it.
+  not refuse a delete for a model in use -- it just revokes access to it;
+* a create lands through the same push path, so a new name is v1, an existing
+  name with a different recipe is the next version, and an identical recipe is
+  a reported skip -- the tab must not invent a second version rule.
 
 MLIS is stubbed the way test_mlis_deploy_wiring.py does it: md.MlisClient is
 replaced by a factory that keeps the REAL client over an httpx.MockTransport,
@@ -113,7 +116,7 @@ RESOURCE_KEYS = {
 # The element ids the page script binds to, minus the ones derived from the
 # script itself below.  These are the contract's numbered features: banner,
 # read-only notice, search, table, select-all-undeployed, bulk delete, and the
-# three dialogs.
+# four dialogs (create, edit, delete, bulk).
 PAGE_HOOKS = (
     "mlis-banner",
     "mlis-readonly",
@@ -121,6 +124,14 @@ PAGE_HOOKS = (
     "pm-table",
     "pm-select-undeployed",
     "pm-delete-selected",
+    "pm-new-btn",
+    "pm-new-modal",
+    "pm-new-catalog",
+    "pm-new-name",
+    "pm-new-name-hint",
+    "pm-new-image",
+    "pm-new-go",
+    "pm-new-error",
     "pm-edit-modal",
     "pm-edit-name",
     "pm-edit-version",
@@ -742,6 +753,330 @@ def test_edit_reports_a_description_write_failure_as_502(client, db, monkeypatch
 
 
 # ---------------------------------------------------------------------------
+# POST /api/mlis/packaged-models -- creating a recipe through the push path
+# ---------------------------------------------------------------------------
+
+# The config a create hands the push planner: the recipe columns plus the
+# resource block, and nothing else.  name and image are required, and version is
+# absent on purpose -- versioning.plan_push assigns it (a new name is v1), which
+# is the rule the catalog push already implements and this tab must reuse.
+CREATE_CFG_KEYS = {
+    "name",
+    "description",
+    "image",
+    "uri",
+    "registry",
+    "project",
+    "model_format",
+    "caching_enabled",
+    "arguments",
+    "environment",
+    "resource_request_cpu",
+    "resource_request_memory",
+    "resource_request_gpu",
+    "resource_limit_cpu",
+    "resource_limit_memory",
+    "resource_limit_gpu",
+    "resource_gpu_type",
+}
+
+
+def _create_body(**overrides):
+    """A complete create body; overrides replace one field at a time."""
+    body = {
+        "name": "qwen4-35b-a3b",
+        "description": "new recipe",
+        "image": "lmsysorg/sglang:qwen4",
+        "uri": "pvc://models-pvc/large-models/Qwen4-35B-A3B?containerPath=/mnt/models",
+        "registry": "",
+        "project": "",
+        "model_format": "custom",
+        "caching_enabled": True,
+        "arguments": ["sglang", "serve", "--tp-size", "4"],
+        "environment": {"HF_HUB_OFFLINE": "1"},
+        "resources": {
+            "request_cpu": "8",
+            "request_memory": "25Gi",
+            "request_gpu": "4",
+            "limit_cpu": "32",
+            "limit_memory": "50Gi",
+            "limit_gpu": "4",
+            "gpu_type": "h200",
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def test_create_pushes_a_new_name_as_version_one(client, db, monkeypatch, upstream):
+    """A name MLIS has never seen lands as v1 through the catalog push path.
+
+    The row is inserted by the same planner the catalog uses, so the config that
+    reaches push_batch is the contract: every recipe column, no version (the
+    planner assigns it), and the default project left ON because a brand-new row
+    has no project of its own.
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post("/api/mlis/packaged-models", json=_create_body(), headers=AUTH)
+    assert response.status_code == 201
+    assert response.json() == {
+        "status": "pushed",
+        "name": "qwen4-35b-a3b",
+        "version": 1,
+        "detail": "",
+    }
+    [call] = db.push_calls
+    cfg = call["configs"][0]
+    assert set(cfg) == CREATE_CFG_KEYS
+    assert cfg == {
+        "name": "qwen4-35b-a3b",
+        "description": "new recipe",
+        "image": "lmsysorg/sglang:qwen4",
+        "uri": "pvc://models-pvc/large-models/Qwen4-35B-A3B?containerPath=/mnt/models",
+        "registry": "",
+        "project": "",
+        "model_format": "custom",
+        "caching_enabled": True,
+        "arguments": ["sglang", "serve", "--tp-size", "4"],
+        "environment": {"HF_HUB_OFFLINE": "1"},
+        "resource_request_cpu": "8",
+        "resource_request_memory": "25Gi",
+        "resource_request_gpu": "4",
+        "resource_limit_cpu": "32",
+        "resource_limit_memory": "50Gi",
+        "resource_limit_gpu": "4",
+        "resource_gpu_type": "h200",
+    }
+    # Apply catalog.defaultProject: an EDIT must not (that would version an edit
+    # nobody made), a CREATE must, because the row names no project of its own.
+    assert call["apply_default_project"] is True
+    # Creating a recipe writes the table; MLIS never sees the call.
+    assert upstream.calls == []
+
+
+def test_create_of_an_existing_name_mints_the_next_version(client, db, monkeypatch, upstream):
+    """The tab does not invent a second version rule: an existing name goes on.
+
+    The catalog carries one recipe per GPU class under the same model name, so
+    adding a variant has to mean max(version)+1 -- and the response names the
+    version it landed on, so the operator is not left guessing.
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post(
+        "/api/mlis/packaged-models",
+        json=_create_body(name="qwen3.8-27b"),
+        headers=AUTH,
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "pushed"
+    assert body["version"] == 17
+    assert "v16" in body["detail"]
+    [call] = db.push_calls
+    assert call["configs"][0]["name"] == "qwen3.8-27b"
+
+
+def test_create_of_an_identical_recipe_is_skipped(client, db, monkeypatch, upstream):
+    """Re-creating exactly what MLIS holds is a no-op, not v17.
+
+    The push planner owns that rule (the fingerprint ignores description), and
+    the route reports the skip instead of minting a version that differs only in
+    a description nobody deploys.
+    """
+    _wire(monkeypatch, upstream)
+    body = _create_body(
+        name="qwen3.8-27b",
+        description="a description that is not fingerprinted",
+        image="registry.example/qwen3.8-27b:16",
+        uri="pvc://models/qwen3.8-27b",
+        registry="",
+        project="user-andrew-bydlon",
+        model_format="vllm",
+        caching_enabled=False,
+        arguments=["--tensor-parallel-size", "4"],
+        environment={"HF_HOME": "/mnt/hf"},
+        resources={
+            "request_cpu": "2",
+            "request_memory": "16Gi",
+            "request_gpu": "4",
+            "limit_cpu": "4",
+            "limit_memory": "32Gi",
+            "limit_gpu": "4",
+            "gpu_type": "h200",
+        },
+    )
+    response = client.post("/api/mlis/packaged-models", json=body, headers=AUTH)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "skipped"
+    assert payload["version"] == 16
+    assert "identical" in payload["detail"]
+    assert len(db.rows) == 3
+
+
+def test_create_accepts_text_arguments_and_numeric_resources(client, db, monkeypatch, upstream):
+    """A curl body may carry the textarea form, and JSON numbers for limits.
+
+    Both are coerced at this boundary rather than left to psycopg2: the DB
+    columns are text, and a 4 stored as an int would compare differently from the
+    catalogue string "4" -- a fingerprint mismatch that mints a version on the
+    next push of the same recipe.
+    """
+    _wire(monkeypatch, upstream)
+    body = _create_body(
+        arguments="--tp-size\n4\n",
+        resources={"request_gpu": 4, "limit_gpu": "4", "gpu_type": ""},
+    )
+    response = client.post("/api/mlis/packaged-models", json=body, headers=AUTH)
+    assert response.status_code == 201
+    cfg = db.push_calls[0]["configs"][0]
+    assert cfg["arguments"] == ["--tp-size", "4"]
+    assert cfg["resource_request_gpu"] == "4"
+    assert cfg["resource_limit_gpu"] == "4"
+    # A resource the body does not name is "" -- what the catalog push stores --
+    # so the stored row and every later push of the same recipe agree.
+    assert cfg["resource_request_cpu"] == ""
+    assert cfg["resource_gpu_type"] == ""
+
+
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        ({"image": "registry.example/x:1"}, "name is required"),
+        ({"name": "qwen4-35b-a3b"}, "image is required"),
+        ({}, "name is required"),
+        ({"name": "   ", "image": "registry.example/x:1"}, "name is required"),
+    ],
+    ids=["no-name", "no-image", "empty-body", "blank-name"],
+)
+def test_create_requires_a_name_and_an_image(client, db, monkeypatch, upstream, body, detail):
+    """name and image are the planner's own required fields; refuse them here.
+
+    Letting push_batch answer would still be a 400, but only after a database
+    round trip -- and the message would be about the planner's rule rather than
+    the field the operator is looking at.
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post("/api/mlis/packaged-models", json=body, headers=AUTH)
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+    assert db.push_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "detail"),
+    [
+        ("qwen4 35b", "letters, digits, dashes, dots or underscores"),
+        ("qwen4/35b", "letters, digits, dashes, dots or underscores"),
+        ("-qwen4", "letters, digits, dashes, dots or underscores"),
+        ("qwen4-", "letters, digits, dashes, dots or underscores"),
+        ("q" * 64, "63"),
+        ("qwen4.v2", ".v"),
+    ],
+    ids=["space", "slash", "leading-dash", "trailing-dash", "too-long", "version-suffix"],
+)
+def test_create_rejects_a_name_mlis_cannot_label(client, db, monkeypatch, upstream, name, detail):
+    """MLIS labels the object it builds "<name>.v<version>", so the name is a
+    Kubernetes label value -- and a name that already ends in .v<N> would be
+    ambiguous with that label (qwen.v2 vs qwen, version 2).
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post(
+        "/api/mlis/packaged-models",
+        json=_create_body(name=name),
+        headers=AUTH,
+    )
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+    assert db.push_calls == []
+
+
+def test_create_accepts_the_mixed_case_names_the_catalog_uses(client, db, monkeypatch, upstream):
+    """Label values allow uppercase, and the catalog names models that way.
+
+    A lowercase-only rule here would refuse "Qwen3.8-27B-vllm-FP8" -- a name the
+    catalog already ships and MLIS already labels.
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post(
+        "/api/mlis/packaged-models",
+        json=_create_body(name="Qwen3.8-27B-vllm-FP8"),
+        headers=AUTH,
+    )
+    assert response.status_code == 201
+    assert db.push_calls[0]["configs"][0]["name"] == "Qwen3.8-27B-vllm-FP8"
+
+
+def test_create_rejects_an_invalid_project(client, db, monkeypatch, upstream):
+    """The project lands in a column MLIS joins on, so it is validated, not stored.
+
+    versioning.normalize_project is the same rule the catalog push applies, so a
+    project that passes here is a project that would have passed there.
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post(
+        "/api/mlis/packaged-models",
+        json=_create_body(project="Bad Project"),
+        headers=AUTH,
+    )
+    assert response.status_code == 400
+    assert "project must be" in response.json()["detail"]
+    assert db.push_calls == []
+
+
+def test_create_strips_the_project_namespace_prefix(client, db, monkeypatch, upstream):
+    """PCAI files projects as project-<name>; the packaged-model column wants the
+    bare name (a prefixed value would fingerprint differently from every push of
+    the same recipe and mint a version each time).
+    """
+    _wire(monkeypatch, upstream)
+    response = client.post(
+        "/api/mlis/packaged-models",
+        json=_create_body(project="project-user-andrew-bydlon"),
+        headers=AUTH,
+    )
+    assert response.status_code == 201
+    assert db.push_calls[0]["configs"][0]["project"] == "user-andrew-bydlon"
+
+
+def test_create_is_403_when_writes_are_disabled(client, db, monkeypatch, upstream):
+    _wire(monkeypatch, upstream, writes=False)
+    response = client.post("/api/mlis/packaged-models", json=_create_body(), headers=AUTH)
+    assert response.status_code == 403
+    assert "mlis.writes.enabled" in response.json()["detail"]
+    assert db.push_calls == []
+
+
+def test_create_reports_a_db_write_failure_as_502(client, db, monkeypatch, upstream):
+    _wire(monkeypatch, upstream)
+    db.push_error = psycopg2.Error("connection lost")
+    response = client.post("/api/mlis/packaged-models", json=_create_body(), headers=AUTH)
+    assert response.status_code == 502
+    assert "packaged_models" in response.json()["detail"]
+
+
+def test_create_reports_a_planner_error_as_400(client, db, monkeypatch, upstream):
+    """push_batch answers "error" for a config it refuses; that is caller input.
+
+    So it is a 400 carrying the planner's own sentence, not a 502 that would send
+    an operator looking for an upstream outage.
+    """
+    _wire(monkeypatch, upstream)
+    db.push_result = [
+        {
+            "name": "qwen4-35b-a3b",
+            "version": 0,
+            "status": "error",
+            "detail": "missing required fields: name and image are required",
+            "bumped": False,
+        }
+    ]
+    response = client.post("/api/mlis/packaged-models", json=_create_body(), headers=AUTH)
+    assert response.status_code == 400
+    assert "image are required" in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
 # DELETE /api/mlis/packaged-models/{id} -- guarded, through the MLIS API
 # ---------------------------------------------------------------------------
 
@@ -970,6 +1305,14 @@ def test_edit_is_401_without_a_token(client, db, monkeypatch, upstream):
     assert db.push_calls == []
 
 
+def test_create_is_401_without_a_token(client, db, monkeypatch, upstream):
+    _wire(monkeypatch, upstream)
+    response = client.post("/api/mlis/packaged-models", json=_create_body())
+    assert response.status_code == 401
+    assert "token" in response.json()["detail"].lower()
+    assert db.push_calls == []
+
+
 def test_delete_is_401_without_a_token(client, db, monkeypatch, upstream):
     _wire(monkeypatch, upstream)
     response = client.delete("/api/mlis/packaged-models/pm-v3")
@@ -990,8 +1333,9 @@ def test_bulk_delete_is_401_without_a_token(client, db, monkeypatch, upstream):
         ("put", "/api/mlis/packaged-models/pm-v16", {"description": "x"}),
         ("delete", "/api/mlis/packaged-models/pm-v3", None),
         ("post", "/api/mlis/packaged-models/bulk-delete", {"ids": ["pm-v3"]}),
+        ("post", "/api/mlis/packaged-models", {"name": "qwen4-35b-a3b", "image": "lmsysorg/sglang:qwen4"}),
     ],
-    ids=["edit", "delete", "bulk-delete"],
+    ids=["edit", "delete", "bulk-delete", "create"],
 )
 def test_write_routes_are_503_when_mlis_is_not_configured(client, db, monkeypatch, upstream, method, path, payload):
     """An unconfigured MLIS is a deployment state, not a request error.
@@ -1043,6 +1387,22 @@ def test_edit_passes_the_gate_with_a_verified_subject(client, db, monkeypatch, u
     )
     assert response.status_code == 201
     assert response.json()["version"] == 17
+
+
+def test_create_requires_a_verified_subject_when_an_idp_is_configured(client, db, monkeypatch, upstream):
+    """A create writes the AIOLI row itself, so it needs the same gate as an edit.
+
+    MLIS never authorizes this call; the app is the only authorizer, which is why
+    the create route goes through _packaged_write_guard instead of the lighter
+    deployment gate.
+    """
+    _wire(monkeypatch, upstream)
+    monkeypatch.setattr(md.oidc_identity, "oidc_enabled", lambda: True)
+    monkeypatch.setattr(md.oidc_identity, "verify_and_decode", lambda token: {})
+    response = client.post("/api/mlis/packaged-models", json=_create_body(), headers=AUTH)
+    assert response.status_code == 403
+    assert "verified SSO token" in response.json()["detail"]
+    assert db.push_calls == []
 
 
 # ---------------------------------------------------------------------------

@@ -18,13 +18,13 @@ Notes:
 """
 import os
 import sys
-import hashlib
+import tempfile
 
 try:
     import boto3
-    from botocore.config import Config
-    from botocore.exceptions import ClientError, EndpointConnectionError, BotoCoreError
     from boto3.s3.transfer import TransferConfig
+    from botocore.config import Config
+    from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
 except ImportError:
     sys.exit("boto3 is not installed:  pip install boto3")
 
@@ -95,18 +95,20 @@ def main():
 
     step("5. multipart upload (12 MiB) - exercises the gateway beyond a single PUT")
     big = os.urandom(12 * 1024 * 1024)
-    with open("/tmp/_s3_multipart.bin", "wb") as f:
-        f.write(big)
-    s3.upload_file(
-        "/tmp/_s3_multipart.bin",
-        BUCKET,
-        "multipart.bin",
-        Config=TransferConfig(multipart_threshold=5 * 1024 * 1024, multipart_chunksize=5 * 1024 * 1024),
-    )
-    head = s3.head_object(Bucket=BUCKET, Key="multipart.bin")
-    assert head["ContentLength"] == len(big), (head["ContentLength"], len(big))
-    print(f"   multipart OK ({head['ContentLength']} bytes)")
-    os.remove("/tmp/_s3_multipart.bin")
+    # A private temp dir, cleaned up no matter how the step ends.
+    with tempfile.TemporaryDirectory(prefix="s3-multipart-") as tmpdir:
+        tmp_path = os.path.join(tmpdir, "_s3_multipart.bin")
+        with open(tmp_path, "wb") as f:
+            f.write(big)
+        s3.upload_file(
+            tmp_path,
+            BUCKET,
+            "multipart.bin",
+            Config=TransferConfig(multipart_threshold=5 * 1024 * 1024, multipart_chunksize=5 * 1024 * 1024),
+        )
+        head = s3.head_object(Bucket=BUCKET, Key="multipart.bin")
+        assert head["ContentLength"] == len(big), (head["ContentLength"], len(big))
+        print(f"   multipart OK ({head['ContentLength']} bytes)")
 
     step("6. presigned URL (optional - works only if the host is reachable by the client)")
     try:

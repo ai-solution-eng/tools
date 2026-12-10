@@ -24,11 +24,15 @@ const BULK_URL = MODELS_URL + '/bulk-delete';
 // Server-side cap on one bulk call. The page refuses to build a larger one
 // instead of letting a confirmed action die as a 422 afterwards.
 const BULK_MAX = 100;
+// The Model Catalog is a prefill source for the create dialog only, so it is
+// read on that dialog's first open instead of on every page load.
+const CATALOG_URL = '/api/catalog';
 
 const bannerEl = document.getElementById('mlis-banner');
 const msgEl = document.getElementById('mlis-msg');
 const tableBody = document.querySelector('#pm-table tbody');
 const refreshBtn = document.getElementById('pm-refresh');
+const newBtn = document.getElementById('pm-new-btn');
 const ctlStatus = document.getElementById('pm-ctl-status');
 const readonlyEl = document.getElementById('mlis-readonly');
 const searchInput = document.getElementById('pm-search');
@@ -166,6 +170,12 @@ function canWrite() {
 // are disabled" there would name the wrong cause.
 function applyWriteGate() {
   readonlyEl.hidden = !(status && status.enabled && status.configured && status.reachable) || status.writes_enabled;
+  // Creating a model is a write like any other, so the control names the same
+  // gate the bulk buttons use instead of repeating the ladder; and a disabled
+  // button always carries its reason, never an empty title.
+  const blocked = writeBlockedReason();
+  newBtn.disabled = blocked !== '';
+  newBtn.title = blocked || 'Author a new packaged-model recipe';
   syncBulkUi();
 }
 
@@ -738,6 +748,11 @@ function syncBulkUi() {
 
 // ---- Dialogs ----
 
+const newModal = document.getElementById('pm-new-modal');
+const newError = document.getElementById('pm-new-error');
+const newGo = document.getElementById('pm-new-go');
+const newCatalog = document.getElementById('pm-new-catalog');
+const newNameHint = document.getElementById('pm-new-name-hint');
 const editModal = document.getElementById('pm-edit-modal');
 const editError = document.getElementById('pm-edit-error');
 const editGo = document.getElementById('pm-edit-go');
@@ -780,7 +795,7 @@ function hideError(el) {
   el.textContent = '';
 }
 
-const MODALS = [editModal, deleteModal, bulkModal];
+const MODALS = [newModal, editModal, deleteModal, bulkModal];
 for (const modal of MODALS) {
   modal.querySelector('.modal-close').addEventListener('click', () => closeModal(modal));
   modal.querySelector('.modal-backdrop').addEventListener('click', () => closeModal(modal));
@@ -827,6 +842,241 @@ function sameKv(a, b) {
   const keys = Object.keys(left).sort();
   if (keys.join('\u0000') !== Object.keys(right).sort().join('\u0000')) return false;
   return keys.every((key) => String(left[key]) === String(right[key]));
+}
+
+// ---- New packaged model (creates the first version) ----
+//
+// A create is the push path with no row behind it: the version rule is the same
+// plan_push the catalog push and the edit dialog run, so this dialog decides
+// nothing about versions. What it does own is the NAME, because a packaged
+// model's name is its identity and MLIS spells the versioned object
+// "<name>.v<version>" -- hence the local check below.
+
+// Field name -> input id, mirroring EDIT_FIELDS. A table for the same reason:
+// the reader, the catalog prefill and the create body cannot drift apart, and
+// adding a field is one line here plus one in the template.
+const NEW_FIELDS = {
+  description: 'pm-new-description',
+  image: 'pm-new-image',
+  uri: 'pm-new-uri',
+  registry: 'pm-new-registry',
+  model_format: 'pm-new-format',
+  project: 'pm-new-project',
+};
+const NEW_RESOURCES = {
+  request_cpu: 'pm-new-request-cpu',
+  request_memory: 'pm-new-request-memory',
+  request_gpu: 'pm-new-request-gpu',
+  limit_cpu: 'pm-new-limit-cpu',
+  limit_memory: 'pm-new-limit-memory',
+  limit_gpu: 'pm-new-limit-gpu',
+  gpu_type: 'pm-new-gpu-type',
+};
+
+// Trimmed on read, like the edit form: a pasted trailing space would otherwise
+// be stored in a new recipe. name is read on its own because it is identity,
+// not one of the recipe values.
+function readNewForm() {
+  const fields = {};
+  for (const key of Object.keys(NEW_FIELDS)) fields[key] = textOf(document.getElementById(NEW_FIELDS[key]).value);
+  const resources = {};
+  for (const key of Object.keys(NEW_RESOURCES)) resources[key] = textOf(document.getElementById(NEW_RESOURCES[key]).value);
+  return {
+    name: textOf(document.getElementById('pm-new-name').value),
+    fields: fields,
+    resources: resources,
+    caching_enabled: document.getElementById('pm-new-caching').checked,
+    arguments: linesToList(document.getElementById('pm-new-args').value),
+    environment: parseKv(document.getElementById('pm-new-env').value),
+  };
+}
+
+// The dialog is reused for every create, so it is cleared on open: a leftover
+// image or name from the previous attempt would silently join the next recipe.
+function resetNewForm() {
+  for (const key of Object.keys(NEW_FIELDS)) document.getElementById(NEW_FIELDS[key]).value = '';
+  for (const key of Object.keys(NEW_RESOURCES)) document.getElementById(NEW_RESOURCES[key]).value = '';
+  document.getElementById('pm-new-name').value = '';
+  document.getElementById('pm-new-caching').checked = false;
+  document.getElementById('pm-new-args').value = '';
+  document.getElementById('pm-new-env').value = '';
+  newCatalog.value = '';
+  newNameHint.textContent = '';
+}
+
+// The server's name rule, in the dialog's own words, so a typo costs no round
+// trip. It mirrors main.py: required, at most 63 characters, a Kubernetes label
+// value (MLIS builds the label "<name>.v<version>" from it), and no .v<N>
+// suffix -- that is MLIS's versioned spelling, and the version is assigned on
+// save rather than typed.
+function packagedNameProblem(name) {
+  const value = textOf(name);
+  if (!value) return 'Name is required.';
+  if (value.length > 63) return 'Name must be 63 characters or fewer.';
+  if (!/^[A-Za-z0-9]([-A-Za-z0-9._]*[A-Za-z0-9])?$/.test(value)) {
+    return 'Name must be a Kubernetes label value: letters, digits, "-", "_" and ".", starting and ending with a letter or digit.';
+  }
+  if (/\.v\d+$/i.test(value)) {
+    return 'Name must not end in .v<number> \u2014 the version is assigned on save, never typed.';
+  }
+  return '';
+}
+
+// The point of the hint: the operator sees the version rule BEFORE saving. A
+// name already in the table will land as a new version (or be skipped as
+// identical), and "it created v17 instead of editing v16" must not be a
+// surprise discovered after the fact.
+function refreshNewNameHint() {
+  const name = textOf(document.getElementById('pm-new-name').value);
+  const group = name ? groupModels().find((item) => item.name === name) : null;
+  if (!group) {
+    newNameHint.textContent = '';
+    return;
+  }
+  const latest = numOr(group.versions[0].version, 0);
+  newNameHint.textContent = name + ' already exists (v' + latest + ') \u2014 a different recipe lands as v' +
+    (latest + 1) + '; an identical one is skipped.';
+}
+
+// The entry is a starting point, not a link: its values are copied once into
+// the fields and stay editable, so a create never depends on the catalog being
+// readable. The tree is fetched on the dialog's first open and retried on the
+// next open after a failure, so a transient catalog error does not poison the
+// dialog for the rest of the page's life.
+let catalogPicker = null;
+
+function catalogIndex(tree) {
+  const index = new Map();
+  const groups = [];
+  for (const lab of tree || []) {
+    for (const model of lab.models || []) {
+      const options = [];
+      for (const cfg of model.configs || []) {
+        const entry = cfg.entry;
+        if (!entry || !entry.catalog_id) continue;
+        index.set(entry.catalog_id, entry);
+        options.push({ id: entry.catalog_id, label: cfg.label || entry.name });
+      }
+      if (options.length) groups.push({ label: lab.name + ' \u2014 ' + model.name, options: options });
+    }
+  }
+  return { index: index, groups: groups };
+}
+
+function fillCatalogSelect() {
+  newCatalog.innerHTML = '';
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'No catalog entry \u2014 fill the fields manually';
+  newCatalog.appendChild(none);
+  for (const group of catalogPicker.groups) {
+    const optgroup = document.createElement('optgroup');
+    optgroup.label = group.label;
+    for (const item of group.options) {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = item.label;
+      optgroup.appendChild(option);
+    }
+    newCatalog.appendChild(optgroup);
+  }
+  newCatalog.disabled = false;
+}
+
+async function loadCatalogPicker() {
+  if (catalogPicker !== null) {
+    fillCatalogSelect();
+    return;
+  }
+  try {
+    const data = await apiFetch(CATALOG_URL);
+    catalogPicker = catalogIndex(data.tree);
+    fillCatalogSelect();
+  } catch (e) {
+    newCatalog.innerHTML = '<option value="">Catalog unavailable \u2014 fill the form manually</option>';
+    newCatalog.disabled = true;
+    showError(newError, 'Catalog picker unavailable: ' + (e.message || e));
+  }
+}
+
+// One catalog entry -> the create form. The catalog stores the seven resource
+// values as resource_<key>, which is the column mapping main.py applies in the
+// other direction.
+function prefillNewForm(entry) {
+  document.getElementById('pm-new-name').value = textOf(entry.name);
+  for (const key of Object.keys(NEW_FIELDS)) document.getElementById(NEW_FIELDS[key]).value = textOf(entry[key]);
+  for (const key of Object.keys(NEW_RESOURCES)) {
+    document.getElementById(NEW_RESOURCES[key]).value = textOf(entry['resource_' + key]);
+  }
+  // PCAI files a project as project-<name>; the packaged-model column carries
+  // the bare MLIS name (the same canonicalisation main.py applies server-side),
+  // so the prefix is stripped before the field is filled -- and a bare project
+  // is used as it is, never blanked.
+  const project = textOf(entry.project);
+  document.getElementById('pm-new-project').value =
+    project.indexOf('project-') === 0 ? project.slice('project-'.length) : project;
+  document.getElementById('pm-new-args').value = listToLines(entry.arguments);
+  document.getElementById('pm-new-env').value = kvToLines(entry.environment);
+  document.getElementById('pm-new-caching').checked = Boolean(entry.caching_enabled);
+  refreshNewNameHint();
+}
+
+async function openNew() {
+  resetNewForm();
+  hideError(newError);
+  // Re-enable: a previous create left the button disabled as a double-submit
+  // guard, and the dialog is reused for the next model.
+  newGo.disabled = false;
+  openModal(newModal);
+  // Lazy: most visits to this page never create a model, and the catalog is the
+  // one extra call the dialog would otherwise cost on every load.
+  await loadCatalogPicker();
+}
+
+async function createPackagedModel() {
+  const form = readNewForm();
+  // The two required fields are checked locally first so an obvious mistake
+  // costs no round trip; every other rule stays the server's call.
+  const nameProblem = packagedNameProblem(form.name);
+  if (nameProblem) {
+    showError(newError, nameProblem);
+    return;
+  }
+  if (!form.fields.image) {
+    showError(newError, 'Image is required.');
+    return;
+  }
+  const body = {
+    name: form.name,
+    caching_enabled: form.caching_enabled,
+    arguments: form.arguments,
+    environment: form.environment,
+    resources: form.resources,
+  };
+  for (const key of Object.keys(NEW_FIELDS)) body[key] = form.fields[key];
+  newGo.disabled = true;
+  hideError(newError);
+  try {
+    const data = await apiFetch(MODELS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    closeModal(newModal);
+    await refresh();
+    // Two outcomes, because they mean different things: a new version row was
+    // written, or this exact recipe already existed under this name and the
+    // push was skipped. The server's detail is the sentence that explains
+    // which, so it is shown as-is.
+    if (data.status === 'skipped') {
+      setStatus('Nothing created \u2014 ' + (data.detail || ''), '');
+    } else {
+      setStatus('Created ' + form.name + ' as v' + data.version + '. ' + (data.detail || ''), 'ok');
+    }
+  } catch (e) {
+    showError(newError, 'Create failed: ' + (e.message || e));
+    newGo.disabled = false;
+  }
 }
 
 // ---- Edit (creates the next version) ----
@@ -1121,6 +1371,16 @@ selectUndeployedBtn.addEventListener('click', () => {
 
 deleteSelectedBtn.addEventListener('click', openBulk);
 refreshBtn.addEventListener('click', refresh);
+newBtn.addEventListener('click', openNew);
+newGo.addEventListener('click', createPackagedModel);
+newCatalog.addEventListener('change', () => {
+  const entry = catalogPicker ? catalogPicker.index.get(newCatalog.value) : null;
+  // The "no catalog entry" option must not wipe a form already filled in: the
+  // picker is a starting point, not a link.
+  if (entry) prefillNewForm(entry);
+});
+document.getElementById('pm-new-cancel').addEventListener('click', () => closeModal(newModal));
+document.getElementById('pm-new-name').addEventListener('input', refreshNewNameHint);
 searchInput.addEventListener('input', renderTable);
 searchClear.addEventListener('click', () => {
   searchInput.value = '';

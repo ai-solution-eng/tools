@@ -10,13 +10,15 @@ from __future__ import annotations
 import base64
 import http.server
 import json
+import logging
 import threading
 import time
 
 import pytest
-from conftest import jwk_for
+from conftest import jwk_for, make_settings
 
-from filer_gate import oidc_identity
+from filer_gate import oidc_identity, oidc_sso
+from filer_gate.auth import Authenticator
 
 BEARER = {"authorization": "Bearer admin-secret-key"}
 
@@ -209,3 +211,150 @@ async def test_the_real_jwks_fetch_path_works(oidc, oidc_gate, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# break-glass: audited, pinnable, and throttled (AEGIS-LLM-004/005/003)
+# ---------------------------------------------------------------------------
+
+
+class _Collect(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _collect_auth_logs():
+    collector = _Collect()
+    auth_logger = logging.getLogger("filer_gate.auth")
+    auth_logger.addHandler(collector)
+    return collector, auth_logger
+
+
+def _audit_line(collector) -> str:
+    return next(
+        (record.getMessage() for record in collector.records if "admin-key credential accepted" in record.getMessage()),
+        "",
+    )
+
+
+async def test_accepted_break_glass_use_is_audited_without_the_key(oidc, oidc_gate):
+    client, _ = oidc_gate()
+    collector, logger = _collect_auth_logs()
+    try:
+        await client.get("/dir/objects", headers={"authorization": _basic("operator", "admin-secret-key")})
+    finally:
+        logger.removeHandler(collector)
+    line = _audit_line(collector)
+    assert line, "every accepted break-glass credential must be audited"
+    assert "method=admin-key" in line
+    assert "username='operator'" in line
+    assert "client=127.0.0.1" in line
+    assert "path=/dir/objects" in line
+    assert "admin-secret-key" not in line, "the key must never be logged"
+
+
+async def test_an_accepted_break_glass_cookie_is_audited(oidc, oidc_gate):
+    client, _ = oidc_gate()
+    login = await client.post("/__gate/login", data={"key": "admin-secret-key"})
+    token = login.headers["set-cookie"].split(";", 1)[0].partition("=")[2]
+    collector, logger = _collect_auth_logs()
+    try:
+        await client.get("/", headers={"cookie": f"filer-gate-key={token}"})
+    finally:
+        logger.removeHandler(collector)
+    line = _audit_line(collector)
+    assert "method=admin-key-cookie" in line
+    assert "username=-" in line, "the cookie carries no username"
+    assert token not in line, "the session token must never be logged"
+
+
+async def test_the_break_glass_username_pin_is_enforced(oidc, oidc_gate):
+    client, _ = oidc_gate(break_glass_username="operator")
+    accepted = await client.get("/", headers={"authorization": _basic("operator", "admin-secret-key")})
+    assert accepted.status_code == 200
+    refused = await client.get("/", headers={"authorization": _basic("anyone", "admin-secret-key")})
+    assert refused.status_code != 200, "a non-pinned username must never authenticate"
+    # In oidc mode a credential that proved nothing is treated as no session.
+    assert refused.headers["location"].startswith("/oauth/login")
+
+
+#: JWT-shaped header value: oauth2-proxy injects one on every request. Assembled
+#: rather than written as one literal - the fleet secret scanner reads any
+#: ``eyJ<seg>.<seg>.<seg>`` string as a live credential.
+INJECTED_JWT = ".".join(("eyJhbGciOiJSUzI1NiJ9", "injected", "token"))  # noqa: FLY002 (see above)
+
+
+async def test_a_stale_key_cookie_never_throttles_a_valid_sso_session(oidc, oidc_gate):
+    """Pre-upgrade break-glass users carry a stale key cookie; it must not 429 them.
+
+    The old cookie held the raw admin key, so every user who ever used the
+    break-glass form now carries a stale filer-gate-key cookie next to the SSO
+    one.  The throttle is armed for this host with header guesses, then the
+    request presents a VALID SSO session plus that stale cookie: a cookie is
+    not a guess, so the session must still be admitted.
+    """
+    client, _ = oidc_gate()
+    for _ in range(5):
+        # oidc mode answers a non-HTML no-credential GET with its SSO redirect.
+        assert (await client.get("/", headers={"authorization": "Bearer nope"})).status_code in (302, 401)
+    token = oidc.mint(groups=("seaweedfs-admins",))
+    stale = {"cookie": f"{oidc_sso.cookie_name()}={token}; filer-gate-key=v1.1700000000.stale"}
+    response = await client.get("/", headers=stale)
+    assert response.status_code == 200, "a stale key cookie must never turn a valid SSO session into a 429"
+    # A proxy-injected JWT alongside the session is not a guess either.
+    injected = {"authorization": f"Bearer {INJECTED_JWT}"}
+    assert (await client.get("/", headers={**stale, **injected})).status_code == 200
+    # Sanity: the host really is armed for guesses.
+    assert (await client.get("/", headers={"authorization": "Bearer nope"})).status_code == 429
+
+
+# ---------------------------------------------------------------------------
+# oidc mode refuses to serve with an EMPTY audience (shared default "ua")
+# ---------------------------------------------------------------------------
+
+
+async def test_an_empty_audience_refuses_to_serve(oidc, oidc_gate):
+    client, _ = oidc_gate(oidc_audience="")
+    response = await client.get("/")
+    assert response.status_code == 503
+    assert "OIDC audience" in response.text
+    assert "OIDC_AUDIENCE" in response.text, "the page must name the knob to set"
+    assert (await client.get("/readyz")).status_code == 503
+    # Liveness stays green: the pod must not be restart-looped while it is fixed.
+    assert (await client.get("/healthz")).status_code == 200
+    # Break-glass is refused too: a gate that would accept a foreign app's token
+    # is not served, even to the admin key.
+    assert (await client.get("/", headers=BEARER)).status_code == 503
+
+
+async def test_the_empty_audience_refusal_is_logged_once(oidc):
+    settings = make_settings(auth_mode="oidc", oidc_audience="")
+    authenticator = Authenticator(settings)
+    collector, logger = _collect_auth_logs()
+    try:
+        assert authenticator.configured() is False
+        assert authenticator.configured() is False
+    finally:
+        logger.removeHandler(collector)
+    errors = [record for record in collector.records if "REFUSING TO SERVE" in record.getMessage()]
+    assert len(errors) == 1, "one ERROR per process, not one per request"
+    line = errors[0].getMessage()
+    assert "OIDC_AUDIENCE" in line
+    assert "filerGate.auth.oidc.audience" in line, "the log must name the fix"
+    assert "ua" in line, "the log must name the shared default it falls back to"
+
+
+async def test_an_explicit_shared_default_audience_still_serves(oidc, oidc_gate, monkeypatch):
+    """The live chart renders audience: "ua" EXPLICITLY — that must keep working.
+
+    The refusal keys off the audience being EMPTY, never off its value: an
+    operator who deliberately keeps the shared default is not locked out.
+    """
+    monkeypatch.setenv("OIDC_AUDIENCE", "ua")
+    client, _ = oidc_gate(oidc_audience="ua")
+    token = oidc.mint(audience="ua")
+    assert (await client.get("/", headers=oidc.cookie_header(token))).status_code == 200

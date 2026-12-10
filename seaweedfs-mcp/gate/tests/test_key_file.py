@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 import pytest
+
+from filer_gate.auth import AdminKeyProvider
 
 
 def _write(path, value: str) -> str:
@@ -66,3 +69,48 @@ async def test_unreadable_file_keeps_the_last_good_key(gate, tmp_path):
         assert (await client.get("/", headers={"Authorization": "Bearer good-secret"})).status_code == 200
     finally:
         os.chmod(path, 0o600)
+
+
+# ---------------------------------------------------------------------------
+# a group/other-readable key file is REPORTED once, never fatal
+# ---------------------------------------------------------------------------
+
+
+class _Collect(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _read_with_collector(path) -> list[logging.LogRecord]:
+    collector = _Collect()
+    auth_logger = logging.getLogger("filer_gate.auth")
+    auth_logger.addHandler(collector)
+    try:
+        provider = AdminKeyProvider(file_path=str(path))
+        assert provider.key() == "secret", "permissions must NEVER fail closed"
+        assert provider.key() == "secret"  # cached: the second stat must not re-warn
+    finally:
+        auth_logger.removeHandler(collector)
+    return collector.records
+
+
+def test_a_group_or_other_readable_key_file_warns_once(tmp_path):
+    path = tmp_path / "admin-key"
+    _write(path, "secret")
+    os.chmod(path, 0o644)
+    records = _read_with_collector(path)
+    warnings = [record for record in records if "readable by group/other" in record.getMessage()]
+    assert len(warnings) == 1, "one warning per provider, not one per request"
+    assert "secret" not in warnings[0].getMessage(), "never log the key"
+
+
+def test_a_private_key_file_does_not_warn(tmp_path):
+    path = tmp_path / "admin-key"
+    _write(path, "secret")
+    os.chmod(path, 0o600)
+    records = _read_with_collector(path)
+    assert not [record for record in records if "readable by group/other" in record.getMessage()]

@@ -158,10 +158,13 @@ a missing or invalid value, so a misconfigured pod never accepts traffic.
 | `S3_REGION` | no | `us-east-1` | SigV4 region. |
 | `S3_ACCESS_KEY` | yes | — | S3 access key (from the chart s3-config Secret). |
 | `S3_SECRET_KEY` | yes | — | S3 secret key (from the chart s3-config Secret). |
-| `MCP_API_KEYS` | no | unset = open | Comma-separated API keys (fleet-universal). Unset means the HTTP surface is OPEN — local development only, with a loud startup warning. **Consulted only while no group-key file is configured**: with one, the group-key file is authoritative and this set is ignored. |
+| `MCP_API_KEYS` | yes in practice | unset = misconfigured | Comma-separated API keys (fleet-universal). This server is **mandatory-auth**: with no key configured it refuses to start and answers `503` on `/mcp` (a missing key Secret must never serve OPEN); `MCP_REQUIRE_API_KEYS=0` restores the old keyless development mode. **Consulted only while no group-key file is configured**: with one, the group-key file is authoritative and this set is ignored. |
 | `MCP_API_KEYS_FILE` | no | unset | Path to a mounted key file (the chart mounts `/etc/mcp-keys/api-keys`). When the file EXISTS it wins over the env value, even when it reads zero keys: an empty file revokes every key. Ignored while a group-key file is configured. |
 | `SEAWEEDFS_API_KEYS` | no | unset | Per-server alias for `MCP_API_KEYS` (the key sets are unioned). |
 | `SEAWEEDFS_API_KEYS_FILE` | no | unset | Per-server alias for `MCP_API_KEYS_FILE`. |
+| `MCP_REQUIRE_API_KEYS` | no | on (`1`) | Mandatory-auth switch. Unset/true: a deployment with **no** API key configured refuses to start and answers `503` on `/mcp` (the chart always wires the key Secret, so a live deployment is unaffected). `0`/`false`: the shared module's legacy development mode, where a keyless surface is OPEN — local use only. |
+| `MCP_CALLER_TRUSTED_CIDRS` | no | unset = trust nobody | Comma-separated CIDRs of trusted infrastructure peers (the auth proxy / gateway). Such a peer may relay `X-MCP-Caller` attribution **and** present the proxy-forwarded access token. Fail-closed: unset trusts no peer, so both are ignored. |
+| `MCP_TRUST_FORWARDED_TOKEN` | no | `trusted` | Trust policy for `X-Auth-Request-Access-Token`: `trusted` = honoured only from a peer in `MCP_CALLER_TRUSTED_CIDRS` (the safe default), `any` = accept it from any peer (pre-2026-12 behaviour, prints a one-time warning), `none` = ignore the header entirely. An unknown value is treated as `trusted`. |
 | `MCP_MAX_READ_BYTES` | no | `65536` | Ceiling for one `read_text` window, clamped to `1048576` (1 MiB). |
 | `MCP_FILE_BYTES_MAX` | no | unset | Fleet-standard alias for `MCP_MAX_READ_BYTES`. `MCP_MAX_READ_BYTES` wins when both are set. |
 | `MCP_PRESIGN_TTL` | no | `900` | Default presigned-URL lifetime in seconds. |
@@ -319,6 +322,11 @@ accepts `sse` for legacy clients; stdio cannot be combined with HTTP
 transports. The console script installed by the package is `seaweedfs-mcp`, and
 `uvicorn seaweedfs_mcp.server:create_app --factory` serves the same app.
 
+The key is **mandatory** in this server: without `MCP_API_KEYS` the HTTP server
+refuses to start (`refuses to start: MCP_REQUIRE_API_KEYS is on ...`). Add
+`export MCP_REQUIRE_API_KEYS=0` to run a keyless scratch instance locally —
+never on a shared or gateway-exposed deployment.
+
 ## Running in Docker
 
 ```bash
@@ -367,9 +375,17 @@ The suite needs only the local Python (pytest, pytest-asyncio, botocore
 `Stubber`): no network, no live S3, no extra packages. `tests/test_s3store.py`
 covers the S3 layer (presign host selection, read caps and truncation, binary
 refusal, allowlist, write caps, error mapping); `tests/test_server.py` covers
-app assembly, the auth matrix (401/200, empty-key-file revocation, key-file
-rotation), the tool listing, and the no-bytes-in-context sweep over every tool
-result. The multi-team path has two more files: `tests/test_groupkeys.py` (the
+app assembly, the auth matrix (401/200/503, empty-key-file revocation, key-file
+rotation, the mandatory-auth default, forwarded-token trust), the tool listing,
+and the no-bytes-in-context sweep over every tool result.
+
+`tests/test_mcp_auth.py` is the unit-level pin on the shared middleware’s two
+2026-12 fixes: require-keys (`503` instead of the OPEN dev mode, startup refusal,
+explicit-kwarg precedence, the authoritative-empty-file `401` exception) and
+forwarded-token trust (trusted-CIDR only, `any`/`none` overrides, unknown value
+fails closed).
+
+The multi-team path has two more files: `tests/test_groupkeys.py` (the
 `group: key` parser, the rotation window, one-key-one-group, the mtime/size
 cache and its fail-closed behaviour) and `tests/test_scope.py` (per-group
 scoping on every tool, the `readonly` verdict, `whoami` payloads, standalone
@@ -381,9 +397,20 @@ middleware).
 - **Auth is per request.** `mcp_auth` re-reads the key source on every request,
   so rotating a Secret reaches a running pod without a restart. An
   existing-but-empty key file is an authoritative revocation: everything 401s
-  rather than falling open. With no key configured at all **and no group-key
-  file**, the HTTP surface is OPEN and the server prints a loud warning at
-  startup (the warning is suppressed when the group-key file gates the surface).
+  rather than falling open.
+- **Keyless means misconfigured, not open.** This server is classified
+  `MANDATORY-auth`, so it wires the shared module's opt-in fail-closed mode on by
+  default: with no key configured (and no group-key file gating the surface) the
+  process refuses to start and `/mcp` answers `503` — a missing key Secret can
+  never silently expose the server. `MCP_REQUIRE_API_KEYS=0` is the explicit
+  local-development opt-out; the probes stay public either way so a bad Secret
+  does not restart the pod.
+- **A forwarded SSO token is only a credential through the auth proxy.**
+  `X-Auth-Request-Access-Token` is honoured only from a peer inside
+  `MCP_CALLER_TRUSTED_CIDRS` (fail-closed: unset trusts nobody), so a client that
+  reaches the pod directly cannot present its own token and be treated as an
+  SSO-authenticated caller. `MCP_TRUST_FORWARDED_TOKEN=any` restores the old
+  unconditional behaviour with a one-time warning; `none` ignores the header.
 - **The group-key file is authoritative, so revocation is monotonic.** Once it is
   configured, a presented key that is not listed is `401` even when
   `MCP_API_KEYS` lists it — removing a line can only take access away, never
@@ -419,6 +446,7 @@ middleware).
 | `access denied — check S3_ACCESS_KEY/S3_SECRET_KEY` | Wrong credentials or a bucket policy denial. |
 | `S3ConfigError: missing required environment variable(s)` | Startup validation. Wire the env vars from the chart. |
 | `MCP_PRESIGN_ENDPOINT=public requires S3_PUBLIC_ENDPOINT` | Pin to `public` only when the public S3 host exists. |
+| `503 {"error": "server misconfigured: MCP_REQUIRE_API_KEYS is on ...}` | This server is mandatory-auth and **no API key is configured**: the key Secret is not mounted (or `MCP_API_KEYS` / `MCP_API_KEYS_FILE` resolve to an empty set). Mount the Secret; for a local keyless instance set `MCP_REQUIRE_API_KEYS=0`. The probes stay up, so restarting the pod does not help. |
 | `503 {"error": "identity unavailable: ..."}` | A configured group-key or identity-policy document is missing, unreadable, malformed **or empty** (an empty group-key file is an authoritative revocation, so it fails closed rather than re-enabling the deployment keys). Check the mounted Secret/ConfigMap and the server's `[identity] ERROR` line on stderr (it names the file and line number, never key material). |
 | `... is not a canonical object path for bucket ...` | A scoped caller passed a key or prefix that normalisation would rewrite (`/logs/x`, `logs/`, `logs/../x`, `//logs/x`). Pass the exact key, and pass a listing prefix without a trailing `/`. |
 | `... is outside this caller's scope (group 'x')` | The presented key resolved to a group whose grants do not cover that bucket/prefix. Call `whoami` to see the group's `buckets` and `prefixes`. |
@@ -428,7 +456,7 @@ middleware).
 
 ```text
 mcp/
-├── mcp_auth.py                  # verbatim fleet copy of the shared API-key middleware
+├── mcp_auth.py                  # fleet copy of the shared API-key middleware (+ require-keys / forwarded-token fixes)
 ├── pyproject.toml               # seaweedfs-mcp package + pytest config
 ├── Dockerfile                   # python:3.14.10-slim-trixie, uid/gid 1000, port 8080
 ├── .dockerignore
@@ -442,6 +470,7 @@ mcp/
 │   └── server.py                # tools + app factory + GroupAuthMiddleware + CLI
 └── tests/
     ├── test_groupkeys.py        # the group-key file parser and cache
+    ├── test_mcp_auth.py         # shared middleware: require-keys + forwarded-token trust
     ├── test_s3store.py          # Stubber-based unit tests for the S3 layer
     ├── test_scope.py            # per-group scoping, whoami, fail-closed middleware
     └── test_server.py           # app/auth/tool-surface tests

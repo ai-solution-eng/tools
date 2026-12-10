@@ -72,6 +72,9 @@ spec:
             value: ""
       mutate:
         patchStrategicMerge:
+          # Not a workload spec: a Kyverno patch fragment merged into MLIS's
+          # kserve-container at Pod CREATE, whose runtime user MLIS owns.
+          # nosemgrep: yaml.kubernetes.security.run-as-non-root — foreign container; uid set by MLIS, not this policy.
           spec:
             containers:
               - (name): kserve-container
@@ -111,6 +114,9 @@ spec:
             value: "true"
       mutate:
         patchStrategicMerge:
+          # Same mutation fragment as rule 1: forcing runAsNonRoot on MLIS's
+          # kserve-container would fail any model image that starts as uid 0.
+          # nosemgrep: yaml.kubernetes.security.run-as-non-root — foreign container; uid set by MLIS, not this policy.
           spec:
             containers:
               - (name): kserve-container

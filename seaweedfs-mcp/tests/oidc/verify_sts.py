@@ -26,7 +26,12 @@ Env contract (operator recipe in tests/oidc/README.md):
     STS_ROLE_SESSION_NAME  default: seaweedfs-oidc-verify
     AWS_REGION             default: us-east-1
     S3_FORBIDDEN_BUCKET    if set, assert AccessDenied on it (negative policy test)
-    S3_VERIFY_TLS=0        disable TLS verification for S3 and STS
+    S3_CA_BUNDLE           CA bundle for the S3 and STS endpoints. Wins over
+                           S3_VERIFY_TLS - the private-CA path that keeps
+                           verification ON. The recommended choice for a lab CA.
+    S3_VERIFY_TLS=0        disable TLS verification for S3 and STS (explicit
+                           opt-out, never the default; ignored when S3_CA_BUNDLE
+                           is set)
     KEYCLOAK_VERIFY_TLS=0  disable TLS verification for the token endpoint
     KEYCLOAK_CA_BUNDLE     extra CA bundle for the token endpoint
     OIDC_VERIFY_TIMEOUT    seconds, default 30
@@ -153,6 +158,19 @@ def tls_context(prefix):
     return ssl.create_default_context(cafile=os.environ.get(prefix + '_CA_BUNDLE') or None)
 
 
+def s3_verify():
+    '''verify= argument for the boto3 S3/STS clients.
+
+    S3_CA_BUNDLE (a PEM CA bundle path) wins, so a private-CA endpoint can be
+    verified without disabling verification; otherwise the explicit
+    S3_VERIFY_TLS=0 opt-out decides (verification stays ON by default).
+    '''
+    bundle = os.environ.get('S3_CA_BUNDLE')
+    if bundle:
+        return bundle
+    return os.environ.get('S3_VERIFY_TLS', '1') != '0'
+
+
 def post_form(url, form):
     '''POST an application/x-www-form-urlencoded body and parse the JSON reply.'''
     body = urllib.parse.urlencode(form).encode('utf-8')
@@ -224,7 +242,7 @@ def assume_role(token, endpoint):
         'sts',
         endpoint_url=endpoint,
         region_name=os.environ.get('AWS_REGION', 'us-east-1'),
-        verify=os.environ.get('S3_VERIFY_TLS', '1') != '0',
+        verify=s3_verify(),
         config=Config(
             signature_version=UNSIGNED,
             retries={'max_attempts': 1},
@@ -253,7 +271,7 @@ def build_s3_client(credentials):
         aws_access_key_id=credentials['AccessKeyId'],
         aws_secret_access_key=credentials['SecretAccessKey'],
         aws_session_token=credentials['SessionToken'],
-        verify=os.environ.get('S3_VERIFY_TLS', '1') != '0',
+        verify=s3_verify(),
         config=Config(
             signature_version='s3v4',
             s3={'addressing_style': 'path'},

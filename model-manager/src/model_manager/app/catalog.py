@@ -656,6 +656,74 @@ def entry_caveats(entry: dict) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Superseded model families (MODEL SUPERSEDED marker)
+# ---------------------------------------------------------------------------
+# A family the catalog still carries -- the seed merge only ADDS entries, so a
+# catalog that was seeded with it keeps it -- but which nobody should pick for a
+# NEW deployment.  DERIVED and never stored, for the same two reasons the
+# caveats are derived: a marker authored into seed_catalog.json would never
+# reach a catalog that already holds the entry, and the field would ride into
+# the Push-to-MLIS payload.  Keyed by the model node key (model_key), so one
+# chip on the MODEL marks every configuration of the family -- including rows a
+# user cloned by hand -- instead of repeating the same chip on each leaf.
+#
+# This is a pointer, not a deprecation with a deadline: the successor may need a
+# different engine and a fresh deploy, so "superseded" tells the user which row
+# to choose next time, never that the running pod stops working.
+SUPERSEDED_MODELS: dict[str, dict] = {
+    "cohere-transcribe-03-2026": {
+        "by": "cohere-transcribe-2.0",
+        "since": "2026-12-09",
+        "why": "the same lab's current 2B ASR model, on Cohere's day-0 vLLM engine",
+    },
+}
+
+
+def entry_superseded(entry: dict) -> dict | None:
+    """The model-level "superseded" marker for an entry's family, or None.
+
+    Defensive like every other entry_* derivation: an unknown family is simply
+    current, so a rogue or newly added model can never crash the tree render.
+    """
+    family = model_key(entry)
+    record = SUPERSEDED_MODELS.get(family)
+    if record is None:
+        return None
+    successor = record["by"]
+    since = record["since"]
+    return {
+        "by": successor,
+        "since": since,
+        "chip": "Superseded",
+        "hover": f"Superseded by {successor} ({since}) -- {record['why']}. Click for what to do.",
+        "title": f"Superseded by {successor}",
+        "body": (
+            "This family is still in the catalog on purpose: the seed merge only "
+            "ADDS entries, so a catalog that was seeded with it keeps it until the "
+            "row is deleted here, and the seed file carries both generations so a "
+            "fresh deployment can compare them. Nothing is broken and nothing has "
+            f"to be done today -- but a NEW deployment should use {successor}, "
+            "which sits in this same lab list. It is not a drop-in swap: the "
+            "successor runs a different serving engine, so moving to it is a new "
+            "deploy, not an image bump on this row. Deleting these rows is what "
+            "retires them, and a deleted seed row is recorded in removed_seeds.json "
+            "so a later upgrade cannot resurrect it. A predictor already serving "
+            "this model keeps running until it is redeployed onto the successor."
+        ),
+        "commands": [
+            {
+                "label": "is anything still serving it?",
+                "command": f"kubectl get inferenceservices -A | grep {family}",
+            },
+            {
+                "label": "is the successor deployed?",
+                "command": f"kubectl get inferenceservices -A | grep {successor}",
+            },
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Optional quality evaluation (eval) block
 # ---------------------------------------------------------------------------
 #
@@ -1120,7 +1188,11 @@ class Catalog:
 
         out: list[dict] = []
         for lab in sorted(labs, key=lambda name: (name == "Other", name.lower())):
-            models = []
+            # Annotated because the node dicts now carry MIXED value types
+            # (str / int / list / dict|None for the superseded marker), and
+            # without it mypy infers one union for every key -- which turns
+            # len(m["configs"]) below into an error on untouched code.
+            models: list[dict] = []
             for key in sorted(labs[lab]):
                 entries = sorted(
                     labs[lab][key],
@@ -1130,6 +1202,11 @@ class Catalog:
                     {
                         "key": key,
                         "name": model_node_name(entries[0]) or key,
+                        # MODEL SUPERSEDED: derived marker for a family still
+                        # packaged but no longer the one to pick (None when the
+                        # family is current).  Model-level, not per config: the
+                        # whole family is superseded together.
+                        "superseded": entry_superseded(entries[0]),
                         "configs": self._config_nodes(entries),
                     }
                 )

@@ -44,6 +44,9 @@ DEFAULT_BRANDING_THEME = THEME_AUTO
 
 DEFAULT_KEY_COOKIE_NAME = "filer-gate-key"
 DEFAULT_KEY_COOKIE_MAX_AGE = 43_200  # 12 h, like the fleet SSO cookie
+#: Failed admin-key attempts from ONE client host inside the throttle window
+#: before that host is refused (GATE_LOGIN_MAX_ATTEMPTS).
+DEFAULT_LOGIN_MAX_ATTEMPTS = 5
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_READY_TIMEOUT_SECONDS = 3.0
 
@@ -142,6 +145,41 @@ def oidc_env_name(suffix: str) -> str:
     return f"{prefix}{suffix}" if prefix else ""
 
 
+#: Pre-rename OIDC env namespace the vendored resolver still reads as a
+#: deprecated READ-ONLY alias — only when no fleet prefix is configured.
+LEGACY_OIDC_ENV_PREFIX = "RAG_"
+
+
+def oidc_audience_env_names() -> tuple[str, ...]:
+    """The env-var names the VENDORED resolver reads its audience from, in order.
+
+    Mirrors ``oidc_identity._env_str`` exactly: the canonical name
+    (``{P}OIDC_AUDIENCE`` when a fleet prefix is configured, else
+    ``OIDC_AUDIENCE``), plus — ONLY when no prefix is configured — the
+    pre-rename alias ``RAG_OIDC_AUDIENCE``.  A configured prefix disables the
+    resolver's legacy fallback, so the gate must not read past it (that would
+    let the gate serve while the verifier still sees the shared default).
+    """
+    canonical = oidc_env_name("OIDC_AUDIENCE")
+    if canonical:
+        return (canonical,)
+    return ("OIDC_AUDIENCE", f"{LEGACY_OIDC_ENV_PREFIX}OIDC_AUDIENCE")
+
+
+def oidc_audience_env_name() -> str:
+    """The PRIMARY env var the resolver reads the expected audience from."""
+    return oidc_audience_env_names()[0]
+
+
+def oidc_audience_value() -> str:
+    """The audience the resolver will verify against ("" means its shared default)."""
+    for name in oidc_audience_env_names():
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
 def oidc_knob_str(primary: str, prefixed_suffix: str, default: str = "") -> str:
     """*primary* (``GATE_*``) when set, else ``{PREFIX}<prefixed_suffix>``, else *default*.
 
@@ -207,14 +245,29 @@ class Settings:
     #: reads, it WINS over :attr:`admin_key` (the fleet ``<VAR>_FILE`` convention).
     admin_key_file: str = ""
     #: Cookie planted by the ``/__gate/login`` form (``GATE_KEY_COOKIE_NAME``).
-    #: Its VALUE is the admin key, so it is HttpOnly, stripped before the filer
-    #: ever sees it, and invalidated the moment the key rotates.
+    #: Its VALUE is a SIGNED SESSION TOKEN (``v1.<issued_at>.<mac>``, HMAC-SHA256
+    #: keyed by the admin key) — never the key itself, so a leaked cookie is
+    #: useless the moment the key rotates.  HttpOnly, stripped before the filer
+    #: ever sees it; there is no server-side session store.
     key_cookie_name: str = DEFAULT_KEY_COOKIE_NAME
     #: ``GATE_KEY_COOKIE_MAX_AGE`` — session-cookie lifetime in seconds.
     key_cookie_max_age: int = DEFAULT_KEY_COOKIE_MAX_AGE
     #: ``GATE_KEY_COOKIE_SECURE`` — ``Secure`` attribute (default ON; set 0 only
     #: for plain-HTTP local development).
     key_cookie_secure: bool = True
+    #: ``GATE_ALLOW_QUERY_KEY`` (default ON) — keep honouring the legacy
+    #: ``?key=<key>`` channel on GET (documented for automation in
+    #: documentation/AUTH.md).  When it is OFF the parameter is ignored
+    #: entirely (and still stripped before the filer sees it).  A response
+    #: authenticated this way is never cacheable and sends no referrer.
+    allow_query_key: bool = True
+    #: ``GATE_LOGIN_MAX_ATTEMPTS`` (default 5) — failed admin-key attempts from
+    #: ONE client host inside a 60 s window before that host is throttled.
+    login_max_attempts: int = DEFAULT_LOGIN_MAX_ATTEMPTS
+    #: ``GATE_BREAK_GLASS_USERNAME`` (default EMPTY = any username, the
+    #: documented contract).  When set, HTTP Basic break-glass requires this
+    #: exact username (constant-time compare) and refuses every other one.
+    break_glass_username: str = ""
     #: Groups allowed through in ``oidc`` mode, from ``GATE_OIDC_ADMIN_GROUPS``
     #: (csv); when that is unset, the fleet-prefixed
     #: ``{PCAI_OIDC_ENV_PREFIX}_OIDC_ADMIN_GROUPS`` is read instead.  Empty means
@@ -223,6 +276,12 @@ class Settings:
     #: Claim carrying the caller groups, from ``GATE_OIDC_GROUPS_CLAIM`` (falling
     #: back to ``{PCAI_OIDC_ENV_PREFIX}_OIDC_GROUPS_CLAIM``; default ``groups``).
     oidc_groups_claim: str = DEFAULT_OIDC_GROUPS_CLAIM
+    #: Audience the vendored resolver will verify against, from the name IT
+    #: reads (``{PCAI_OIDC_ENV_PREFIX}OIDC_AUDIENCE``, else ``OIDC_AUDIENCE``).
+    #: EMPTY means the resolver would fall back to the SHARED default ``ua``, so
+    #: an ``oidc`` gate REFUSES TO SERVE (503) instead of silently accepting a
+    #: token minted for ANY ua-fronted application.
+    oidc_audience: str = ""
     #: Path to the shared identity policy (``GATE_IDENTITY_POLICY_FILE``): the one
     #: document that says which buckets/prefixes each group may reach.  EMPTY means
     #: the policy is DISABLED: admission stays the ``adminGroups`` intersection and
@@ -290,6 +349,14 @@ class Settings:
         """Human-facing name(s) of the groups-claim variable."""
         return env_label("GATE_OIDC_GROUPS_CLAIM", "OIDC_GROUPS_CLAIM")
 
+    @property
+    def oidc_audience_env(self) -> str:
+        """Human-facing name(s) of the audience variable(s) the resolver reads."""
+        names = oidc_audience_env_names()
+        if len(names) == 1:
+            return names[0]
+        return f"{names[0]} (or the legacy {names[1]})"
+
     @classmethod
     def from_env(cls) -> Settings:
         """Build the settings from the process environment (the production path).
@@ -324,8 +391,12 @@ class Settings:
             key_cookie_name=_safe_cookie_name(env_str("GATE_KEY_COOKIE_NAME", DEFAULT_KEY_COOKIE_NAME)),
             key_cookie_max_age=env_int("GATE_KEY_COOKIE_MAX_AGE", DEFAULT_KEY_COOKIE_MAX_AGE, minimum=60),
             key_cookie_secure=env_flag_default("GATE_KEY_COOKIE_SECURE", True),
+            allow_query_key=env_flag_default("GATE_ALLOW_QUERY_KEY", True),
+            login_max_attempts=env_int("GATE_LOGIN_MAX_ATTEMPTS", DEFAULT_LOGIN_MAX_ATTEMPTS, minimum=1),
+            break_glass_username=env_str("GATE_BREAK_GLASS_USERNAME"),
             oidc_admin_groups=oidc_knob_csv("GATE_OIDC_ADMIN_GROUPS", "OIDC_ADMIN_GROUPS"),
             oidc_groups_claim=oidc_knob_str("GATE_OIDC_GROUPS_CLAIM", "OIDC_GROUPS_CLAIM", DEFAULT_OIDC_GROUPS_CLAIM),
+            oidc_audience=oidc_audience_value(),
             identity_policy_file=env_str("GATE_IDENTITY_POLICY_FILE"),
             branding_enabled=env_flag("GATE_BRANDING_ENABLED"),
             branding_title=env_str("GATE_BRANDING_TITLE", DEFAULT_BRANDING_TITLE),

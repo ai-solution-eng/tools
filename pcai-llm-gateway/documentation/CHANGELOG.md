@@ -375,6 +375,27 @@ corporate egress proxy unreachable.
   (default render has no new env; the knobs render when set). The operator
   section is DEPLOYMENT.md § Remote (external) model endpoints.
 
+## 2026-12-04 — the promotion memory stops depending on a fingerprint
+
+The 2026-12-01 memory was keyed by `thread_key()` — a hash of the key and the FIRST user message. Against a
+day of real post-deploy traffic it does not hold: **26 re-promotions of servers that were already promoted,
+16 of them with a gap of 92-375 s** — far inside the 900 s TTL, so the row was not *expired*, it was not
+*found*. The fingerprint moves in the harness (the first user message is not stable across turns once the
+harness injects its per-turn context), and a model whose tool silently vanishes spends a step emitting
+markers instead — the exact failure the memory exists to prevent.
+
+- **Scope is the API key, not the conversation.** A key that has discovered a server keeps it offered while
+  the key stays active; an abandoned key's rows expire. Cross-conversation inheritance is the accepted
+  cost — a new session starts with what its key discovered recently, which is what "promote once, then it
+  stays" means to a user — and it is bounded by what that key actually described. Grants still gate every
+  call and `build_tools()` only offers servers the current catalog lists.
+- **The TTL now means "this scope has been used recently".** `load()` is a single
+  `UPDATE … SET updated_at = now() … RETURNING servers`: an active conversation keeps its memory across
+  long stretches of file work, an abandoned one expires, and it stays one round trip.
+
+Known limit: if the promotion *writes* are failing rather than the lookups, this changes nothing — that
+would show up as `tool_promote_store: save failed` in the gateway log.
+
 ## 2026-12-02 — the relay surface gets its own salience budget
 
 With promotion now sticky, the remaining failure was different in kind and visible in the transcript: a

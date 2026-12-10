@@ -184,3 +184,94 @@ def test_empty_gate_name_falls_through_to_the_prefixed_form(monkeypatch):
     monkeypatch.setenv("FILERGATE_OIDC_ADMIN_GROUPS", "fallback-group")
     settings = Settings.from_env()
     assert settings.oidc_admin_groups == ("fallback-group",)
+
+
+# ---------------------------------------------------------------------------
+# the remediation knobs: OPTIONAL overrides, defaults = today's behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_the_new_security_knobs_default_to_todays_behaviour(monkeypatch):
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.delenv("GATE_ALLOW_QUERY_KEY", raising=False)
+    monkeypatch.delenv("GATE_LOGIN_MAX_ATTEMPTS", raising=False)
+    monkeypatch.delenv("GATE_BREAK_GLASS_USERNAME", raising=False)
+    monkeypatch.delenv("OIDC_AUDIENCE", raising=False)
+    settings = Settings.from_env()
+    assert settings.allow_query_key is True, "the legacy ?key= channel stays on by default"
+    assert settings.login_max_attempts == 5
+    assert settings.break_glass_username == "", "any Basic username by default"
+    assert settings.oidc_audience == ""
+
+
+def test_the_new_security_knobs_are_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("GATE_ALLOW_QUERY_KEY", "0")
+    monkeypatch.setenv("GATE_LOGIN_MAX_ATTEMPTS", "9")
+    monkeypatch.setenv("GATE_BREAK_GLASS_USERNAME", "operator")
+    monkeypatch.setenv("OIDC_AUDIENCE", "filer-gate")
+    settings = Settings.from_env()
+    assert settings.allow_query_key is False
+    assert settings.login_max_attempts == 9
+    assert settings.break_glass_username == "operator"
+    assert settings.oidc_audience == "filer-gate"
+    assert settings.oidc_audience_env.startswith("OIDC_AUDIENCE")
+    assert "RAG_OIDC_AUDIENCE" in settings.oidc_audience_env, "the legacy alias is part of the label"
+
+
+def test_the_attempt_threshold_is_clamped_to_at_least_one(monkeypatch):
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("GATE_LOGIN_MAX_ATTEMPTS", "0")
+    assert Settings.from_env().login_max_attempts == 1
+    monkeypatch.setenv("GATE_LOGIN_MAX_ATTEMPTS", "not-a-number")
+    assert Settings.from_env().login_max_attempts == 5
+
+
+def test_the_prefixed_audience_is_the_one_the_resolver_reads(monkeypatch):
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("PCAI_OIDC_ENV_PREFIX", "FILERGATE")
+    monkeypatch.setenv("FILERGATE_OIDC_AUDIENCE", "seaweedfs-gate")
+    settings = Settings.from_env()
+    assert settings.oidc_audience == "seaweedfs-gate"
+    assert settings.oidc_audience_env == "FILERGATE_OIDC_AUDIENCE"
+
+
+def test_the_legacy_audience_alias_is_read_when_no_prefix_is_set(monkeypatch):
+    """oidc_identity falls back to RAG_OIDC_AUDIENCE; the gate must agree."""
+    monkeypatch.delenv("PCAI_OIDC_ENV_PREFIX", raising=False)
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("GATE_AUTH_MODE", "oidc")
+    monkeypatch.delenv("OIDC_AUDIENCE", raising=False)
+    monkeypatch.setenv("RAG_OIDC_AUDIENCE", "legacy-app")
+    settings = Settings.from_env()
+    assert settings.oidc_audience == "legacy-app"
+    # ... so the gate serves instead of 503-refusing an audience the resolver HAS.
+    assert Authenticator(settings).oidc_audience_missing is False
+
+
+def test_the_canonical_audience_wins_over_the_legacy_alias(monkeypatch):
+    monkeypatch.delenv("PCAI_OIDC_ENV_PREFIX", raising=False)
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("OIDC_AUDIENCE", "canonical-app")
+    monkeypatch.setenv("RAG_OIDC_AUDIENCE", "legacy-app")
+    assert Settings.from_env().oidc_audience == "canonical-app"
+
+
+def test_a_fleet_prefix_disables_the_legacy_audience_fallback(monkeypatch):
+    """Under PCAI_OIDC_ENV_PREFIX the resolver ignores RAG_* - the gate must too."""
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("PCAI_OIDC_ENV_PREFIX", "FILERGATE")
+    monkeypatch.delenv("FILERGATE_OIDC_AUDIENCE", raising=False)
+    monkeypatch.delenv("OIDC_AUDIENCE", raising=False)
+    monkeypatch.setenv("RAG_OIDC_AUDIENCE", "legacy-app")
+    settings = Settings.from_env()
+    assert settings.oidc_audience == "", "the alias is inert once a prefix is configured"
+    assert settings.oidc_audience_env == "FILERGATE_OIDC_AUDIENCE"
+
+
+def test_oidc_mode_without_an_audience_warns_that_it_refuses_to_serve(monkeypatch):
+    monkeypatch.setenv("UPSTREAM_URL", "http://filer.test")
+    monkeypatch.setenv("GATE_AUTH_MODE", "oidc")
+    settings = Settings.from_env()
+    warnings = Authenticator(settings).warnings()
+    assert any("OIDC_AUDIENCE" in line and "REFUSES TO SERVE" in line for line in warnings)

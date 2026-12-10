@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# s3cp - rclone against the SeaweedFS S3 on SE G2, with s3:// URIs accepted.
+#
+#   s3cp s3://andrew-bucket/prefix/ ./dir/    download a folder   (rclone copy)
+#   s3cp ./dir/ s3://andrew-bucket/prefix/    upload a folder     (rclone copy)
+#   s3cp s3://andrew-bucket/f.jpg ./f.jpg     download one file
+#   s3cp ls s3://andrew-bucket/prefix         any rclone verb works
+#   s3cp sync ./dir/ s3://andrew-bucket/p/    mirror (DELETES extras at dest)
+#
+# Anything that is not s3:// is handed to rclone unchanged, so every rclone
+# subcommand and flag behaves as it normally does. With no subcommand, copy is
+# assumed: s3cp <src> <dst> is enough.
+#
+# Connection, override any of these in the environment:
+#   S3CP_ENDPOINT    default the SE G2 SeaweedFS S3 gateway
+#   S3CP_ACCESS_KEY  default seaweedfs
+#   S3CP_CA_CERT     default $HOME/.dsh/certs/pcai-aie-root-ca.crt
+#   S3CP_SECRET_KEY  the S3 secret. If unset it is read from the cluster
+#                    secret seaweedfs-s3-identity through the fish helper
+#                    ksea, then cached for S3CP_SECRET_TTL seconds (12h)
+#                    at ${XDG_CACHE_HOME:-$HOME/.cache}/s3cp/secret with
+#                    mode 600. rm that file to force a re-read.
+#   S3CP_TRANSFERS   parallel transfers (default: rclone's own)
+#   S3CP_INSECURE=1  skip TLS verification
+
+set -euo pipefail
+
+die() { printf 's3cp: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+ENDPOINT="${S3CP_ENDPOINT:-https://seaweedfs-s3.pcai-se-ai-application.hst.rdlabs.hpecorp.net}"
+ACCESS_KEY="${S3CP_ACCESS_KEY:-seaweedfs}"
+CA_CERT="${S3CP_CA_CERT:-${DSH_HOME:-$HOME/.dsh}/certs/pcai-aie-root-ca.crt}"
+TTL="${S3CP_SECRET_TTL:-43200}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/s3cp/secret"
+
+secret() {
+  if [ -n "${S3CP_SECRET_KEY:-}" ]; then printf '%s' "$S3CP_SECRET_KEY"; return; fi
+  if [ "$TTL" -gt 0 ] && [ -s "$CACHE" ]; then
+    local age=$(( $(date +%s) - $(stat -c %Y "$CACHE") ))
+    if [ "$age" -lt "$TTL" ]; then cat "$CACHE"; return; fi
+  fi
+  command -v fish >/dev/null || die 'fish not found; set S3CP_SECRET_KEY instead'
+  local s
+  s=$(fish -lc 'ksea get secret seaweedfs-s3-identity -o "jsonpath={.data.seaweedfs_s3_config}"' 2>/dev/null \
+        | base64 -d 2>/dev/null \
+        | jq -r '.identities[0].credentials[0].secretKey // empty' 2>/dev/null) \
+    || die 'could not read the S3 secret - is the SSH tunnel up? try: fish -c "ksea get pods"'
+  [ -n "$s" ] || die 'S3 secret came back empty - check the cluster secret name'
+  if [ "$TTL" -gt 0 ]; then
+    mkdir -p -- "${CACHE%/*}"
+    ( umask 077; printf '%s' "$s" > "$CACHE" )
+  fi
+  printf '%s' "$s"
+}
+
+# s3://bucket/key -> :s3:bucket/key ; anything else is left alone
+map_uri() {
+  case "$1" in
+    s3://*) printf ':s3:%s' "${1#s3://}" ;;
+    *)      printf '%s' "$1" ;;
+  esac
+}
+
+RCLONE_VERBS='about authorize backend bisync cat check checksum cleanup config copy
+copyto cryptcheck cryptdecode dedupe delete deletefile gendocs gitannex link
+listremotes ls lsd lsf lsjson lsl md5sum memtest mkdir mount move moveto ncdu
+nfsmount obscure purge rc rcat rcd rmdir rmdirs serve settier sha1sum size sync
+test touch tree version'
+
+is_verb() {
+  local v
+  for v in $RCLONE_VERBS; do
+    if [ "$v" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
+if [ $# -eq 0 ]; then usage; exit 2; fi
+case "$1" in help|-h|--help) usage; exit 0 ;; esac
+command -v rclone >/dev/null || die 'rclone not found'
+
+args=()
+for a in "$@"; do args+=("$(map_uri "$a")"); done
+if ! is_verb "${args[0]}"; then args=("copy" "${args[@]}"); fi
+
+conn=(
+  --s3-provider Other
+  --s3-endpoint "$ENDPOINT"
+  --s3-access-key-id "$ACCESS_KEY"
+  --s3-secret-access-key "$(secret)"
+  --s3-region "${S3CP_REGION:-us-east-1}"
+  --s3-force-path-style
+)
+if [ -r "$CA_CERT" ]; then conn+=(--ca-cert "$CA_CERT"); fi
+if [ "${S3CP_INSECURE:-0}" = 1 ]; then conn+=(--no-check-certificate); fi
+if [ -n "${S3CP_TRANSFERS:-}" ]; then conn+=(--transfers "$S3CP_TRANSFERS"); fi
+if [ -t 2 ] && [ "${S3CP_PROGRESS:-1}" != 0 ]; then conn+=(--progress); fi
+
+exec rclone "${conn[@]}" "${args[@]}"

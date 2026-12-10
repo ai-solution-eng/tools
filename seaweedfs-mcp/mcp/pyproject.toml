@@ -21,7 +21,10 @@ dependencies = [
     # streamable_http_app / sse_app). 3.x is not adopted fleet-wide yet.
     "mcp>=2.0.0,<3",
     "boto3>=1.34.0",
-    "starlette>=0.37.0",
+    # CVE-2024-47874 (GHSA-f96h-pmfr-66vw): < 0.40.0 buffers multipart form
+    # fields in memory without a bound. Keep this floor in step with the
+    # hardcoded install line in Dockerfile (the import gate catches drift).
+    "starlette>=0.40.0",
     "uvicorn>=0.27.0",
     "httpx>=0.27.0",
 ]

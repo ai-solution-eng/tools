@@ -2315,7 +2315,9 @@ async def mlis_delete_deployment(deployment_id: str, request: Request):
 # identical configuration -> skip, different configuration -> max(version)+1.
 # Delete goes through the MLIS API so MLIS does its own cleanup, and the caller
 # has to prove nothing is serving that version first -- MLIS does not refuse a
-# delete for a model in use, it just revokes access to it.
+# delete for a model in use, it just revokes access to it.  It also CREATES a
+# recipe: a brand-new model enters the same table through the push path, so
+# authoring runs the version rule above exactly as an edit does.
 
 _PACKAGED_EDITABLE = (
     "description",
@@ -2328,6 +2330,13 @@ _PACKAGED_EDITABLE = (
     "arguments",
     "environment",
 )
+
+# MLIS labels the object it builds "<name>.v<version>", so the name itself has
+# to be a legal label value for that label to exist.  The second pattern refuses
+# MLIS's own versioned spelling (case-insensitively, so ".V2" cannot slip past):
+# "m.v2" would be ambiguous with version 2 of "m".
+_PACKAGED_NAME_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9._]*[A-Za-z0-9])?$")
+_PACKAGED_VERSIONED_NAME_RE = re.compile(r"\.v\d+$", re.IGNORECASE)
 
 _PACKAGED_RESOURCES = {
     "request_cpu": "resource_request_cpu",
@@ -2448,6 +2457,97 @@ def _merge_packaged(row: dict, body: dict) -> dict:
     return cfg
 
 
+def _new_packaged(body: dict) -> dict:
+    """Build the config a NEW recipe is pushed as, validating the request first.
+
+    The column set is the one _merge_packaged produces, so both entry points
+    feed versioning.plan_push the same shape: an unseen name lands as v1, an
+    existing name with a different recipe as max(version)+1, and an identical
+    recipe is reported as skipped.  The version is absent on purpose -- the
+    planner assigns it, exactly as it does for a catalog push.
+
+    Every refusal is a 400 naming the field before anything reaches the
+    database: the push path would otherwise only discover a bad config after it
+    has connected, and a name MLIS cannot label should read as "fix this
+    field", not as a failed write.
+    """
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "name is required")
+    if len(name) > 63:
+        raise HTTPException(400, "name must be at most 63 characters")
+    if not _PACKAGED_NAME_RE.match(name):
+        raise HTTPException(
+            400,
+            "name must be a Kubernetes label value: letters, digits, dashes, dots or underscores, "
+            "starting and ending with an alphanumeric",
+        )
+    if _PACKAGED_VERSIONED_NAME_RE.search(name):
+        raise HTTPException(
+            400,
+            "name must not end in .v<digits>: MLIS spells a versioned model '<name>.v<N>', "
+            "so that suffix would be ambiguous with a version number",
+        )
+    image = str(body.get("image") or "").strip()
+    if not image:
+        raise HTTPException(400, "image is required")
+    try:
+        project = normalize_project(str(body.get("project") or ""))
+    except ValueError as exc:
+        # Its message is already the operator-facing rule; pass it through.
+        raise HTTPException(400, str(exc)) from exc
+    raw_arguments = body.get("arguments")
+    if raw_arguments is None:
+        arguments: list[str] = []
+    elif isinstance(raw_arguments, str):
+        # A curl body may carry the dialog's textarea form: one argument per line.
+        arguments = [line.strip() for line in raw_arguments.splitlines() if line.strip()]
+    elif isinstance(raw_arguments, list):
+        arguments = []
+        for raw in raw_arguments:
+            if not isinstance(raw, str) or not raw.strip():
+                raise HTTPException(400, "arguments must be an array of non-empty strings")
+            arguments.append(raw.strip())
+    else:
+        raise HTTPException(400, "arguments must be an array of non-empty strings, or one newline-separated string")
+    raw_environment = body.get("environment")
+    environment: dict[str, str] = {}
+    if raw_environment is not None:
+        if not isinstance(raw_environment, dict):
+            raise HTTPException(400, "environment must be an object of KEY: value pairs")
+        for key, value in raw_environment.items():
+            if not str(key).strip():
+                raise HTTPException(400, "environment keys must be non-empty strings")
+            if not isinstance(value, str):
+                raise HTTPException(400, f"environment value for {key!r} must be a string")
+            environment[str(key)] = value
+    raw_resources = body.get("resources")
+    if raw_resources is None:
+        raw_resources = {}
+    elif not isinstance(raw_resources, dict):
+        raise HTTPException(400, "resources must be an object of resource fields")
+    # The DB columns are text and the catalog push stores '' for an unset
+    # resource, so a missing or blank key lands as '' here too: a row must not
+    # differ depending on which path wrote it.
+    resources = {
+        column: "" if raw_resources.get(source) is None else str(raw_resources[source]).strip()
+        for source, column in _PACKAGED_RESOURCES.items()
+    }
+    return {
+        "name": name,
+        "description": str(body.get("description") or "").strip(),
+        "image": image,
+        "uri": str(body.get("uri") or "").strip(),
+        "registry": str(body.get("registry") or "").strip(),
+        "project": project,
+        "model_format": str(body.get("model_format") or "").strip(),
+        "caching_enabled": bool(body.get("caching_enabled")),
+        "arguments": arguments,
+        "environment": environment,
+        **resources,
+    }
+
+
 async def _packaged_rows() -> list[dict]:
     try:
         return await aioli_db.fetch_packaged_models()
@@ -2560,6 +2660,42 @@ async def mlis_packaged_models(request: Request):
         "association_known": known,
         "models": items,
     }
+
+
+@app.post("/api/mlis/packaged-models")
+async def mlis_create_packaged_model(request: Request):
+    """Create a new recipe through the catalog push's own version rule.
+
+    Nothing is written to MLIS here: the row goes into the AIOLI packaged_models
+    table exactly as a catalog push writes it, and MLIS picks the versions up
+    from there.  That is why the same rule answers: an unseen name lands as v1,
+    an existing name with a different recipe as max(version)+1, and an identical
+    recipe is skipped (200) with the version it already holds -- MLIS already
+    has exactly this recipe, which is not an error.
+    """
+    await _packaged_write_guard(request)
+    body = await _json_body(request)
+    cfg = _new_packaged(body)
+    try:
+        # Defaults on purpose: a brand-new row has no project of its own, so the
+        # chart default (catalog.defaultProject) must apply exactly as it does
+        # for the catalog push.  The edit route passes False for the opposite
+        # reason -- its row already carries the project it was filed under.
+        results = await aioli_db.push_batch([cfg])
+    except psycopg2.Error as exc:
+        raise HTTPException(502, f"could not write the AIOLI packaged_models table: {exc}") from exc
+    result = results[0] if results else {"status": "error", "detail": "no result", "version": 0}
+    if result["status"] == "error":
+        raise HTTPException(400, result["detail"])
+    return JSONResponse(
+        status_code=201 if result["status"] == "pushed" else 200,
+        content={
+            "status": result["status"],
+            "name": result.get("name") or cfg["name"],
+            "version": result["version"],
+            "detail": result["detail"],
+        },
+    )
 
 
 @app.put("/api/mlis/packaged-models/{model_id}")

@@ -4,6 +4,27 @@ Chart versions of the `seaweedfs` package for HPE Private Cloud AI. Versions are
 
 ---
 
+## [next] — unreleased (2026-12 security remediation)
+
+The 2026-12 adversarial-review wave against the chart-side images and scripts. No live-deployment default is flipped except the pre-upgrade login cookie, which by design stops verifying.
+
+### Changed
+
+- **The login session cookie is now a signed session token, not the admin key.** `POST /__gate/login` mints `v1.<issued_at>.<mac>` (HMAC-SHA256 keyed by the admin key, base64url MAC, `gate/src/filer_gate/auth.py` `session_token`/`verify_session_token`); the cookie never carries key material, a leaked cookie yields nothing, the token expires from `GATE_KEY_COOKIE_MAX_AGE`, rotating the admin key revokes every live session at once, and there is no server-side session store. **Cookies issued before this change simply stop verifying — one re-login after the upgrade.**
+- **`?key=` is now behind `GATE_ALLOW_QUERY_KEY`** (default on, the documented automation channel, `mode: key` GET only). Set it `false` and the parameter is ignored entirely — it is **always** stripped before the filer sees it regardless. Responses authenticated via `?key=` now carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer` (replacing any upstream header values rather than duplicating them).
+- **Failed admin-key attempts are throttled per client host.** `GATE_LOGIN_MAX_ATTEMPTS` (default 5 inside a 60 s window) → **429 + `Retry-After`**, refusal doubling to a 5-minute cap; the login form and the Bearer/Basic/`?key=` header channels share one in-process table keyed by the ASGI peer address (never `X-Forwarded-For`), bounded at 4096 hosts, reset by a correct credential. A live signed session is honoured even while its host is throttled, so one guessing client at a shared ingress cannot lock out signed-in browsers.
+- **Break-glass has a pin and an audit line.** `GATE_BREAK_GLASS_USERNAME` (default empty = any username, as before) pins the HTTP Basic username for break-glass, constant-time. Every ACCEPTED admin-key credential logs one line in `oidc` mode at INFO (method, Basic username or `-`, client host, path — never the key); in `key` mode the line is DEBUG because the same key is the primary credential.
+- **`X-Auth-Request-Access-Token` (the oauth2-proxy-forwarded token) is now honoured only from a peer in `MCP_CALLER_TRUSTED_CIDRS`** (new, default empty = trust nobody). `MCP_TRUST_FORWARDED_TOKEN=any` restores the pre-2026-12 unconditional behaviour with a one-time loud warning; `none` ignores the header; an unknown value fails closed to `trusted`. `MCP_CALLER_TRUSTED_CIDRS` also gates `X-MCP-Caller` attribution.
+
+### Security
+
+- **An `oidc` gate with an empty audience refuses to serve.** With `GATE_AUTH_MODE=oidc` and an empty `FILERGATE_OIDC_AUDIENCE`, every request answers **503 `OIDC audience not configured`** instead of falling back to the shared platform client id `ua` — a token minted for any `ua`-fronted application no longer authenticates here. Deliberate fail-closed, and it blocks break-glass until fixed. The chart always renders `filerGate.auth.oidc.audience`, so chart deployments are unaffected.
+- **The MCP server is mandatory-auth.** `MCP_REQUIRE_API_KEYS` defaults **on** in this server (a per-server opt-in; the shared `mcp_auth.py` fleet default stays open): with no API keys configured the server refuses to start and `/mcp` answers **503** — never an OPEN surface because a Secret was not mounted. `0`/`false` restores the keyless development mode for local use. A configured group-key document is a gate of its own and is unaffected.
+- **Every outbound OIDC fetch passes a fail-closed URL guard** (`assert_fetch_url_allowed`, vendored `oidc_identity`/`oidc_sso`): `https` anywhere, `http` only to private/in-cluster targets, `file://`/`ftp://` refused outright; plus an optional `{PREFIX}OIDC_URL_HOST_ALLOWLIST` (full hostnames or dot-prefixed suffixes) that narrows the host rule — fail closed.
+- **`starlette>=0.40.0` floor** — CVE-2024-47874 (GHSA-f96h-pmfr-66vw): multipart form data was buffered without bound in starlette < 0.40.0, a memory-exhaustion DoS on any endpoint accepting multipart bodies. Pinned in both `mcp/pyproject.toml` and `mcp/Dockerfile` (both were `>=0.37.0`).
+
+None of the new knobs is wired by the chart yet (the helm packaging follow-up is queued): they are read from the environment at process start and ship with the documented defaults.
+
 ## [0.3.0] — unreleased
 
 Group-scoped access: the two chart-side surfaces stop being all-or-nothing.

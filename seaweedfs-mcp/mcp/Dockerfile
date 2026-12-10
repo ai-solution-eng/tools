@@ -36,7 +36,11 @@ WORKDIR /app
 # [project].dependencies list in pyproject.toml — the import gate at the
 # bottom of this file catches drift at build time.
 COPY pyproject.toml ./
-RUN pip install --no-cache-dir "mcp>=2.0.0,<3" "boto3>=1.34.0" "starlette>=0.37.0" "uvicorn>=0.27.0" "httpx>=0.27.0"
+# starlette floor 0.40.0 is CVE-2024-47874 (GHSA-f96h-pmfr-66vw): multipart
+# form fields were buffered in memory without a size bound. Bump it in
+# pyproject.toml in the SAME change - two hardcoded floors drifting apart is
+# exactly what the import gate below exists to catch.
+RUN pip install --no-cache-dir "mcp>=2.0.0,<3" "boto3>=1.34.0" "starlette>=0.40.0" "uvicorn>=0.27.0" "httpx>=0.27.0"
 
 # App code: the src-layout package plus the fleet mcp_auth hardlink. mcp_auth
 # is a TOP-LEVEL py-module (imported as `import mcp_auth`, never relative),
@@ -58,7 +62,13 @@ USER 1000:1000
 # copy in the build directory) must import with every declared dependency —
 # the drift-catcher for "dependency added to pyproject but not to the RUN
 # above".
-RUN cd /tmp && python -c "from seaweedfs_mcp import server, s3store, health; import mcp_auth, boto3, botocore, mcp, starlette, uvicorn, httpx; from importlib.metadata import version; print('seaweedfs-mcp', version('seaweedfs-mcp'), 'imports clean')"
+# WORKDIR rather than "RUN cd /tmp && ...": both put the interpreter in
+# /tmp for this one command, but WORKDIR is the documented form the Dockerfile
+# linter asks for and it states the intent for the instruction that follows.
+# /app is restored immediately after, so the CMD keeps its working directory.
+WORKDIR /tmp
+RUN python -c "from seaweedfs_mcp import server, s3store, health; import mcp_auth, boto3, botocore, mcp, starlette, uvicorn, httpx; from importlib.metadata import version; print('seaweedfs-mcp', version('seaweedfs-mcp'), 'imports clean')"
+WORKDIR /app
 
 EXPOSE 8080
 

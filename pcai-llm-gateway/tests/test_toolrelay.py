@@ -3080,12 +3080,21 @@ def test_promotion_survives_the_next_request(monkeypatch) -> None:
     assert "logsearch__search_logs" in _names(second, 0)
 
 
-def test_promotion_is_scoped_to_one_conversation(monkeypatch) -> None:
-    """A different conversation on the same key starts cold."""
+def test_promotion_follows_the_key_across_conversations(monkeypatch) -> None:
+    """A NEW conversation on the same key inherits; a different key does not.
+
+    2026-12-04: the memory used to be keyed by thread_key() — a hash of the key
+    and the first user message. Measured against a day of real traffic: 26
+    re-promotions of already-promoted servers, 16 of them with gaps of
+    92-375s, i.e. far inside the 900s TTL — the row was not FOUND, not expired.
+    A model whose tool vanished then burns steps emitting markers. The scope is
+    the key now; cross-conversation inheritance is the accepted cost.
+    """
     import uuid
 
     _sticky_env(monkeypatch)
     key = uuid.uuid4()
+    other_key = uuid.uuid4()
     grants = {("logsearch", "search_logs")}
 
     _stream_relay(
@@ -3097,6 +3106,7 @@ def test_promotion_is_scoped_to_one_conversation(monkeypatch) -> None:
         messages=[{"role": "user", "content": "conversation A"}],
     )
 
+    # a different conversation on the SAME key still has it ...
     second: list = []
     _stream_relay(
         [{"content": "done"}],
@@ -3106,7 +3116,19 @@ def test_promotion_is_scoped_to_one_conversation(monkeypatch) -> None:
         key_id=key,
         messages=[{"role": "user", "content": "conversation B"}],
     )
-    assert _names(second, 0) == ["pcai_tools"]
+    assert "logsearch__search_logs" in _names(second, 0)
+
+    # ... a different KEY does not.
+    third: list = []
+    _stream_relay(
+        [{"content": "done"}],
+        [],
+        grants=grants,
+        offered=third,
+        key_id=other_key,
+        messages=[{"role": "user", "content": "conversation B"}],
+    )
+    assert _names(third, 0) == ["pcai_tools"]
 
 
 def test_promotion_ttl_zero_restores_per_request_behaviour(monkeypatch) -> None:

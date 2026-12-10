@@ -1,0 +1,4 @@
+as3 s3://aegis/scans/scan_ef9e3e877cc1/bundle/ ./bundle/          # folder down  → ./bundle/<contents>
+as3 ./bundle/ s3://aegis/scans/scan_ef9e3e877cc1/bundle/          # folder up
+as3 s3://aegis/scans/scan_ef9e3e877cc1/bundle/report.json ./      # single file down → ./report.json
+as3 ./report.json s3://aegis/scans/scan_ef9e3e877cc1/bundle/      # single file up

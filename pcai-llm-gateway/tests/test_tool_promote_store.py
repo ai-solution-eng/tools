@@ -59,13 +59,21 @@ async def test_load_is_keyless_and_ttl_gated(fake) -> None:
 
 
 @pytest.mark.asyncio
-async def test_load_filters_by_age_in_sql(fake) -> None:
+async def test_load_filters_by_age_and_refreshes_the_window(fake) -> None:
+    """The read is an UPDATE ... RETURNING: an ACTIVE scope keeps its memory.
+
+    The TTL must mean "this scope has been used recently", not "someone
+    described a server recently" — a model that describes k8s-ops and then
+    reads files for twenty minutes still needs k8s-ops on the next step.
+    """
     key = uuid.uuid4()
     db = fake(row={"servers": ["logsearch", "prometheus"]})
     got = await store.load(key, "thread-1", 900.0)
     assert got == {"logsearch", "prometheus"}
     sql, args = db.calls[0]
-    # expiry is enforced by the LOOKUP, not left to housekeeping
+    assert sql.lstrip().startswith("UPDATE tool_promotions"), sql
+    assert "SET updated_at = now()" in sql
+    # expiry is still enforced by the LOOKUP, not left to housekeeping
     assert "make_interval" in sql and "updated_at >" in sql
     assert args == (key, "thread-1", 900.0)
 

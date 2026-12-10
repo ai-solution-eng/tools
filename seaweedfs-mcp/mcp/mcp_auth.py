@@ -19,6 +19,13 @@ One-address wiring (fleet decision, 2026-09):
   the env from an operator-created Secret unconditionally (the pod fails
   loud with CreateContainerConfigError until the Secret exists); optional
   servers wire it only when the chart values point at one.
+* That OPEN default is the FLEET contract and is deliberately NOT changed
+  here.  A server that classifies itself MANDATORY-auth fails closed PER
+  SERVER instead: construct ``ApiKeyAuthMiddleware(..., require_keys=True)``
+  (or export ``MCP_REQUIRE_API_KEYS=1``) and call
+  ``enforce_required_keys`` before serving, so a missing key means 503 on
+  every protected path plus a non-zero exit instead of local development
+  mode.  Consumers that do nothing keep today's behaviour byte-for-byte.
 
 Scope per server (fleet decision, 2026-09):
 
@@ -40,10 +47,30 @@ Caller attribution (Wave 6, Item A1 — attribution-never-authorization):
 * ``CALLER_CONTEXT`` / ``current_caller`` are the request-scoped slot the
   capture middleware sets and the audit writer reads.
 
+Forwarded-token trust (AEGIS-LLM-007 fix, 2026-12):
+
+* ``X-Auth-Request-Access-Token`` (the oauth2-proxy forwarded OIDC access
+  token) is collected as a candidate credential only when the DIRECT peer is
+  inside ``MCP_CALLER_TRUSTED_CIDRS`` — the same fail-closed rule
+  ``X-MCP-Caller`` attribution already uses.  A client that reaches the pod
+  without going through the proxy can therefore no longer present its own
+  token in that header and be treated as an SSO caller.
+* ``MCP_TRUST_FORWARDED_TOKEN`` overrides the verdict per deployment:
+  ``trusted``/unset (default) = trusted-CIDR peers only, ``any`` = the
+  pre-fix unconditional behaviour (one loud warning at runtime), ``none`` =
+  ignore the header entirely.  An unknown value is treated as ``trusted``
+  and warned about once — a typo must never widen trust.
+
 This module is hardlinked into the fleet by pcai_utils machinery; keep it
 dependency-free (stdlib only) and import-agnostic (no relative imports, no
 sibling-module imports) so every consumer can import it from wherever its
 tree places it.
+
+SYNC NOTE (2026-12): this copy carries the AEGIS wave's additive changes
+(MCP_REQUIRE_API_KEYS opt-in fail-closed auth; forwarded-token trust gated
+on MCP_CALLER_TRUSTED_CIDRS). The pcai_utils canonical copy has NOT been
+re-synced yet - promote this copy through the shared-file tooling rather
+than overwriting it from the canonical, or the fleet loses both fixes.
 """
 
 import hashlib
@@ -67,6 +94,27 @@ UNAUTHORIZED_BODY = b'{"error": "unauthorized: missing or invalid API key"}'
 DEFAULT_PUBLIC_PATHS = ("/health", "/healthz")
 
 DEFAULT_TRUSTED_CIDRS_ENV = "MCP_CALLER_TRUSTED_CIDRS"
+
+#: Per-server opt-in to fail-CLOSED auth: when truthy, "no keys configured" is
+#: a misconfiguration (503 on every protected path, and enforce_required_keys
+#: refuses to start) instead of the documented local-development OPEN mode.
+#: UNSET keeps the fleet contract (OPEN) so no existing consumer changes.
+REQUIRE_API_KEYS_ENV = "MCP_REQUIRE_API_KEYS"
+
+#: Trust policy for the auth-proxy forwarded access token
+#: (``X-Auth-Request-Access-Token``): unset/``trusted`` = only a direct peer in
+#: ``MCP_CALLER_TRUSTED_CIDRS`` may present it (fail-closed), ``any`` = the
+#: pre-2026-12 unconditional behaviour (loud one-time warning), ``none`` =
+#: ignore the header entirely.
+FORWARDED_TOKEN_TRUST_ENV = "MCP_TRUST_FORWARDED_TOKEN"  # secret-scan:allow (env-var NAME, not a credential)
+
+#: 503 body for "mandatory keys are on but nothing configured a key" - a
+#: MISCONFIGURATION (a Secret that was never mounted), not a credential error,
+#: so it is a 503 and not the fleet 401.
+MISCONFIGURED_BODY = (
+    b'{"error": "server misconfigured: MCP_REQUIRE_API_KEYS is on but no API keys '
+    b'are configured; mount the key Secret (MCP_API_KEYS / MCP_API_KEYS_FILE)"}'
+)
 
 #: Maximum accepted length of an ``X-MCP-Caller`` value before sanitization
 #: (the cap is applied to the RAW header so a 1 MiB header cannot reach the
@@ -97,6 +145,34 @@ _KEY_FILE_WARNED: set[str] = set()
 
 #: Guards both dicts — request handlers run on many threads.
 _KEY_FILE_LOCK = threading.Lock()
+
+
+#: One-shot warnings already emitted (keyed by what they are about, bounded).
+_WARNED: set[str] = set()
+
+#: Guards _WARNED (request handlers run on many threads).
+_WARN_LOCK = threading.Lock()
+
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _env_flag(name: str) -> bool:
+    """Truthy env var (1/true/yes/on). Unset, empty or anything else is False."""
+    return (os.environ.get(name) or "").strip().lower() in _TRUTHY
+
+
+def _warn_once(key: str, *lines: str) -> None:
+    """Print a diagnostic line set to stderr at most once per process.
+
+    Every caller passes its own stable key, so a per-request call site costs a
+    lock and a set lookup instead of a log line per request.
+    """
+    with _WARN_LOCK:
+        if key in _WARNED:
+            return
+        _WARNED.add(key)
+    for line in lines:
+        print(line, file=sys.stderr, flush=True)
 
 
 def _split_keys(raw: str) -> list[str]:
@@ -232,7 +308,69 @@ def configured_keys(env_names: Iterable[str] = ("MCP_API_KEYS",)) -> list[str]:
     return keys
 
 
-def presented_keys(scope: MutableMapping[str, Any]) -> list[str]:
+def require_keys_enabled(require_keys: bool | None = None) -> bool:
+    """Whether "no keys configured" is a MISCONFIGURATION instead of dev mode.
+
+    ``require_keys`` (the middleware constructor argument) wins when it is an
+    explicit bool; ``None`` defers to ``MCP_REQUIRE_API_KEYS``.  The shared
+    default is OFF on purpose - the fleet contract above is "no keys => OPEN"
+    - so only a server that classifies itself MANDATORY-auth turns this on, by
+    passing ``require_keys=True`` (see also enforce_required_keys).
+    """
+    if require_keys is not None:
+        return bool(require_keys)
+    return _env_flag(REQUIRE_API_KEYS_ENV)
+
+
+def enforce_required_keys(
+    server_label: str,
+    env_names: Iterable[str] = ("MCP_API_KEYS",),
+    require_keys: bool | None = None,
+) -> None:
+    """Refuse to start when mandatory keys are on and NO key is configured.
+
+    Call this from a server's HTTP entry point BEFORE serving (both the CLI
+    ``main()`` and the uvicorn ``--factory``): with require-keys on, an empty
+    key set is a missing Secret mount, not local development mode, and a pod
+    that starts anyway would serve every tool OPEN.  Raises ``SystemExit(2)``
+    with ONE line naming the variables to set.
+
+    An existing-but-empty key FILE is NOT this state: that is an operator's
+    revocation (P1-15), which the request path answers with 401 - so emptying
+    a key file cannot crash-loop the pod.
+    """
+    if not require_keys_enabled(require_keys):
+        return
+    if configured_keys(env_names) or _file_channel_authoritative_empty(env_names):
+        return
+    names = ", ".join(env_names)
+    print(
+        f"[mcp_auth] ERROR: {server_label} refuses to start: {REQUIRE_API_KEYS_ENV} is on "
+        f"but none of [{names}] is set (is the API-key Secret mounted?). "
+        "Configure the Secret, or unset MCP_REQUIRE_API_KEYS for local development.",
+        file=sys.stderr,
+        flush=True,
+    )
+    raise SystemExit(2)
+
+
+def _report_require_keys_misconfiguration(env_names: Iterable[str]) -> None:
+    """Say ONCE why protected requests are being 503'd (no key material in it)."""
+    names = ", ".join(env_names)
+    _warn_once(
+        "require-keys:" + names,
+        "=" * 72,
+        f"[mcp_auth] ERROR: {REQUIRE_API_KEYS_ENV} is on but none of [{names}] is set -",
+        "refusing every protected request with 503 instead of serving OPEN.",
+        "Mount the API-key Secret, or unset MCP_REQUIRE_API_KEYS for local development.",
+        "=" * 72,
+    )
+
+
+def presented_keys(
+    scope: MutableMapping[str, Any],
+    trusted_cidrs_env: str = DEFAULT_TRUSTED_CIDRS_ENV,
+) -> list[str]:
     """Candidate keys from raw ASGI headers (names must already be lowercase).
 
     Accepts ``Authorization: Bearer <key>`` and ``X-API-Key: <key>``; both are
@@ -244,8 +382,19 @@ def presented_keys(scope: MutableMapping[str, Any]) -> list[str]:
     (RS256 signature, iss/aud/exp) by the OIDC resolver before it can
     resolve any identity, so spoofing it gains nothing.  An optional
     ``Bearer `` prefix is tolerated (some proxies set it).
+
+    AEGIS-LLM-007 (2026-12): spoofing it only "gains nothing" for a caller
+    that actually TRAVERSES the proxy.  A client that can reach the pod
+    directly could supply its own token, so the header is collected only
+    when the direct peer is inside ``trusted_cidrs_env`` (default
+    ``MCP_CALLER_TRUSTED_CIDRS``), fail-closed when that is unset — the same
+    rule ``X-MCP-Caller`` attribution uses.  ``MCP_TRUST_FORWARDED_TOKEN`` is
+    the per-deployment override resolved by :func:`_forwarded_token_allowed`
+    (``any`` restores the old unconditional behaviour with a loud warning;
+    ``none`` ignores the header entirely).
     """
     candidates: list[str] = []
+    forwarded: bool | None = None
     for name, value in scope.get("headers", []):
         lowered = name.lower()
         if lowered == b"authorization":
@@ -255,6 +404,10 @@ def presented_keys(scope: MutableMapping[str, Any]) -> list[str]:
         elif lowered == b"x-api-key":
             candidates.append(value.decode("latin-1").strip())
         elif lowered == b"x-auth-request-access-token":
+            if forwarded is None:
+                forwarded = _forwarded_token_allowed(scope, trusted_cidrs_env)
+            if not forwarded:
+                continue  # untrusted peer: the header is not a credential here
             token = value.decode("latin-1").strip()
             if token[:7].lower() == "bearer ":
                 token = token[7:].strip()
@@ -263,7 +416,10 @@ def presented_keys(scope: MutableMapping[str, Any]) -> list[str]:
     return candidates
 
 
-def presented_keys_with_source(scope: MutableMapping[str, Any]) -> list[tuple[str, str]]:
+def presented_keys_with_source(
+    scope: MutableMapping[str, Any],
+    trusted_cidrs_env: str = DEFAULT_TRUSTED_CIDRS_ENV,
+) -> list[tuple[str, str]]:
     """``[(key, header_name), …]`` — the :func:`presented_keys` candidates
     paired with the lowercased header that presented each one.
 
@@ -278,9 +434,13 @@ def presented_keys_with_source(scope: MutableMapping[str, Any]) -> list[tuple[st
     ``"forwarded"`` — NOT ``"x-api-key"`` — so a proxy-forwarded JWT can
     never outrank an explicit delegated ``X-API-Key`` (D19 unchanged); with
     no ``X-API-Key`` candidate present it resolves through the normal
-    fall-through (that is exactly the browser SSO case).
+    fall-through (that is exactly the browser SSO case).  The forwarded
+    candidate is subject to the SAME trusted-peer gate as
+    :func:`presented_keys` (AEGIS-LLM-007): from an untrusted direct peer
+    the header is ignored, so it cannot select a registry identity either.
     """
     pairs: list[tuple[str, str]] = []
+    forwarded: bool | None = None
     for name, value in scope.get("headers", []):
         lowered = name.lower()
         if lowered == b"authorization":
@@ -292,6 +452,10 @@ def presented_keys_with_source(scope: MutableMapping[str, Any]) -> list[tuple[st
             if token:
                 pairs.append((token, "x-api-key"))
         elif lowered == b"x-auth-request-access-token":
+            if forwarded is None:
+                forwarded = _forwarded_token_allowed(scope, trusted_cidrs_env)
+            if not forwarded:
+                continue  # untrusted peer: never a credential source
             token = value.decode("latin-1").strip()
             if token[:7].lower() == "bearer ":
                 token = token[7:].strip()
@@ -388,6 +552,47 @@ def _trusted_peer(scope: MutableMapping[str, Any], trusted_cidrs_env: str) -> bo
     return False
 
 
+def _forwarded_token_allowed(
+    scope: MutableMapping[str, Any],
+    trusted_cidrs_env: str = DEFAULT_TRUSTED_CIDRS_ENV,
+) -> bool:
+    """Whether THIS request may present ``X-Auth-Request-Access-Token``.
+
+    AEGIS-LLM-007: the header is a credential envelope, so it may only arrive
+    THROUGH the auth proxy.  The direct peer must therefore be inside
+    ``trusted_cidrs_env`` (fail-closed: unset/empty CIDRs trust nobody),
+    unless the operator explicitly opts out with MCP_TRUST_FORWARDED_TOKEN.
+
+    * ``trusted`` / unset -> trusted-CIDR peers only (the safe default);
+    * ``any``            -> pre-fix unconditional behaviour + a loud warning;
+    * ``none``           -> ignore the header entirely;
+    * anything else      -> treated as ``trusted`` (a typo must not widen
+      trust) + a warning.
+    """
+    raw = (os.environ.get(FORWARDED_TOKEN_TRUST_ENV) or "").strip().lower()
+    if raw in ("none", "never", "off", "0", "false", "no"):
+        return False
+    if raw in ("any", "always", "all", *_TRUTHY):
+        _warn_once(
+            "forwarded-token:any",
+            "=" * 72,
+            f"[mcp_auth] WARNING: {FORWARDED_TOKEN_TRUST_ENV}=any - the forwarded token header "
+            "(X-Auth-Request-Access-Token) is honoured from ANY peer. A client that can reach "
+            "this server directly, bypassing the auth proxy, can present it; set "
+            "MCP_CALLER_TRUSTED_CIDRS instead and drop this override.",
+            "=" * 72,
+        )
+        return True
+    if raw and raw not in ("trusted", "cidrs", "cidr"):
+        _warn_once(
+            "forwarded-token:unknown:" + raw,
+            f"[mcp_auth] WARNING: unknown {FORWARDED_TOKEN_TRUST_ENV}={raw!r} - treating it as "
+            "'trusted': the forwarded token is only honoured from MCP_CALLER_TRUSTED_CIDRS "
+            "(use trusted / any / none).",
+        )
+    return _trusted_peer(scope, trusted_cidrs_env)
+
+
 def _key_fingerprint(key: str) -> str:
     """sha256 of the MATCHED configured key, first 12 hex chars — the fleet
     caller-fingerprint convention (defined here so every consumer hashes
@@ -455,13 +660,17 @@ def capture_caller(
       ≤200 chars), ONLY when the direct peer IP is inside
       ``trusted_cidrs_env`` (default ``MCP_CALLER_TRUSTED_CIDRS``). Empty or
       unset CIDRs ⇒ ``via`` is ALWAYS None — fail-closed. http scopes only.
+
+    The same ``trusted_cidrs_env`` gates the auth-proxy forwarded token when
+    the presented candidates are collected (AEGIS-LLM-007), so attribution and
+    credential trust cannot disagree about who a trusted peer is.
     """
     if scope.get("type") != "http":
         return Caller(key_fp=None, client=_client_str(scope))
     matched: str | None = None
     keys = configured_keys(env_names)
     if keys:
-        for candidate in presented_keys(scope):
+        for candidate in presented_keys(scope, trusted_cidrs_env):
             for valid in keys:
                 if hmac.compare_digest(candidate.encode("utf-8"), valid.encode("utf-8")):
                     matched = valid
@@ -497,6 +706,22 @@ async def _send_unauthorized(send: Callable[[MutableMapping[str, Any]], Awaitabl
     await send({"type": "http.response.body", "body": UNAUTHORIZED_BODY})
 
 
+async def _send_misconfigured(send: Callable[[MutableMapping[str, Any]], Awaitable[None]]) -> None:
+    """The 503 a protected path gets while REQUIRED keys are missing.
+
+    503, not 401: no credential the client can supply fixes a deployment
+    whose key Secret was never mounted, and a 401 would send clients hunting
+    for a bad key. The body names the misconfiguration (it carries nothing
+    secret — there is no key to leak).
+    """
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(MISCONFIGURED_BODY)).encode("ascii")),
+    ]
+    await send({"type": "http.response.start", "status": 503, "headers": headers})
+    await send({"type": "http.response.body", "body": MISCONFIGURED_BODY})
+
+
 class ApiKeyAuthMiddleware:
     """Pure-ASGI middleware enforcing an API key on the protected paths.
 
@@ -518,6 +743,13 @@ class ApiKeyAuthMiddleware:
         Paths that never require a key (default: the k8s probes). Used when
         ``protected`` is not given (denylist-style servers like workbench:
         everything except the probes is protected).
+    require_keys:
+        ``True`` = fail closed when NO key is configured: every protected
+        request gets 503 (see :func:`_send_misconfigured`) and
+        :func:`enforce_required_keys` refuses to start, instead of the
+        documented OPEN local-development mode. ``False`` = force OPEN.
+        ``None`` (default) = read ``MCP_REQUIRE_API_KEYS``, whose unset
+        default is ``False`` so the FLEET behaviour is unchanged.
     """
 
     def __init__(
@@ -526,11 +758,13 @@ class ApiKeyAuthMiddleware:
         env_names: Iterable[str] = ("MCP_API_KEYS",),
         protected: Callable[[str], bool] | None = None,
         public_paths: Iterable[str] | None = None,
+        require_keys: bool | None = None,
     ) -> None:
         self.app = app
         self._env_names = tuple(env_names) or (UNIVERSAL_API_KEYS_ENV,)
         self._protected = protected
         self._public = frozenset(public_paths if public_paths is not None else DEFAULT_PUBLIC_PATHS)
+        self._require_keys = require_keys
 
     @property
     def routes(self) -> Any:
@@ -558,7 +792,15 @@ class ApiKeyAuthMiddleware:
                 # ZERO keys is an authoritative revocation, not "auth
                 # disabled" — without this branch the configured_keys fix
                 # alone would turn emptying the file into an OPEN server.
+                # Checked BEFORE require-keys so a deliberate revocation stays
+                # a 401 (and cannot crash-loop a pod) instead of becoming 503.
                 await _send_unauthorized(send)
+                return
+            if require_keys_enabled(self._require_keys):
+                # MANDATORY-auth server with no key configured at all: a
+                # missing Secret mount. Fail CLOSED (503) — never serve OPEN.
+                _report_require_keys_misconfiguration(self._env_names)
+                await _send_misconfigured(send)
                 return
             await self.app(scope, receive, send)  # auth disabled (dev mode)
             return
@@ -574,7 +816,10 @@ def warn_if_open(server_label: str, env_names: Iterable[str] = ("MCP_API_KEYS",)
     """Loud one-time startup warning when no keys are configured.
 
     Returns True when auth is OPEN — call it in the server's HTTP-mode
-    ``main()`` only (stdio dev use never needed auth).
+    ``main()`` only (stdio dev use never needed auth).  A MANDATORY-auth
+    server should use :func:`enforce_required_keys` (with ``require_keys=True``)
+    as well: a warning is the right signal for the fleet default, but a
+    mandatory surface must refuse to start rather than serve OPEN.
     """
     if configured_keys(env_names):
         return False

@@ -11,9 +11,10 @@ layer on top of `oidc`:
 
 * **`key`** (default) — the admin key from a Kubernetes Secret, entered once on
   the gate's own sign-in page (`/__gate/login`), which plants an HttpOnly
-  session cookie; also accepted directly as `Authorization: Bearer`, HTTP
-  Basic, or `?key=` (GET only) for automation. This is the "admin key in a
-  Secret" requirement: one credential, nothing to federate.
+  **signed session token** cookie (never the key itself); also accepted
+  directly as `Authorization: Bearer`, HTTP Basic, or `?key=` (GET only) for
+  automation. This is the "admin key in a Secret" requirement: one credential,
+  nothing to federate.
 * **`oidc`** — browsers sign in through the platform IdP (authorization code +
   PKCE S256) and are allowed only if a group claim intersects an allowlist;
   the admin key keeps working as **break-glass** so a broken IdP cannot lock an
@@ -58,11 +59,11 @@ So the trust boundary is the **network**, not the filer:
 
 | | `key` (default) | `oidc` |
 |---|---|---|
-| Browser credential | the admin key typed once into `/__gate/login` → HttpOnly session cookie | SSO session cookie set by `/oauth/oidc/callback` (the same page shows a **Sign in with SSO** button, with the admin-key form folded under it as break-glass) |
+| Browser credential | the admin key typed once into `/__gate/login` → HttpOnly signed-session cookie (never the key) | SSO session cookie set by `/oauth/oidc/callback` (the same page shows a **Sign in with SSO** button, with the admin-key form folded under it as break-glass) |
 | Automation credential | `Authorization: Bearer <key>` | `Authorization: Bearer <key>` (break-glass) **and** the session cookie |
-| HTTP Basic (any username, password = key) | yes | yes (break-glass) |
-| `?key=<key>` | yes, `GET` only | no |
-| Key session cookie | yes (`GATE_KEY_COOKIE_NAME`, also break-glass in `oidc` mode) | yes (break-glass) |
+| HTTP Basic (password = key; any username, pinnable with `GATE_BREAK_GLASS_USERNAME`) | yes | yes (break-glass) |
+| `?key=<key>` | yes, `GET` only (`GATE_ALLOW_QUERY_KEY`, default on) | no |
+| Key session cookie | yes (`GATE_KEY_COOKIE_NAME`, also break-glass in `oidc` mode; a signed token, not the key) | yes (break-glass) |
 | No credential, **browser navigation** (GET/HEAD + `Accept: text/html`) | `302` → `/__gate/login?next=…` | `302` → `/__gate/login?next=…` (SSO button + admin-key form) |
 | No credential, **anything else** (curl, probes, `fetch()`) | `401` + `WWW-Authenticate: Basic realm="SeaweedFS"` | `302` → `/oauth/login?next=…` (non-HTML GET/HEAD); `401` otherwise |
 | Valid session, groups not admitted | n/a | `403` page — authenticated but not authorised (not in `adminGroups`, or no policy grant), **never** a silent downgrade |
@@ -84,15 +85,35 @@ modules **at import time**.
   `filer-gate-key`), then `303`s to `next`. A failed attempt re-renders the page
   with an inline error, `401`, and **no** cookie; the submitted value is never
   logged.
+* The cookie's value is a STATELESS SIGNED SESSION TOKEN,
+  `v1.<issued_at>.<mac>` — HMAC-SHA256 over the issue time keyed by the admin
+  key — never the key itself. A leaked cookie therefore cannot be replayed as
+  the break-glass credential, it expires from `GATE_KEY_COOKIE_MAX_AGE`, and it
+  self-revokes when the Secret rotates (the key is the MAC key). There is no
+  server-side session store: any replica can verify any token. Cookies issued
+  before an upgrade simply stop working (one re-login).
 * Why a page instead of the browser's native Basic dialog: the dialog asks for a
   username nobody reads, and a platform oauth2-proxy in front can rewrite the
   `Authorization` header before the gate ever sees it — the form posts the key
   in the body, so it always arrives.
 * The same key is still accepted directly as `Authorization: Bearer <key>`,
-  HTTP Basic (any username, password = key) and `?key=<key>` for `GET` only — a
-  URL ends up in browser history, referrers and access logs, so it is the
-  weakest channel and is limited to the method a plain link uses. Credential
-  priority is Bearer → Basic → login cookie → `?key=`.
+  HTTP Basic (password = key; any username unless `GATE_BREAK_GLASS_USERNAME`
+  pins one) and `?key=<key>` for `GET` only. A URL ends up in browser history,
+  referrers and access logs, so `?key=` is the weakest channel: it is limited
+  to the method a plain link uses, a response it authenticated carries
+  `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, and
+  `GATE_ALLOW_QUERY_KEY=0` disables it entirely (the parameter is then ignored,
+  and still stripped before the filer sees it). Credential priority is
+  Bearer → Basic → login cookie → `?key=`.
+* Every channel that guesses the key shares ONE per-client-host throttle:
+  `GATE_LOGIN_MAX_ATTEMPTS` (default 5) failures inside 60 s refuse that address
+  with `429` + `Retry-After`, the backoff doubles up to 5 minutes, and a success
+  clears it. A LIVE signed session is not a guess and is never locked out by it
+  (otherwise one unauthenticated client could arm the bucket from a shared
+  ingress address and take every signed-in browser down). The table is
+  in-process and bounded, so it is per replica — deploy a platform ingress rate
+  limit when you need cluster-wide policing; behind an ingress all users may
+  share one peer address, in which case the bucket is effectively global.
 * Comparison is `hmac.compare_digest` over SHA-256 digests (equal length, no
   early exit), never `==`.
 * The key is read from `GATE_ADMIN_KEY_FILE` when that is configured. The file
@@ -104,6 +125,10 @@ modules **at import time**.
   authenticating).
 * A missing/unreadable file falls back to the last good key (and logs once); a
   deleted file revokes it.
+* A key file readable by group/other logs ONE warning (`mode & 0o077`) and is
+  still used: a Kubernetes Secret mount is `0444` by default, so refusing here
+  would take every normal deployment down. The warning matters for a key
+  written by hand or copied into an emptyDir.
 
 ### `oidc` mode
 
@@ -158,11 +183,15 @@ Failure is explicit and never a downgrade:
 * the admin key still works as break-glass via Bearer/Basic, even when the IdP
   is unreachable.
 
-**Audience warning.** `{P}_OIDC_AUDIENCE` defaults to `ua`, the SHARED platform
-SSO client: a token minted for *any* other `ua`-fronted application would also
-pass the audience check here. Keep `ua` only if that is intended; otherwise set
-`{P}_OIDC_AUDIENCE` to this deployment's own client id (recommended). The gate
-logs a startup advisory when the shared default is in force.
+**Audience is required.** `{P}_OIDC_AUDIENCE` is the audience the verifier
+expects; when it is EMPTY the vendored resolver falls back to `ua`, the SHARED
+platform SSO client, and a token minted for *any* other `ua`-fronted
+application would pass the audience check here. In `oidc` mode the gate
+therefore **refuses to serve** (`503`, with one startup ERROR naming the fix)
+while that variable is empty. The chart always renders
+`filerGate.auth.oidc.audience` (default `ua`), so an explicit `ua` keeps working
+unchanged; setting this deployment's own client id (recommended) is what gives
+real audience isolation.
 
 **Sessions are not sliding.** There is no refresh-token handling anywhere in
 the fleet: the cookie is clamped to the access token's `exp`, so users
@@ -252,7 +281,7 @@ with `filerGate.enabled: false` — then no browser is scoped.)
 | `/healthz` | none | `200 {"status":"ok"}` — liveness; never touches the filer |
 | `/readyz` | none | probes the filer root with a short timeout: `200` ready, `503` when the filer is unreachable **or the gate is misconfigured** (so Kubernetes pulls the pod out of the Service while liveness stays green) |
 | `/__gate/status` | required | JSON: auth mode, method, identity, groups, branding on/off, OIDC config summary — never a key or a token |
-| `/__gate/login` | none (it *is* the way in) | `GET` renders the sign-in page — `key` mode: the key form; `oidc` mode: a **Sign in with SSO** button with the key form folded under it (each offered only when that method is actually usable). `POST` validates the key and sets the HttpOnly session cookie (`303` to `next`, or `401` with the page again); a failed SSO round trip lands here with `?sso=error` and the reason shown |
+| `/__gate/login` | none (it *is* the way in) | `GET` renders the sign-in page — `key` mode: the key form; `oidc` mode: a **Sign in with SSO** button with the key form folded under it (each offered only when that method is actually usable). `POST` validates the key and sets the HttpOnly signed-session cookie (`303` to `next`, or `401` with the page again; `429` + `Retry-After` once the per-host throttle is armed). A failed SSO round trip lands here with `?sso=error` and the reason shown |
 | `/oauth/login` | none | starts SSO (`404` when the browser flow is inert) |
 | `/oauth/oidc/callback` | none | finishes SSO (fleet-wide redirect URI) |
 | `/oauth/logout` | none | clears the OIDC session + state cookies **and** the key cookie, then redirects to `/` (or the IdP end-session URL, when the vendored `oidc_sso` exposes one) |
@@ -281,6 +310,9 @@ with `filerGate.enabled: false` — then no browser is scoped.)
 | `GATE_KEY_COOKIE_NAME` | `filer-gate-key` | session cookie planted by `/__gate/login` (validated as an RFC 6265 token; anything else falls back to the default). |
 | `GATE_KEY_COOKIE_MAX_AGE` | `43200` | session-cookie lifetime in seconds (12 h). The cookie is invalidated the moment the admin key rotates, whatever this says. |
 | `GATE_KEY_COOKIE_SECURE` | `1` | `Secure` attribute on the key cookie. Set `0` only for plain-HTTP local development. |
+| `GATE_ALLOW_QUERY_KEY` | `1` | keep accepting the legacy `?key=` channel on `GET` (`key` mode; documented for automation in [AUTH.md](../documentation/AUTH.md)). Set `0` to ignore the parameter entirely — responses it authenticated are never cached and send no referrer either way. |
+| `GATE_LOGIN_MAX_ATTEMPTS` | `5` | failed admin-key attempts from ONE client host inside 60 s before that host gets `429` + `Retry-After` (exponential backoff, capped at 5 min; reset on success). Shares one table across the login form, Basic, Bearer and `?key=`. Minimum `1`. |
+| `GATE_BREAK_GLASS_USERNAME` | empty | pin the HTTP Basic username that may pair with the admin key (constant-time compare). Empty = ANY username, the documented contract; set it only when automation already uses a fixed one. Bearer/`?key=`/cookie are unaffected. |
 
 ### Group gate (gate-owned names, primary)
 
@@ -315,7 +347,7 @@ this is the variable the gate reads.
 |---|---|---|
 | `{P}_OIDC_ENABLED` | off | activates token verification. |
 | `{P}_OIDC_ISSUER` | — | required; must equal the token `iss`. |
-| `{P}_OIDC_AUDIENCE` | `ua` | validated against `azp`/`aud`. **Set this to the deployment's own client id** — `ua` is the shared platform client. |
+| `{P}_OIDC_AUDIENCE` | `ua` | validated against `azp`/`aud`. **Set this to the deployment's own client id** — `ua` is the shared platform client. In `oidc` mode an EMPTY value makes the gate refuse to serve (`503`): the verifier would fall back to the shared `ua` audience. |
 | `{P}_OIDC_JWKS_URL` | `{issuer}/protocol/openid-connect/certs` | explicit JWKS URL; there is deliberately no discovery for JWKS (Keycloak shape is the default). |
 | `{P}_OIDC_IDENTITY_CLAIM` | `preferred_username` | claim shown as the identity (falls back to `sub`). |
 | `{P}_OIDC_JWKS_REFRESH_SECONDS` | `3600` | JWKS cache TTL; an unknown `kid` forces one refetch (rate-limited by `{P}JWKS_FORCE_MIN_INTERVAL`, default 60s). |
@@ -463,10 +495,19 @@ wins with `!important` on Bootstrap-3-era selectors: `html`/`body`,
   above it, and it is checked before the document is loaded.
 * Cookie attributes: `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` by default
   (forced for `__Host-` names); cleared with matching attributes on logout.
-* The key cookie's VALUE is the admin key, percent-encoded. It is HttpOnly (page
-  JS never sees it), stripped before the filer ever sees it, never logged, and
-  useless the moment the key rotates — a rotated Secret revokes every live key
-  session on the next request.
+* The key cookie's VALUE is a SIGNED SESSION TOKEN (`v1.<issued_at>.<mac>`,
+  HMAC-SHA256 keyed by the admin key) — never the key. It is HttpOnly (page JS
+  never sees it), stripped before the filer ever sees it, never logged, expires
+  on its own, and is useless the moment the key rotates — a rotated Secret
+  revokes every live key session on the next request. No server-side store.
+* Failed admin-key attempts (form, Basic, Bearer, `?key=`) are throttled per
+  client host (`GATE_LOGIN_MAX_ATTEMPTS`, `429` + `Retry-After`, exponential
+  backoff capped at 5 minutes). In `oidc` mode every accepted break-glass use
+  logs one INFO line (method, Basic username, client host, path — never the
+  key), and `GATE_BREAK_GLASS_USERNAME` can pin the Basic username.
+* An empty `{P}_OIDC_AUDIENCE` in `oidc` mode is a hard configuration error:
+  the gate refuses to serve rather than accept a token minted for any other
+  `ua`-fronted application.
 * The filer port must stay cluster-internal: the gate is the only client.
 
 ## Local development
@@ -557,9 +598,14 @@ the files (do not patch them locally).
   the filer behind its Service).
 * Branding cannot be injected into compressed responses (by design) or into
   bodies above the configured size cap.
-* `/__gate/login` is not rate-limited: the comparison is constant-time and the
-  key is high-entropy, so brute force is bounded by key strength rather than by
-  attempt counting. Put the platform ingress in front if you need throttling.
+* The failed-attempt throttle is in-process and per replica (a bounded
+  per-client-host table keyed by the ASGI peer address). Behind the platform
+  ingress that peer is usually the proxy, not the browser, so the bucket can be
+  shared by every user: a sustained attacker can deny NEW admin-key logins on
+  that replica for a few minutes at a time. Already-signed-in sessions are
+  exempt, the block is capped at 5 minutes, and a correct key clears it. Wire a
+  trusted client-address source or an ingress rate limit if per-user buckets
+  are required.
 * The branding bar's `Logout` link still appears only in `oidc` mode; in `key`
   mode a signed-in browser logs out by visiting `/__gate/logout` (or
   `/oauth/logout`) directly.

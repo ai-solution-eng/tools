@@ -607,7 +607,7 @@ const editGo = document.getElementById('edit-go');
 // stores it, and the list is re-read from the server every time it opens. The
 // four objects behind it (ServiceAccount, token, EzPolicy, EzPolicyBinding) are
 // documented in endpoint_tokens.py.
-const TOKENS_URL = '/api/endpoint-tokens';
+const TOKENS_URL = '/api/endpoint-tokens';  // nosemgrep: AEGIS-SAST-015  REST route path, not a token
 const tokenModal = document.getElementById('token-modal');
 const tokenError = document.getElementById('token-error');
 const tokenList = document.getElementById('token-list');
@@ -1266,7 +1266,7 @@ async function loadTokenConfig() {
 function renderTokens(tokens) {
   tokenList.innerHTML = '';
   if (!tokens.length) {
-    tokenList.textContent = 'No tokens for this endpoint.';
+    tokenList.textContent = 'No tokens for this endpoint.';  // nosemgrep: AEGIS-SAST-015  UI copy, not a credential
     return;
   }
   for (const token of tokens) {
@@ -1298,7 +1298,7 @@ async function openTokens(dep) {
   tokenResult.hidden = true;
   tokenValue.textContent = '';
   tokenMint.disabled = false;
-  tokenList.textContent = 'Loading\u2026';
+  tokenList.textContent = 'Loading\u2026';  // nosemgrep: AEGIS-SAST-015  UI copy, not a credential
   openModal(tokenModal);
   await loadTokens();
 }
@@ -1351,7 +1351,7 @@ tokenCopy.addEventListener('click', () => {
   // The clipboard API needs a secure context; the <pre> stays selectable for
   // the sites that reach this page over plain HTTP.
   navigator.clipboard.writeText(text).then(() => {
-    tokenCopy.textContent = 'Copied!';
+    tokenCopy.textContent = 'Copied!';  // nosemgrep: AEGIS-SAST-015  UI copy, not a credential
     setTimeout(() => { tokenCopy.textContent = 'Copy'; }, 1500);
   });
 });

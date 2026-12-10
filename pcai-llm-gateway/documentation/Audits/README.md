@@ -12,6 +12,7 @@ the evidence. They are historical records: the current behaviour is
 | 2026-10-30 | [AUDIT-2026-10-30-r5-remediation.md](AUDIT-2026-10-30-r5-remediation.md) — R5 remediation record | same file |
 | 2026-11-02 | [AUDIT-2026-11-02.md](AUDIT-2026-11-02.md) — wave 2 | — |
 | 2026-11-10 | [AUDIT-2026-11-10.md](AUDIT-2026-11-10.md) — 8 P1 / 36 P2 / 47 P3 wave | [REMEDIATION-2026-11-10.md](REMEDIATION-2026-11-10.md) |
+| 2026-12-10 | [AEGIS-SCAN-2026-12-10.md](AEGIS-SCAN-2026-12-10.md) — external AEGIS scan `scan_9f4545c5f621` triage: 21 findings → 3 code fixes + 1 dependency bump, 17 no-change | same file |
 
 The original v1.5.1-era consolidated pair (`AUDIT.md` + `REMEDIATION.md`,
 2026-09-28 / 2026-10-03) is archived at

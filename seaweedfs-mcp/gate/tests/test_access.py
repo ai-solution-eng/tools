@@ -437,13 +437,14 @@ def test_a_policy_deployment_needs_no_admin_groups(oidc, tmp_path: Path) -> None
         auth_mode="oidc",
         admin_key="",
         oidc_admin_groups=(),
+        oidc_audience="filer-gate",
         identity_policy_file=write_policy(tmp_path),
     )
     assert Authenticator(settings).configured() is True
 
 
 def test_without_a_policy_an_empty_admin_group_list_is_unconfigured(oidc) -> None:
-    settings = make_settings(auth_mode="oidc", admin_key="", oidc_admin_groups=())
+    settings = make_settings(auth_mode="oidc", admin_key="", oidc_admin_groups=(), oidc_audience="filer-gate")
     assert Authenticator(settings).configured() is False
 
 

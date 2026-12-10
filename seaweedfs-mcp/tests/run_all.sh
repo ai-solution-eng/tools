@@ -66,6 +66,9 @@ run "helm lint"                    helm lint helm
 run "chart render contract"        "$PYTHON" -m pytest tests/test_chart_render.py -q
 run "chart->service env contract"  "$PYTHON" -m pytest tests/test_service_env_contract.py -q
 run "image parity with the fleet"  "$PYTHON" -m pytest tests/test_image_parity.py -q
+run "identity policy parity"       "$PYTHON" -m pytest tests/test_identity_policy_parity.py -q
+run "hardlinker tests"             "$PYTHON" -m pytest tests/test_hardlinker.py -q
+run "verify_sts TLS bundle"        "$PYTHON" -m pytest tests/oidc/test_verify_sts.py -q
 run "filer-gate unit tests"        bash -c "cd gate && PYTHONPATH=src timeout 300 \"$PYTHON\" -m pytest -q"
 run "mcp server unit tests"        bash -c "cd mcp && PYTHONPATH=src timeout 300 \"$PYTHON\" -m pytest -q"
 run_skipok "sts end-to-end"        "$PYTHON" tests/oidc/verify_sts.py

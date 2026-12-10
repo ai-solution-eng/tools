@@ -267,10 +267,29 @@ def test_match_group_reads_the_x_api_key_header(tmp_path):
     assert match_group(scope_with(X_API_KEY=KEY_A1), cache) == "swfs-team-a"
 
 
-def test_match_group_reads_the_proxy_forwarded_token(tmp_path):
+def test_match_group_reads_the_proxy_forwarded_token_from_a_trusted_peer(tmp_path, monkeypatch):
+    """The forwarded token is a candidate only from a trusted proxy peer (AEGIS-LLM-007)."""
+    monkeypatch.setenv("MCP_CALLER_TRUSTED_CIDRS", "10.0.0.0/8")
     cache = cache_for(tmp_path, f"swfs-team-a: {KEY_A1}\n")
-    scope = scope_with(X_Auth_Request_Access_Token=f"Bearer {KEY_A1}")
+    scope = {
+        "type": "http",
+        "client": ("10.1.2.3", 40000),
+        "headers": headers(X_Auth_Request_Access_Token=f"Bearer {KEY_A1}"),
+    }
     assert match_group(scope, cache) == "swfs-team-a"
+
+
+def test_match_group_ignores_the_forwarded_token_from_an_untrusted_peer(tmp_path, monkeypatch):
+    """A direct caller cannot spoof an SSO identity through the proxy header."""
+    monkeypatch.delenv("MCP_CALLER_TRUSTED_CIDRS", raising=False)
+    monkeypatch.delenv("MCP_TRUST_FORWARDED_TOKEN", raising=False)
+    cache = cache_for(tmp_path, f"swfs-team-a: {KEY_A1}\n")
+    scope = {
+        "type": "http",
+        "client": ("192.0.2.9", 40000),
+        "headers": headers(X_Auth_Request_Access_Token=f"Bearer {KEY_A1}"),
+    }
+    assert match_group(scope, cache) is None
 
 
 def test_match_group_accepts_every_key_of_a_rotation_window(tmp_path):

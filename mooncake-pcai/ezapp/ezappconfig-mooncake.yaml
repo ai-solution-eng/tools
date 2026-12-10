@@ -3,11 +3,11 @@ kind: EzAppConfig
 metadata:
   labels:
     hpe-ezua/imported-app: "true"
-  name: mooncake-0.2.4-1795454409036
+  name: mooncake-0.3.0-1796931639078
 spec:
   backoffLimit: 3
   category: dataScience
-  chartVersion: "0.2.4"
+  chartVersion: "0.3.0"
   description: "Shared KV-cache store for model deployments: one Mooncake pool, many replicas, with a live statistics dashboard."
   install: true
   label: "Mooncake"

@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
@@ -59,6 +60,7 @@ from filer_gate.auth import (
     AuthDecision,
     Authenticator,
     safe_next_path,
+    session_token,
 )
 from filer_gate.config import Settings
 
@@ -107,8 +109,9 @@ PUBLIC_PATHS = frozenset(
         "/oauth/logout",
         "/__gate/logout",
         # The key-entry page: public BY DESIGN — it is the way in.  Its POST is
-        # rate-unlimited but only ever compares against the admin key with the
-        # same constant-time path as every other credential.
+        # the ONE unauthenticated credential check, so it is throttled per
+        # client host (GATE_LOGIN_MAX_ATTEMPTS) and only ever compares against
+        # the admin key with the same constant-time path as every other channel.
         "/__gate/login",
     }
 )
@@ -235,9 +238,11 @@ def _filter_cookie_header(value: bytes, drop: frozenset[str]) -> bytes:
 def _strip_query_key(query_string: bytes) -> bytes:
     """Drop ``?key=`` from the query before it can reach the filer or a log.
 
-    The query-string credential is a convenience for the browser; forwarding
-    it upstream would put the admin key into the filer's access logs and any
-    redirect it returns.  Stripped in BOTH modes (defence in depth).
+    The query-string credential is the legacy automation channel
+    (``GATE_ALLOW_QUERY_KEY``, default on, ``key`` mode only); forwarding it
+    upstream would put the admin key into the filer's access logs and any
+    redirect it returns.  Stripped in BOTH modes and whether or not the
+    channel is enabled (defence in depth).
     """
     if not query_string:
         return query_string
@@ -262,8 +267,8 @@ def forward_request_headers(
     the forwarding headers are then set from the CONNECTION — never from what
     the client claimed.
     """
-    # The login cookie's VALUE is the admin key, so it must never reach the
-    # filer either: the gate is the only component allowed to see it.
+    # The login cookie's VALUE is a signed session token, and it must never
+    # reach the filer either: the gate is the only component allowed to see it.
     gate_cookies = frozenset({oidc_sso.cookie_name(), oidc_sso.state_cookie_name(), settings.key_cookie_name})
     raw_headers = scope.get("headers", [])
     original_host = _header_value(raw_headers, b"host")
@@ -414,6 +419,21 @@ def _policy_denial_body(settings: Settings, decision: AuthDecision) -> bytes:
 
 def _denial_body(settings: Settings, decision: AuthDecision) -> bytes:
     if decision.status == 503:
+        if decision.reason == "audience-missing":
+            return _page(
+                "503 — OIDC audience not configured",
+                [
+                    (
+                        "This gate refuses to serve because its OIDC audience is unset: token verification "
+                        "would fall back to the SHARED platform client id, so a token minted for ANY "
+                        "ua-fronted application would authenticate here."
+                    ),
+                    (
+                        f"An operator must set <code>{html_module.escape(settings.oidc_audience_env)}</code> "
+                        "(Helm: <code>filerGate.auth.oidc.audience</code>) to this deployment's own client id."
+                    ),
+                ],
+            )
         if decision.reason == "policy-error":
             return _page(
                 "503 — identity policy unavailable",
@@ -462,6 +482,17 @@ def _denial_body(settings: Settings, decision: AuthDecision) -> bytes:
             paragraphs,
             [("/oauth/logout", "Sign out")] if settings.is_oidc else (),
         )
+    if decision.status == 429:
+        return _page(
+            "429 — too many attempts",
+            [
+                (
+                    "Too many failed admin-key attempts came from this address — the gate is "
+                    "refusing further attempts for a short while."
+                ),
+                f"Try again in about {decision.retry_after or 60} seconds.",
+            ],
+        )
     return _page(
         "401 — authentication required",
         ["This page is served by filer-gate; it needs a valid credential."],
@@ -490,6 +521,8 @@ async def _send_denial(send: Callable, scope: dict, settings: Settings, decision
     headers: list[tuple[bytes, bytes]] = [(b"cache-control", b"no-store")]
     if decision.challenge:
         headers.append((b"www-authenticate", decision.challenge.encode("latin-1")))
+    if decision.retry_after:
+        headers.append((b"retry-after", str(decision.retry_after).encode("ascii")))
     if _wants_json(scope) and decision.status != 503:
         headers.append((b"content-type", b"application/json"))
         payload = {
@@ -508,6 +541,30 @@ async def _send_denial(send: Callable, scope: dict, settings: Settings, decision
 # ---------------------------------------------------------------------------
 # Layer 1: the authentication middleware (pure ASGI — never buffers a body)
 # ---------------------------------------------------------------------------
+
+
+def _query_key_response_send(send: Callable) -> Callable:
+    """Wrap ``send`` so a response authenticated by ``?key=`` cannot leak it.
+
+    The credential was in the URL, so no cache may keep the response
+    (``Cache-Control: no-store``) and no outbound link may reveal the URL
+    (``Referrer-Policy: no-referrer``).  Upstream's values are REPLACED rather
+    than duplicated: two conflicting Cache-Control headers are worse than one.
+    """
+
+    async def wrapped(message: dict) -> None:
+        if message["type"] == "http.response.start":
+            headers = [
+                (name, value)
+                for name, value in message.get("headers", [])
+                if name.lower() not in (b"cache-control", b"referrer-policy")
+            ]
+            headers.append((b"cache-control", b"no-store"))
+            headers.append((b"referrer-policy", b"no-referrer"))
+            message = {**message, "headers": headers}
+        await send(message)
+
+    return wrapped
 
 
 class AuthMiddleware:
@@ -532,6 +589,10 @@ class AuthMiddleware:
         query_string = scope.get("query_string", b"")
         next_path = path + (f"?{query_string.decode('latin-1')}" if query_string else "")
         headers = scope.get("headers", [])
+        # The peer address from the CONNECTION, never X-Forwarded-For (forgeable):
+        # it keys the failed-attempt throttle.
+        client = scope.get("client") or ("unknown", 0)
+        client_host = str(client[0] or "unknown")
         decision = await _run_blocking(
             self.authenticator.authenticate,
             method=scope.get("method", "GET"),
@@ -540,10 +601,16 @@ class AuthMiddleware:
             query_string=query_string,
             cookies=parse_cookies(headers),
             next_path=next_path,
+            client_host=client_host,
         )
         if decision.allowed:
             scope.setdefault("state", {})["gate_auth"] = decision
-            await self.app(scope, receive, send)
+            if decision.via_query_key:
+                # The credential travelled in the URL: keep the response out of
+                # every cache and stop the URL leaking through a referrer.
+                await self.app(scope, receive, _query_key_response_send(send))
+            else:
+                await self.app(scope, receive, send)
             return
         logger.info(
             "denied %s %s: %s (status %s)",
@@ -916,16 +983,17 @@ def _clear_cookie(name: str, *, secure: bool | None = None) -> str:
     return value
 
 
-def _key_cookie_header(settings: Settings, value: str) -> str:
+def _key_cookie_header(settings: Settings, token: str) -> str:
     """``Set-Cookie`` for the login-form session.
 
-    HttpOnly (page JS never sees the key), SameSite=Lax, and Secure by default.
-    The VALUE is percent-encoded so an admin key containing ``;``, spaces or
-    non-ASCII can never break the header; the read path decodes it again.
+    HttpOnly (page JS never sees the credential), SameSite=Lax, and Secure by
+    default.  The VALUE is a SIGNED SESSION TOKEN (``v1.<issued_at>.<mac>``):
+    base64url and dots only, so it is always cookie-safe — and it is NOT the
+    admin key, so a stolen cookie can never be replayed as one.
     """
     name = settings.key_cookie_name
     parts = [
-        f"{name}={quote(value, safe='')}",
+        f"{name}={token}",
         "Path=/",
         "HttpOnly",
         "SameSite=Lax",
@@ -1209,11 +1277,15 @@ def _make_key_login(settings: Settings, authenticator: Authenticator):
 
         Public by design: it IS the way in.  The submitted value is compared
         with the SAME constant-time path as every other credential, is never
-        logged, and a failure returns the page again with no cookie set.
+        logged, and a failure returns the page again with no cookie set.  A
+        failed attempt feeds the per-client-host throttle that also guards the
+        header channels, and an accepted one mints a signed session TOKEN —
+        the cookie never contains the key.
         """
         if not authenticator.configured():
+            reason = "audience-missing" if authenticator.oidc_audience_missing else "unconfigured"
             return Response(
-                _denial_body(settings, AuthDecision(False, status=503)),
+                _denial_body(settings, AuthDecision(False, status=503, reason=reason)),
                 status_code=503,
                 media_type="text/html",
             )
@@ -1222,6 +1294,7 @@ def _make_key_login(settings: Settings, authenticator: Authenticator):
         # deployment may legitimately have no key at all).
         sso_available = authenticator.oidc_login_enabled
         key_available = authenticator.admin_keys.configured()
+        client_host = request.client.host if request.client else "unknown"
         next_path = safe_next_path(request.query_params.get("next", "/"))
         # A failed round trip comes back here with sso=error (see _sso_failed):
         # say so instead of showing a blank page as if nothing happened.
@@ -1241,6 +1314,30 @@ def _make_key_login(settings: Settings, authenticator: Authenticator):
                     key_available=key_available,
                     error=sso_error,
                 ),
+                media_type="text/html",
+            )
+
+        # Throttle BEFORE touching the submitted value: five failures from one
+        # address refuse the next attempt (429 + Retry-After) with an
+        # exponential backoff capped at 5 minutes.  The GET page above stays
+        # reachable, so a locked-out human still sees the form and the reason.
+        retry_after = authenticator.login_throttle.retry_after(client_host)
+        if retry_after:
+            logger.warning(
+                "admin-key sign-in from %s is throttled — answering 429 (retry after %ss)",
+                client_host,
+                retry_after,
+            )
+            return Response(
+                _login_page(
+                    settings,
+                    next_path=next_path,
+                    sso_available=sso_available,
+                    key_available=key_available,
+                    error=f"Too many failed attempts — try again in about {retry_after} seconds.",
+                ),
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
                 media_type="text/html",
             )
 
@@ -1266,11 +1363,15 @@ def _make_key_login(settings: Settings, authenticator: Authenticator):
         # that ended the command's output. Failing on that reads as "wrong key".
         submitted = form.get("key", "").strip()
         if authenticator.admin_key_matches(submitted):
+            authenticator.login_throttle.record_success(client_host)
+            # Mint the STATELESS SIGNED SESSION TOKEN for the cookie: the value
+            # that just verified is the key, so no second file read is needed.
+            token = session_token(submitted, int(time.time()))
             logger.info("admin-key sign-in succeeded — issuing the HttpOnly session cookie")
             response = RedirectResponse(next_path, status_code=303)
-            response.headers.append("set-cookie", _key_cookie_header(settings, submitted))
+            response.headers.append("set-cookie", _key_cookie_header(settings, token))
             return response
-        client_host = request.client.host if request.client else "unknown"
+        authenticator.login_throttle.record_failure(client_host)
         logger.warning(
             "admin-key sign-in FAILED from %s — the submitted value is never logged",
             client_host,

@@ -98,9 +98,11 @@ echo "    mcp  image: ${MCP_REF}"
 # 1. bump
 # ---------------------------------------------------------------------------
 echo "==> Bumping chart version and chart-side image refs"
-BUMP_CHECK=""
-if [ "$DRY_RUN" -eq 1 ]; then BUMP_CHECK="--check"; fi
-python3 - "$VERSION" "$REGISTRY" "$TAG" $BUMP_CHECK <<'PYBUMP'
+# An empty array expands to nothing under "${BUMP_ARGS[@]}" even with set -u
+# (bash >= 4.4), so no unquoted expansion is ever needed here.
+BUMP_ARGS=()
+if [ "$DRY_RUN" -eq 1 ]; then BUMP_ARGS=(--check); fi
+python3 - "$VERSION" "$REGISTRY" "$TAG" "${BUMP_ARGS[@]}" <<'PYBUMP'
 import re, sys, pathlib
 
 version, registry, tag = sys.argv[1], sys.argv[2], sys.argv[3]

@@ -175,7 +175,8 @@ ui:
       cpu: 50m
       memory: 64Mi
     limits:
-      cpu: 250m
+      # Integral on purpose: a fractional limit is a per-100ms CFS throttle; the 50m request is the reservation.
+      cpu: "1"
       memory: 256Mi
   serviceAccount:
     create: true

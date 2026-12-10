@@ -102,6 +102,7 @@
     </div>
 
     <div class="mlis-controls">
+      <button id="pm-new-btn" type="button" disabled>New packaged model</button>
       <button id="pm-refresh" type="button" class="secondary-btn">Refresh</button>
       {% if mlis_url %}
       <a id="pm-link" class="mlis-link" href="{{ mlis_url }}" target="_blank" rel="noopener noreferrer"
@@ -140,6 +141,112 @@
       </thead>
       <tbody></tbody>
     </table>
+
+    <div id="pm-new-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="pm-new-title">
+      <div class="modal-backdrop"></div>
+      <div class="modal-panel modal-wide pm-new-panel">
+        <div class="modal-header">
+          <span id="pm-new-title">New packaged model</span>
+          <button class="modal-close" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body-scroll">
+          <p class="hint">
+            Saving writes the recipe into the AIOLI <code>packaged_models</code> table itself —
+            MLIS never sees the call. It runs the rule the Model Catalog push already implements:
+            a new name lands as <strong>v1</strong>, an existing name with a different recipe lands
+            as <strong>max(version)+1</strong>, and an identical recipe is reported with nothing
+            written. MLIS writes must be enabled on this deployment.
+          </p>
+          <div class="form-grid">
+            <label class="full-width">
+              <span>Model Catalog entry (optional - prefills the fields below)</span>
+              <select id="pm-new-catalog">
+                <option value="">Loading catalog...</option>
+              </select>
+            </label>
+            <label>
+              <span>Name *</span>
+              <input id="pm-new-name" required maxlength="63" placeholder="qwen3.8-27b">
+              <small id="pm-new-name-hint" class="field-note"></small>
+            </label>
+            <label>
+              <span>Image *</span>
+              <input id="pm-new-image" placeholder="registry/repo:tag">
+            </label>
+            <label class="full-width">
+              <span>Description</span>
+              <textarea id="pm-new-description" rows="2"></textarea>
+            </label>
+            <label class="full-width">
+              <span>URI</span>
+              <input id="pm-new-uri" placeholder="pvc://... or s3://...">
+            </label>
+            <label>
+              <span>Registry</span>
+              <input id="pm-new-registry">
+            </label>
+            <label>
+              <span>Project</span>
+              <input id="pm-new-project" placeholder="user-...">
+              <small class="field-note">Leave empty to use the deployment default (catalog.defaultProject).</small>
+            </label>
+            <label>
+              <span>Model format</span>
+              <input id="pm-new-format" placeholder="vllm">
+            </label>
+            <label>
+              <span>GPU type</span>
+              <input id="pm-new-gpu-type" placeholder="h200">
+            </label>
+            <label>
+              <span>Request CPU</span>
+              <input id="pm-new-request-cpu" placeholder="2">
+            </label>
+            <label>
+              <span>Request memory</span>
+              <input id="pm-new-request-memory" placeholder="16Gi">
+            </label>
+            <label>
+              <span>Request GPU</span>
+              <input id="pm-new-request-gpu" placeholder="4">
+            </label>
+            <label>
+              <span>Limit CPU</span>
+              <input id="pm-new-limit-cpu" placeholder="4">
+            </label>
+            <label>
+              <span>Limit memory</span>
+              <input id="pm-new-limit-memory" placeholder="32Gi">
+            </label>
+            <label>
+              <span>Limit GPU</span>
+              <input id="pm-new-limit-gpu" placeholder="4">
+            </label>
+            <label class="full-width">
+              <span>Arguments (one per line)</span>
+              <textarea id="pm-new-args" rows="4"></textarea>
+            </label>
+            <label class="full-width">
+              <span>Environment (KEY=VALUE per line)</span>
+              <textarea id="pm-new-env" rows="3"></textarea>
+            </label>
+            <label class="checkbox-label full-width">
+              <input id="pm-new-caching" type="checkbox">
+              <span>Caching enabled</span>
+            </label>
+          </div>
+          <p class="field-note">
+            The name is the identity: a rename is a different model, and the version is assigned
+            on save, never typed.
+          </p>
+          <p id="pm-new-error" class="md-modal-error" role="alert" hidden></p>
+        </div>
+        <div class="md-modal-actions">
+          <button type="button" id="pm-new-cancel" class="secondary-btn">Cancel</button>
+          <button type="button" id="pm-new-go">Create model</button>
+        </div>
+      </div>
+    </div>
 
     <div id="pm-edit-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="pm-edit-title">
       <div class="modal-backdrop"></div>

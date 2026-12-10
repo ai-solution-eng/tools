@@ -58,17 +58,40 @@ kubectl get secret seaweedfs-filer-gate -n seaweedfs \
 | Form | When | Example |
 |---|---|---|
 | HTTP Basic | any method; **any username**, password = the key | `curl -u admin:$KEY https://seaweedfs.<domain>/` |
-| Session cookie | set by `POST /__gate/login` after the key is entered; `HttpOnly`, `SameSite=Lax`, lifetime `filerGate.auth.sessionMaxAgeSeconds` | browsing after one key entry |
+| Session cookie | a signed session token (`v1.<issued_at>.<mac>`, HMAC-SHA256 keyed by the admin key) set by `POST /__gate/login`; `HttpOnly`, `SameSite=Lax`, lifetime `filerGate.auth.sessionMaxAgeSeconds` | browsing after one key entry |
 | `Authorization: Bearer <key>` | any method | `curl -H "Authorization: Bearer $KEY" …` |
 | `?key=<key>` | `mode: key`, `GET` only | `curl "https://seaweedfs.<domain>/buckets?key=$KEY"` |
 
 In `key` mode, a browser `GET` with no credential is redirected to **`/__gate/login`** — a small branded page with one field for the admin key — which on success plants an `HttpOnly` session cookie and sends the browser back to where it was going. Every other client still gets **401** with `WWW-Authenticate: Basic realm="SeaweedFS"` (so `curl`, probes and scripts keep a machine-checkable contract), and the browser's native dialog remains the fallback if someone cancels the page. The cookie exists because the key arrives in a form body rather than an `Authorization` header: a proxy in front that rewrites `Authorization` cannot break it. A wrong key and no key are the same answer — the gate does not disclose which. (In `oidc` mode a browser navigation with no credential — or with a session cookie that no longer verifies — lands on that same page, where the SSO button is the primary way in and the admin-key form is folded under `Use the admin key instead` (§ 3); a `GET` that is not a navigation (`curl`, a script) is redirected to `/oauth/login` instead, and a verified token outside `adminGroups` is `403`. The admin key is still accepted on every method.)
+
+**The cookie is a signed session token, not the key.** `POST /__gate/login` mints `v1.<issued_at>.<mac>` (`session_token`, `gate/src/filer_gate/auth.py`), where `mac = base64url(HMAC-SHA256(admin_key, "gate-session|v1|<issued_at>"))` without padding; the cookie value is that string, never the key. Consequences, all deliberate:
+
+- **A leaked cookie yields no credential.** There is no key material in the cookie and none can be derived from it — the MAC only proves the token was minted by this deployment's key;
+- **the token expires on its own** from `filerGate.auth.sessionMaxAgeSeconds` (`GATE_KEY_COOKIE_MAX_AGE`, minimum 60): `verify_session_token` refuses a token older than that, and never accepts one from the future;
+- **rotating the admin key revokes every live session at once**, because the key IS the HMAC key — the one revocation event the gate already guarantees via the mounted Secret;
+- **cookies issued before the signed-token change simply stop verifying** — one re-login after the upgrade, no migration;
+- **there is no server-side session store** — any replica can verify any token, which is what keeps the gate stateless across pods.
 
 **Why a file and not an env var.** The kubelet refreshes a mounted Secret in place, so a rotated key reaches a running gate pod on the next request, with no restart. `GATE_ADMIN_KEY` (inline env) exists as a fallback and is never unioned with the file: env is a process-start snapshot, so a key *removed* from the Secret would otherwise keep authenticating.
 
 **What the admin key is not.** It is not a user identity. The gate reports the caller as `admin`, there is no per-user attribution, and anything the filer UI can do (upload, download, delete) is available to it. One key for the whole store is the deliberate simplification; per-user browser identities are the `oidc` posture.
 
 **In a policy deployment it is also the break-glass path above the policy.** The key bypasses the identity policy entirely, and the check runs before the policy document is loaded (§ 3a) — that is what keeps a broken policy from locking the operator out.
+
+### Sign-in hardening knobs
+
+The admin key is one secret shared by every automation client, so the rough edges of *how* it is presented are tightened behind three knobs and one default. All of them are read from the environment; as of this writing **the chart does not render them and ships no value for them** — the gate's built-in defaults below apply until chart wiring lands (the helm follow-up is queued with the next packaging wave). `GATE_KEY_COOKIE_MAX_AGE` is the exception: it is chart-wired (`filerGate.auth.sessionMaxAgeSeconds`).
+
+| Knob | Default (gate built-in) | What it does |
+|---|---|---|
+| `GATE_ALLOW_QUERY_KEY` | `on` | Keep honouring the legacy `?key=<key>` channel on `GET` — `mode: key` only, regardless of this setting (`include_query=self.settings.auth_mode == AUTH_MODE_KEY and self.settings.allow_query_key`, `gate/src/filer_gate/auth.py`). Set `false` to close it: the parameter is then **ignored entirely** (and still stripped before the filer ever sees it). Responses authenticated this way carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, the credential is stripped before proxying **regardless of this knob**, and no cache may keep the response (`_query_key_response_send`, `gate/src/filer_gate/app.py`). |
+| `GATE_LOGIN_MAX_ATTEMPTS` | `5` | Failed admin-key attempts from ONE client host inside a 60 s window. Over the limit the host gets **429 + `Retry-After`**; every further failure doubles the refusal up to a **5-minute** cap (`LoginThrottle`, `gate/src/filer_gate/auth.py`; the same limiter guards the login form and the header channels — Bearer, Basic and `?key=` share one table). Keyed by the ASGI peer address, never `X-Forwarded-For`. A correct credential clears the host. **A live signed session is honoured even while the host is throttled**, so one guessing client at a shared ingress address cannot lock out already-signed-in browsers; an expired/invalid cookie does NOT feed the throttle (it is an ordinary stale session, not a guess). The login form itself stays reachable so a locked-out human still sees the reason. |
+| `GATE_BREAK_GLASS_USERNAME` | empty = any username | When set, HTTP Basic break-glass requires this exact username (constant-time compare) and refuses every other; `Bearer` and the session cookie are unaffected (no username to pin). Setting it also makes the audit line's principal unambiguous. |
+| `GATE_KEY_COOKIE_MAX_AGE` | `43200` (12 h) | Session-cookie lifetime = the signed token's lifetime (§ 2, above). Minimum 60. |
+
+**Break-glass use is audited.** Every ACCEPTED admin-key credential logs one line with the method, the Basic username (or `-`), the client host and the path — never the key (`_audit_admin_key_use`, `gate/src/filer_gate/auth.py`). In `oidc` mode the line is **INFO** (break-glass bypasses the IdP, so every use must be visible); in `key` mode the same key is the *primary* credential, so the line is **DEBUG** to avoid an INFO per asset. A live session token that passes is audited the same way.
+
+**429 is a refusal, not a lockout.** Throttled hosts get the page `429 — too many attempts` with `Retry-After` (the header channel answers with the same status plus the header). The counter clears on a correct credential; it does not survive a correct one.
 
 ---
 
@@ -85,7 +108,7 @@ In `oidc` mode the gate is an OIDC **client** of the Keycloak `UA` realm. The br
 | Value | Default | Meaning |
 |---|---|---|
 | `filerGate.auth.oidc.issuer` | `""` | realm issuer URL, e.g. `https://keycloak.<domain>/realms/UA`. **Required** in this mode; every token's `iss` is compared against it |
-| `filerGate.auth.oidc.audience` | `ua` | expected token audience. **Set this deployment's own client id where possible** — `ua` is a shared platform client, so a token minted for any other `ua` app would also authenticate here |
+| `filerGate.auth.oidc.audience` | `ua` | expected token audience. **Set this deployment's own client id where possible** — `ua` is a shared platform client, so a token minted for any other `ua` app would also authenticate here. Rendered empty, the gate refuses to serve (503) rather than fall back to `ua` — see below |
 | `filerGate.auth.oidc.jwksUrl` | `""` | optional explicit JWKS URL; empty derives it from the issuer |
 | `filerGate.auth.oidc.groupsClaim` | `groups` | the claim carrying group membership |
 | `filerGate.auth.oidc.adminGroups` | `[]` | groups allowed through. **Required** in this mode — unless `identityPolicy.enabled` admits users from the policy instead (§ 3a), in which case it is not consulted and may be empty |
@@ -96,6 +119,8 @@ In `oidc` mode the gate is an OIDC **client** of the Keycloak `UA` realm. The br
 | `filerGate.auth.oidc.sso.tokenEndpoint` | `""` | explicit token endpoint — the one the **gate pod** calls; set alone it pins just the server-side exchange |
 | `filerGate.auth.oidc.sso.redirectUri` | `""` | empty derives `https://<ezua.virtualService.endpoint>/oauth/oidc/callback` |
 | `filerGate.auth.oidc.sso.cookieSecure` | `true` | the session cookie is HTTPS-only; leave it on |
+
+**An empty audience refuses to serve — 503, by design.** With `GATE_AUTH_MODE=oidc` and an EMPTY `FILERGATE_OIDC_AUDIENCE` (the name the vendored resolver actually reads — `{PCAI_OIDC_ENV_PREFIX}OIDC_AUDIENCE`, or plain `OIDC_AUDIENCE` without a prefix), the gate answers **503 `OIDC audience not configured`** to every request instead of falling back to the SHARED platform client id `ua` (`oidc_identity.DEFAULT_AUDIENCE`), which would accept a token minted for ANY `ua`-fronted application. The check runs before the admin key is considered, so **break-glass is blocked too** — deliberate fail-closed: a deployment that would accept foreign tokens is misconfigured regardless of the key. ONE ERROR line is logged per process naming the risk and the fix (`FILERGATE_OIDC_AUDIENCE=<this deployment's client id>`, or `filerGate.auth.oidc.audience` on the chart). The chart always renders a value (default `ua`), so a chart deployment never hits this; only a raw or hand-assembled document that empties the value does. The only reachable paths are the public ones (`/healthz`, `/readyz`, the `/oauth/*` round trip and `/__gate/login`, which answers 503 on submit) — every other request is refused, and `/__gate/status` is deliberately never public. (`Authenticator.oidc_audience_missing` + `_log_audience_refusal` + the `configured()` short-circuit, `gate/src/filer_gate/auth.py`; `oidc_audience_env_name()`, `gate/src/filer_gate/config.py`.) `oidc_identity` already exact-matches `azp` when present, so a Keycloak token carrying `azp` never relied on `ua` for reality — the audience check is the missing floor beneath it.
 
 **Authorisation is a group intersection.** A request is admitted when the token verifies (signature via JWKS, `iss`, `aud`, `exp`, RFC 9068 `typ`) **and** the token's groups claim intersects `adminGroups` — or, when the identity policy is configured, when one of its groups is a policy admin or carries a grant (§ 3a). A verified token outside those groups gets **403** — not a redirect, not a downgrade to anonymous. That distinction matters: a 403 tells the user they are authenticated but not authorised, where a 401-with-challenge would pop a basic-auth dialog they cannot satisfy.
 

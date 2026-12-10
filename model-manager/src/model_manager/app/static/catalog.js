@@ -217,13 +217,38 @@ function renderCatalog() {
       modelEl.dataset.nodeKey = mKey;
       modelEl.open = q ? true : openKeys.has(mKey);
 
+      // MODEL SUPERSEDED: a family the catalog still carries but which nobody
+      // should pick for a new deployment.  The chip is a BUTTON inside
+      // <summary>, so it has to swallow its own click -- otherwise expanding
+      // the note would also toggle the whole model node around it.
+      const superseded = model.superseded;
+      const supersededPanelId = 'superseded-' + esc(lab.name) + '-' + esc(model.key);
       const modelSummary = document.createElement('summary');
       modelSummary.className = 'tree-model-summary';
       modelSummary.innerHTML =
         '<span class="tree-model-name">' + esc(model.name) + '</span>' +
+        (superseded
+          ? '<button type="button" class="caveat-btn caveat-btn-info model-superseded-btn"' +
+              ' aria-expanded="false" aria-controls="' + supersededPanelId + '"' +
+              ' title="' + esc(superseded.hover || superseded.title) + '">' +
+              '\u24d8 ' + esc(superseded.chip) +
+            '</button>'
+          : '') +
         '<span class="tree-count">' + model.configs.length + ' config' +
           (model.configs.length === 1 ? '' : 's') + '</span>';
       modelEl.appendChild(modelSummary);
+
+      if (superseded) {
+        const note = buildModelNote(superseded, supersededPanelId);
+        modelEl.appendChild(note);
+        const chipBtn = modelSummary.querySelector('.model-superseded-btn');
+        chipBtn.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          note.hidden = !note.hidden;
+          chipBtn.setAttribute('aria-expanded', note.hidden ? 'false' : 'true');
+        });
+      }
 
       const cfgWrap = document.createElement('div');
       cfgWrap.className = 'tree-configs';
@@ -278,6 +303,25 @@ function configLabelHtml(cfg) {
     }
     return esc(part);
   }).join('<span class="cfg-sep"> \u00b7 </span>');
+}
+
+// The note attached to a MODEL node (today only "superseded").  Model-level
+// twin of the per-config caveat panel built in buildConfigRow: same markup and
+// the same .caveat-title/.caveat-body/.caveat-commands classes, so one styling
+// contract covers both and the chip reads the same wherever it appears.
+function buildModelNote(marker, panelId) {
+  const panel = document.createElement('div');
+  panel.className = 'tree-model-note';
+  panel.id = panelId;
+  panel.hidden = true;
+  const commands = (marker.commands || []).map(cmd =>
+    '<li><span class="caveat-cmd-label">' + esc(cmd.label) + '</span>' +
+    '<code>' + esc(cmd.command) + '</code></li>').join('');
+  panel.innerHTML =
+    '<p class="caveat-title">' + esc(marker.title) + '</p>' +
+    '<p class="caveat-body">' + esc(marker.body) + '</p>' +
+    (commands ? '<ul class="caveat-commands">' + commands + '</ul>' : '');
+  return panel;
 }
 
 // One configuration leaf: select box, label, and the actions that were

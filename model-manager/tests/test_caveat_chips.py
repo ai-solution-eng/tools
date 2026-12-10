@@ -9,7 +9,10 @@ table, a CUDA 13 unit.  The contract these tests pin:
   * the chip hover text is the caveat's own one-line summary;
   * a click expands THAT caveat's panel (aria-controls points at its id);
   * a caveat that names an external procedure carries a real, safely-targeted
-    link -- and the huge-pages link points at a document that exists here.
+    link -- and the huge-pages link points at a document that exists here;
+  * a SUPERSEDED model family carries ONE marker on its MODEL node (never one
+    per configuration), derived like the caveats so it reaches catalogs that
+    already hold the entry and never rides into the Push-to-MLIS payload.
 
 Static substring checks cover catalog.js and style.css, the same way
 test_mlis_link.py and test_gpu_count_filter.py cover their UI contract.
@@ -31,10 +34,13 @@ sys.path.insert(0, str(REPO / "src" / "model_manager"))
 
 from app.catalog import (  # noqa: E402
     HUGE_PAGES_DOC_URL,
+    SUPERSEDED_MODELS,
+    Catalog,
     entry_caveats,
     entry_engram_host_table,
     entry_mooncake_l3_unsupported,
     entry_requires_cuda13,
+    entry_superseded,
 )
 
 STATIC = REPO / "src" / "model_manager" / "app" / "static"
@@ -258,3 +264,102 @@ def test_info_caveat_is_the_only_kind_that_is_not_a_warning():
     """kind defaults to a warning; only an explicitly-marked note renders green."""
     for entry, caveat in _seed_caveats():
         assert caveat.get("kind", "warn") in {"warn", "info"}, caveat["id"]
+
+
+# ---- MODEL SUPERSEDED: one marker on the model, not one chip per config ----
+
+
+def _catalog(entries):
+    """Build a Catalog over an explicit entry list (no disk, no seed merge)."""
+    cat = Catalog.__new__(Catalog)
+    cat.entries = entries
+    return cat
+
+
+def _models(entries=None):
+    tree = _catalog(SEED if entries is None else entries).tree()
+    return {model["key"]: model for lab in tree for model in lab["models"]}
+
+
+def test_superseded_family_carries_a_marker_on_its_model_node():
+    """The 03-2026 family is kept on purpose; the marker is what stops someone
+    picking it for a new deployment."""
+    marker = _models()["cohere-transcribe-03-2026"]["superseded"]
+    assert marker["by"] == "cohere-transcribe-2.0"
+    assert marker["since"] == "2026-12-09"
+    for field in ("chip", "title", "hover", "body"):
+        assert marker[field], field
+    # It renders as a button chip, so its label has to stay short.
+    assert len(marker["chip"]) <= 24, marker["chip"]
+    # ... and it carries something to CHECK, not just a label.
+    assert marker["commands"]
+    for command in marker["commands"]:
+        assert command["label"] and command["command"]
+
+
+def test_only_superseded_families_are_marked():
+    """A marker on everything is a marker on nothing."""
+    marked = {key for key, model in _models().items() if model["superseded"]}
+    assert marked == set(SUPERSEDED_MODELS)
+
+
+def test_every_successor_is_a_model_the_catalog_actually_carries():
+    """A "by" naming no row sends the user to a model they cannot deploy."""
+    keys = set(_models())
+    for family, record in SUPERSEDED_MODELS.items():
+        assert family in keys, family
+        assert record["by"] in keys, f"{family} -> {record['by']}: no such model node"
+
+
+def test_superseded_marker_is_derived_from_the_family_and_never_stored():
+    """Any configuration of the family is marked -- hand-cloned rows included --
+    and nothing had to be authored into the entry, which the seed merge could
+    not deliver to a catalog that already holds it."""
+    cloned = {
+        "catalog_id": "hand-cloned-1",
+        "name": "cohere-03-2026-copy",
+        "uri": "pvc://models-pvc/large-models/CohereLabs/cohere-transcribe-03-2026?containerPath=/mnt/models",
+    }
+    assert entry_superseded(cloned)["by"] == "cohere-transcribe-2.0"
+    assert entry_superseded({"name": "Qwen3.8-27B"}) is None
+    for model in _models().values():
+        for cfg in model["configs"]:
+            assert "superseded" not in cfg["entry"]
+
+
+def test_current_rows_of_a_superseded_family_do_not_get_a_config_chip():
+    """The marker is the MODEL's; repeating it on every leaf would say the same
+    thing N times and bury the per-config caveats."""
+    for model in _models().values():
+        if not model["superseded"]:
+            continue
+        for cfg in model["configs"]:
+            assert "superseded" not in {c["id"] for c in cfg["caveats"]}
+
+
+def test_superseded_chip_swallows_its_own_click_inside_the_summary():
+    """The chip is a BUTTON inside <summary>: without preventDefault a click
+    expands the note AND toggles the model node around it."""
+    js = _read(STATIC / "catalog.js")
+    assert "model-superseded-btn" in js
+    assert "buildModelNote(superseded, supersededPanelId)" in js
+    assert "ev.preventDefault();" in js
+    assert "ev.stopPropagation();" in js
+    # It is a pointer to the current row, not a hazard: information styling.
+    assert 'class="caveat-btn caveat-btn-info model-superseded-btn"' in js
+    css = _read(STATIC / "style.css")
+    assert ".model-superseded-btn {" in css
+    assert ".tree-model-note {" in css
+
+
+def test_api_serves_the_marker_on_the_model_node_not_in_the_entry(client):
+    """The chip is client-side, so the marker has to survive the JSON hop -- and
+    must stay out of the entry, which is what a push sends to MLIS."""
+    data = client.get("/api/catalog").json()
+    models = {model["key"]: model for lab in data["tree"] for model in lab["models"]}
+    assert models["cohere-transcribe-03-2026"]["superseded"]["by"] == "cohere-transcribe-2.0"
+    assert models["cohere-transcribe-2.0"]["superseded"] is None
+    for lab in data["tree"]:
+        for model in lab["models"]:
+            for cfg in model["configs"]:
+                assert "superseded" not in cfg["entry"]

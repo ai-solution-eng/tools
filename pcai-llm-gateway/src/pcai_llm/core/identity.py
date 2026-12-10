@@ -472,14 +472,13 @@ def _validate_token_authorized(claims_out: dict[str, Any], token: str, kid: str 
     except jwt.MissingRequiredClaimError as exc:
         if not audience or exc.claim != "aud":
             raise
-        # aud-missing only: the Keycloak azp posture. Check the unverified
-        # azp FIRST (cheap; a mismatch is a refusal without the re-decode)
-        # — but the SECURITY decision rides the re-decode below, which
-        # still verifies signature/issuer/exp under the same key.
-        unverified = jwt.decode(token, options={"verify_signature": False})
-        if unverified.get("azp") != audience:
-            # not addressed to us (or no azp) — the original error stands
-            raise
+        # aud-missing only: the Keycloak azp posture. Re-decode ONCE with the
+        # audience check unpinned — signature, issuer and exp/iat are STILL
+        # verified under the same pinned key — then enforce the azp match on
+        # those VERIFIED claims. There is deliberately no unverified decode of
+        # the token anywhere in this path: the azp that decides acceptance is
+        # the signed one, so a forged azp can only refuse, never widen
+        # acceptance. (A mismatching azp refuses below.)
         claims_out.update(
             jwt.decode(token, audience=None, options=base_options, **decode_kwargs)  # type: ignore[arg-type]
         )

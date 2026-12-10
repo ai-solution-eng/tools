@@ -61,6 +61,12 @@ log = logging.getLogger(__name__)
 DEFAULT_API_URL = "http://aioli-master-service-hpe-mlis.mlis.svc.cluster.local:8080"
 API_PREFIX = "/api/v1"
 
+# MLIS identity defaults.  "caller" forwards the caller's own bearer token;
+# the second is the KEY NAME inside the configured Secret ("AUTH_TOKEN").
+# Both are configuration names, never credential material.
+DEFAULT_IDENTITY = "caller"
+DEFAULT_AUTH_KEY = "AUTH_TOKEN"
+
 # Cap on the upstream error text we echo back.  MLIS returns JSON error bodies
 # and a stack-trace-ish message can be long; the UI shows it verbatim, so it
 # must stay readable and must never become an amplification vector.
@@ -129,10 +135,10 @@ class MlisConfig:
     verify_tls: bool = True
     timeout: float = 15.0
     writes_enabled: bool = False
-    token_source: str = "caller"
+    token_source: str = DEFAULT_IDENTITY
     token_secret_name: str = ""
     token_secret_namespace: str = ""
-    token_secret_key: str = "AUTH_TOKEN"
+    token_secret_key: str = DEFAULT_AUTH_KEY
     # Optional SECOND identity, used for reads only.  A unit whose MLIS scopes
     # GET /deployments to the caller's project membership shows an operator
     # nothing outside their own projects; a service token here fixes the view
@@ -140,7 +146,7 @@ class MlisConfig:
     # still names the person who asked for the change.
     read_token_secret_name: str = ""
     read_token_secret_namespace: str = ""
-    read_token_secret_key: str = "AUTH_TOKEN"
+    read_token_secret_key: str = DEFAULT_AUTH_KEY
 
     @property
     def read_token_configured(self) -> bool:
@@ -171,9 +177,9 @@ class MlisConfig:
             timeout = 15.0
         if timeout <= 0:
             timeout = 15.0
-        token_source = get("MLIS_TOKEN_SOURCE", "caller").lower()
+        token_source = get("MLIS_TOKEN_SOURCE", DEFAULT_IDENTITY).lower()
         if token_source not in ("caller", "secret"):
-            token_source = "caller"
+            token_source = DEFAULT_IDENTITY
         return cls(
             enabled=parse_bool(get("MLIS_ENABLED", "true"), True),
             api_url=resolve_api_url(get("MLIS_API_URL", DEFAULT_API_URL)),
@@ -183,10 +189,10 @@ class MlisConfig:
             token_source=token_source,
             token_secret_name=get("MLIS_TOKEN_SECRET_NAME"),
             token_secret_namespace=get("MLIS_TOKEN_SECRET_NAMESPACE"),
-            token_secret_key=get("MLIS_TOKEN_SECRET_KEY", "AUTH_TOKEN") or "AUTH_TOKEN",
+            token_secret_key=get("MLIS_TOKEN_SECRET_KEY", DEFAULT_AUTH_KEY) or DEFAULT_AUTH_KEY,
             read_token_secret_name=get("MLIS_READ_TOKEN_SECRET_NAME"),
             read_token_secret_namespace=get("MLIS_READ_TOKEN_SECRET_NAMESPACE"),
-            read_token_secret_key=get("MLIS_READ_TOKEN_SECRET_KEY", "AUTH_TOKEN") or "AUTH_TOKEN",
+            read_token_secret_key=get("MLIS_READ_TOKEN_SECRET_KEY", DEFAULT_AUTH_KEY) or DEFAULT_AUTH_KEY,
         )
 
 

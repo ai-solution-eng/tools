@@ -266,6 +266,10 @@ class FakeCursor:
 
     def execute(self, sql, params=None):
         self.queries.append(sql)
+        if "current_setting('is_superuser')" in sql:
+            # db.py's least-privilege write guard probes the role before writing.
+            self._rows = [("off",)]
+            return
         if sql.lstrip().startswith("SELECT"):
             # Serve the row in the order the SQL actually asked for, so a drift
             # between the SELECT string and EXISTING_COLUMNS cannot pass here.

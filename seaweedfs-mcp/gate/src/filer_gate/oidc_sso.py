@@ -33,6 +33,15 @@ Design notes:
   provider's ``.well-known/openid-configuration`` document (cached with a
   TTL, negative-cached on failure); explicit env overrides win when an IdP
   is not Keycloak-shaped.
+* **Outbound URL guard** (SSRF hardening, audit 2026-12-10): every URL the
+  SERVER fetches (discovery, token exchange) passes a fail-closed scheme
+  guard (https, or plain http only to loopback / RFC 1918 / fc00::/7 /
+  in-cluster name suffixes — link-local 169.254/16 refused) and, when
+  ``{PREFIX}OIDC_URL_HOST_ALLOWLIST`` is set, a host allowlist check
+  (set-but-blank refuses every fetch).  A violation is a refused fetch
+  (inert SSO), never a dialed URL, and redirects are never followed.  The
+  browser-facing authorization URL is never fetched by this process and is
+  not guarded.
 * **No token material in logs or pages**: the cookie is HttpOnly (page JS
   never sees it), errors are reason-coded, and the whoami endpoint reports
   identity/datasets only.
@@ -40,7 +49,11 @@ Design notes:
   the D21 issuer (``{PREFIX}_OIDC_ISSUER``), every route 404s and no cookie is
   ever accepted — the deployment is byte-identical to pre-D22.
 
-Shared from pcai_utils (hardlink mesh — identical bytes in every consumer); stdlib-only; it never logs token material.
+Canonical copy: pcai_utils/oidc_sso.py — this tree is a delivery copy.
+The 2026-12 AEGIS hardening in this file is LOCAL and not yet promoted:
+promote upstream, then relink (the hardlink is currently detached, so this
+file is no longer byte-identical to the canonical copy).  stdlib-only; it
+never logs token material.
 """
 
 from __future__ import annotations
@@ -58,6 +71,16 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 
+# The only pcai_utils siblings this module may import by name: a fixed
+# internal list, NOT env/user input.  A name outside it raises ImportError
+# (fail closed) before any import is attempted — every call site in this
+# module passes a literal from this list (non-literal-import hardening,
+# audit 2026-12-10).  "oidc_sso" is this module itself: importing it back
+# is idempotent (the same sys.modules entry) and the fleet's own test file
+# does exactly that.
+_SIBLING_ALLOWLIST = frozenset({"oidc_identity", "oidc_sso"})
+
+
 def _sibling(mod_name: str):
     """Import a pcai_utils sibling module from wherever THIS file was imported.
 
@@ -66,11 +89,18 @@ def _sibling(mod_name: str):
     pcai_utils itself there is no package at all.  Resolve against
     ``__package__`` first (both packaged cases), then fall back to a bare
     import from this file's own directory.
+
+    Only names in :data:`_SIBLING_ALLOWLIST` are importable: anything else
+    raises ImportError (fail closed) before any import is attempted — the
+    module name is a fixed internal constant in every call site, never
+    env/user input (non-literal-import hardening, audit 2026-12-10).
     """
     import importlib as _importlib
     import sys as _sys
     from pathlib import Path as _Path
 
+    if mod_name not in _SIBLING_ALLOWLIST:
+        raise ImportError(f"refusing to import {mod_name!r}: not an allowed pcai_utils sibling")
     if __package__:
         try:
             return _importlib.import_module(f"{__package__}.{mod_name}")
@@ -113,6 +143,10 @@ FETCH_TIMEOUT_ENV = _env_name("OIDC_SSO_FETCH_TIMEOUT_SECONDS")
 # The D21 resolver's issuer name (oidc_identity owns the variable; this is
 # the discovery default's read of it, kept in sync by the same prefix).
 ISSUER_ENV = _env_name("OIDC_ISSUER")
+# Optional host allowlist for the discovery/token fetches (SSRF hardening,
+# audit 2026-12-10): comma-separated full hostnames or dot-prefixed
+# suffixes; see assert_fetch_url_allowed.
+URL_HOST_ALLOWLIST_ENV = _env_name("OIDC_URL_HOST_ALLOWLIST")
 
 DEFAULT_CLIENT_ID = "ua"
 DEFAULT_SCOPES = "openid profile email"
@@ -171,6 +205,14 @@ def pkce_verifier(state: str) -> str:
     it is not derivable from anything an interceptor of the code + state
     redirect holds, and it needs no server-side store — the module stays
     stateless across replicas.
+
+    Accepted residual (2026-12-10 audit, AEGIS-LLM-001): the derivation is
+    reproducible by anyone who ALREADY holds the client secret — verifier
+    compromise is client-secret compromise, and the secret must be
+    protected anyway (it is shared across replicas).  A fresh random
+    per-attempt verifier would need server-side state the fleet's
+    stateless design does not have; the derivation is deliberately
+    unchanged.
     """
     import hmac as _hmac
 
@@ -260,8 +302,34 @@ def state_cookie_name() -> str:
     return cookie_name() + STATE_COOKIE_SUFFIX
 
 
+# One-shot record of the Secure-flag opt-out warning (never per request;
+# the same set idiom as _legacy_warned above).
+_cookie_secure_warned: set[str] = set()
+_cookie_secure_warn_lock = threading.Lock()
+
+
 def cookie_secure() -> bool:
-    return _env_str(COOKIE_SECURE_ENV).lower() not in ("0", "false", "no")
+    """The SSO cookie's Secure flag: ON by default.
+
+    The ``{PREFIX}OIDC_SSO_COOKIE_SECURE`` opt-out exists for plain-HTTP
+    local development only.  When it is in effect the bearer-token cookie
+    rides cleartext HTTP, so the module warns ONCE per process (accepted
+    residual, audit 2026-12-10) instead of failing closed — a local
+    dev deployment must keep working.
+    """
+    secure = _env_str(COOKIE_SECURE_ENV).lower() not in ("0", "false", "no")
+    if not secure:
+        with _cookie_secure_warn_lock:
+            first = "cookie-secure-opt-out" not in _cookie_secure_warned
+            _cookie_secure_warned.add("cookie-secure-opt-out")
+        if first:
+            logger.warning(
+                "%s disabled the Secure flag on the SSO cookie — the bearer-token cookie "
+                "will be sent over plain HTTP and can be captured on the network; "
+                "reserve this opt-out for local development",
+                COOKIE_SECURE_ENV,
+            )
+    return secure
 
 
 def cookie_max_age() -> int:
@@ -375,6 +443,165 @@ def _is_private_target(host: str) -> bool:
     return False
 
 
+#: The EXACT address ranges plain http may reach (outbound-guard only — the
+#: D22 proxy-isolation check above keeps its broader ipaddress semantics on
+#: purpose): loopback + RFC 1918 + IPv6 ULA.  Deliberately EXCLUDES
+#: link-local (169.254.0.0/16 — the cloud metadata address), CGNAT
+#: (100.64.0.0/10) and 0.0.0.0/8, which ipaddress.is_private also accepts
+#: (cross-validation, 2026-12-10).
+_HTTP_ALLOWED_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+
+
+def _http_allowed_target(host: str) -> bool:
+    """Whether plain http to *host* is acceptable for the OUTBOUND GUARD.
+
+    Narrower than :func:`_is_private_target` on purpose (see
+    :data:`_HTTP_ALLOWED_NETS`): the guard must never hand a fetch to a
+    link-local/CGNAT/0.0.0.0/8 address, even though the proxy-isolation
+    decision may treat those as private.
+    """
+    import ipaddress
+    import socket
+
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".svc", ".svc.cluster.local", ".local")):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    nets = tuple(ipaddress.ip_network(net) for net in _HTTP_ALLOWED_NETS)
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if addr.is_loopback or any(addr in net for net in nets):
+            return True
+    return False
+
+
+def _no_redirect_handler():
+    """A urllib opener handler that refuses EVERY redirect (cross-validation,
+    2026-12-10): the guard validates only the FIRST URL, and urllib would
+    follow a 30x to whatever host the IdP names — dialing public or
+    link-local targets the guard just refused.  JWKS/discovery/token never
+    need a redirect, so one is always a misdirection; raising ValueError
+    keeps the refusal in the module's existing fail-closed error paths.
+    """
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise ValueError(f"OIDC URL rejected: HTTP {code} redirect is never followed")
+
+    return _NoRedirect()
+
+
+#: One-shot record of the set-but-blank allowlist warning (never per request;
+#: the same set idiom as _legacy_warned).
+_blank_allowlist_warned: set[str] = set()
+_blank_allowlist_warn_lock = threading.Lock()
+
+
+def _warn_blank_allowlist_once() -> None:
+    with _blank_allowlist_warn_lock:
+        first = "blank-allowlist" not in _blank_allowlist_warned
+        _blank_allowlist_warned.add("blank-allowlist")
+    if first:
+        logger.warning(
+            "%s is SET but names no hosts — every OIDC fetch is refused until it is "
+            "fixed (or cleared to re-enable the scheme-guard-only default)",
+            URL_HOST_ALLOWLIST_ENV,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Outbound URL guard (SSRF hardening, audit 2026-12-10): the discovery and
+# token URLs are env-derived, and urllib speaks file:// / ftp:// / gopher://
+# in addition to http(s).  Every fetch in this module (discovery, token
+# exchange) passes assert_fetch_url_allowed BEFORE any network work; a
+# violation raises ValueError and the module's existing fail-closed error
+# paths (the negative cache + warning in provider_config / exchange_code)
+# turn it into inert SSO — never a fetched URL.
+# ---------------------------------------------------------------------------
+
+
+def _url_host_allowlist() -> list[str] | None:
+    """The parsed ``OIDC_URL_HOST_ALLOWLIST``.
+
+    None = unset (no host narrowing).  A list = set — possibly EMPTY, which
+    is a misconfiguration: a set-but-blank value must refuse every fetch
+    (fail closed), never silently mean "no allowlist".
+    """
+    raw = _env_str(URL_HOST_ALLOWLIST_ENV)
+    if not raw:
+        return None
+    return [entry.strip().lower() for entry in raw.split(",") if entry.strip()]
+
+
+def _host_matches_allowlist(host: str, allowlist: list[str]) -> bool:
+    """True when *host* equals or is a subdomain of an allowlist entry.
+
+    An entry is a full hostname (``idp.example.com`` matches itself and
+    ``*.idp.example.com``) or a dot-prefixed suffix (``.corp.internal``).
+    """
+    host = (host or "").lower()
+    for entry in allowlist:
+        if entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry or host.endswith("." + entry):
+            return True
+    return False
+
+
+def assert_fetch_url_allowed(url: str) -> None:
+    """Fail-closed scheme + host guard for every outbound fetch in this
+    module (SSRF hardening, audit 2026-12-10).  Raises ValueError on any
+    violation — the caller's existing error path then fails closed.
+
+    * scheme: ``https`` always; ``http`` ONLY for loopback, RFC 1918,
+      IPv6 ULA (fc00::/7) or in-cluster name suffixes (localhost / .svc /
+      .svc.cluster.local / .local — the D22 in-cluster IdP convention).
+      Link-local (169.254.0.0/16, the cloud metadata address), CGNAT and
+      0.0.0.0/8 are REFUSED although ipaddress.is_private accepts them.
+      ``file://`` / ``ftp://`` / anything else is refused.
+    * host: when ``{PREFIX}OIDC_URL_HOST_ALLOWLIST`` is set, the host must
+      match one of its entries (a full hostname or a dot-prefixed suffix) —
+      the allowlist NARROWS, it never relaxes the scheme rule.  Set-but-blank
+      (e.g. ",,") is a misconfiguration: it REFUSES every fetch and warns
+      once, instead of silently disabling the narrowing.
+    * redirects are never followed (the fetch openers install
+      :func:`_no_redirect_handler`), so the guard cannot be bypassed by a
+      30x to a host this function never saw.
+    """
+    import urllib.parse
+
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"OIDC URL rejected: scheme {scheme!r} (https only, or http to a private target)")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError("OIDC URL rejected: URL carries no host")
+    allowlist = _url_host_allowlist()
+    if allowlist is not None:
+        if not allowlist:
+            _warn_blank_allowlist_once()
+            raise ValueError(f"OIDC URL rejected: {URL_HOST_ALLOWLIST_ENV} is set but names no hosts")
+        if not _host_matches_allowlist(host, allowlist):
+            raise ValueError(f"OIDC URL rejected: host {host!r} not in {URL_HOST_ALLOWLIST_ENV}")
+    if scheme == "http" and not _http_allowed_target(host):
+        # wording kept aligned with gate/tests/test_oidc_url_guard.py (integrated
+        # from the zone-C scratch suite): 'private/in-cluster only' here means
+        # loopback / RFC 1918 / fc00::/7 / in-cluster name suffixes — see the
+        # guard docstring above for the exact set.
+        raise ValueError(f"OIDC URL rejected: host {host!r} not allowed for plain http (private/in-cluster only)")
+
+
 def _urlopen(req, timeout: float):
     """urllib.urlopen with ambient-proxy isolation for private targets AND
     platform-CA trust for https (the D22 hotfix + the 2026-10 external-IdP
@@ -389,7 +616,12 @@ def _urlopen(req, timeout: float):
       handshake, still verified: no verification relaxation).
     * **Public targets**: the default opener (ambient proxy allowed — egress
       may require it), same REMOTE_CA_BUNDLE trust when configured.
+
+    Every opener installs the guard's no-redirect handler: a 30x would let
+    the IdP dial any host the URL guard never saw, so redirects are refused
+    (cross-validation, 2026-12-10).
     """
+    assert_fetch_url_allowed(req.full_url)  # SSRF guard: scheme + optional host allowlist
     import ssl
 
     target = urllib.parse.urlparse(req.full_url).hostname or ""
@@ -401,15 +633,21 @@ def _urlopen(req, timeout: float):
         except Exception:
             ssl_ctx = None
     if _is_private_target(target):
-        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        handlers: list[urllib.request.BaseHandler] = [
+            urllib.request.ProxyHandler({}),
+            _no_redirect_handler(),
+        ]
         if ssl_ctx is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
         opener = urllib.request.build_opener(*handlers)
         return opener.open(req, timeout=timeout)
     if ssl_ctx is not None:
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_ctx))
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+            _no_redirect_handler(),
+        )
         return opener.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.build_opener(_no_redirect_handler()).open(req, timeout=timeout)
 
 
 #: One-shot record of the endpoints the pin rewrote (never per request).

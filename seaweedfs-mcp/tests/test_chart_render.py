@@ -132,8 +132,9 @@ def test_admin_key_is_read_from_a_mounted_file() -> None:
     """A file (not an env value) is what makes Secret rotation restart-free."""
     gate = container(render(), "filer-gate")
     assert env_map(gate)["GATE_ADMIN_KEY_FILE"]["value"] == "/etc/filer-gate/admin-key"
-    mounts = {m["name"]: m["mountPath"] for m in gate["volumeMounts"]}
-    assert mounts["gate-secrets"] == "/etc/filer-gate"
+    mounts = {m["name"]: m for m in gate["volumeMounts"]}
+    assert mounts["gate-secrets"]["mountPath"] == "/etc/filer-gate"
+    assert mounts["gate-secrets"]["readOnly"] is True
 
 
 def test_oidc_env_is_namespaced_to_the_fleet_prefix() -> None:
@@ -160,6 +161,36 @@ def test_oidc_mode_wires_sso_and_admin_groups() -> None:
     secret_ref = env["FILERGATE_OIDC_SSO_CLIENT_SECRET"]
     assert "value" not in secret_ref, "the client secret must never be a literal"
     assert secret_ref["valueFrom"]["secretKeyRef"]["key"] == "clientSecret"
+
+
+def test_oidc_client_secret_comes_from_the_operator_supplied_secret() -> None:
+    """When the operator names an existing Secret the chart must reference it by name.
+
+    The default render falls back to the chart-managed gate Secret (lookup() keeps
+    the value stable across upgrades); an operator-supplied Secret takes over
+    wholesale: the env ref names it, and the chart-managed Secret carries no
+    clientSecret of its own.
+    """
+    docs = render(
+        "--set",
+        "filerGate.auth.mode=oidc",
+        "--set",
+        "filerGate.auth.oidc.issuer=https://keycloak.example/realms/UA",
+        "--set",
+        "filerGate.auth.oidc.adminGroups={seaweedfs-admins}",
+        "--set",
+        "filerGate.auth.oidc.sso.clientId=seaweedfs-gate",
+        "--set",
+        "filerGate.auth.oidc.sso.clientExistingSecret=corp-oidc-secret",
+        "--set",
+        "ezua.authorizationPolicy.enabled=false",
+    )
+    env = env_map(container(docs, "filer-gate"))
+    secret_ref = env["FILERGATE_OIDC_SSO_CLIENT_SECRET"]
+    assert "value" not in secret_ref, "the client secret must never be a literal"
+    assert secret_ref["valueFrom"]["secretKeyRef"]["name"] == "corp-oidc-secret"
+    gate_secret = named(docs, "Secret", "t-seaweedfs-filer-gate")
+    assert "clientSecret" not in gate_secret["stringData"]
 
 
 def test_key_mode_renders_no_oidc_variables() -> None:
@@ -196,6 +227,24 @@ def test_mcp_gets_discrete_s3_credentials() -> None:
     secret = named(docs, "Secret", "t-seaweedfs-s3-config")
     assert "accessKey" in secret["stringData"]
     assert "secretKey" in secret["stringData"]
+
+
+def test_operator_identity_secret_suppresses_the_chart_managed_s3_secret() -> None:
+    """With s3.existingConfigSecret the chart renders no Secret carrying the keys.
+
+    The default render inlines accessKey/secretKey in a chart-managed Secret
+    (kept stable across upgrades by lookup()); setting s3.existingConfigSecret
+    means the operator owns the identity Secret, and the chart must not
+    duplicate key material into release storage. That render also requires
+    mcp.s3.existingSecret (the chart cannot read flat keys out of the JSON).
+    """
+    docs = render(
+        "--set",
+        "s3.existingConfigSecret=corp-identity",
+        "--set",
+        "mcp.s3.existingSecret=corp-mcp-s3",
+    )
+    assert not [d for d in of_kind(docs, "Secret") if d["metadata"]["name"] == "t-seaweedfs-s3-config"]
 
 
 def test_mcp_api_key_is_both_env_and_file() -> None:

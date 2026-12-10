@@ -86,6 +86,19 @@ Configuration (environment variables)
   MCP_HOSTNAME            public FQDN clients use to reach /mcp (DNS-rebinding
                           Host pinning; chart-wired)
   MCP_EXTRA_ALLOWED_HOSTS extra in-cluster Host allowlist entries
+  MCP_REQUIRE_API_KEYS    mandatory-auth switch, DEFAULT ON here (this server is
+                          fleet-classified MANDATORY-auth): with no API key
+                          configured the server refuses to start and 503s every
+                          /mcp request instead of the shared module's "no keys =
+                          OPEN" development mode. Set 0/false for local dev.
+                          The chart always wires a key Secret, so the deployed
+                          server is unaffected.
+  MCP_CALLER_TRUSTED_CIDRS peers trusted to relay X-MCP-Caller attribution AND
+                          to present the oauth2-proxy forwarded access token
+                          (fail-closed: unset = no peer trusted)
+  MCP_TRUST_FORWARDED_TOKEN forwarded-token trust: "trusted" (default = only a
+                          peer in MCP_CALLER_TRUSTED_CIDRS), "any" (legacy
+                          unconditional, warns once), "none" (ignore the header)
 
 Probes (no API key required)
   /health, /healthz   liveness: static JSON, never touches S3, so a transient
@@ -144,6 +157,12 @@ AUTH_ENV_NAMES = (mcp_auth.UNIVERSAL_API_KEYS_ENV, "SEAWEEDFS_API_KEYS")
 #: bounded S3 call).
 PUBLIC_PATHS = ("/health", "/healthz", "/readyz")
 
+#: Mandatory-auth switch (see the module docstring block above).  The shared
+#: mcp_auth keeps the fleet default "no keys => OPEN"; THIS server is
+#: classified MANDATORY-auth, so the fail-closed posture is wired here, on by
+#: default, with MCP_REQUIRE_API_KEYS=0 as the local-development opt-out.
+REQUIRE_API_KEYS_ENV = mcp_auth.REQUIRE_API_KEYS_ENV
+
 #: Host-header (DNS-rebinding) protection, read once at import (fleet pattern):
 #: with neither MCP_HOSTNAME nor MCP_EXTRA_ALLOWED_HOSTS set (local dev) this
 #: is None and the SDK's implicit loopback-only protection applies; the chart
@@ -156,6 +175,16 @@ def _env_flag(name: str, default: bool = False) -> bool:
     if not raw:
         return default
     return raw not in ("0", "false", "no", "off")
+
+
+def require_api_keys() -> bool:
+    """Whether no configured key must fail closed (this server: default YES).
+
+    The shared module's fleet-wide default stays "no keys => OPEN"; a
+    MANDATORY-auth server turns that into a refusal by passing an explicit
+    require_keys to the middleware and to enforce_required_keys.
+    """
+    return _env_flag(REQUIRE_API_KEYS_ENV, True)
 
 
 #: Write tools are REGISTERED only when this is on (import-time decision, so the
@@ -636,11 +665,17 @@ class GroupAuthMiddleware(mcp_auth.ApiKeyAuthMiddleware):
         *,
         env_names: Iterable[str] = (mcp_auth.UNIVERSAL_API_KEYS_ENV,),
         public_paths: Iterable[str] = PUBLIC_PATHS,
+        require_keys: bool | None = None,
     ) -> None:
         # Materialise both iterables once: the base class consumes them too, so a
         # generator passed here would otherwise be empty by the second use.
         paths = tuple(public_paths)
-        super().__init__(app, env_names=tuple(env_names), public_paths=paths)
+        super().__init__(
+            app,
+            env_names=tuple(env_names),
+            public_paths=paths,
+            require_keys=require_keys,
+        )
         self._open_paths = frozenset(paths)
 
     async def __call__(self, scope, receive, send) -> None:
@@ -844,20 +879,42 @@ def _build_http_app(transports: Iterable[str] | None = None) -> Any:
     # the deployment key set would accept it (revocation must not increase
     # privilege). With no such document the deployment key set behaves exactly as
     # before. The resolved scope is what every tool call enforces.
+    # MANDATORY-auth posture (require_api_keys, default ON): with no key
+    # configured every /mcp request is a 503 misconfiguration rather than the
+    # shared module's OPEN development mode. The group-key path is unaffected:
+    # when that document is configured it is the gate (see GroupAuthMiddleware).
     return GroupAuthMiddleware(
         app,
         env_names=AUTH_ENV_NAMES,
         public_paths=PUBLIC_PATHS,
+        require_keys=require_api_keys(),
     )
+
+
+def _enforce_mandatory_auth() -> None:
+    """Refuse to start when this mandatory-auth server has NO key at all.
+
+    A missing API-key Secret must stop the pod, not produce a server that
+    answers every tool call OPEN. A configured group-key document is a gate of
+    its own (it is the authoritative credential source), so that deployment is
+    not keyless and is left alone. Called from BOTH HTTP entry points:
+    create_app (uvicorn --factory) and main (the console script).
+    """
+    _, group_keys = _identity_sources()
+    if group_keys.path is not None:
+        return
+    mcp_auth.enforce_required_keys(SERVER_NAME, AUTH_ENV_NAMES, require_keys=require_api_keys())
 
 
 def create_app() -> Any:
     """ASGI app factory for uvicorn --factory (streamable-HTTP transport).
 
-    Validates configuration and warns about an open (keyless) deployment before
-    the app is served, then returns the auth-wrapped app.
+    Validates configuration, enforces the mandatory-auth posture and warns about
+    an open (keyless) deployment before the app is served, then returns the
+    auth-wrapped app.
     """
     get_store()
+    _enforce_mandatory_auth()
     _warn_auth_posture()
     _warn_identity_posture()
     return _build_http_app({"streamable-http"})
@@ -929,6 +986,7 @@ def main() -> None:
         mcp.run(transport="stdio")
         return
 
+    _enforce_mandatory_auth()
     _warn_auth_posture()
     _warn_identity_posture()
     host = args.host or "127.0.0.1"

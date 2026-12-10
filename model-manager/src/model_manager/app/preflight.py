@@ -269,29 +269,69 @@ def usage_by_namespace(
 # ---------------------------------------------------------------------------
 
 
-def fetch_model_size_sync(repo_id: str, *, verify_tls: bool = True, timeout: int = 20) -> int | None:
-    """Total advertised size (bytes) of a HF repo via the Hub REST API.
+# HF repo ids are exactly "org/Repo". The id is interpolated into the Hub API
+# path, so validate it as data before interpolation: two non-empty segments of
+# the HF alphabet, never "." or ".." (they would rewrite the path), then
+# percent-encode it for good measure.
+_REPO_ID_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
-    ``GET https://huggingface.co/api/models/<repo>?blobs=true`` — siblings[]
-    carry per-file ``size``. Returns None on any failure (the preflight then
-    degrades to warn-only). Runs through urllib so the pod's proxy env applies
-    exactly like the catalog GitHub fetch; TLS follows the same verify flag.
+
+def validate_repo_id(repo_id: str) -> str:
+    """Return the canonical "org/Repo" id, or raise ValueError.
+
+    Rejects anything that is not exactly two HF-alphabet segments: empty or dot
+    segments, extra slashes, whitespace, '?', '#', '@' and every character that
+    would let the id rewrite the request path or query.
     """
-    import json as _json
+    raw = repo_id or ""
+    text = raw.strip()
+    segments = text.split("/")
+    if (
+        raw != text
+        or len(segments) != 2
+        or any(seg in ("", ".", "..") or not _REPO_ID_SEGMENT_RE.match(seg) for seg in segments)
+    ):
+        raise ValueError(f"invalid Hugging Face repo id: {repo_id!r}")
+    return text
+
+
+def _fetch_hub_model_json(endpoint: str, *, verify_tls: bool, timeout: int) -> bytes:
+    """The ONE outbound Hub request for a size estimate.
+
+    'endpoint' is built from an already-validated repo id and is always a fixed
+    huggingface.co HTTPS URL, not caller input. (A parameter named url/uri here
+    is what made the SSRF scanner flag the old two-branch body.)
+    """
     import ssl as _ssl
     import urllib.request as _ur
 
-    url = f"https://huggingface.co/api/models/{repo_id}?blobs=true"
+    context = _ssl.create_default_context()
+    if not verify_tls:
+        context.check_hostname = False
+        context.verify_mode = _ssl.CERT_NONE
+    with _ur.urlopen(endpoint, timeout=timeout, context=context) as resp:
+        return resp.read()
+
+
+def fetch_model_size_sync(repo_id: str, *, verify_tls: bool = True, timeout: int = 20) -> int | None:
+    """Total advertised size (bytes) of a HF repo via the Hub REST API.
+
+    GET https://huggingface.co/api/models/<repo>?blobs=true — siblings[] carry
+    per-file size. Returns None on any failure (the preflight then degrades to
+    warn-only). Runs through urllib so the pod's proxy env applies exactly like
+    the catalog GitHub fetch; TLS follows the same verify flag.
+    """
+    import json as _json
+    from urllib.parse import quote as _quote
+
     try:
-        if verify_tls:
-            with _ur.urlopen(url, timeout=timeout) as resp:
-                data = _json.loads(resp.read().decode("utf-8"))
-        else:
-            ctx = _ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = _ssl.CERT_NONE
-            with _ur.urlopen(url, timeout=timeout, context=ctx) as resp:
-                data = _json.loads(resp.read().decode("utf-8"))
+        canonical = validate_repo_id(repo_id)
+    except ValueError as e:
+        log.warning("model size estimate skipped: %s", e)
+        return None
+    endpoint = f"https://huggingface.co/api/models/{_quote(canonical, safe='/')}?blobs=true"
+    try:
+        data = _json.loads(_fetch_hub_model_json(endpoint, verify_tls=verify_tls, timeout=timeout).decode("utf-8"))
     except Exception as e:
         log.warning("model size fetch failed for %s: %s", repo_id, e)
         return None

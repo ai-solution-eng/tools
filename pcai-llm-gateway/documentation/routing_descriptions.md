@@ -35,11 +35,13 @@
 | `Deepseek-V4.1-Flash-1017` | **The builder** — agentic execution | implementation, refactors, debugging, tool loops | review, judgment |
 | `Inkling-2-Small` | **The reviewer** — accuracy and knowledge | review, audit, hard reasoning over documents | building, agentic loops |
 | `Qwen3.8-27B` | **Light work** | short tasks, cheap long inputs | anything expensive to get wrong |
+| `Qwen4-35B-A3B` | **The fast path** — light work at speed | classification, extraction, reformatting, high-volume chat, long-input triage | building, review, anything expensive to get wrong |
 | `GLM-5.3-Flash` | **Retired** — removed from the ladder and the model list | — | — |
 
-All three deployed models accept images, so **no card mentions modality**: the fact is appended
-automatically for every option, so it discriminates nothing. Spend the words on
-role instead.
+All four deployed models accept images, and `Qwen4-35B-A3B` additionally accepts
+**video**. **No card mentions modality**: the fact is appended automatically from
+`model_modalities` next to every option, so the criteria channel already carries
+the list and the words are better spent on role.
 
 ## Deepseek-V4.1-Flash-1017
 
@@ -132,6 +134,47 @@ projects" was dropped: rule 3 prefers the weakest option that fits, so a card
 that claims coding is how real coding ends up on the cheapest model. The 256k
 context claim is kept because it is a genuine capability fact the router can use
 when a long input fits.
+
+## Qwen4-35B-A3B
+
+```text
+The fast path: high-volume light work — classification, extraction,
+reformatting, summarising, one-line fixes, and short questions with obvious
+answers, plus reading large inputs where speed matters more than depth. A
+3B-active mixture-of-experts with a 1M-token window, so it decodes quickly and
+accepts a whole document in one request.
+Not for building: no multi-file changes, refactoring, debugging or agentic
+terminal loops. Not for review, audit or anything expensive to get wrong.
+```
+
+**Why "the fast path".** 35B total / 3B active (256 routed experts, top-8, plus
+a shared expert) with NEXTN MTP, served TP1 on one H200. Measured on G2
+(2026-12-04, ModelBenchmarker `results/qwen_4_35b_a3b/H200_sglang_mtp_hicachex3.md`): **239.8
+tok/s** P50 single-stream, **TPOT 4.2 ms**, 240 tok/s at 32k context, and 57.7
+tok/s per stream at 64 concurrent users — it holds up under concurrency, which
+is the property a light-work default needs. Speed is the claim because it is the
+one thing measured.
+
+**Context, stated not claimed.** 1M native (1,048,576, no YaRN). It no longer
+discriminates — Deepseek and Inkling are both 1M — so the card spends its words
+on speed and mentions the window only as a fact.
+
+**Caveat, stated honestly.** There are **no capability benchmarks**: the model
+is day-0 (SGLang support is PR #55182, still open) and no Artificial Analysis
+suite data exists. "Not for building or review" is the boundary of the slot it
+inherits from Qwen3.8-27B, not a measured result. Revisit the card when
+AutomationBench / Terminal-Bench / HLE numbers land.
+
+**Modalities: text, image and video.** The checkpoint is multimodal
+(`pipeline_tag: image-text-to-text`) and the pool serves image and video input;
+declared as `text`, `image`, `video` in `model_modalities` — the only model in
+the roster with video, and the reason no card restates modality (the criteria
+channel appends it per option). Operator-verified: the SGLang cookbook's command
+matrix is text-only, so this capability is not documented upstream.
+
+**What changed.** This is the successor to the light-work slot: the role moves
+from "cheap long inputs" (Qwen3.8's 256k) to "speed at 1M". Both models are
+deployed and both cards stay live until the swap completes.
 
 ## GLM-5.3-Flash (retired — removed from the roster, kept for the record)
 
@@ -227,12 +270,16 @@ each thread on Inkling afterwards.
     },
     "Qwen3.8-27B": {
       "description": "Choose for light work: greetings, lookups, reformatting, classification, extraction, one-line fixes, and short questions with obvious answers. 256k context, so it also takes very long inputs cheaply. Not for multi-file changes, debugging, review or anything expensive to get wrong."
+    },
+    "Qwen4-35B-A3B": {
+      "description": "The fast path: high-volume light work — classification, extraction, reformatting, summarising, one-line fixes, and short questions with obvious answers, plus reading large inputs where speed matters more than depth. A 3B-active mixture-of-experts with a 1M-token window, so it decodes quickly and accepts a whole document in one request. Not for building: no multi-file changes, refactoring, debugging or agentic terminal loops. Not for review, audit or anything expensive to get wrong."
     }
   },
   "model_modalities": {
     "Deepseek-V4.1-Flash-1017": ["text", "image"],
     "Inkling-2-Small": ["text", "image"],
-    "Qwen3.8-27B": ["text", "image"]
+    "Qwen3.8-27B": ["text", "image"],
+    "Qwen4-35B-A3B": ["text", "image", "video"]
   }
 }
 ```

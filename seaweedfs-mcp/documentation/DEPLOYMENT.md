@@ -78,7 +78,7 @@ Only needed when the UI should stop prompting for the admin key. The mode, the p
 1. **Create (or reuse) a confidential client** in the `UA` realm. Prefer a client **for this deployment** over the shared platform `ua` client — the gate checks the token's audience, and a shared client means a token minted for any other `ua` app would also authenticate here.
 2. **Add the redirect URI exactly:** `https://<ezua.virtualService.endpoint>/oauth/oidc/callback` — for the default host, `https://seaweedfs.<domain>/oauth/oidc/callback`. A mismatch is an `invalid_redirect_uri` at the Keycloak login page, not a gate error.
 3. **Store the client secret** under key `clientSecret` in the gate Secret, or in your own Secret named by `filerGate.auth.oidc.sso.clientExistingSecret`. Never put it in the values.
-4. **Set the values:** `filerGate.auth.mode: oidc`, `issuer` (public realm URL), `audience` (the client id from step 1), `groupsClaim` if the realm does not use `groups`, and `sso.providerUrl` (the in-cluster discovery URL — the public issuer is only claim-compared, never fetched). Then the **admission list**: either `adminGroups` (at least one group — everyone in it sees the whole filer) **or** `identityPolicy.enabled` (the policy admits any user whose groups carry a grant and scopes each one to their buckets/prefixes; `adminGroups` is then not consulted and may be empty). The render fails only when **both** are absent, because that is a lockout. See [IDENTITY.md](IDENTITY.md).
+4. **Set the values:** `filerGate.auth.mode: oidc`, `issuer` (public realm URL), `audience` (the client id from step 1 — **an empty `audience` makes the gate refuse to serve with 503**, fail-closed on purpose; see §6), `groupsClaim` if the realm does not use `groups`, and `sso.providerUrl` (the in-cluster discovery URL — the public issuer is only claim-compared, never fetched). Then the **admission list**: either `adminGroups` (at least one group — everyone in it sees the whole filer) **or** `identityPolicy.enabled` (the policy admits any user whose groups carry a grant and scopes each one to their buckets/prefixes; `adminGroups` is then not consulted and may be empty). The render fails only when **both** are absent, because that is a lockout. See [IDENTITY.md](IDENTITY.md).
 5. **Turn the platform SSO off for this host:** `ezua.authorizationPolicy.enabled: false`. The render **fails** if both are on, because the browser would loop between two SSO flows.
 6. **Upgrade and read the gate logs** for the OIDC banner; a misconfigured provider logs the reason rather than failing silently. The admin key still works as break-glass.
 
@@ -174,13 +174,30 @@ Package from this tree, always: `Chart.yaml` `version:` is the chart version the
 
 Two limits worth stating. The S3 key's own rights are the ceiling: a bucket the identity cannot read is a tool error, not an empty result. And `mcp.allowWrite: false` only withholds the write tools — it does not stop `presign_put` from minting a write URL, so the key's rights, not that flag, are what bound the surface.
 
+### Gate and MCP hardening knobs (the 2026-12 security wave)
+
+Process-start environment knobs the two chart-side services now read. **The chart does not wire values for them as of this version** — the gate and the MCP server read them from the environment and ship the defaults in the table; chart wiring (values → env) is queued for the next packaging wave. Changing one means rolling the pod; nothing here is per-request. Until chart wiring lands, flipping one requires injecting the env yourself — do not hand-patch values that do not exist.
+
+| Knob | Default | What it does |
+|---|---|---|
+| `GATE_ALLOW_QUERY_KEY` | `1` (on) | Keep honouring the legacy `?key=<key>` channel — `mode: key` only. `0`/`false` closes it: the parameter is then ignored entirely (it is **always** stripped before the filer sees it, regardless of this knob). Responses authenticated that way are `Cache-Control: no-store` + `Referrer-Policy: no-referrer`. A URL lands in browser history and access logs, which is why the channel exists for automation and nothing else. |
+| `GATE_LOGIN_MAX_ATTEMPTS` | `5` | Failed admin-key attempts from one client host inside 60 s → **429 + `Retry-After`**, refusal doubling to a 5-minute cap. The login form and the header channels (Bearer / Basic / `?key=`) share one table keyed by the ASGI peer address. A live signed session cookie is honoured even while the host is throttled. |
+| `GATE_BREAK_GLASS_USERNAME` | empty = any username | HTTP Basic break-glass requires this exact username (constant-time); pins the audit principal too. |
+| `FILERGATE_OIDC_AUDIENCE` | chart renders `ua` | MUST be this deployment's own client id in `oidc` mode. An **empty** value makes the gate refuse to serve — see §6. Set via `filerGate.auth.oidc.audience`. |
+| `MCP_REQUIRE_API_KEYS` | `on` in this server | Mandatory-auth: **no API keys configured → the server refuses to start and `/mcp` answers 503**. `0`/`false` restores the keyless development mode (local use only; the shared `mcp_auth.py` default stays open for the rest of the fleet). A configured group-key document is a gate of its own and is unaffected. The chart always wires the key Secret, so a chart deployment is unaffected. |
+| `MCP_TRUST_FORWARDED_TOKEN` | `trusted` | `X-Auth-Request-Access-Token` (the oauth2-proxy-forwarded token) is honoured **only from a peer in `MCP_CALLER_TRUSTED_CIDRS`**. `any` restores the legacy unconditional behaviour (one loud warning per process); `none` ignores the header entirely; an unknown value is treated as `trusted`. |
+| `MCP_CALLER_TRUSTED_CIDRS` | empty = trust nobody | Comma-separated CIDRs of trusted proxy peers. Gates `X-MCP-Caller` attribution and the forwarded token together. |
+| `FILERGATE_OIDC_URL_HOST_ALLOWLIST` | unset | Comma-separated host suffixes for every outbound OIDC fetch (JWKS, discovery, token exchange, SSO callback server-side). A host outside the list is refused — fail closed. The scheme guard allows https anywhere and http **only** to private/in-cluster targets (`localhost` / `.svc*` / `.local` / RFC 1918 / loopback); `file://` and friends are refused outright. |
+
+The full credential model — including why the login cookie is now a signed token (`v1.<issued_at>.<mac>`, HMAC-SHA256 keyed by the admin key) and no longer the key itself — is [AUTH.md](AUTH.md) §2. The MCP-side detail is [MCP.md](MCP.md) §4/§6.
+
 ---
 
 ## 3. Endpoints
 
 | Purpose | URL | Auth | Observed |
 |---|---|---|---|
-| Filer UI (browser) | `https://seaweedfs.${DOMAIN_NAME}` | PCAI SSO (oauth2-proxy) **then** the filer gate: the key-entry page at `/__gate/login` (0.2.1+) — the admin key is entered once and an HttpOnly cookie carries the session for `filerGate.auth.sessionMaxAgeSeconds` (default 12 h) — or, in `oidc` mode, membership of an admin group. Non-browser clients get `401` + `WWW-Authenticate: Basic`. | **Verified 2026-11-29** (chart 0.2.0 → 0.2.2, gate image v0.2.0 → v0.2.2): no valid credential → `401` with `WWW-Authenticate: Basic realm="SeaweedFS"`; the admin key then admitted the user and the file browser loaded. The `302` → Keycloak `UA` realm was observed 2026-11-24. On 0.2.0 there is no `/__gate/login` — the browser gets the native Basic dialog |
+| Filer UI (browser) | `https://seaweedfs.${DOMAIN_NAME}` | PCAI SSO (oauth2-proxy) **then** the filer gate: the key-entry page at `/__gate/login` (0.2.1+) — the admin key is entered once and a signed-token HttpOnly cookie carries the session for `filerGate.auth.sessionMaxAgeSeconds` (default 12 h) — or, in `oidc` mode, membership of an admin group. Non-browser clients get `401` + `WWW-Authenticate: Basic`. | **Verified 2026-11-29** (chart 0.2.0 → 0.2.2, gate image v0.2.0 → v0.2.2): no valid credential → `401` with `WWW-Authenticate: Basic realm="SeaweedFS"`; the admin key then admitted the user and the file browser loaded. The `302` → Keycloak `UA` realm was observed 2026-11-24. On 0.2.0 there is no `/__gate/login` — the browser gets the native Basic dialog |
 | S3 API (external uploads) | `https://seaweedfs-s3.${DOMAIN_NAME}` | SigV4 access key, or STS temporary credentials once `s3.iam` is on | 2026-11-24: `403 AccessDenied` for an unsigned request |
 | S3 API (in-cluster) | `http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333` | SigV4 | — |
 | Filer (in-cluster) | `http://seaweedfs-filer-client.seaweedfs.svc.cluster.local:8888` | — (no user model) | — |
@@ -273,6 +290,7 @@ python3 test_s3_boto3.py
 | `SSL: CERTIFICATE_VERIFY_FAILED` from boto3 | PCAI gateway cert signed by the cluster-internal AIE Root CA | `verify=<ca.pem>` or `AWS_CA_BUNDLE=<ca.pem>` |
 | boto3 DNS error / wrong host | Virtual-hosted-style addressing against a single-host endpoint | `Config(s3={'addressing_style': 'path'})` — mandatory |
 | S3 key stopped working after an upgrade | `s3.auth.secretKey` was empty, so the chart generated a new key | Set the key explicitly, or manage the Secret with `s3.existingConfigSecret` — [OPERATIONS.md § 5](OPERATIONS.md#5-key-rotation) |
+| `503 — OIDC audience not configured` on every request, break-glass included | `FILERGATE_OIDC_AUDIENCE` is EMPTY in `oidc` mode — the gate refuses to serve rather than fall back to the shared platform client id `ua` (deliberate fail-closed; one ERROR line per process names the fix) | Set `filerGate.auth.oidc.audience` to this deployment's own client id and roll the gate pod. A chart render always carries a value (default `ua`), so this only fires on a raw or hand-assembled document. Break-glass is blocked until fixed — by design. See [AUTH.md](AUTH.md) §3 |
 
 ### Diagnostic commands that paid off
 

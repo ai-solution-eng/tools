@@ -253,7 +253,7 @@ filerGate:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-filer-gate
-    tag: "v0.3.1"
+    tag: "v0.4.0"
     pullPolicy: IfNotPresent
   # Stateless (session rides an HttpOnly cookie), so more than one is safe.
   replicas: 1
@@ -399,7 +399,7 @@ mcp:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-mcp
-    tag: "v0.3.1"
+    tag: "v0.4.0"
     pullPolicy: IfNotPresent
   replicas: 1
   # The image binds 8080; the render refuses anything else rather than shipping a

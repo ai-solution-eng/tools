@@ -1245,14 +1245,31 @@ def _promote_ttl_s() -> float:
 
 
 def _promote_scope_key(key_id: Any, thread_id: str | None) -> tuple[Any, str] | None:
-    """(key, conversation) a promotion is remembered under; None when keyless.
+    """Scope a promotion is remembered under: the KEY, not the conversation.
 
-    Keyless turns are never remembered: with no key there is no stable tenant
-    to attribute the memory to, and they never rewrite the surface anyway.
+    WHY NOT THE CONVERSATION (2026-12-04, measured): the memory was keyed by
+    thread_key() — a hash of the key and the FIRST user message — and in the
+    real harness that fingerprint moves. Across one day of post-deploy traffic,
+    26 re-promotions of servers that were already promoted, 16 of them with a
+    gap of 92-375s, i.e. FAR inside the 900s TTL: the row was not found, not
+    expired. A model then spends a step emitting markers because the tool it
+    wants is not in its list, which is exactly the failure the memory exists to
+    prevent. The scope is therefore the API key: a key that has discovered a
+    server keeps it offered while the key stays active (load() refreshes the
+    window on every relayed request), and an abandoned key's rows expire.
+
+    Cross-conversation inheritance is the accepted cost: a NEW session starts
+    with whatever its key discovered recently, which is what a user expects
+    from "promote once, then it stays" — and it is bounded by what they actually
+    described. Grants still gate every call, and build_tools() only offers
+    servers the current catalog lists.
+
+    `thread_id` is kept in the signature (and the row) for observability, not
+    for lookup. Keyless turns are never remembered: no key, no tenant.
     """
     if key_id is None:
         return None
-    return (key_id, str(thread_id or ""))
+    return (key_id, "")
 
 
 async def _promoted_load(scope: tuple[Any, str] | None) -> set[str]:

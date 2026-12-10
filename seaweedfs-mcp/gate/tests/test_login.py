@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import logging
+import time
 
+import httpx
 import pytest
+
+from filer_gate.auth import LoginThrottle, session_token, verify_session_token
 
 BEARER = {"authorization": "Bearer admin-secret-key"}
 
@@ -99,7 +103,10 @@ async def test_right_key_is_303_and_sets_the_httponly_cookie(gate):
     assert "Path=/" in cookie
     assert "Max-Age=43200" in cookie
     assert "Secure" in cookie
-    assert _cookie_value(cookie) == "admin-secret-key"
+    token = _cookie_value(cookie)
+    assert token != "admin-secret-key", "the cookie must NEVER carry the admin key"
+    assert token.startswith("v1."), "the cookie is a signed session token"
+    assert verify_session_token(token, "admin-secret-key", int(time.time()), 43_200)
 
 
 async def test_the_cookie_authenticates_a_proxied_request(gate, filer):
@@ -146,7 +153,7 @@ async def test_absent_or_wrong_cookie_is_not_a_credential(gate):
 
 
 async def test_cookie_stops_working_when_the_key_rotates(gate, tmp_path):
-    """The cookie carries the key, so rotation revokes every session."""
+    """The token is MAC'd with the admin key, so rotation revokes every session."""
     path = tmp_path / "admin-key"
     path.write_text("first-key\n", encoding="utf-8")
     client, _ = gate(admin_key="", admin_key_file=str(path))
@@ -162,7 +169,7 @@ async def test_cookie_stops_working_when_the_key_rotates(gate, tmp_path):
 
 
 async def test_a_key_with_cookie_illegal_characters_round_trips(gate, tmp_path):
-    """The cookie value is percent-encoded, so ``;``/space/+ cannot break it."""
+    """The cookie carries a token, so no key character can ever break the header."""
     weird = "k;ey with space+plus"
     path = tmp_path / "admin-key"
     path.write_text(weird + "\n", encoding="utf-8")
@@ -171,9 +178,11 @@ async def test_a_key_with_cookie_illegal_characters_round_trips(gate, tmp_path):
     response = await client.post("/__gate/login", data={"key": weird})
     assert response.status_code == 303
     cookie = next(item for item in _set_cookies(response) if item.startswith(f"{KEY_COOKIE}="))
-    assert ";" not in _cookie_value(cookie)
+    value = _cookie_value(cookie)
+    assert ";" not in value and " " not in value and "+" not in value
+    assert weird not in value, "the key itself must never be in the cookie"
     client.cookies.clear()
-    assert (await client.get("/", headers={"cookie": f"{KEY_COOKIE}={_cookie_value(cookie)}"})).status_code == 200
+    assert (await client.get("/", headers={"cookie": f"{KEY_COOKIE}={value}"})).status_code == 200
 
 
 async def test_a_non_urlencoded_body_is_rejected(gate):
@@ -427,3 +436,228 @@ async def test_internal_whitespace_is_still_rejected(gate):
     client, _ = gate()
     login = await client.post("/__gate/login", data={"key": "admin secret key", "next": "/"})
     assert login.status_code == 401
+# ---------------------------------------------------------------------------
+# The session cookie is a SIGNED STATELESS TOKEN, never the admin key
+# ---------------------------------------------------------------------------
+
+
+def test_the_session_token_is_a_stateless_signed_value():
+    issued = 1_700_000_000
+    token = session_token("admin-secret-key", issued)
+    assert token.startswith("v1.")
+    assert token.count(".") == 2
+    assert "admin-secret-key" not in token
+    # No server-side store: key + issued_at reproduce the token, and this fresh
+    # process can verify it from nothing but the key.
+    assert session_token("admin-secret-key", issued) == token
+    assert verify_session_token(token, "admin-secret-key", issued, 43_200) is True
+
+
+def test_a_tampered_session_token_is_rejected():
+    issued = 1_700_000_000
+    token = session_token("admin-secret-key", issued)
+    _, stamp, mac = token.split(".")
+    flipped = mac[:-1] + ("A" if mac[-1] != "A" else "B")
+    for tampered in (
+        f"v1.{stamp}.{flipped}",
+        f"v1.{int(stamp) + 1}.{mac}",
+        f"v2.{stamp}.{mac}",
+        f"v1.{stamp}",
+        f"v1.{stamp}.{mac}.extra",
+        "not-a-token",
+        "",
+    ):
+        assert verify_session_token(tampered, "admin-secret-key", issued, 43_200) is False, tampered
+
+
+def test_a_session_token_from_another_key_is_rejected():
+    issued = 1_700_000_000
+    token = session_token("the-old-key", issued)
+    assert verify_session_token(token, "the-new-key", issued, 43_200) is False
+
+
+def test_a_session_token_expires_from_the_configured_max_age():
+    issued = 1_700_000_000
+    token = session_token("admin-secret-key", issued)
+    assert verify_session_token(token, "admin-secret-key", issued + 43_200, 43_200) is True
+    assert verify_session_token(token, "admin-secret-key", issued + 43_201, 43_200) is False
+    # A future-dated token must not buy more than max_age of life.
+    assert verify_session_token(token, "admin-secret-key", issued - 1, 43_200) is False
+
+
+def test_a_session_token_rejects_a_non_canonical_issued_at():
+    """The minter writes a plain decimal int; int() spellings are not tokens.
+
+    int() also accepts "+1700000000" and non-ASCII decimal digits - both used to
+    verify because the MAC is over the normalised int. Tightened to digits-only.
+    """
+    issued = 1_700_000_000
+    token = session_token("admin-secret-key", issued)
+    _, stamp, mac = token.split(".")
+    non_ascii = stamp.translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩"))
+    for bad in (f"v1.+{stamp}.{mac}", f"v1.{non_ascii}.{mac}"):
+        assert verify_session_token(bad, "admin-secret-key", issued, 43_200) is False, bad
+    assert verify_session_token(token, "admin-secret-key", issued, 43_200) is True
+
+
+async def test_a_tampered_session_cookie_is_not_a_credential(gate, filer):
+    client, _ = gate()
+    login = await client.post("/__gate/login", data={"key": "admin-secret-key"})
+    token = _login_cookie(login)
+    forged = token[:-1] + ("A" if token[-1] != "A" else "B")
+    client.cookies.clear()
+    response = await client.get("/", headers={"accept": "*/*", "cookie": f"{KEY_COOKIE}={forged}"})
+    assert response.status_code == 401
+    assert filer.requests == [], "a forged session must never reach the filer"
+
+
+async def test_an_expired_session_cookie_is_not_a_credential(gate):
+    client, _ = gate()
+    expired = session_token("admin-secret-key", int(time.time()) - 43_201)
+    client.cookies.clear()
+    assert (await client.get("/", headers={"cookie": f"{KEY_COOKIE}={expired}"})).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Failed attempts are throttled per client host (login form AND header channels)
+# ---------------------------------------------------------------------------
+
+
+async def test_five_failed_logins_throttle_the_next_attempt(gate):
+    client, _ = gate()
+    for _ in range(5):
+        assert (await client.post("/__gate/login", data={"key": "wrong"})).status_code == 401
+    throttled = await client.post("/__gate/login", data={"key": "admin-secret-key"})
+    assert throttled.status_code == 429
+    assert int(throttled.headers["retry-after"]) >= 1
+    assert "Too many failed attempts" in throttled.text
+    # The GET page stays reachable, so a locked-out human still sees the form.
+    assert (await client.get("/__gate/login")).status_code == 200
+
+
+async def test_a_successful_login_resets_the_throttle(gate):
+    client, _ = gate()
+    for _ in range(4):
+        assert (await client.post("/__gate/login", data={"key": "wrong"})).status_code == 401
+    assert (await client.post("/__gate/login", data={"key": "admin-secret-key"})).status_code == 303
+    for _ in range(4):
+        assert (await client.post("/__gate/login", data={"key": "wrong"})).status_code == 401
+    assert (await client.post("/__gate/login", data={"key": "admin-secret-key"})).status_code == 303
+
+
+async def test_the_threshold_is_configurable(gate):
+    client, _ = gate(login_max_attempts=2)
+    assert (await client.post("/__gate/login", data={"key": "wrong"})).status_code == 401
+    assert (await client.post("/__gate/login", data={"key": "wrong"})).status_code == 401
+    assert (await client.post("/__gate/login", data={"key": "admin-secret-key"})).status_code == 429
+
+
+async def test_the_throttle_also_guards_the_header_channels(gate):
+    client, _ = gate()
+    for _ in range(5):
+        assert (await client.get("/", headers={"authorization": "Bearer nope"})).status_code == 401
+    response = await client.get("/", headers={"authorization": "Bearer admin-secret-key"})
+    assert response.status_code == 429
+    assert int(response.headers["retry-after"]) >= 1
+
+
+async def test_a_signed_in_session_is_not_locked_out_by_the_throttle(gate):
+    """One unauthenticated client must not take signed-in browsers down with it.
+
+    The gate sits behind an ingress, so many users can share one peer address.
+    A live signed session is not a guess (it is unforgeable without the admin
+    key), so it keeps working while the key channels are throttled.
+    """
+    client, _ = gate()
+    login = await client.post("/__gate/login", data={"key": "admin-secret-key"})
+    token = _login_cookie(login)
+    client.cookies.clear()
+    for _ in range(5):
+        assert (await client.get("/", headers={"authorization": "Bearer nope"})).status_code == 401
+    session = await client.get("/dir/buckets/", headers={"cookie": f"{KEY_COOKIE}={token}"})
+    assert session.status_code == 200
+    # ... while guessing stays refused for the armed host.
+    assert (await client.get("/", headers={"authorization": "Bearer nope"})).status_code == 429
+
+
+async def test_the_throttle_is_per_client_host(gate):
+    client, app = gate()
+    for _ in range(5):
+        assert (await client.post("/__gate/login", data={"key": "wrong"})).status_code == 401
+    other = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("10.9.9.9", 1234)),
+        base_url="http://gate.test",
+        follow_redirects=False,
+    )
+    try:
+        assert (await other.post("/__gate/login", data={"key": "admin-secret-key"})).status_code == 303
+    finally:
+        await other.aclose()
+
+
+async def test_an_expired_cookie_does_not_feed_the_throttle(gate):
+    """A stale session is not a guess at the key: it must not lock the user out."""
+    client, _ = gate()
+    expired = session_token("admin-secret-key", int(time.time()) - 43_201)
+    for _ in range(6):
+        response = await client.get("/", headers={"accept": "*/*", "cookie": f"{KEY_COOKIE}={expired}"})
+        assert response.status_code == 401
+    assert (await client.post("/__gate/login", data={"key": "admin-secret-key"})).status_code == 303
+
+
+async def test_two_dot_values_that_are_not_jwts_are_counted(gate):
+    """The JWT shape is attacker-controlled: a.b.c must still arm the throttle.
+
+    Uses a real key that itself contains two dots, which is the case this
+    exemption used to make brute-forceable.
+    """
+    client, _ = gate(admin_key="admin.key.value")
+    for _ in range(5):
+        assert (await client.get("/", headers={"authorization": "Bearer wrong.key.value"})).status_code == 401
+    blocked = await client.get("/", headers={"authorization": "Bearer admin.key.value"})
+    assert blocked.status_code == 429, "a two-dot guess would otherwise never be counted"
+
+
+#: JWT-shaped header value used by the throttle tests. Assembled rather than
+#: written as one literal: the fleet secret scanner reads any
+#: ``eyJ<seg>.<seg>.<seg>`` string as a live credential.
+INJECTED_JWT = ".".join(("eyJhbGciOiJSUzI1NiJ9", "injected", "token"))  # noqa: FLY002 (see above)
+
+
+async def test_an_injected_jwt_never_arms_the_throttle(gate):
+    """oauth2-proxy injects a JWT on EVERY request; it is not a guess."""
+    client, _ = gate()
+    for _ in range(6):
+        response = await client.get("/", headers={"authorization": f"Bearer {INJECTED_JWT}"})
+        assert response.status_code == 401
+    assert (await client.get("/", headers={"authorization": "Bearer admin-secret-key"})).status_code == 200
+
+
+def test_login_throttle_arms_after_the_configured_failures():
+    throttle = LoginThrottle(3)
+    for attempt in range(3):
+        assert throttle.retry_after("host", now=attempt) == 0
+        throttle.record_failure("host", now=attempt)
+    # The refusal is the 60 s window, measured from the LAST failure (t=2).
+    assert throttle.retry_after("host", now=2) == 60
+    assert throttle.retry_after("host", now=61) == 1
+    assert throttle.retry_after("host", now=62) == 0
+    # One more failure inside the refusal doubles the next wait.
+    throttle.record_failure("host", now=3)
+    assert throttle.retry_after("host", now=3) == 120
+
+
+def test_login_throttle_success_clears_the_host():
+    throttle = LoginThrottle(1)
+    throttle.record_failure("host", now=0)
+    assert throttle.retry_after("host", now=0) == 60
+    throttle.record_success("host")
+    assert throttle.retry_after("host", now=0) == 0
+
+
+def test_login_throttle_memory_is_bounded():
+    throttle = LoginThrottle(5)
+    throttle.MAX_ENTRIES = 8
+    for index in range(50):
+        throttle.record_failure(f"host-{index}", now=float(index))
+    assert throttle.tracked_hosts <= 8

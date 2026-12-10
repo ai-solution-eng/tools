@@ -46,3 +46,4 @@ ui:
     # Namespaces whose Mooncake clients the dashboard should list.
     namespaces:
       - project-user-andrew-bydlon
+      - project-user-jeff-oxenberg

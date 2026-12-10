@@ -22,12 +22,13 @@ from model_manager.app import endpoint_tokens as et
 
 NOW = 1_796_391_203.0  # 2026-12-04T13:33:23Z, the sample SA's creation time
 NOW_MS = 1_796_391_203_000
+SUFFIX = "a1b2"  # a deterministic stand-in for the per-mint random suffix
 DEPLOYMENT = "glm-53-flash"
 NAMESPACE = "project-user-isabelle-steinhauser"
 RESOURCE = "glm-53-flash-predictor-project-user-isabelle-steinhauser"
-SA = "isvc-ep-1796391203000"
-POLICY = "sa-isvc-ep-1796391203000"
-BINDING = "sa-isvc-ep-1796391203000-sa-ui-isvc-ep-1796391203000"
+SA = f"isvc-ep-1796391203000-{SUFFIX}"
+POLICY = f"sa-{SA}"
+BINDING = f"sa-{SA}-sa-ui-{SA}"
 
 
 class FakeK8s:
@@ -97,6 +98,28 @@ class FakeK8s:
         store.pop(name, None)
 
 
+class NameConflict(RuntimeError):
+    """A 409 AlreadyExists, shaped like the kubernetes client's ApiException."""
+
+    status = 409
+
+
+class CollidingK8s(FakeK8s):
+    """Rejects the first create with a name conflict; succeeds afterwards."""
+
+    def __init__(self):
+        super().__init__()
+        self.conflicts = 1
+
+    async def create_service_account(self, namespace, body):
+        name = body["metadata"]["name"]
+        if self.conflicts:
+            self.conflicts -= 1
+            self.calls.append(("create_service_account", namespace, name))
+            raise NameConflict(f'serviceaccounts "{name}" already exists')
+        return await super().create_service_account(namespace, body)
+
+
 def _service(k8s=None, **over):
     config = replace(et.EndpointTokenConfig(enabled=True), **over)
     return et.EndpointTokenService(k8s or FakeK8s(), config, clock=lambda: NOW)
@@ -114,9 +137,90 @@ def test_resource_name_is_the_predictor_service_the_platform_uses():
 
 
 def test_names_follow_the_platform_convention():
-    assert et.service_account_name(NOW_MS) == SA
+    assert et.service_account_name(NOW_MS, SUFFIX) == SA
     assert et.policy_name(SA) == POLICY
     assert et.binding_name(SA, "ui") == BINDING
+
+
+def test_the_service_account_name_budget_keeps_the_label_key_legal_and_under_63():
+    # 13-digit epoch-ms -> the fixed part is 8 + 13 + 1 = 22 characters.  The
+    # SA name limit is 60, because the policy name f"sa-{sa}" is also a
+    # label-key name segment (63 max), so the random suffix is 38 characters
+    # and the name lands on 60 - inside the ServiceAccount's own 63 limit.
+    fixed = len(et.SA_NAME_PREFIX) + len(str(NOW_MS)) + 1
+    name = et.new_service_account_name(NOW_MS)
+    suffix = name.rsplit("-", 1)[1]
+    assert name.startswith(f"{et.SA_NAME_PREFIX}{NOW_MS}-")
+    assert len(suffix) == et.SA_NAME_LIMIT - fixed
+    assert set(suffix) <= set(et._RANDOM_ALPHABET)
+    assert len(name) == et.SA_NAME_LIMIT
+    assert len(name) <= et.SA_NAME_MAX == 63
+    assert len(et.policy_name(name)) <= et.LABEL_KEY_NAME_MAX
+    assert len(et.binding_name(name, et.DEFAULT_SA_NAMESPACE)) <= et.CRD_NAME_MAX
+
+
+def test_the_random_suffix_is_base36_and_the_length_asked_for():
+    suffix = et.random_name_suffix(4)
+    assert len(suffix) == 4
+    assert set(suffix) <= set(et._RANDOM_ALPHABET)
+
+
+def test_two_mints_in_the_same_millisecond_get_different_names(monkeypatch):
+    # The clock is fixed, so only the random tail can tell the credentials
+    # apart - exactly the property the clock-only name did not have.
+    suffixes = iter(["aaaa", "bbbb"])
+    monkeypatch.setattr(et, "random_name_suffix", lambda _length: next(suffixes))
+    k8s = FakeK8s()
+    service = et.EndpointTokenService(k8s, et.EndpointTokenConfig(enabled=True), clock=lambda: NOW)
+    first = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    second = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    assert first["service_account"] == f"{et.SA_NAME_PREFIX}{NOW_MS}-aaaa"
+    assert second["service_account"] == f"{et.SA_NAME_PREFIX}{NOW_MS}-bbbb"
+    assert len(k8s.service_accounts) == 2
+
+
+def test_a_name_clash_is_retried_with_a_fresh_suffix(monkeypatch):
+    # A retry must never reuse a name that already belongs to another token:
+    # the second attempt carries a new suffix and builds all four objects.
+    suffixes = iter(["aaaa", "bbbb"])
+    monkeypatch.setattr(et, "random_name_suffix", lambda _length: next(suffixes))
+    k8s = CollidingK8s()
+    service = et.EndpointTokenService(k8s, et.EndpointTokenConfig(enabled=True), clock=lambda: NOW)
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    created = [call[2] for call in k8s.calls if call[0] == "create_service_account"]
+    assert created == [f"{et.SA_NAME_PREFIX}{NOW_MS}-aaaa", f"{et.SA_NAME_PREFIX}{NOW_MS}-bbbb"]
+    assert minted["service_account"].endswith("-bbbb")
+    assert minted["service_account"] in k8s.service_accounts
+
+
+def test_a_long_service_account_namespace_still_mints():
+    # The 63-character limit is the ServiceAccount name, not the binding: an
+    # EzPolicyBinding name is a DNS subdomain (253), so a realistic long
+    # namespace lengthens the binding and the mint succeeds.
+    long_namespace = "project-user-andrew-bydlon"
+    k8s = FakeK8s()
+    service = et.EndpointTokenService(
+        k8s, et.EndpointTokenConfig(enabled=True, service_account_namespace=long_namespace), clock=lambda: NOW
+    )
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    assert len(minted["service_account"]) <= et.SA_NAME_MAX
+    assert minted["binding"] == et.binding_name(minted["service_account"], long_namespace)
+    assert len(minted["binding"]) > et.SA_NAME_MAX
+    assert len(minted["binding"]) <= et.CRD_NAME_MAX
+    assert minted["service_account"] in k8s.service_accounts
+    assert minted["binding"] in k8s.bindings
+
+
+def test_only_a_crd_name_over_253_characters_is_refused():
+    # Guard at the CRD DNS-subdomain limit only; unreachable for any real
+    # namespace, but a clear error beats an opaque API-server rejection.
+    k8s = FakeK8s()
+    service = et.EndpointTokenService(
+        k8s, et.EndpointTokenConfig(enabled=True, service_account_namespace="x" * 200), clock=lambda: NOW
+    )
+    with pytest.raises(et.EndpointTokenError, match="253-character"):
+        asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    assert k8s.calls == []
 
 
 def test_service_account_carries_the_four_labels_the_platform_filters_on():
@@ -207,8 +311,11 @@ def test_mint_creates_the_four_objects_in_order():
         "create_custom_object",
         "create_custom_object",
     ]
-    assert minted["token"] == f"token-for-{SA}"
-    assert minted["service_account"] == SA
+    sa_name = minted["service_account"]
+    assert sa_name.startswith(f"{et.SA_NAME_PREFIX}{NOW_MS}-")
+    assert minted["token"] == f"token-for-{sa_name}"
+    assert minted["policy"] == et.policy_name(sa_name)
+    assert minted["binding"] == et.binding_name(sa_name, "ui")
     assert minted["resource"] == RESOURCE
     assert minted["days"] == 30
     assert minted["expires_at_ms"] == et.expiry_ms(NOW_MS, 30)
@@ -219,8 +326,9 @@ def test_mint_asks_for_a_token_that_expires_with_the_label():
     k8s = FakeK8s()
     minted = asyncio.run(_service(k8s).mint(DEPLOYMENT, NAMESPACE, 7))
     mint_call = next(call for call in k8s.calls if call[0] == "mint_service_account_token")
+    assert mint_call[2] == minted["service_account"]
     assert mint_call[3] == 7 * 86_400
-    labels = k8s.service_accounts[SA]["labels"]
+    labels = k8s.service_accounts[minted["service_account"]]["labels"]
     assert labels[et.SA_LABEL_EXPIRY] == str(minted["expires_at_ms"])
 
 
@@ -231,9 +339,10 @@ def test_mint_rolls_back_when_the_binding_cannot_be_created():
     k8s.fail_on = {f"create_{et.BINDING_PLURAL}"}
     with pytest.raises(et.EndpointTokenError) as excinfo:
         asyncio.run(_service(k8s).mint(DEPLOYMENT, NAMESPACE))
+    sa_name = next(call[2] for call in k8s.calls if call[0] == "create_service_account")
     assert "serviceaccount" in excinfo.value.partial
-    assert SA not in k8s.service_accounts
-    assert POLICY not in k8s.policies
+    assert sa_name not in k8s.service_accounts
+    assert et.policy_name(sa_name) not in k8s.policies
     # Nothing survived, so the error says nothing about leftovers.
     assert "LEFT BEHIND" not in str(excinfo.value)
 
@@ -247,10 +356,11 @@ def test_mint_names_a_service_account_it_could_not_roll_back(caplog):
     k8s.fail_on = {"mint_service_account_token", "delete_service_account"}
     with pytest.raises(et.EndpointTokenError) as excinfo:
         asyncio.run(_service(k8s).mint(DEPLOYMENT, NAMESPACE))
+    sa_name = next(call[2] for call in k8s.calls if call[0] == "create_service_account")
     assert "LEFT BEHIND" in str(excinfo.value)
-    assert SA in str(excinfo.value)
+    assert sa_name in str(excinfo.value)
     # ...and the pod log carries it too, for whoever reads it later.
-    assert SA in caplog.text
+    assert sa_name in caplog.text
 
 
 def test_mint_requires_a_deployment_and_namespace():
@@ -263,17 +373,18 @@ def test_mint_requires_a_deployment_and_namespace():
 # ---------------------------------------------------------------------------
 
 
-def test_list_filters_by_the_resource_label():
+def test_list_filters_by_the_resource_label(monkeypatch):
+    # Both mints run at the same instant; the names still differ, so one
+    # endpoint's token can never overwrite another's ServiceAccount.
+    suffixes = iter(["aaaa", "bbbb"])
+    monkeypatch.setattr(et, "random_name_suffix", lambda _length: next(suffixes))
     k8s = FakeK8s()
-    # The ServiceAccount name carries the epoch-ms, so two mints in the same
-    # millisecond would collide; the clock advances for the second one here.
-    ticks = iter([NOW, NOW + 1])
-    service = et.EndpointTokenService(k8s, et.EndpointTokenConfig(enabled=True), clock=lambda: next(ticks))
-    asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    service = _service(k8s)
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
     # A token for a different endpoint must not appear.
     asyncio.run(service.mint("other-model", "project-user-x"))
     tokens = asyncio.run(service.list_for(DEPLOYMENT, NAMESPACE))
-    assert [token["service_account"] for token in tokens] == [SA]
+    assert [token["service_account"] for token in tokens] == [minted["service_account"]]
     assert tokens[0]["resource"] == RESOURCE
     assert tokens[0]["expires_at_ms"] == et.expiry_ms(NOW_MS, 30)
 
@@ -293,9 +404,9 @@ def test_list_ignores_a_service_account_without_the_label():
 def test_revoke_deletes_binding_then_policy_then_service_account():
     k8s = FakeK8s()
     service = _service(k8s)
-    asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
     k8s.calls.clear()
-    result = asyncio.run(service.revoke(SA))
+    result = asyncio.run(service.revoke(minted["service_account"]))
     assert [call[0] for call in k8s.calls] == [
         "get_service_account",
         "delete_custom_object",
@@ -306,7 +417,7 @@ def test_revoke_deletes_binding_then_policy_then_service_account():
         et.BINDING_PLURAL,
         et.POLICY_PLURAL,
     ]
-    assert result["deleted"] == [BINDING, POLICY, SA]
+    assert result["deleted"] == [minted["binding"], minted["policy"], minted["service_account"]]
     assert k8s.policies == {} and k8s.bindings == {} and k8s.service_accounts == {}
 
 
@@ -336,12 +447,12 @@ def test_revoke_tolerates_an_already_deleted_policy():
     # ServiceAccount deletion, or the credential would stay live.
     k8s = FakeK8s()
     service = _service(k8s)
-    asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
     k8s.policies.clear()
     k8s.bindings.clear()
-    result = asyncio.run(service.revoke(SA))
-    assert SA in result["deleted"]
-    assert SA not in k8s.service_accounts
+    result = asyncio.run(service.revoke(minted["service_account"]))
+    assert minted["service_account"] in result["deleted"]
+    assert minted["service_account"] not in k8s.service_accounts
 
 
 # ---------------------------------------------------------------------------
@@ -352,30 +463,30 @@ def test_revoke_tolerates_an_already_deleted_policy():
 def test_prune_dry_run_names_the_expired_without_deleting():
     k8s = FakeK8s()
     service = _service(k8s)
-    asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
     later = NOW + 31 * 86_400
     result = asyncio.run(service.prune_expired(dry_run=True, now_ms=int(later * 1000)))
-    assert [entry["service_account"] for entry in result["expired"]] == [SA]
+    assert [entry["service_account"] for entry in result["expired"]] == [minted["service_account"]]
     assert result["deleted"] == []
-    assert SA in k8s.service_accounts
+    assert minted["service_account"] in k8s.service_accounts
 
 
 def test_prune_keeps_tokens_that_have_not_expired():
     k8s = FakeK8s()
     service = _service(k8s)
-    asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
     result = asyncio.run(service.prune_expired(dry_run=False, now_ms=NOW_MS + 1_000))
     assert result["expired"] == []
-    assert SA in k8s.service_accounts
+    assert minted["service_account"] in k8s.service_accounts
 
 
 def test_prune_deletes_what_it_reported():
     k8s = FakeK8s()
     service = _service(k8s)
-    asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
+    minted = asyncio.run(service.mint(DEPLOYMENT, NAMESPACE))
     later = NOW + 31 * 86_400
     result = asyncio.run(service.prune_expired(dry_run=False, now_ms=int(later * 1000)))
-    assert result["deleted"] == [SA]
+    assert result["deleted"] == [minted["service_account"]]
     assert k8s.service_accounts == {} and k8s.policies == {} and k8s.bindings == {}
 
 

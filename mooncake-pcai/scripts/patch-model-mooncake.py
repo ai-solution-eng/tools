@@ -47,6 +47,7 @@ Usage:
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -63,26 +64,90 @@ INFINIBAND = "infiniband"
 
 KUBE = ["kubectl"]
 
+# The RDMA device node directory the NVIDIA device plugin exposes on the host. A
+# RawDeployment pod mounts it as a hostPath volume to reach the HCAs. Knative
+# rejects hostPath, which is why it is written only under --raw-deployment.
+INFINIBAND_DEVICE_DIR = "/dev/infiniband"
+
+# Seconds between polls of the ISVC status while waiting for the new revision to
+# report Ready. Tunable with --poll-interval, and clipped to the deadline below.
+POLL_INTERVAL_SECONDS = 15
+
+# Kubernetes names are checked against their grammar before they reach an argv.
+# No shell is involved, but kubectl reads any element that starts with "-" as a
+# flag: --isvc=--kubeconfig=/x would otherwise be a flag, not a name.
+LABEL_RE = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+SUBDOMAIN_RE = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
+
+
+def is_rfc1123_label(value):
+    """RFC 1123 label: what a namespace and a store namespace must be."""
+    return len(value) <= 63 and LABEL_RE.fullmatch(value) is not None
+
+
+def is_rfc1123_subdomain(value):
+    """RFC 1123 subdomain: what an InferenceService or revision name must be."""
+    return len(value) <= 253 and SUBDOMAIN_RE.fullmatch(value) is not None
+
+
+def _exec(cmd):
+    """Run one argv list, return its CompletedProcess; never exits.
+
+    The single exec path in this file. The argv is a non-empty list of strings
+    and shell=False is explicit, so no element can be re-parsed as shell syntax.
+    policy_present() needs the exit status as data, so this never touches the
+    exit code; run() is the wrapper that stops the script on a failure.
+    """
+    if not isinstance(cmd, (list, tuple)) or not cmd or not all(isinstance(a, str) for a in cmd):
+        raise TypeError("the exec path takes a non-empty argv list of strings, never a shell string")
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit — argv list of str, no shell
+    return subprocess.run(list(cmd), shell=False, capture_output=True, check=False)
+
 
 def run(cmd, check=True):
-    try:
-        return subprocess.check_output(cmd, stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as exc:
-        if not check:
-            return b""
-        detail = (exc.stderr or b"").decode("utf-8", "replace").strip()
-        sys.stderr.write(detail + "\n\n")
-        sys.stderr.write(
-            "kubectl failed. This script uses whatever context your shell provides -\n"
-            "export the cluster settings first, do not pass them here:\n"
-            "  export KUBECONFIG=~/SSH/G2/g2_kubeconfig.yaml\n"
-            "  export https_proxy=socks5://127.0.0.1:1080\n"
-            "  python3 %s --isvc <name> --protocol rdma\n" % sys.argv[0])
-        sys.exit(2)
+    """Run an argv list, return stdout; stop with the kubectl context help on failure."""
+    proc = _exec(cmd)
+    if proc.returncode == 0:
+        return proc.stdout
+    if not check:
+        return b""
+    detail = (proc.stderr or b"").decode("utf-8", "replace").strip()
+    sys.stderr.write(detail + "\n\n")
+    sys.stderr.write(
+        "kubectl failed. This script uses whatever context your shell provides -\n"
+        "export the cluster settings first, do not pass them here:\n"
+        "  export KUBECONFIG=~/SSH/G2/g2_kubeconfig.yaml\n"
+        "  export https_proxy=socks5://127.0.0.1:1080\n"
+        "  python3 %s --isvc <name> --protocol rdma\n" % sys.argv[0])
+    sys.exit(2)
+
+
+def _isvc_error(ns, isvc, detail):
+    """Stop with one message: kubectl answered with something that is not an ISVC."""
+    print(f"ERROR: could not read ISVC {isvc} in namespace {ns}: {detail}.")
+    print("       Ask the API directly to see what it returns:")
+    print(f"  kubectl -n {ns} get isvc {isvc} -o json")
+    sys.exit(2)
 
 
 def get_isvc(ns, isvc):
-    return json.loads(run(KUBE + ["-n", ns, "get", "isvc", isvc, "-o", "json"]))
+    """Read one ISVC as JSON, or stop with one clear message and exit 2.
+
+    kubectl can exit 0 with an empty or truncated body when a proxy or a webhook
+    answers instead of the API server. json.loads then raised JSONDecodeError - a
+    traceback with no ISVC or namespace in it - and a payload that decoded to null
+    surfaced later as an AttributeError, while a silent {} made current_revision()
+    report that there was nothing to retire."""
+    raw = run(KUBE + ["-n", ns, "get", "isvc", isvc, "-o", "json"])
+    try:
+        obj = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        _isvc_error(ns, isvc, f"kubectl answered with text that is not JSON ({exc})")
+    if not isinstance(obj, dict):
+        _isvc_error(ns, isvc, f"kubectl answered with JSON {type(obj).__name__!r}, not an ISVC object")
+    if not obj:
+        _isvc_error(ns, isvc, "kubectl answered with an empty JSON object")
+    return obj
 
 
 def current_revision(ns, isvc):
@@ -104,19 +169,16 @@ def current_revision(ns, isvc):
 def policy_present():
     """True / False / None. None means we could not tell (no RBAC to read a
     cluster-scoped ClusterPolicy)."""
-    try:
-        out = subprocess.check_output(
-            KUBE + ["get", "clusterpolicy", "mlis-mooncake-rdma", "-o", "name"],
-            stderr=subprocess.PIPE)
-        return bool(out.strip())
-    except subprocess.CalledProcessError as exc:
-        err = (exc.stderr or b"").decode("utf-8", "replace")
-        if "NotFound" in err or "not found" in err.lower():
-            return False
-        return None
+    proc = _exec(KUBE + ["get", "clusterpolicy", "mlis-mooncake-rdma", "-o", "name"])
+    if proc.returncode == 0:
+        return bool((proc.stdout or b"").strip())
+    err = (proc.stderr or b"").decode("utf-8", "replace")
+    if "NotFound" in err or "not found" in err.lower():
+        return False
+    return None
 
 
-def wait_for_new_revision(ns, isvc, previous, timeout):
+def wait_for_new_revision(ns, isvc, previous, timeout, interval=POLL_INTERVAL_SECONDS):
     """Block until the ISVC reports a ready revision that is not 'previous'."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -127,11 +189,23 @@ def wait_for_new_revision(ns, isvc, previous, timeout):
             return ready
         print("  waiting for the new revision to become ready (latest ready: %s)..."
               % (ready or "-"))
-        time.sleep(15)
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        # The poll interval is deliberate (--poll-interval, 15s by default) and
+        # clipped to what is left of --timeout, so the last sleep cannot overshoot
+        # the deadline and keep the script alive past it.
+        # nosemgrep: python.lang.best-practice.arbitrary-sleep — deliberate poll, clipped to the deadline
+        time.sleep(min(interval, remaining))
     return None
 
 
 def delete_revision(ns, revision):
+    if not is_rfc1123_subdomain(revision):
+        print(f"WARNING: not deleting revision {revision!r} - the name the API reported")
+        print("         is not a valid Kubernetes name, so it is never handed to kubectl.")
+        print(f"         Check it by hand with: kubectl -n {ns} get revisions")
+        return
     run(KUBE + ["-n", ns, "delete", "revision", revision, "--ignore-not-found=true"])
 
 
@@ -223,6 +297,11 @@ def plan(container, predictor, protocol, master, raw):
 
     if raw and protocol == "rdma":
         if "IPC_LOCK" not in caps:
+            # CAP_IPC_LOCK lifts RLIMIT_MEMLOCK so the mlock'd registered segment
+            # can be created; without it mooncake falls back to TCP (or fails the
+            # registration). The Kyverno policy grants the same capability on the
+            # Knative path, where Knative would reject it in the pod template.
+            # nosemgrep: AEGIS-LLM-013 — CAP_IPC_LOCK lifts RLIMIT_MEMLOCK for the mlock'd segment
             caps.append("IPC_LOCK")
             sc["capabilities"] = {"add": caps}
             patches.append({"op": "replace" if had_sc else "add",
@@ -236,13 +315,16 @@ def plan(container, predictor, protocol, master, raw):
             notes.append("added limit " + RDMA_LIMIT)
         if not any(m.get("name") == INFINIBAND for m in mounts):
             patches.append({"op": "add", "path": CONTAINER + "/volumeMounts/-",
-                            "value": {"name": INFINIBAND, "mountPath": "/dev/infiniband"}})
-            notes.append("mounted /dev/infiniband")
+                            "value": {"name": INFINIBAND, "mountPath": INFINIBAND_DEVICE_DIR}})
+            notes.append(f"mounted {INFINIBAND_DEVICE_DIR}")
         if not any(v.get("name") == INFINIBAND for v in vols):
+            # hostPath is the only way to hand a pod the RDMA device nodes, and it is
+            # written only for --raw-deployment: a Knative revision rejects hostPath.
+            # nosemgrep: AEGIS-LLM-012 — required RDMA hostPath device node mount on RawDeployment
             patches.append({"op": "add", "path": PREDICTOR + "/volumes/-",
                             "value": {"name": INFINIBAND,
-                                      "hostPath": {"path": "/dev/infiniband"}}})
-            notes.append("added hostPath volume /dev/infiniband")
+                                      "hostPath": {"path": INFINIBAND_DEVICE_DIR}}})
+            notes.append(f"added hostPath volume {INFINIBAND_DEVICE_DIR}")
     else:
         if "IPC_LOCK" in caps:
             caps = [c for c in caps if c != "IPC_LOCK"]
@@ -294,7 +376,29 @@ def main():
                          "deleting it once the new one is ready")
     ap.add_argument("--timeout", type=int, default=1800,
                     help="seconds to wait for the new revision to become ready")
+    ap.add_argument("--poll-interval", type=int, default=POLL_INTERVAL_SECONDS,
+                    help="seconds between ISVC status polls while waiting "
+                         "(default: %(default)s)")
     args = ap.parse_args()
+
+    # Everything below reaches kubectl as an argv element. There is no shell, but
+    # kubectl parses any element that starts with "-" as a flag, so a name like
+    # --isvc=--kubeconfig=/somewhere would be read as a flag, not as a name.
+    # Refuse anything that is not a Kubernetes name before anything is executed.
+    for flag, value in (("--namespace", args.namespace), ("--store-namespace", args.store_namespace)):
+        if not is_rfc1123_label(value):
+            print(f"ERROR: {flag} {value!r} is not a valid Kubernetes namespace.")
+            print("       Use an RFC 1123 label: 1-63 chars of [a-z0-9-], starting and")
+            print("       ending with an alphanumeric.")
+            return 2
+    if not is_rfc1123_subdomain(args.isvc):
+        print(f"ERROR: --isvc {args.isvc!r} is not a valid InferenceService name.")
+        print("       Use an RFC 1123 subdomain: 1-253 lowercase alphanumerics, '-'")
+        print("       and '.' separators.")
+        return 2
+    if args.poll_interval <= 0:
+        print(f"ERROR: --poll-interval must be a positive number of seconds (got {args.poll_interval}).")
+        return 2
 
     master = "%s-master.%s.svc.cluster.local" % (args.store_namespace, args.store_namespace)
     obj = get_isvc(args.namespace, args.isvc)
@@ -349,7 +453,7 @@ def main():
     if previous:
         print("")
         print("== waiting for the new revision, then retiring %s ==" % previous)
-        new_rev = wait_for_new_revision(args.namespace, args.isvc, previous, args.timeout)
+        new_rev = wait_for_new_revision(args.namespace, args.isvc, previous, args.timeout, args.poll_interval)
         if new_rev:
             delete_revision(args.namespace, previous)
             print("  retired %s - %s holds the only copy of the model now."

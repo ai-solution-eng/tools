@@ -431,6 +431,9 @@ def oidc_gate(oidc, filer):
         # Settings are built directly (not from env), so the allowlist the
         # harness exported has to be threaded through explicitly.
         overrides.setdefault("oidc_admin_groups", oidc.admin_groups)
+        # The gate refuses to serve in oidc mode unless the audience is set
+        # explicitly (the shared default "ua" is fail-closed).
+        overrides.setdefault("oidc_audience", oidc.audience)
         return build_gate(make_settings(**overrides), filer)
 
     return build

@@ -386,11 +386,12 @@ deployment-side contract (in-cluster vs external, TLS, token modes) is in
 ## 10. Packaged-model version management
 
 The same feature family has a second tab: `/packaged-models` lists the
-packaged models the deployments are built from and edits or deletes them. It
-is the fifth header tab, rendered under the same gate as `/deployments`
-(`mlis.enabled` plus a configured API URL) and placed beside it, before Manual
-Deletion. It is the only place this app changes a packaged model after the
-catalog push, and it deliberately takes a different path per operation.
+packaged models the deployments are built from, authors a new one, and edits or
+deletes them. It is the fifth header tab, rendered under the same gate as
+`/deployments` (`mlis.enabled` plus a configured API URL) and placed beside
+it, before Manual Deletion. It is the only place this app changes a packaged
+model after the catalog push, and it deliberately takes a different path per
+operation.
 
 ### 10.1 The object model: a name is a version line
 
@@ -454,7 +455,8 @@ version an edit nobody made.
 | Operation | Path | Why |
 |---|---|---|
 | read | `SELECT * FROM packaged_models` on a read-only connection | The row is the object and carries every column the edit form needs. `GET /api/v1/models` returns only the UI's subset (id, name, version, image, project, description), so a form prefilled from it would drop resources, environment and arguments on save — a data-loss edit that would still land as a new version. |
-| create/edit (new version) | the catalog push insert (`db.AioliDB.push_batch` + `versioning.plan_push`) | One versioning rule for both entry points, already implemented and tested; §10.2 is why a new version is the right shape at all. |
+| create (a new recipe) | the catalog push insert (`db.AioliDB.push_batch` + `versioning.plan_push`) | The same rule and the same path as the catalog push: a new name is v1, an existing name with a different recipe is `max(version)+1`, and an identical one is a reported skip. A create is the one packaged-model write that applies `catalog.defaultProject`, because the row names no project of its own. |
+| edit (a new version) | the same insert (`db.AioliDB.push_batch` + `versioning.plan_push`), with the row carried forward | One versioning rule for both entry points, already implemented and tested; §10.2 is why a new version is the right shape at all. |
 | update (cosmetic only) | `UPDATE packaged_models SET description = ...` on the same row | Description is not part of what gets deployed, so it is outside the fingerprint; writing it in place keeps a typo fix from either minting a version or being silently dropped (§10.2). |
 | delete | `DELETE /api/v1/models/{id}` | MLIS performs its own cleanup/cascade for a packaged model, and it is the only party that knows what else points at the row. A direct `DELETE` on the table would leave that bookkeeping inconsistent. |
 
@@ -513,10 +515,24 @@ name is the identity and the version is what the save assigns. Delete is a
 typed confirm; bulk delete offers a checkbox per version and "select all
 undeployed", and versions whose association is unknown are not selectable.
 
+**New packaged model** is the recipe dialog in reverse. It is a blank form — name,
+image, uri, registry, project, model format, the six resource fields, GPU type,
+arguments, environment, caching — which can be prefilled from a Model Catalog
+entry, because the catalog is what authors the recipes in the first place. The
+version is never typed: a live hint under the name states the rule before the
+save ("already exists (v16) — a different recipe lands as v17, an identical one
+is skipped"), and the response names the version the row actually landed on. The
+name is validated as a Kubernetes label value and a `.v<N>` suffix is refused,
+because MLIS builds `<name>.v<version>` from it and that suffix belongs to the
+version. An empty project field is filled from `catalog.defaultProject` exactly
+as the catalog push does — the one deliberate difference from an edit, which must
+not re-apply it (§10.2).
+
 | Route | Gate | Returns |
 |---|---|---|
 | `GET /packaged-models` | none — the page always renders (an unreachable MLIS is a banner, not a 404); the tab is hidden when `mlis.enabled` is off or unconfigured | The HTML page (the fifth header tab). |
 | `GET /api/mlis/packaged-models` | none — DB-backed, so it answers even when MLIS is unreachable or unconfigured | `{api_url, association_known, models: [<item>]}`. Unreachable or unconfigured MLIS gives `association_known: false` and `deployed: null` on every item: the recipe list stays useful, and the UI never reads `null` as safe to delete. 401 when there is no token to forward or MLIS rejects it, 502 when the database read fails. |
+| `POST /api/mlis/packaged-models` | writes (stricter guard) | 201 `{status: "pushed", name, version, detail}` when the recipe landed as a new row (v1 for a new name, `max(version)+1` when the name exists with a different recipe), 200 `{status: "skipped", name, version, detail}` when an identical recipe is already there and nothing was written; 400 for a body that is not a valid recipe (missing name or image, a name MLIS cannot label, an invalid project, a non-object body); 502 when the database write fails. |
 | `PUT /api/mlis/packaged-models/{id}` | writes (stricter guard) | 201 `{status: "pushed", version, detail}`, 200 `{status: "updated", version, detail}` for a description-only save, 200 `{status: "skipped", ...}` when nothing changed; 404 for an unknown id, 400 when the merged row is not a valid config, 502 when the database write fails. |
 | `DELETE /api/mlis/packaged-models/{id}` | writes (stricter guard) | 200 `{ok, id, version}`; 409 while a deployment references the version, or while the association cannot be verified because MLIS is unreachable — fail closed, not a retryable error; 502 when the database read fails. |
 | `POST /api/mlis/packaged-models/bulk-delete` | writes (stricter guard) | `{results: [{id, ok, detail}], deleted, blocked, errors}`; body `{"ids": [...]}`, max 100 per call; 400 on an empty or oversized selection. Each id is re-checked; a per-id 409 counts as `blocked`, anything else as `errors`. |
@@ -563,11 +579,12 @@ passed through. No new values: the tab rides `mlis.enabled` and
   irreversible action and the one other people notice.
 - **The packaged-model tab (this release, same switch).** With writes off it
   lists every version and its deployment association; with
-  `mlis.writes.enabled` on, edit and delete join the same per-site decision.
-  Its safe order is the reverse of the deployment tab's: an edit only appends
-  a version and changes nothing that is running, so it can go first; a delete
-  removes a recipe that cannot be recovered, so it goes last and only after
-  the version list has been compared with MLIS's own Packaged Models page.
+  `mlis.writes.enabled` on, create, edit and delete join the same per-site
+  decision. Its safe order is the reverse of the deployment tab's: a create
+  adds a recipe nothing serves and an edit only appends a version, so those
+  can go first; a delete removes a recipe that cannot be recovered, so it goes
+  last and only after the version list has been compared with MLIS's own
+  Packaged Models page.
 - **Roadmap, explicitly not in this release:** GPU preflight before create,
   drift detection between the catalog and MLIS, and drift/GC integration. GC's
   protection signal remains the `packaged_models` row, exactly as today;
@@ -588,12 +605,15 @@ passed through. No new values: the tab rides `mlis.enabled` and
   its tab and banner.
 - [tests/test_packaged_models.py](../tests/test_packaged_models.py) pins the
   packaged-model routes: the list shape, the deployment association (id match,
-  the `name.vN` fallback, unknown when the deployment list fails), the edit
-  outcomes (a pushed `latest+1` with the merged config, a skipped no-change
-  save, 404/400), the delete guard (409 with no MLIS call, 409 when the
-  association is unknown, the happy-path `DELETE /api/v1/models/{id}`), the
-  bulk per-id results and counts, the gates on the write routes, and the
-  page's nav tab and script hooks.
+  the `name.vN` fallback, unknown when the deployment list fails), the create
+  path (v1 for a new name, `max(version)+1` for an existing one, a reported
+  skip for an identical recipe, the name/image/project validation before any
+  database call, `catalog.defaultProject` left applied), the edit outcomes (a
+  pushed `latest+1` with the merged config, a skipped no-change save, 404/400),
+  the delete guard (409 with no MLIS call, 409 when the association is unknown,
+  the happy-path `DELETE /api/v1/models/{id}`), the bulk per-id results and
+  counts, the gates on the write routes, and the page's nav tab and script
+  hooks.
 - On the cluster, with writes off: open `/deployments` and confirm the list
   matches MLIS's own UI, then `GET /api/mlis/status` must report
   `reachable: true` and a `deployment_count` equal to MLIS's. Then open

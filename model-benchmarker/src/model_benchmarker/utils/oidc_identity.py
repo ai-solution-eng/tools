@@ -287,18 +287,10 @@ def warn_if_misconfigured(server_label: str) -> bool:
         # every ua-fronted app's tokens carry.  Audience isolation is only
         # real once the deployment names its own client id.
         print("=" * 72)
-        print(
-            f"ADVISORY: {AUDIENCE_ENV} is unset — {server_label} accepts tokens for the DEFAULT"
-        )
-        print(
-            'audience "ua" (the shared platform SSO client), so a token minted for ANY'
-        )
-        print(
-            "ua-fronted application authenticates here. Set OIDC_AUDIENCE to this"
-        )
-        print(
-            "deployment's own client id to enforce audience isolation (RFC 8707"
-        )
+        print(f"ADVISORY: {AUDIENCE_ENV} is unset — {server_label} accepts tokens for the DEFAULT")
+        print('audience "ua" (the shared platform SSO client), so a token minted for ANY')
+        print("ua-fronted application authenticates here. Set OIDC_AUDIENCE to this")
+        print("deployment's own client id to enforce audience isolation (RFC 8707")
         print("resource-indicator intent).")
         print("=" * 72)
     return False
@@ -530,9 +522,7 @@ def _verify_rs256(signing_input: bytes, signature: bytes, key: tuple[int, int]) 
 # header, before any signature work: an id_token-style or foreign-profile
 # JWT that declares another type can no longer ride a valid signature into
 # the identity pipeline.
-_ALLOWED_TOKEN_TYPES = frozenset(
-    {"jwt", "at+jwt", "application/jwt", "application/at+jwt"}
-)
+_ALLOWED_TOKEN_TYPES = frozenset({"jwt", "at+jwt", "application/jwt", "application/at+jwt"})
 
 
 def _typ_allowed(typ: object) -> bool:

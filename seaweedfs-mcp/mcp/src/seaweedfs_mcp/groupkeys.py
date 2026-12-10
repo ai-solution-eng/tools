@@ -239,7 +239,10 @@ def match_group(
 
     Header handling is the shared middleware's (``mcp_auth.presented_keys``:
     ``Authorization: Bearer``, ``X-API-Key`` and the proxy-forwarded token), and
-    every comparison is constant-time.  None means "no group key matched" -
+    every comparison is constant-time.  The forwarded token is collected only
+    from a trusted proxy peer (mcp_auth gates it on MCP_CALLER_TRUSTED_CIDRS by
+    default, AEGIS-LLM-007), so a direct caller cannot present it and be mapped
+    to a team group.  None means "no group key matched" -
     the document is not configured (legacy behaviour) or the caller presented a
     key it does not list.  With a configured document the middleware refuses
     that key (401) rather than promoting it to the deployment key access:

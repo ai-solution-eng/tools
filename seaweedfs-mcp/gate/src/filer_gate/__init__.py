@@ -1,10 +1,14 @@
 """filer-gate — the authenticated reverse proxy in front of the SeaweedFS filer.
 
-The package vendors the fleet's audited OIDC modules VERBATIM
+The package vendors the fleet's audited OIDC modules
 (:mod:`filer_gate.oidc_identity` — RS256/JWKS access-token verification, and
 :mod:`filer_gate.oidc_sso` — the browser authorization-code flow with PKCE).
-They are hardlinked fleet-wide and must never be edited here; everything else
-is gate-specific.
+Their canonical copy lives in ``pcai_utils`` and the consumers are hardlinked
+to it, so a change belongs UPSTREAM first (promote, then relink) — this tree is
+a delivery copy, not the source of truth. The 2026-12 security wave (AEGIS scan
+scan_640031827a9e) hardened both modules here; until that work is promoted the
+local bytes differ from ``pcai_utils`` and the hardlink is detached. Everything
+else in the package is gate-specific.
 
 Layers:
 

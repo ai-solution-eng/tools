@@ -5,9 +5,13 @@ Model Manager chart (`model-manager`). It is hardlinked into the public delivery
 (`pcai-solutions/tools/model-manager/`), so everything here must be
 safe to publish:
 
-- **No secrets.** Credentials are role-named placeholders (`<MINIO_ACCESS_KEY>`,
-  `<MINIO_PASSWORD>`); usernames/namespaces are `<USERNAME>`,
-  `project-user-<USERNAME>`. Site endpoints/domains and internal hostnames are
+- **No secrets, ever.** S3/MinIO keys ship blank: name an existing Secret with
+  `s3.existingSecret` and the chart reads the keys through `secretKeyRef` (the
+  Secret is yours to create — see `helm/local/README.md`), or fill the
+  `s3.accessKeyId` / `s3.secretAccessKey` seeds only in a site file that never
+  lands here. Usernames/namespaces are `<USERNAME>`,
+  `project-user-<USERNAME>`; `oidc.audience` is blank for you to set to the
+  deployment's own client id. Site endpoints/domains and internal hostnames are
   NOT published here — the proxy targets are placeholders
   (`proxy.corp.example`), and the proxied-corporate-site example describes a
   generic corporate egress proxy, not a named HPE cluster.
@@ -19,7 +23,7 @@ safe to publish:
 ## Placeholder convention
 
 Every value **you** must replace is wrapped in angle brackets and named for
-its role — `<MINIO_PASSWORD>`, `<EMBEDDER_API_KEY>`, `<USERNAME>`. The one
+its role — `<OIDC_CLIENT_ID>`, `<USERNAME>`. The one
 exception is `${DOMAIN_NAME}`: PCAI substitutes it before rendering, so leave
 it as-is. Lowercase `<tokens>` inside comments are illustrative patterns, not
 values.
@@ -28,8 +32,8 @@ values.
 
 | File | Target | Highlights |
 |---|---|---|
-| [`values.g2.yaml`](values.g2.yaml) | Proxied corporate PCAI site (placeholder addresses) | `proxy:` dict wired (corporate egress proxy + `noProxy`), PVC + MinIO (`mlis-models` bucket), `project-user-*` namespaces, `downloader.hf.verifyTls: false` (MITM proxy with an untrusted cert — secure default is verify-on), the `oidc:` issuer/JWKS pair the admin deletion gate verifies tokens against, and the `mlis:` deployment-control block (in-cluster API URL, `writes.enabled: true` for the trial). |
-| [`values.hosted-trial.yaml`](values.hosted-trial.yaml) | Customer-hosted PCAI (hosted trial) | `${DOMAIN_NAME}` placeholders for EZUA ingress, direct egress (`proxy: {}`), storage backend choice, the `oidc:` issuer/JWKS pair for admin-gate token verification, the `mlis:` deployment-control block left read-only (`writes.enabled: false`) until the customer confirms their gateway forwards a token MLIS accepts, Kyverno gate called out in the header. |
+| [`values.g2.yaml`](values.g2.yaml) | Proxied corporate PCAI site (placeholder addresses) | `proxy:` dict wired (corporate egress proxy + `noProxy`), PVC + MinIO (`mlis-models` bucket, keys from a Secret you create), `project-user-*` namespaces, `downloader.hf.verifyTls: false` (MITM proxy with an untrusted cert — secure default is verify-on), the `oidc:` issuer/JWKS pair the admin deletion gate verifies tokens against, and the `mlis:` deployment-control block (in-cluster API URL, `writes.enabled: true` for the trial). |
+| [`values.hosted-trial.yaml`](values.hosted-trial.yaml) | Customer-hosted PCAI (hosted trial) | `${DOMAIN_NAME}` placeholders for EZUA ingress, direct egress (`proxy: {}`), storage backend choice, MinIO keys from a Secret, the `oidc:` issuer/JWKS pair for admin-gate token verification, the `mlis:` deployment-control block left read-only (`writes.enabled: false`) until the customer confirms their gateway forwards a token MLIS accepts, Kyverno gate called out in the header. |
 
 ## Using a file on PCAI
 

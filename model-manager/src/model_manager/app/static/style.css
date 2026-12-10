@@ -1092,6 +1092,23 @@ details[open] > .tree-model-summary::before { transform: rotate(90deg); }
   font-weight: 700;
   text-decoration: underline;
 }
+/* MODEL SUPERSEDED: a family the catalog still carries but which nobody should
+   pick for a NEW deployment.  The chip sits next to the model name with the
+   same information styling as an "info" caveat (it is a pointer to the current
+   row, not a hazard), and expanding it drops a note under the summary, aligned
+   with the configuration rows below it. */
+.model-superseded-btn { margin-left: 8px; }
+.tree-model-note {
+  margin: 0 8px 6px 16px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--hpe-green);
+  border-radius: 0 3px 3px 0;
+  background: var(--hpe-code-bg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.tree-model-note .caveat-title { margin: 0 0 4px; font-weight: 700; }
+.tree-model-note .caveat-body { margin: 0 0 6px; color: var(--hpe-text-soft); }
 .caveat-commands { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
 .caveat-commands li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .caveat-cmd-label {
@@ -1634,7 +1651,10 @@ details[open] > .tree-model-summary::before { transform: rotate(90deg); }
   background: var(--hpe-code-bg);
   color: var(--hpe-text-soft);
 }
-.pm-edit-panel .form-grid { grid-template-columns: 1fr 1fr; }
+/* Both recipe dialogs put the paired fields (request/limit, registry/project)
+   two per row: they are read as pairs, and .form-grid's default is three. */
+.pm-edit-panel .form-grid,
+.pm-new-panel .form-grid { grid-template-columns: 1fr 1fr; }
 
 /* Bulk dialog: wider than the single-delete panel because it lists one line per
    selected version, and red-topped like every destructive confirm. */

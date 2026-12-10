@@ -178,11 +178,20 @@ The gate verifies the token itself (RS256 against JWKS, `iss`/`aud`/`exp`/`nbf`/
 4. **`filerGate.auth.oidc.audience` is this deployment's own client id**, not the
    shared `ua` client. A token minted for any other `ua`-fronted application
    authenticates here otherwise — and now it would also carry foreign groups.
-5. **The access-token lifespan is the session length.** The gate's cookie holds the
-   raw access token and there is no refresh flow, so the browser is sent through
-   SSO again when the token expires. A 5-minute realm token means a redirect every
-   5 minutes; set the lifespan to what `filerGate.auth.sessionMaxAgeSeconds`
-   (default 12h) is meant to express. Revocation latency is the same number.
+5. **The access-token lifespan is the session length (oidc mode).** In `oidc` mode
+   the browser holds an SSO cookie whose value is the raw access token, and there
+   is no refresh flow, so the browser is sent through SSO again when the token
+   expires. A 5-minute realm token means a redirect every
+   5 minutes; set the realm lifespan to what `filerGate.auth.oidc.sso.cookieMaxAgeSeconds`
+   (default 12h — the SSO cookie's lifetime) is meant to express. Revocation
+   latency is the same number.
+   **This is a different cookie from the key-login cookie.** The key-login cookie
+   (set by `POST /__gate/login`, § AUTH.md §2) holds a signed session token
+   (`v1.<issued_at>.<mac>`, HMAC-SHA256 keyed by the admin key) — not the admin
+   key, and not the access token. The SSO cookie expires from
+   `filerGate.auth.oidc.sso.cookieMaxAgeSeconds` (default 12h); the key-login
+   cookie from `filerGate.auth.sessionMaxAgeSeconds` (default 12h). Only the SSO
+   cookie holds token material.
 
 6. **The callback URL is registered on the client.** Keycloak refuses an
    unregistered `redirect_uri` with `Invalid parameter: redirect_uri` before the

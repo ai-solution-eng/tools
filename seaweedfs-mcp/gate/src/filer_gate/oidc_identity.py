@@ -57,6 +57,15 @@ are app-agnostic ``OIDC_*``):
   between ``last_seen`` updates per name (bounds writes to observed.json).
 * ``OIDC_FETCH_TIMEOUT_SECONDS`` — default 3; the JWKS HTTP timeout.
 * ``OIDC_CLOCK_SKEW_SECONDS``    — default 60; leeway for ``exp``/``nbf``.
+* ``OIDC_URL_HOST_ALLOWLIST``    — optional, comma-separated host
+  allowlist (each entry a full hostname, or a dot-prefixed suffix) for the
+  JWKS URL: when set, a fetch to any other host is refused (fail closed);
+  set-but-blank (e.g. ",,") is a misconfiguration and refuses EVERY fetch
+  (one warning) instead of silently meaning "no allowlist".  The scheme
+  guard — https only, except plain http to loopback / RFC 1918 / fc00::/7 /
+  in-cluster name suffixes (link-local 169.254/16 refused) — is ALWAYS on;
+  the allowlist NARROWS it, it never relaxes it (SSRF hardening, audit
+  2026-12-10).
 
 Security posture:
 
@@ -88,9 +97,12 @@ key registry (disjoint credential spaces).  ``clients_registry`` /
 ``admin_registry`` are imported lazily INSIDE functions (they import this
 module lazily in turn) so the graph has no cycle at module load.
 
-Shared from pcai_utils (hardlink mesh — identical bytes in every consumer); stdlib-only EXCEPT ``cryptography`` (RS256
-verification — the one genuine dependency, in docker/requirements.txt); it
-never logs or stores token material.
+Canonical copy: pcai_utils/oidc_identity.py — this tree is a delivery copy.
+The 2026-12 AEGIS hardening in this file is LOCAL and not yet promoted:
+promote upstream, then relink (the hardlink is currently detached, so this
+file is no longer byte-identical to the canonical copy).  stdlib-only EXCEPT
+``cryptography`` (RS256 verification — the one genuine dependency, in
+docker/requirements.txt); it never logs or stores token material.
 """
 
 from __future__ import annotations
@@ -116,6 +128,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# The only pcai_utils siblings this module may import by name: a fixed
+# internal list, NOT env/user input.  A name outside it raises ImportError
+# (fail closed) before any import is attempted — every call site in this
+# module passes a literal from this list (non-literal-import hardening,
+# audit 2026-12-10).  "oidc_identity" is this module itself: importing it
+# back is idempotent (the same sys.modules entry) and the fleet's own test
+# file does exactly that.
+_SIBLING_ALLOWLIST = frozenset(
+    {"admin_registry", "clients_registry", "access_store", "oidc_identity"}
+)
+
+
 def _sibling(mod_name: str, *, required: bool = True):
     """Import a pcai_utils sibling module from wherever THIS file was imported.
 
@@ -131,11 +155,18 @@ def _sibling(mod_name: str, *, required: bool = True):
     then fails CLOSED (None -> 401) instead of raising, so a verification-only
     consumer stays safe.  A consumer that DOES ship a registry is unaffected:
     its sibling resolves through the normal paths and this branch never runs.
+
+    Only names in :data:`_SIBLING_ALLOWLIST` are importable: anything else
+    raises ImportError (fail closed) before any import is attempted — the
+    module name is a fixed internal constant in every call site, never
+    env/user input (non-literal-import hardening, audit 2026-12-10).
     """
     import importlib as _importlib
     import sys as _sys
     from pathlib import Path as _Path
 
+    if mod_name not in _SIBLING_ALLOWLIST:
+        raise ImportError(f"refusing to import {mod_name!r}: not an allowed pcai_utils sibling")
     if __package__:
         try:
             return _importlib.import_module(f"{__package__}.{mod_name}")
@@ -186,6 +217,10 @@ CLOCK_SKEW_ENV = _env_name("OIDC_CLOCK_SKEW_SECONDS")
 # NOT OIDC-namespaced on purpose: the existing convention is
 # {PREFIX}JWKS_FORCE_MIN_INTERVAL (SQLHANDLER_JWKS_FORCE_MIN_INTERVAL).
 FORCE_MIN_INTERVAL_ENV = _env_name("JWKS_FORCE_MIN_INTERVAL")
+# Optional host allowlist for the JWKS fetch (SSRF hardening, audit
+# 2026-12-10): comma-separated full hostnames or dot-prefixed suffixes;
+# see assert_fetch_url_allowed.
+URL_HOST_ALLOWLIST_ENV = _env_name("OIDC_URL_HOST_ALLOWLIST")
 
 DEFAULT_AUDIENCE = "ua"
 DEFAULT_IDENTITY_CLAIM = "preferred_username"
@@ -370,6 +405,190 @@ def _jwks_url() -> str:
     return f"{_env_str(ISSUER_ENV).rstrip('/')}/protocol/openid-connect/certs"
 
 
+# ---------------------------------------------------------------------------
+# Outbound URL guard (SSRF hardening, audit 2026-12-10): the JWKS URL is
+# env-derived, and urllib speaks file:// / ftp:// / gopher:// in addition to
+# http(s).  Every fetch in this module passes assert_fetch_url_allowed
+# BEFORE any network work; a violation raises ValueError and the module's
+# existing fail-closed error path (the negative cache + warning in
+# _jwks_keys) turns it into a refused token — never a fetched URL.
+# ---------------------------------------------------------------------------
+
+
+# The D22 private-target check from oidc_sso (kept byte-comparable across
+# the fleet copies): decides when plain http is an acceptable in-cluster
+# IdP channel.  A DNS failure is NOT private (fail closed).
+def _is_private_target(host: str) -> bool:
+    import ipaddress
+    import socket
+
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".svc", ".svc.cluster.local", ".local")):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if addr.is_private or addr.is_loopback:
+            return True
+    return False
+
+
+#: The EXACT address ranges plain http may reach (outbound-guard only — the
+#: D22 proxy-isolation check above keeps its broader ipaddress semantics on
+#: purpose): loopback + RFC 1918 + IPv6 ULA.  Deliberately EXCLUDES
+#: link-local (169.254.0.0/16 — the cloud metadata address), CGNAT
+#: (100.64.0.0/10) and 0.0.0.0/8, which ipaddress.is_private also accepts
+#: (cross-validation, 2026-12-10).
+_HTTP_ALLOWED_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+
+
+def _http_allowed_target(host: str) -> bool:
+    """Whether plain http to *host* is acceptable for the OUTBOUND GUARD.
+
+    Narrower than :func:`_is_private_target` on purpose (see
+    :data:`_HTTP_ALLOWED_NETS`): the guard must never hand a fetch to a
+    link-local/CGNAT/0.0.0.0/8 address, even though the proxy-isolation
+    decision may treat those as private.
+    """
+    import ipaddress
+    import socket
+
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".svc", ".svc.cluster.local", ".local")):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    nets = tuple(ipaddress.ip_network(net) for net in _HTTP_ALLOWED_NETS)
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if addr.is_loopback or any(addr in net for net in nets):
+            return True
+    return False
+
+
+def _no_redirect_handler():
+    """A urllib opener handler that refuses EVERY redirect (cross-validation,
+    2026-12-10): the guard validates only the FIRST URL, and urllib would
+    follow a 30x to whatever host the IdP names — dialing public or
+    link-local targets the guard just refused.  JWKS/discovery/token never
+    need a redirect, so one is always a misdirection; raising ValueError
+    keeps the refusal in the module's existing fail-closed error paths.
+    """
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise ValueError(f"OIDC URL rejected: HTTP {code} redirect is never followed")
+
+    return _NoRedirect()
+
+
+#: One-shot record of the set-but-blank allowlist warning (never per request;
+#: the same set idiom as _legacy_warned).
+_blank_allowlist_warned: set[str] = set()
+_blank_allowlist_warn_lock = threading.Lock()
+
+
+def _warn_blank_allowlist_once() -> None:
+    with _blank_allowlist_warn_lock:
+        first = "blank-allowlist" not in _blank_allowlist_warned
+        _blank_allowlist_warned.add("blank-allowlist")
+    if first:
+        logger.warning(
+            "%s is SET but names no hosts — every OIDC fetch is refused until it is "
+            "fixed (or cleared to re-enable the scheme-guard-only default)",
+            URL_HOST_ALLOWLIST_ENV,
+        )
+
+
+def _url_host_allowlist() -> list[str] | None:
+    """The parsed ``OIDC_URL_HOST_ALLOWLIST``.
+
+    None = unset (no host narrowing).  A list = set — possibly EMPTY, which
+    is a misconfiguration: a set-but-blank value must refuse every fetch
+    (fail closed), never silently mean "no allowlist".
+    """
+    raw = _env_str(URL_HOST_ALLOWLIST_ENV)
+    if not raw:
+        return None
+    return [entry.strip().lower() for entry in raw.split(",") if entry.strip()]
+
+
+def _host_matches_allowlist(host: str, allowlist: list[str]) -> bool:
+    """True when *host* equals or is a subdomain of an allowlist entry.
+
+    An entry is a full hostname (``idp.example.com`` matches itself and
+    ``*.idp.example.com``) or a dot-prefixed suffix (``.corp.internal``).
+    """
+    host = (host or "").lower()
+    for entry in allowlist:
+        if entry.startswith("."):
+            if host.endswith(entry):
+                return True
+        elif host == entry or host.endswith("." + entry):
+            return True
+    return False
+
+
+def assert_fetch_url_allowed(url: str) -> None:
+    """Fail-closed scheme + host guard for every outbound fetch in this
+    module (SSRF hardening, audit 2026-12-10).  Raises ValueError on any
+    violation — the caller's existing error path then fails closed.
+
+    * scheme: ``https`` always; ``http`` ONLY for loopback, RFC 1918,
+      IPv6 ULA (fc00::/7) or in-cluster name suffixes (localhost / .svc /
+      .svc.cluster.local / .local — the D22 in-cluster IdP convention).
+      Link-local (169.254.0.0/16, the cloud metadata address), CGNAT and
+      0.0.0.0/8 are REFUSED although ipaddress.is_private accepts them.
+      ``file://`` / ``ftp://`` / anything else is refused.
+    * host: when ``{PREFIX}OIDC_URL_HOST_ALLOWLIST`` is set, the host must
+      match one of its entries (a full hostname or a dot-prefixed suffix) —
+      the allowlist NARROWS, it never relaxes the scheme rule.  Set-but-blank
+      (e.g. ",,") is a misconfiguration: it REFUSES every fetch and warns
+      once, instead of silently disabling the narrowing.
+    * redirects are never followed (the fetch openers install
+      :func:`_no_redirect_handler`), so the guard cannot be bypassed by a
+      30x to a host this function never saw.
+    """
+    import urllib.parse
+
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"OIDC URL rejected: scheme {scheme!r} (https only, or http to a private target)")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError("OIDC URL rejected: URL carries no host")
+    allowlist = _url_host_allowlist()
+    if allowlist is not None:
+        if not allowlist:
+            _warn_blank_allowlist_once()
+            raise ValueError(f"OIDC URL rejected: {URL_HOST_ALLOWLIST_ENV} is set but names no hosts")
+        if not _host_matches_allowlist(host, allowlist):
+            raise ValueError(f"OIDC URL rejected: host {host!r} not in {URL_HOST_ALLOWLIST_ENV}")
+    if scheme == "http" and not _http_allowed_target(host):
+        # wording kept aligned with gate/tests/test_oidc_url_guard.py (integrated
+        # from the zone-C scratch suite): 'private/in-cluster only' here means
+        # loopback / RFC 1918 / fc00::/7 / in-cluster name suffixes — see the
+        # guard docstring above for the exact set.
+        raise ValueError(f"OIDC URL rejected: host {host!r} not allowed for plain http (private/in-cluster only)")
+
+
 # JWKS cache (per JWKS URL): stamp → keys, plus a negative cache so a down
 # IdP cannot be hammered per request.  The LOCK protects the cache dicts ONLY —
 # the network fetch runs OUTSIDE it, so a slow/hostile IdP can never serialize
@@ -393,6 +612,7 @@ def _fetch_jwks(url: str, timeout: float) -> dict[str, tuple[int, int]]:
     the EXTERNAL https issuer URL (e.g. the ezaf-gateway front) becomes
     usable from the pod, not just the in-cluster plain-HTTP endpoint.
     """
+    assert_fetch_url_allowed(url)  # SSRF guard: scheme + optional host allowlist
     import ssl
     import urllib.parse
     import urllib.request  # explicit: urllib.parse does NOT bind urllib.request
@@ -411,15 +631,16 @@ def _fetch_jwks(url: str, timeout: float) -> dict[str, tuple[int, int]]:
         # irrelevant (build_opener sorts handlers by handler_order), but the
         # fork inserts here — keep the two implementations byte-comparable.
         handlers.insert(0, urllib.request.ProxyHandler({}))
-    if handlers:
-        # build_opener takes handlers POSITIONALLY (*handlers) — the
-        # handlers= kwarg raised TypeError on every fetch, killing the
-        # whole D21/D22 JWT path (found live on G2, 2026-10-02).
-        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read(_JWKS_MAX_BYTES).decode("utf-8"))
-    else:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read(_JWKS_MAX_BYTES).decode("utf-8"))
+    # Never follow redirects (SSRF hardening, cross-validation 2026-12-10):
+    # a 30x must not reach a host assert_fetch_url_allowed never saw.  The
+    # handler is always present, so no plain urllib.request.urlopen fallback
+    # (which would follow redirects) is needed or used.
+    handlers.append(_no_redirect_handler())
+    # build_opener takes handlers POSITIONALLY (*handlers) — the
+    # handlers= kwarg raised TypeError on every fetch, killing the
+    # whole D21/D22 JWT path (found live on G2, 2026-10-02).
+    with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read(_JWKS_MAX_BYTES).decode("utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
         raise TypeError("JWKS payload is not a {keys: [...]} document")
     keys: dict[str, tuple[int, int]] = {}

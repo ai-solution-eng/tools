@@ -46,19 +46,19 @@ ADDED = (
 
 
 def _parses(text: str) -> tuple[bool, str]:
-    """Permissive YAML parse: the file uses !!js tags, so unknown tags are
-    accepted but structure/indentation errors are still caught."""
+    """Structural YAML parse: the file uses !!js tags, which must not be a
+    parse error, while structure/indentation errors still must be."""
     try:
         import yaml
     except ImportError:  # pragma: no cover - PyYAML ships in this fleet's env
         return True, "PyYAML not installed; skipped the structural check"
 
-    class Permissive(yaml.SafeLoader):
-        pass
-
-    Permissive.add_multi_constructor("", lambda _loader, _suffix, _node: None)
+    # compose() builds the NODE GRAPH only — no constructor ever runs, so a
+    # crafted tag cannot instantiate a Python object and the check is
+    # structural by construction. Unknown tags (!!js) are carried as plain
+    # nodes, so the profile's tag mix stays parseable.
     try:
-        yaml.load(text, Loader=Permissive)  # noqa: S506 - permissive loader, local file
+        yaml.compose(text, Loader=yaml.SafeLoader)
         return True, "ok"
     except Exception as exc:  # noqa: BLE001 - report, never crash the edit
         return False, f"{type(exc).__name__}: {exc}"

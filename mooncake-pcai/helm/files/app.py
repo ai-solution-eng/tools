@@ -8,7 +8,10 @@ Data sources, all plain HTTP from inside the cluster:
 
 Refresh model: a background thread re-reads every REFRESH_INTERVAL_SECONDS
 (default 1800); the HTTP handlers serve the cached snapshot instantly, and
-POST /api/refresh forces an immediate re-read.
+GET/POST /api/refresh forces an immediate re-read. Forced re-reads are throttled
+to one scrape in flight and one per MIN_FORCED_REFRESH_SECONDS: a call inside
+that window gets the cached snapshot back with "throttled": true, so an
+unauthenticated caller can no longer fan N refreshes into N cluster scrapes.
 
 Stdlib only - no pip installs, no custom image, no writable filesystem.
 """
@@ -16,11 +19,14 @@ Stdlib only - no pip installs, no custom image, no writable filesystem.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import os
 import re
 import ssl
+import stat
+import sys
 import threading
 import time
 import urllib.error
@@ -30,6 +36,9 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+# A service-account token is ~1 KiB; 16 KiB is the cap that refuses a hostile mount
+# without ever truncating a legitimate file.
+_SA_FILE_MAX_BYTES = 16 * 1024
 
 
 def _env(name, default=None):
@@ -41,31 +50,115 @@ def _utcnow():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _valid_url(url):
+    """Return *url* once it is known to be an http(s) URL with a host.
+
+    http_get is the dashboard's only HTTP client, and its callers build URLs from
+    cluster data (a pod IP) or operator configuration (STATIC_MODELS), so the
+    scheme is pinned here, before the Request exists: urlopen would fetch
+    file:// just as happily as http://.
+    """
+    text = str(url or "")
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"refusing non-HTTP URL: {url!r}")
+    return text
+
+
 def http_get(url, timeout, headers=None):
+    url = _valid_url(url)
     req = urllib.request.Request(url, headers=headers or {})
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected — the URL stays dynamic by
+    # design (master, pod IP, STATIC_MODELS URLs); _valid_url above admits only http/https with a
+    # non-empty host, so the file:// scheme this rule warns about cannot reach urlopen.
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", "replace")
 
 
+def _read_sa_file(name):
+    """Read one file from the service-account mount, staying inside that mount.
+
+    The token is the standard in-cluster credential, and reading it is the
+    supported pattern - so pin down what CAN be read instead of hiding the read:
+    the path is built from the fixed SA_DIR, the RESOLVED path must stay inside
+    it, fstat + S_ISREG refuse a fifo/device/socket, a size cap keeps a hostile
+    mount from feeding the process an unbounded credential, and O_NONBLOCK stops
+    a FIFO from blocking before fstat ever runs.
+
+    Why the containment check is on the resolved path and not O_NOFOLLOW: the
+    service-account directory is a PROJECTED volume, and kubelet writes it
+    through its atomic writer - `token`, `namespace` and `ca.crt` are symlinks
+    into a `..data` directory that is itself swapped atomically. O_NOFOLLOW
+    therefore fails with ELOOP in every real pod (wave-2 review), which took
+    the whole Kubernetes API path down. Resolving first tolerates that layout
+    while still refusing a link that lands outside the mount.
+    """
+    root = os.path.realpath(SA_DIR)
+    path = os.path.realpath(os.path.join(SA_DIR, name))
+    if os.path.commonpath([root, path]) != root:
+        raise OSError(f"refusing service-account path outside {SA_DIR}: {name}")
+    # nosemgrep: AEGIS-LLM-002 - reading this token is the supported in-cluster pattern; the read is
+    # confined to the resolved SA_DIR above and the fstat/S_ISREG/size checks below are the control on
+    # what it can return. O_NOFOLLOW|O_NONBLOCK still guard the resolved leaf against a FIFO or a
+    # symlink swapped in after the resolution.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"refusing non-regular service-account file: {path}")
+        if info.st_size > _SA_FILE_MAX_BYTES:
+            raise OSError(f"refusing oversized service-account file: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1  # the file object owns the descriptor from here on
+            return fh.read().strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _sa_token():
-    with open(os.path.join(SA_DIR, "token"), "r", encoding="utf-8") as fh:
-        return fh.read().strip()
+    return _read_sa_file("token")
+
+
+# Kubernetes' own namespace rule (RFC 1123 label): a namespace is interpolated
+# into cluster API paths, so it is held to exactly what the API server accepts.
+# fullmatch, not match with "$": "$" also matches before a trailing newline.
+_RFC1123_LABEL_RE = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+
+
+def _valid_namespace(name):
+    """True when *name* is a legal Kubernetes namespace (an RFC 1123 label)."""
+    return isinstance(name, str) and 1 <= len(name) <= 63 and _RFC1123_LABEL_RE.fullmatch(name) is not None
 
 
 def _sa_namespace():
     try:
-        with open(os.path.join(SA_DIR, "namespace"), "r", encoding="utf-8") as fh:
-            return fh.read().strip()
-    except OSError:
+        name = _read_sa_file("namespace")
+    except (OSError, ValueError):
         return "default"
+    return name if _valid_namespace(name) else "default"
 
 
 def k8s_get_json(path, timeout):
+    # The scheme and host below are constants; only the API path varies. Pin the
+    # path's shape so nothing that is not a rooted API path can be concatenated
+    # onto that constant (a leading "//" or an embedded space/control character
+    # would otherwise let a caller reshape the request URL).
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or any(ch.isspace() or not ch.isprintable() for ch in path)
+    ):
+        raise ValueError(f"refusing malformed Kubernetes API path: {path!r}")
     ctx = ssl.create_default_context(cafile=os.path.join(SA_DIR, "ca.crt"))
     req = urllib.request.Request(
         "https://kubernetes.default.svc" + path,
         headers={"Authorization": "Bearer " + _sa_token(), "Accept": "application/json"},
     )
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected — the host above is the fixed
+    # in-cluster API Service and the check above pins the path, so the only dynamic part of this URL
+    # cannot choose another scheme or host.
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
@@ -106,7 +199,7 @@ def store_disk_capacity(timeout):
     denominator for the capacity tier. Returns None when RBAC forbids it - the
     caller falls back to the master's figure and says so.
     """
-    namespace = _sa_namespace()
+    namespace = urllib.parse.quote(_sa_namespace(), safe="")
     payload = k8s_get_json(
         "/api/v1/namespaces/%s/persistentvolumeclaims" % namespace, timeout)
     total = 0
@@ -337,8 +430,11 @@ def discover_clients(namespaces, timeout, exclude_re=None):
     groups = {}
     errors = []
     for namespace in namespaces:
+        # build_config() already drops names that are not RFC 1123 labels; quoting
+        # keeps this second interpolation site inert for any other caller too.
         try:
-            payload = k8s_get_json("/api/v1/namespaces/%s/pods" % namespace, timeout)
+            quoted = urllib.parse.quote(namespace, safe="")
+            payload = k8s_get_json("/api/v1/namespaces/%s/pods" % quoted, timeout)
         except Exception as exc:
             errors.append("pods/%s: %s" % (namespace, exc))
             continue
@@ -445,8 +541,29 @@ def scrape_replica(pod, port, timeout):
         for key in SGLANG_KEYS:
             entry[key.split(":", 1)[1]] = None
         return entry
+    # podIP and the port both end up in a URL. Validate them first: ip_address()
+    # accepts only an IP literal (so a poisoned status.podIP cannot smuggle in a
+    # host, a path or a scheme) and the port has to be a real TCP port. A bad
+    # value returns the same unreachable-replica entry as a refused connection,
+    # with a clear error, instead of raising out of the scrape loop.
     try:
-        text = http_get("http://%s:%d/metrics" % (ip, int(port)), timeout)
+        address = ipaddress.ip_address(str(ip))
+        port_number = int(port)
+    except (TypeError, ValueError):
+        address, port_number = None, 0
+    if address is None or not 1 <= port_number <= 65535:
+        entry = {
+            "pod": pod_name,
+            "node": node,
+            "reachable": False,
+            "error": f"invalid podIP/port: {ip!r}:{port!r}",
+            "metrics": {},
+        }
+        for key in SGLANG_KEYS:
+            entry[key.split(":", 1)[1]] = None
+        return entry
+    try:
+        text = http_get("http://%s:%d/metrics" % (address, port_number), timeout)
     except Exception as exc:
         entry = {"pod": pod_name, "node": node, "reachable": False,
                  "error": str(exc), "metrics": {}}
@@ -458,7 +575,11 @@ def scrape_replica(pod, port, timeout):
 
 def scrape_endpoint(endpoint, timeout):
     """STATIC_MODELS mode: scrape a URL directly, no Kubernetes API."""
+    # nosemgrep: AEGIS-LLM-004 — the endpoint comes from the STATIC_MODELS env var, i.e. operator
+    # configuration rather than a request, and _valid_url admits only http/https with a host. Pod-network
+    # and private addresses are deliberately allowed: scraping the cluster is what this app is for.
     try:
+        endpoint = _valid_url(endpoint)
         text = http_get(endpoint.rstrip("/") + "/metrics", timeout)
     except Exception as exc:
         entry = {"pod": endpoint, "node": None, "reachable": False,
@@ -471,6 +592,14 @@ def scrape_endpoint(endpoint, timeout):
 
 _LOCK = threading.Lock()
 _SNAPSHOT = {"data": None, "at": 0.0}
+
+# A forced refresh is the expensive path: one scrape of the master plus every
+# model pod. The endpoint that starts it is unauthenticated in-cluster, so it is
+# bounded - one forced scrape in flight at a time, and at most one per interval.
+# Everything else gets the cached snapshot back instead of another scrape.
+MIN_FORCED_REFRESH_SECONDS = 5
+_FORCED_LOCK = threading.Lock()
+_LAST_FORCED_REFRESH = {"at": 0.0}
 
 
 def refresh(config):
@@ -580,6 +709,36 @@ def snapshot(config):
     data["next_refresh_in_seconds"] = max(0, config["interval"] - age)
     data["loading"] = False
     return data
+
+
+def forced_refresh(config):
+    """Refresh on demand, bounded to one scrape in flight and one per interval.
+
+    /api/refresh used to start a full cluster scrape per request, so any caller
+    looping on it multiplied the scrape by its own request rate. Now a caller
+    that arrives during a scrape, or inside MIN_FORCED_REFRESH_SECONDS of the
+    last forced scrape, gets the cached snapshot immediately, with
+    "throttled": true.
+    """
+    # Non-blocking acquire: a second request during a scrape must serve the cache
+    # instead of queueing for the lock and then scraping again. Released in the
+    # finally on every path, including a refresh that raises.
+    if not _FORCED_LOCK.acquire(blocking=False):
+        data = dict(snapshot(config))
+        data["throttled"] = True
+        return data
+    try:
+        now = time.monotonic()
+        if now - _LAST_FORCED_REFRESH["at"] < MIN_FORCED_REFRESH_SECONDS:
+            data = dict(snapshot(config))
+            data["throttled"] = True
+            return data
+        _LAST_FORCED_REFRESH["at"] = now
+        data = dict(refresh(config))
+        data["throttled"] = False
+        return data
+    finally:
+        _FORCED_LOCK.release()
 
 
 def refresher(config, stop_event):
@@ -1039,7 +1198,7 @@ class Handler(BaseHTTPRequestHandler):
             # The Refresh button issues a GET (see the fetch in PAGE). This used
             # to exist only on do_POST, so the button 404'd and the page kept
             # showing its first snapshot until the 1800 s timer fired.
-            self._json(refresh(self.config))
+            self._json(forced_refresh(self.config))
         elif self.path.startswith("/healthz"):
             self._send(200, "ok", "text/plain")
         else:
@@ -1047,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path.startswith("/api/refresh"):
-            self._json(refresh(self.config))
+            self._json(forced_refresh(self.config))
         else:
             self._send(404, "not found", "text/plain")
 
@@ -1055,7 +1214,19 @@ class Handler(BaseHTTPRequestHandler):
 def build_config():
     namespaces = _env("DISCOVERY_NAMESPACES", "")
     if namespaces:
-        namespace_list = [item.strip() for item in namespaces.split(",") if item.strip()]
+        namespace_list = []
+        for item in namespaces.split(","):
+            name = item.strip()
+            if not name:
+                continue
+            if not _valid_namespace(name):
+                # A namespace is interpolated into a cluster API path, so a value
+                # that is not an RFC 1123 label is dropped here - and said out loud,
+                # because otherwise the only symptom is a namespace quietly missing
+                # from the dashboard. The message names the value, not just the typo.
+                print(f"warning: ignoring invalid namespace {name!r} in DISCOVERY_NAMESPACES", file=sys.stderr)
+                continue
+            namespace_list.append(name)
     else:
         namespace_list = [_sa_namespace()]
     static_models = None

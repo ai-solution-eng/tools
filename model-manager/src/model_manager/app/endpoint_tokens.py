@@ -9,7 +9,7 @@ validates (the ``x-sa-name`` / ``x-sa-ezrn`` headers) before asking OPA.
 
 Four objects, in this order::
 
-    ServiceAccount  <sa-ns>/isvc-ep-<epoch-ms>
+    ServiceAccount  <sa-ns>/isvc-ep-<epoch-ms>-<random-suffix>
       labels: api.token/resourceName            <deployment>-predictor-<namespace>
               endpoint.token.expirytimestamp    epoch ms of expiry
               ezpolicy.ezconfig.hpe.ezaf.com/<policy>   linkage marker
@@ -32,6 +32,8 @@ record; the token is re-mintable from it until it is deleted).
 from __future__ import annotations
 
 import logging
+import secrets
+import string
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -55,6 +57,32 @@ log = logging.getLogger(__name__)
 
 _SECONDS_PER_DAY = 86_400
 _MS_PER_SECOND = 1_000
+
+# Three different Kubernetes limits apply to the objects minted here, and two of
+# them bind on the ServiceAccount name:
+#  - ServiceAccount names are DNS-1123 labels: 63 characters at most.
+#  - The policy name f"sa-{sa}" is used as the NAME SEGMENT of the linkage label
+#    key ("ezpolicy.ezconfig.hpe.ezaf.com/<policy>"), and a label key's name
+#    segment is ALSO capped at 63 characters -- so the ServiceAccount name
+#    budget is 63 - len("sa-") = 60, inside the ServiceAccount's own 63 limit.
+#  - EzPolicy/EzPolicyBinding are CRDs whose metadata.name is a DNS subdomain:
+#    253 characters.  The binding embeds the SA name twice, so a long
+#    ServiceAccount namespace only makes the binding longer; it has ample
+#    headroom and is NOT a reason to refuse a mint.
+SA_NAME_MAX = 63
+LABEL_KEY_NAME_MAX = 63
+CRD_NAME_MAX = 253
+POLICY_NAME_PREFIX = "sa-"
+SA_NAME_LIMIT = min(SA_NAME_MAX, LABEL_KEY_NAME_MAX - len(POLICY_NAME_PREFIX))  # 60
+# Random alphabet for the suffix: lowercase alphanumerics are the DNS-1123
+# subset and base36 packs ~5.2 bits per character.
+_RANDOM_ALPHABET = string.ascii_lowercase + string.digits
+# The random suffix is sized from the ServiceAccount name budget (see
+# _sa_name_suffix_budget): at least 6 characters, and as many as still fit.
+# 36**6 is already ~2.2e9 suffixes, so the retry below is belt-and-braces.
+MIN_SUFFIX_CHARS = 6
+# How many fresh names one mint may try when a name already exists.
+_MINT_ATTEMPTS = 3
 
 
 class EndpointTokenError(RuntimeError):
@@ -126,9 +154,64 @@ def resource_name(deployment_name: str, namespace: str) -> str:
     return f"{deployment_name}-predictor-{namespace}"
 
 
-def service_account_name(now_ms: int) -> str:
-    """``isvc-ep-<epoch-ms>``, matching the platform's naming."""
-    return f"{SA_NAME_PREFIX}{now_ms}"
+def service_account_name(now_ms: int, suffix: str) -> str:
+    """isvc-ep-<epoch-ms>-<suffix>, matching the platform's naming.
+
+    suffix is the per-mint random tail: the epoch alone is not unique (two
+    mints can land in the same millisecond), and a credential's name should not
+    be predictable from the clock either.
+    """
+    return f"{SA_NAME_PREFIX}{now_ms}-{suffix}"
+
+
+def random_name_suffix(length: int) -> str:
+    """length random lowercase alphanumerics, fresh for every mint."""
+    return "".join(secrets.choice(_RANDOM_ALPHABET) for _ in range(length))
+
+
+def _sa_name_suffix_budget(now_ms: int) -> int:
+    """How many random characters fit in the ServiceAccount name.
+
+    The fixed part is the platform prefix, the epoch-ms and one dash.  The bound
+    is SA_NAME_LIMIT (60), not the ServiceAccount name's own 63, because the
+    policy name f"sa-{sa}" must also stay a valid label-key name segment.  For a
+    13-digit epoch-ms that is 60 - (8 + 13 + 1) = 38 random characters.
+    """
+    fixed = len(SA_NAME_PREFIX) + len(str(now_ms)) + 1  # prefix + epoch-ms + "-"
+    return SA_NAME_LIMIT - fixed
+
+
+def new_service_account_name(now_ms: int) -> str:
+    """A collision-resistant ServiceAccount name for one mint.
+
+    The platform prefix and epoch-ms are kept for naming; the random suffix is
+    what makes the name unique per mint, sized from the ServiceAccount name
+    budget (MIN_SUFFIX_CHARS at least, longer when the timestamp leaves room).
+    It does not depend on the ServiceAccount namespace: a long namespace
+    lengthens only the CRD names, which may be up to CRD_NAME_MAX characters.
+    """
+    budget = _sa_name_suffix_budget(now_ms)
+    if budget < MIN_SUFFIX_CHARS:
+        raise EndpointTokenError(
+            f"cannot build a unique ServiceAccount name for epoch-ms {now_ms}: "
+            f"the prefix and timestamp already take {SA_NAME_LIMIT - budget} of the "
+            f"{SA_NAME_LIMIT} character name budget"
+        )
+    return service_account_name(now_ms, random_name_suffix(budget))
+
+
+def _check_crd_name(name: str, kind: str) -> None:
+    """Refuse a CRD name over the DNS-subdomain limit (unreachable in practice)."""
+    if len(name) > CRD_NAME_MAX:
+        raise EndpointTokenError(
+            f"{kind} name would be {len(name)} characters, over the {CRD_NAME_MAX}-character "
+            "DNS-subdomain limit: shorten endpointTokens.serviceAccountNamespace"
+        )
+
+
+def _is_name_conflict(exc: Exception) -> bool:
+    """Whether a create failed because the object name already exists (k8s 409)."""
+    return getattr(exc, "status", None) == 409 or "already exists" in str(exc).lower()
 
 
 def policy_name(sa_name: str) -> str:
@@ -283,58 +366,86 @@ class EndpointTokenService:
         token never survives: a ServiceAccount with no policy would be an
         orphan nobody lists, and a policy with no binding is a dangling
         authorization reference.
+
+        The ServiceAccount name carries a random suffix, so two mints in the
+        same millisecond get different names; if a name does exist anyway (the
+        suffix space is finite) the create is retried with a fresh suffix
+        instead of overwriting another endpoint's credential.  A long
+        serviceAccountNamespace lengthens only the EzPolicy/EzPolicyBinding
+        names (253-character CRD limit), never the ServiceAccount name.
         """
         if not deployment_name or not namespace:
             raise EndpointTokenError("a deployment name and namespace are required")
         lifetime = self.clamp_days(days)
         resource = resource_name(deployment_name, namespace)
         now_ms = int(self._clock() * _MS_PER_SECOND)
-        sa_name = service_account_name(now_ms)
         expires_at_ms = expiry_ms(now_ms, lifetime)
-        policy = policy_name(sa_name)
-        binding = binding_name(sa_name, self.sa_namespace)
 
-        created: list[str] = []
-        try:
-            await self.k8s.create_service_account(
-                self.sa_namespace, build_service_account(sa_name, resource, expires_at_ms, policy)
-            )
-            created.append("serviceaccount")
-            minted = await self.k8s.mint_service_account_token(self.sa_namespace, sa_name, lifetime * _SECONDS_PER_DAY)
-            created.append("token")
-            await self.k8s.create_custom_object(
-                POLICY_GROUP, POLICY_VERSION, self.policy_namespace, POLICY_PLURAL, build_ez_policy(policy, resource)
-            )
-            created.append("ezpolicy")
-            await self.k8s.create_custom_object(
-                POLICY_GROUP,
-                POLICY_VERSION,
-                self.policy_namespace,
-                BINDING_PLURAL,
-                build_ez_policy_binding(binding, policy, sa_name, self.sa_namespace),
-            )
-            created.append("ezpolicybinding")
-        except Exception as exc:
-            leftovers = await self._rollback(sa_name, policy, binding, created)
-            # A leftover ServiceAccount is a live credential nobody lists, so it
-            # is named in the error rather than left for the next prune to find.
-            stuck = f"; LEFT BEHIND: {', '.join(leftovers)} -- delete by hand" if leftovers else ""
-            raise EndpointTokenError(
-                f"could not mint an endpoint token for {resource}: {type(exc).__name__}: {exc}{stuck}",
-                partial=created,
-            ) from exc
+        last_error: Exception | None = None
+        for attempt in range(_MINT_ATTEMPTS):
+            sa_name = new_service_account_name(now_ms)
+            policy = policy_name(sa_name)
+            binding = binding_name(sa_name, self.sa_namespace)
+            _check_crd_name(binding, "EzPolicyBinding")
+            created: list[str] = []
+            try:
+                await self.k8s.create_service_account(
+                    self.sa_namespace, build_service_account(sa_name, resource, expires_at_ms, policy)
+                )
+                created.append("serviceaccount")
+                minted = await self.k8s.mint_service_account_token(
+                    self.sa_namespace, sa_name, lifetime * _SECONDS_PER_DAY
+                )
+                created.append("token")
+                await self.k8s.create_custom_object(
+                    POLICY_GROUP,
+                    POLICY_VERSION,
+                    self.policy_namespace,
+                    POLICY_PLURAL,
+                    build_ez_policy(policy, resource),
+                )
+                created.append("ezpolicy")
+                await self.k8s.create_custom_object(
+                    POLICY_GROUP,
+                    POLICY_VERSION,
+                    self.policy_namespace,
+                    BINDING_PLURAL,
+                    build_ez_policy_binding(binding, policy, sa_name, self.sa_namespace),
+                )
+                created.append("ezpolicybinding")
+            except Exception as exc:
+                last_error = exc
+                leftovers = await self._rollback(sa_name, policy, binding, created) if created else []
+                # Only the very first create can fail on a name clash; once
+                # anything exists the failure is real, so it is rolled back and
+                # raised rather than retried against a half-built authorization.
+                if not created and _is_name_conflict(exc) and attempt + 1 < _MINT_ATTEMPTS:
+                    log.info("endpoint token name %s already exists; retrying with a fresh suffix", sa_name)
+                    continue
+                # A leftover ServiceAccount is a live credential nobody lists, so it
+                # is named in the error rather than left for the next prune to find.
+                stuck = f"; LEFT BEHIND: {', '.join(leftovers)} -- delete by hand" if leftovers else ""
+                raise EndpointTokenError(
+                    f"could not mint an endpoint token for {resource}: {type(exc).__name__}: {exc}{stuck}",
+                    partial=created,
+                ) from exc
 
-        return {
-            "token": str((minted or {}).get("token") or ""),
-            "service_account": sa_name,
-            "resource": resource,
-            "policy": policy,
-            "binding": binding,
-            "days": lifetime,
-            "expires_at_ms": expires_at_ms,
-            "expires_at": iso_from_ms(expires_at_ms),
-            "namespace": namespace,
-        }
+            return {
+                "token": str((minted or {}).get("token") or ""),
+                "service_account": sa_name,
+                "resource": resource,
+                "policy": policy,
+                "binding": binding,
+                "days": lifetime,
+                "expires_at_ms": expires_at_ms,
+                "expires_at": iso_from_ms(expires_at_ms),
+                "namespace": namespace,
+            }
+
+        raise EndpointTokenError(
+            f"could not mint an endpoint token for {resource}: no free ServiceAccount name after "
+            f"{_MINT_ATTEMPTS} attempts"
+        ) from last_error
 
     async def revoke(self, sa_name: str) -> dict:
         """Delete binding, policy and ServiceAccount, in that order.

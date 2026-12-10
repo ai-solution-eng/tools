@@ -62,9 +62,22 @@ FORBIDDEN_KEYS = {"content", "data", "body", "bytes", "base64", "content_base64"
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture()
-def app(monkeypatch):
-    for name in ("MCP_API_KEYS", "SEAWEEDFS_API_KEYS", "MCP_API_KEYS_FILE", "SEAWEEDFS_API_KEYS_FILE"):
+#: Auth env a test starts from unless it sets one explicitly.
+AUTH_ENV = (
+    "MCP_API_KEYS",
+    "SEAWEEDFS_API_KEYS",
+    "MCP_API_KEYS_FILE",
+    "SEAWEEDFS_API_KEYS_FILE",
+    "MCP_GROUP_KEYS_FILE",
+    "MCP_IDENTITY_POLICY_FILE",
+    "MCP_CALLER_TRUSTED_CIDRS",
+    "MCP_TRUST_FORWARDED_TOKEN",
+    "MCP_REQUIRE_API_KEYS",
+)
+
+
+def _clean_auth_env(monkeypatch) -> None:
+    for name in AUTH_ENV:
         monkeypatch.delenv(name, raising=False)
     for name, value in S3_ENV.items():
         monkeypatch.setenv(name, value)
@@ -72,6 +85,24 @@ def app(monkeypatch):
     monkeypatch.delenv("MCP_PRESIGN_ENDPOINT", raising=False)
     monkeypatch.delenv("S3_PUBLIC_ENDPOINT", raising=False)
     server.reset_store()
+    server.reset_identity()
+
+
+@pytest.fixture()
+def app(monkeypatch):
+    # The tool-surface tests are about what the tools DO, not about the auth
+    # posture, and this server is MANDATORY-auth by default: a keyless app
+    # answers /mcp with 503. Opt out here; the posture itself is pinned by the
+    # dedicated tests below (and by tests/test_mcp_auth.py).
+    _clean_auth_env(monkeypatch)
+    monkeypatch.setenv("MCP_REQUIRE_API_KEYS", "0")
+    return server._build_http_app()
+
+
+@pytest.fixture()
+def mandatory_app(monkeypatch):
+    """The DEFAULT posture: no key configured, MCP_REQUIRE_API_KEYS unset."""
+    _clean_auth_env(monkeypatch)
     return server._build_http_app()
 
 
@@ -185,14 +216,60 @@ def test_create_app_factory_builds_an_authenticated_app(app):
     assert isinstance(built, mcp_auth.ApiKeyAuthMiddleware)
 
 
+def test_create_app_refuses_to_start_without_a_key_by_default(monkeypatch, capsys):
+    """The uvicorn --factory entry point enforces the mandatory-auth posture."""
+    _clean_auth_env(monkeypatch)
+    with pytest.raises(SystemExit) as excinfo:
+        server.create_app()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "seaweedfs-mcp refuses to start" in err
+    assert "MCP_REQUIRE_API_KEYS" in err
+
+
+def test_create_app_starts_when_the_key_secret_is_wired(monkeypatch):
+    _clean_auth_env(monkeypatch)
+    monkeypatch.setenv("MCP_API_KEYS", "secret-1")
+    assert isinstance(server.create_app(), mcp_auth.ApiKeyAuthMiddleware)
+
+
+def test_create_app_accepts_a_group_key_file_as_the_gate(monkeypatch, tmp_path):
+    """A group-key document is a gate of its own: no deployment key needed."""
+    _clean_auth_env(monkeypatch)
+    keys = tmp_path / "group-keys"
+    keys.write_text("swfs-team-a: team-key-1\n", encoding="utf-8")
+    monkeypatch.setenv("MCP_GROUP_KEYS_FILE", str(keys))
+    server.reset_identity()
+    assert isinstance(server.create_app(), mcp_auth.ApiKeyAuthMiddleware)
+
+
+def test_create_app_can_opt_out_for_local_development(monkeypatch):
+    _clean_auth_env(monkeypatch)
+    monkeypatch.setenv("MCP_REQUIRE_API_KEYS", "0")
+    assert isinstance(server.create_app(), mcp_auth.ApiKeyAuthMiddleware)
+
+
 # ---------------------------------------------------------------------------
 # Auth matrix (fleet middleware, keys re-read per request)
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_is_open_when_no_keys_are_configured(app):
+def test_mcp_is_open_when_the_mandatory_auth_opt_out_is_set(app):
+    """MCP_REQUIRE_API_KEYS=0 keeps the shared module's documented dev mode."""
     with TestClient(app) as client:
         assert _rpc(client, "tools/list").status_code == 200
+
+
+def test_mcp_503_by_default_when_no_key_is_configured(mandatory_app):
+    """MANDATORY-auth server: a missing Secret must never serve /mcp OPEN."""
+    with TestClient(mandatory_app) as client:
+        response = _rpc(client, "tools/list")
+        assert response.status_code == 503
+        assert "MCP_REQUIRE_API_KEYS" in response.text
+        # A misconfiguration is not an auth failure: no 401 challenge.
+        assert "www-authenticate" not in response.headers
+        # Probes stay up so the pod is not restarted for a Secret problem.
+        assert client.get("/healthz", headers=HOST).status_code == 200
 
 
 def test_mcp_401_without_a_key(app, monkeypatch):
@@ -227,6 +304,19 @@ def test_empty_key_file_is_an_authoritative_deny(app, monkeypatch, tmp_path):
         assert _rpc(client, "tools/list").status_code == 401
         assert _rpc(client, "tools/list", headers={"X-API-Key": "env-key-still-set"}).status_code == 401
         assert client.get("/healthz", headers=HOST).status_code == 200
+
+
+def test_forwarded_token_is_not_a_credential_from_an_untrusted_peer(app, monkeypatch):
+    """AEGIS-LLM-007: the header is only a credential THROUGH the auth proxy."""
+    monkeypatch.setenv("MCP_API_KEYS", "secret-1")
+    with TestClient(app) as client:
+        # No trusted CIDRs are configured, so the proxy header is ignored.
+        response = _rpc(client, "tools/list", headers={"X-Auth-Request-Access-Token": "secret-1"})
+        assert response.status_code == 401
+        # The documented legacy escape hatch restores the unconditional read.
+        monkeypatch.setenv("MCP_TRUST_FORWARDED_TOKEN", "any")
+        response = _rpc(client, "tools/list", headers={"X-Auth-Request-Access-Token": "secret-1"})
+        assert response.status_code == 200
 
 
 def test_key_file_rotation_reaches_a_running_process(app, monkeypatch, tmp_path):
