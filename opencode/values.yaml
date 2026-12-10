@@ -128,7 +128,11 @@ dataManager:
 # changes the router patches each Deployment and the unit rolls.
 # Always rendered into the marker as the '-r<value>' suffix (same contract as
 # the dsh and openwork charts). Bump it whenever the pod template changes.
-RUNTIME_REV: 40
+# r57: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and holds
+#      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
+# r58: notebook cells get an insert menu (+ → markdown/code, above/below) in
+#      data_manager.html, a subPath mount — units re-stamp to pick it up.
+RUNTIME_REV: 58
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
@@ -140,6 +144,37 @@ RUNTIME_REV: 40
 #                  stream: xterm keeps the scrollback (native wheel, native
 #                  scrollbar, native select-and-copy) and nothing re-renders
 #                  behind it. `tmux` is still available by typing it.
+# Notebook execution (.ipynb cells in the Data Manager).
+# The unit container is shared and small (2Gi by default), so execution is bounded:
+#   memoryMb/cpuSeconds  per-kernel RLIMIT_DATA / RLIMIT_CPU — the kernel dies, the
+#                        pod does not. Keep memoryMb a MINORITY of the unit's
+#                        memory limit: the agent, the editor and the terminal come
+#                        first. 512 MB of a 2Gi unit is deliberate; raise it only
+#                        if you also raise resources.limits.memory.
+#                        cpuSeconds is CUMULATIVE over the kernel's life (8 h here):
+#                        the runaway-loop guard is timeoutMs, not this.
+#   memoryGuardPercent   kill the kernel when the POD reaches this % of its own
+#                        cgroup memory limit (the app is never squeezed)
+#   maxKernels           concurrent kernels per unit
+#   timeoutMs            wall-clock cap per cell (interrupt; the kernel survives).
+#                        Must stay below the /data-manager proxy_read_timeout.
+#   memoryReserveMb      headroom kept for the app; a cell gets min(memoryMb,
+#                        free - reserve) and is refused below 64 MB
+#   idleMs               reap a kernel after this long with no cell running
+#   execEnabled: false   allow creating/editing notebooks but never run them
+notebook:
+  execEnabled: true
+  memoryMb: 512
+  cpuSeconds: 28800
+  maxKernels: 2
+  memoryGuardPercent: 75
+  # Memory the notebook may NEVER touch, whatever its own cap says: the app has
+  # absolute priority, so a cell only gets what is left above this reserve (and
+  # is refused when that is less than 64 MB).
+  memoryReserveMb: 256
+  timeoutMs: 3600000
+  idleMs: 7200000
+
 terminal:
   mode: ttyd
   # Lines of scrollback xterm keeps per tab. This is BROWSER memory and xterm
@@ -172,8 +207,8 @@ images:
   # logs `[npm-guard] ... install failed; leaving the existing binary in place`
   # and, if the image bakes the configured pair, converges the unit onto the
   # image copy instead of leaving it on an older version.
-  user: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-dind
-  init: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-dind
+  user: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r2-dind
+  init: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r2-dind
   # imagePullSecret in the release namespace, for PRIVATE ghcr.io packages.
   # Public ghcr.io packages pull anonymously (leave empty).
   pullSecret: ""

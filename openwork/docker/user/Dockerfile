@@ -89,6 +89,24 @@ RUN set -eux; \
     curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" \
       | tar -xz -C /tmp && install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm && rm -rf /tmp/linux-amd64
 
+# --- Monaco (the editor inside VS Code) ---
+# The Data Manager's file editor and the notebook cell editor are Monaco. It is
+# baked here instead of being pulled from jsdelivr so a unit works air-gapped and
+# the first open of a notebook does not wait on a CDN. The page probes
+# /data-manager/vendor/monaco/min/vs/loader.js and falls back to the CDN only if
+# this directory is missing (i.e. an older image).
+ARG MONACO_VERSION=0.45.0
+RUN mkdir -p /opt/openwork/vendor/monaco      && npm pack "monaco-editor@${MONACO_VERSION}" --pack-destination /tmp >/dev/null      && tar -xzf "/tmp/monaco-editor-${MONACO_VERSION}.tgz" -C /opt/openwork/vendor/monaco --strip-components=1      && rm -f "/tmp/monaco-editor-${MONACO_VERSION}.tgz"      && test -f /opt/openwork/vendor/monaco/min/vs/loader.js      && echo "${MONACO_VERSION}" > /opt/openwork-monaco-version      && chown -R 1000:1000 /opt/openwork/vendor
+
+# --- Jupyter kernel for the Data Manager notebooks (Tier B) ---
+# nbkernel.py (Tier A) needs nothing; nbjupyter.py drives a real ipykernel and
+# therefore needs jupyter_client + pyzmq, and the KERNEL needs ipykernel in the
+# interpreter it runs under. numpy/pandas/matplotlib are here so a notebook is
+# useful out of the box (%matplotlib inline is the canonical first cell); extra
+# packages belong in a venv, which the notebook environment picker offers.
+ARG JUPYTER_PACKAGES="jupyter_client ipykernel pyzmq numpy pandas matplotlib"
+RUN rm -f /usr/lib/python*/EXTERNALLY-MANAGED      && python3 -m pip install --no-cache-dir --break-system-packages ${JUPYTER_PACKAGES}      && python3 -c "import jupyter_client, ipykernel, zmq, numpy, pandas, matplotlib; print('jupyter stack ok')"      && echo "${JUPYTER_PACKAGES}" > /opt/openwork-jupyter-version
+
 # --- non-root default identity; state lands on the chart's PVCs ---
 # node:22-bookworm-slim already ships a uid/gid 1000 pair ("node"); rename it
 # to openwork rather than creating a conflicting one. HOME moves to

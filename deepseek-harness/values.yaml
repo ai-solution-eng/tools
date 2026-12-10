@@ -112,7 +112,14 @@ dataManager:
 # changes, the router patches each Deployment and the unit rolls.
 # Historical values live as comments on the template constant (RUNTIME_REV in
 # templates/configmap-router.yaml); keep this in sync with the shipped default.
-RUNTIME_REV: 63
+# r66: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and
+#      holds long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
+# r67: notebook cells get an insert menu (+ → markdown/code, above/below) in
+#      data_manager.html, a subPath mount — units re-stamp to pick it up.
+# r68: dsh 0.2.2-rc.3 -> 0.2.2-rc.5 on the baked :0.2.2-rc.5-dind image. No
+#      chart-template change; the bump re-stamps anyway because dsh.version and
+#      the image tag both join userTemplateVersion.
+RUNTIME_REV: 68
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
@@ -124,6 +131,34 @@ RUNTIME_REV: 63
 #                  stream: xterm keeps the scrollback (native wheel, native
 #                  scrollbar, native select-and-copy) and nothing re-renders
 #                  behind it. `tmux` is still available by typing it.
+# Notebook execution (.ipynb cells in the Data Manager).
+# The unit container is shared and small (2Gi by default), so execution is bounded:
+#   memoryMb/cpuSeconds  per-kernel RLIMIT_DATA / RLIMIT_CPU — the kernel dies, the
+#                        pod does not. Keep memoryMb a MINORITY of the unit's
+#                        memory limit: the agent, the editor and the terminal come
+#                        first. 512 MB of a 2Gi unit is deliberate; raise it only
+#                        if you also raise resources.limits.memory.
+#                        cpuSeconds is CUMULATIVE over the kernel's life (8 h here):
+#                        the runaway-loop guard is timeoutMs, not this.
+#   memoryGuardPercent   kill the kernel when the POD reaches this % of its own
+#                        cgroup memory limit (the app is never squeezed)
+#   maxKernels           concurrent kernels per unit
+#   memoryReserveMb      headroom kept for the app; a cell gets min(memoryMb,
+#                        free - reserve) and is refused below 64 MB
+#   timeoutMs            wall-clock cap per cell (interrupt; the kernel survives).
+#                        Must stay below the /data-manager proxy_read_timeout.
+#   idleMs               reap a kernel after this long with no cell running
+#   execEnabled: false   allow creating/editing notebooks but never run them
+notebook:
+  execEnabled: true
+  memoryMb: 512
+  cpuSeconds: 28800
+  maxKernels: 2
+  memoryGuardPercent: 75
+  memoryReserveMb: 256
+  timeoutMs: 3600000
+  idleMs: 7200000
+
 terminal:
   mode: ttyd
   # Lines of scrollback xterm keeps per tab. This is BROWSER memory and xterm
@@ -149,8 +184,8 @@ images:
   # IfNotPresent, so a re-push leaves already-pulled units on the old layers
   # and destroys the rollback baseline. A rebuild gets a NEW tag (e.g.
   # 0.2.2-rc.3-dind-r2) and BOTH entries below move to it.
-  user: ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.3-r2-dind
-  init: ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.3-r2-dind
+  user: ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-dind
+  init: ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-dind
   # The router itself only needs node; keep it on the slim base.
   router: node:22-bookworm-slim
   # Optional: name of an imagePullSecret when the registry requires auth
@@ -222,7 +257,7 @@ dsh:
   # npm package version of @deepseek-ai/dsh installed into each user's
   # state PVC at first start. 0.1.7-rc.2 = npm dist-tag "next" (the newest
   # 0.1.7 build; "latest" is 0.1.5-rc.3, a downgrade from 0.1.6-alpha.2).
-  version: "0.2.2-rc.3"
+  version: "0.2.2-rc.5"
   # Loopback port the dsh web server listens on (dsh web --port).
   port: 3080
 

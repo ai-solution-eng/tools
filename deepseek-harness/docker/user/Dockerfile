@@ -11,7 +11,7 @@
 # Build (canonical invocation, also wrapped by scripts/build-user-image.sh
 # which defaults the tag to dsh.version from values.yaml):
 #   docker buildx build --platform linux/amd64 \
-#     -t ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.3-dind --push docker/user
+#     -t ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-dind --push docker/user
 #
 # IMPORTANT — the chart's runtime install steps remain in place as GUARDED
 # FALLBACKS: on this image they no-op (everything they look for is present),
@@ -34,7 +34,7 @@
 # 24.22.2 = latest 24.x LTS at the 0.2.2-rc.1 bump.
 FROM node:24.22.2-bookworm-slim
 
-ARG DSH_VERSION=0.2.2-rc.3
+ARG DSH_VERSION=0.2.2-rc.5
 ARG TTYD_VERSION=1.7.7
 # helm: OFFLINE ONLY (package/template/lint) — user pods carry no
 # kubeconfig/ServiceAccount, so helm upgrade stays on the deploy host.
@@ -130,6 +130,10 @@ RUN npm install -g --silent "pnpm@${PNPM_VERSION}" --prefix /opt/dsh/npm \
 # - re-introducing the "settings are unavailable in this browser" regression.
 # The match is now whitespace-insensitive, and the guard is inverted: EVERY
 # lib/client*.js carrying an `isLoopback:` assignment must end up marked.
+# 2026-12-08 (0.2.2-rc.5 prep): bundle shape UNCHANGED from rc.3 — still the
+# minified browser bundle, same expression, exactly one occurrence per
+# client*.js. scripts/verify-dsh-patches.sh 0.2.2-rc.5 passes 5/5. The
+# whitespace-insensitive match above is what keeps that true across releases.
 RUN FILES="$(find /opt/dsh/npm/lib/node_modules -path '*@deepseek-ai/dsh-client-connection/lib/client*.js' -print)" \
  && { test -n "$FILES" || { echo "dsh-web-helm: no client*.js under /opt/dsh/npm" >&2; exit 1; }; } \
  && EXPR_RE='isLoopback:[[:space:]]*transport\?\.[[:space:]]*ownsHost[[:space:]]*===[[:space:]]*true[[:space:]]*\|\|[[:space:]]*pageLocation[[:space:]]*===[[:space:]]*void[[:space:]]*0[[:space:]]*\|\|[[:space:]]*isLoopbackHostname\([[:space:]]*pageLocation\.hostname[[:space:]]*\)' \
@@ -307,5 +311,33 @@ if [ -n "$http" ] || [ -n "$https" ]; then
 fi
 exec docker buildx build "${args[@]}" "$@"
 EOF
+# --- Monaco (the editor inside VS Code) ---
+# The Data Manager's file editor and the notebook cell editor are Monaco. Baking
+# it here instead of pulling it from jsdelivr makes the unit work air-gapped and
+# stops the first notebook open from waiting on a CDN. The page probes
+# /data-manager/vendor/monaco/min/vs/loader.js and falls back to the CDN only
+# when this directory is missing (i.e. an older image).
+# NOTE: /opt/openwork/vendor is the data manager's default vendor root; the path
+# is deliberately identical across the openwork / opencode / dsh charts so the
+# page code is shared verbatim.
+ARG MONACO_VERSION=0.45.0
+RUN mkdir -p /opt/openwork/vendor/monaco \
+     && npm pack "monaco-editor@${MONACO_VERSION}" --pack-destination /tmp >/dev/null \
+     && tar -xzf "/tmp/monaco-editor-${MONACO_VERSION}.tgz" -C /opt/openwork/vendor/monaco --strip-components=1 \
+     && rm -f "/tmp/monaco-editor-${MONACO_VERSION}.tgz" \
+     && test -f /opt/openwork/vendor/monaco/min/vs/loader.js \
+     && echo "${MONACO_VERSION}" > /opt/openwork-monaco-version
+
+# --- Jupyter kernel for the Data Manager notebooks (Tier B) ---
+# nbkernel.py (Tier A) needs nothing; nbjupyter.py drives a real ipykernel and
+# therefore needs jupyter_client + pyzmq, and the KERNEL needs ipykernel in the
+# interpreter it runs under. numpy/pandas/matplotlib make a notebook useful out
+# of the box; extra packages belong in a venv, which the picker offers.
+ARG JUPYTER_PACKAGES="jupyter_client ipykernel pyzmq numpy pandas matplotlib"
+RUN rm -f /usr/lib/python*/EXTERNALLY-MANAGED \
+     && python3 -m pip install --no-cache-dir --break-system-packages ${JUPYTER_PACKAGES} \
+     && python3 -c "import jupyter_client, ipykernel, zmq, numpy, pandas, matplotlib; print('jupyter stack ok')" \
+     && echo "${JUPYTER_PACKAGES}" > /opt/openwork-jupyter-version
+
 RUN chmod 0755 /opt/dsh/bin/dockerbuild \
  && ln -sf /opt/dsh/bin/dockerbuild /usr/local/bin/dockerbuild

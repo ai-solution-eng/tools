@@ -178,6 +178,106 @@ data:
     // file, leaving the Source view and Rename). Client-only: data_manager.mjs
     // is untouched. A re-stamp, because data_manager.html is a subPath mount
     // that never refreshes on its own.
+    // r74 (RUNTIME_REV): the notebook cell "+" is now an insert menu — markdown or
+    // code, above or below the cell. data_manager.html is a subPath mount, so
+    // every unit re-stamps to pick the new page up.
+    // r73 (RUNTIME_REV): the preview proxy no longer drops query strings — the
+    // __preview location now proxies to $preview_rest$is_args$args and holds an
+    // SSE stream open (proxy_read_timeout/proxy_send_timeout 3600s). The nginx.conf
+    // is a subPath mount, so every unit has to re-stamp to pick it up.
+    // r72 (RUNTIME_REV): the suggest dropdown is no longer clipped by the cell —
+    // Monaco renders overflow widgets in a fixed overlay (fixedOverflowWidgets) in
+    // the cells and the file editor, which also follows the page theme now.
+    // r71 (RUNTIME_REV): fix the double-Tab path — editor.trigger takes
+    // (source, commandId, payload); it was called with the command as the source,
+    // so Monaco looked for a command named "[object Object]".
+    // r70 (RUNTIME_REV): Tab completes like IPython — accept when the menu is open,
+    // complete on a partial word, Tab-Tab to list everything, indent otherwise.
+    // r69 (RUNTIME_REV): notebook cells autocomplete — Monaco asks the running
+    // kernel (ipykernel complete_request, or the Tier A namespace) through
+    // /api/nb/complete, on dot and on demand.
+    // r68 (RUNTIME_REV): the Auto / Light / Dark pill no longer overflows its track —
+    // the control restates margin/border/padding/radius/box-shadow and the track
+    // clips, so the pages' global button{} rule cannot leak into it.
+    // r67 (RUNTIME_REV): the login / setup pages carry the same Auto / Light / Dark
+    // control as the Data Manager and Terminals (they were missed).
+    // r66 (RUNTIME_REV): the notebook can no longer be the reason a pod dies —
+    // oom_score_adj=1000 makes the kernel the cgroup's first victim (never the app),
+    // a per-cell cap of min(memoryMb, free - memoryReserveMb) is applied inside the
+    // Tier A kernel, the pod guard samples every 300 ms, and a cell is refused with
+    // InsufficientMemory when less than 64 MB is free.
+    // r65 (RUNTIME_REV): a cell that hits its deadline is reported as Timeout and
+    // interrupted, instead of being misreported as KernelDied (which skipped the
+    // interrupt and left the cell burning CPU behind the user).
+    // r64 (RUNTIME_REV): Shift+Enter runs the cell and moves to the next one
+    // (appending a fresh cell at the end); Ctrl/Cmd+Enter still runs in place.
+    // r63 (RUNTIME_REV): every cell has a + button that inserts a cell of its own
+    // kind directly below and focuses it (the bottom row still appends).
+    // r62 (RUNTIME_REV): a cell may run for an hour (NB_TIMEOUT_MS=1h, nginx proxy
+    // timeouts raised to 65 min to match), the idle reaper no longer reaps a kernel
+    // that is executing, idle is 2 h, and the CPU ceiling is a cumulative 8 h
+    // backstop instead of 30 min.
+    // r61 (RUNTIME_REV): deleting a notebook cell can be undone — a toolbar Undo
+    // button and Ctrl/Cmd+Z (only outside a cell, so Monaco keeps its own undo).
+    // r60 (RUNTIME_REV): the chart now ships the CURRENT kernels — the r58/r59 copies
+    // were stale (no RLIMIT_DATA, and nbkernel.py predated the SIGINT guard), so a
+    // kernel started with --memory-mb would have failed argparse. A drift test now
+    // fails the build when a chart copy diverges from the source, and the API suite
+    // spawns the kernels the chart ships instead of the source tree.
+    // r59 (RUNTIME_REV): the kernel cap drops to 512 MB (a minority of the 2Gi unit)
+    // and the guard to 75%, with BLAS/OMP pools pinned to 2 threads — measured,
+    // numpy+pandas+matplotlib peak at ~110 MB, and the untamed arenas were what
+    // made a small cap look impossible. RLIMIT_DATA is the real cap now.
+    // r58 (RUNTIME_REV): notebook execution is bounded — RLIMIT_AS/RLIMIT_CPU on the
+    // kernel, a cgroup guard that kills it when the pod nears its memory limit,
+    // maxKernels, and notebook.execEnabled=false to allow editing but never run.
+    // r57 (RUNTIME_REV): creating a file now awaits the open and surfaces a failure
+    // (an un-awaited openEditor turned every error into an invisible rejection),
+    // and openEditor renders the error inside the dialog instead of leaving it
+    // blank.
+    // r56 (RUNTIME_REV): Enter confirms and Escape cancels the New File / Rename /
+    // New Folder dialogs (they are not forms, so Enter used to do nothing).
+    // r55 (RUNTIME_REV): a default Event.prototype.getModifierState, so a plain
+    // Event reaching a Monaco body listener no longer throws
+    // "t.getModifierState is not a function" in the console.
+    // r54 (RUNTIME_REV): an empty or non-notebook .ipynb is no longer a dead end —
+    // a zero-byte file opens as a fresh notebook (one empty cell, valid nbformat on
+    // save) and an unparseable one offers "start a notebook here" / "edit the raw
+    // text" instead of an error with nothing to edit.
+    // r53 (RUNTIME_REV): Auto / Light / Dark in the Data Manager and Terminals
+    // (auto follows prefers-color-scheme and flips live), replacing the binary
+    // sun/switch/moon control. data-theme keeps carrying the resolved theme so
+    // every existing rule, the preview iframe and Monaco are unaffected.
+    // r52 (RUNTIME_REV): fixes an infinite recursion in nbMarkDirty/nbMarkClean (a
+    // blind rewrite turned the helpers into self-calls, so the notebook never
+    // became dirty and closing never asked). A UI check now asserts they set
+    // the flag rather than call themselves.
+    // r51 (RUNTIME_REV): Monaco loads on first use instead of at page load (3.4 MB
+    // was blocking the first folder listing for seconds), a closed notebook
+    // clears its dirty flag and editors, and the notebook guards beforeunload.
+    // r50 (RUNTIME_REV): the execution count label is refreshed in place after a run
+    // (it is the kernel-wide counter), and Shift/Ctrl+Enter is also bound at the
+    // DOM level so it cannot be swallowed by a Monaco default binding.
+    // r49 (RUNTIME_REV): cross-validation fixes — unsaved notebook work is prompted
+    // for and savable (Cmd/Ctrl-S), a dead kernel reports KernelDied instead of a
+    // silent empty success, a dropped kernel connection fails fast instead of
+    // hanging until the timeout, the per-request timeout reaches the bridge, the
+    // bridge binds its socket before booting ipykernel (cold-start race), the
+    // JPEG output regex no longer eats the letter s, and nbStop re-checks
+    // liveness before signalling a possibly recycled pid.
+    // r48 (RUNTIME_REV): kernels are reaped when the data manager exits (they are
+    // spawned detached, so a restart used to leave orphans behind).
+    // r47 (RUNTIME_REV): fixes a duplicated declaration in data_manager.mjs that
+    // made the whole /data-manager route 502 (the splice now runs node --check
+    // and refuses to write a block that does not parse).
+    // r46 (RUNTIME_REV): the notebook scrolls with the keyboard focus (a cell below
+    // the fold is brought into view), on top of the r45 overflow fix.
+    // r45 (RUNTIME_REV): notebooks run on a real ipykernel (nbjupyter.py): rich
+    // output, IPython magics, real interrupts. Falls back to nbkernel.py when the
+    // image has no jupyter_client. Image -r3 bakes the jupyter stack.
+    // r44 (RUNTIME_REV): the Data Manager can open .ipynb notebooks as cells and
+    // run them (nbkernel.py, one kernel per notebook + environment). Monaco is
+    // baked into the image (-dind-r2) and served from /data-manager/vendor.
     // r43 (RUNTIME_REV): closing a terminal tab asks before it kills anything
     // (ttyd runs with disableLeaveAlert=true; the page confirms first).
     // r42 (RUNTIME_REV): fixes the native terminal replay (a "skip partial escape"
@@ -191,7 +291,7 @@ data:
     // want it. mode: ttyd keeps the r40 copy-mode scrollbar stack unchanged.
     // A re-stamp, because termd.py / term_attach.py / terminal_manager.{js,html}
     // are ConfigMap subPath mounts.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 43 }}'
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 72 }}'
     const userTemplateVersion = `terminal-tab-v22-openwork-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenWorkServerVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------
@@ -2131,6 +2231,19 @@ data:
                     // when unset (pre-UI_HOST behavior).
                     { name: 'PREVIEW_UI_HOST', value: uiEndpointHost },
                     { name: 'PREVIEW_STATE_FILE', value: '/var/openwork/state/preview-ports.txt' },
+                    // Notebook execution policy (Data Manager .ipynb cells).
+                    // The unit container is small and shared, so a runaway cell
+                    // is stopped three ways: RLIMIT_AS/RLIMIT_CPU on the kernel,
+                    // a cgroup guard that kills it when the POD nears its limit,
+                    // and execEnabled=false which allows editing but not running.
+                    { name: 'NB_EXEC_ENABLED', value: '{{ .Values.notebook.execEnabled | default true }}' },
+                    { name: 'NB_MEMORY_MB', value: '{{ .Values.notebook.memoryMb | default 512 }}' },
+                    { name: 'NB_CPU_SECONDS', value: '{{ .Values.notebook.cpuSeconds | default 28800 }}' },
+                    { name: 'NB_MAX_KERNELS', value: '{{ .Values.notebook.maxKernels | default 2 }}' },
+                    { name: 'NB_MEMORY_GUARD_PERCENT', value: '{{ .Values.notebook.memoryGuardPercent | default 75 }}' },
+                    { name: 'NB_MEMORY_RESERVE_MB', value: '{{ .Values.notebook.memoryReserveMb | default 256 | int64 }}' },
+                    { name: 'NB_TIMEOUT_MS', value: '{{ .Values.notebook.timeoutMs | default 3600000 | int64 }}' },
+                    { name: 'NB_IDLE_MS', value: '{{ .Values.notebook.idleMs | default 7200000 | int64 }}' },
                     { name: 'PREVIEW_MIN_PORT', value: '3000' },
                     { name: 'PREVIEW_MAX_PORT', value: '9999' },
                     { name: 'PREVIEW_EXCLUDE_PORTS', value: '3000,4096,8082,7681,7682,7683,7684' },
@@ -2244,6 +2357,8 @@ data:
                     { name: 'preview-config', mountPath: '/opt/preview/tty-attach-session.sh', subPath: 'tty-attach-session.sh' },
                     { name: 'preview-config', mountPath: '/opt/preview/termd.py', subPath: 'termd.py' },
                     { name: 'preview-config', mountPath: '/opt/preview/term_attach.py', subPath: 'term_attach.py' },
+                    { name: 'preview-config', mountPath: '/opt/preview/nbkernel.py', subPath: 'nbkernel.py' },
+                    { name: 'preview-config', mountPath: '/opt/preview/nbjupyter.py', subPath: 'nbjupyter.py' },
                     ...platformVolumeMounts,
                     {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
                     {{- range .Values.certificatesPolicy.volumeMounts }}
@@ -3107,10 +3222,18 @@ data:
     <link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,AAABAAEAEBAQAAEABAAoAQAAFgAAACgAAAAQAAAAIAAAAAEABAAAAAAAgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAiLMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABEREREREREREAAAAAAAAAEQAAAAAAAAARAAAAAAAAABEREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAA//8AAP//AAD//wAA//8AAAAAAAB//gAAf/4AAH/+AAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA">
     <script>
     (function() {
-      try {
-        var t = localStorage.getItem('theme');
-        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
-      } catch (e) {}
+      // Resolve the theme BEFORE first paint: reading it later paints light for a
+      // frame, which reads as a flicker on a dark desktop. 'auto' follows the OS
+      // through prefers-color-scheme; an explicit light/dark choice wins over it.
+      var mode = 'auto';
+      try { mode = localStorage.getItem('theme') || 'auto'; } catch (e) {}
+      if (mode !== 'light' && mode !== 'dark') mode = 'auto';
+      var dark = mode === 'dark';
+      if (mode === 'auto') {
+        try { dark = window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) {}
+      }
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme-mode', mode);
     })();
     </script>
     <style>
@@ -3151,6 +3274,21 @@ data:
     .theme-emoji-btn { width: 38px; height: 38px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); cursor: pointer; font-size: 1.1rem; line-height: 1; opacity: 0.55; transition: opacity 0.15s ease, border-color 0.15s ease, color 0.15s ease; }
     .theme-emoji-btn:hover { border-color: var(--accent); color: var(--accent); opacity: 1; }
     .theme-emoji-btn.active { opacity: 1; border-color: var(--accent); color: var(--accent); }
+    /* Auto / Light / Dark segmented control (auto follows the OS). */
+    .theme-seg { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface-2); overflow: hidden; box-sizing: border-box; }
+    /* The pages carry a global button{} rule (accent background, its own radius and
+       padding). Everything the control needs is restated here so the active pill can
+       never grow past the track or pick up the page's button styling. */
+    .theme-seg-btn { margin: 0; border: 0; background: transparent; color: var(--text); opacity: 0.7;
+      cursor: pointer; font: inherit; font-size: 12px; font-weight: 600; line-height: 1;
+      padding: 7px 12px; border-radius: 999px; min-width: 0; box-shadow: none;
+      appearance: none; -webkit-appearance: none; box-sizing: border-box;
+      transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease; }
+    .theme-seg-btn:hover { background: transparent; color: var(--accent); opacity: 1; }
+    .theme-seg-btn.active { background: var(--accent); color: #fff; opacity: 1; }
+    .theme-seg-btn.active:hover { background: var(--accent); color: #fff; }
+    .theme-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .theme-switch { display: flex; align-items: center; margin: 0; cursor: pointer; }
     .theme-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
     .switch-track { position: relative; width: 44px; height: 24px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); transition: background 0.2s ease; }
@@ -3162,13 +3300,12 @@ data:
     </style>
     </head>
     <body>
-    <div class="theme-controls fixed" title="Dark / light mode">
-      <button class="theme-emoji-btn" id="themeLight" aria-label="Light mode">☀️</button>
-      <label class="theme-switch">
-        <input type="checkbox" id="themeSwitch" />
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-      </label>
-      <button class="theme-emoji-btn" id="themeDark" aria-label="Dark mode">🌙</button>
+    <div class="theme-controls fixed" title="Theme: follow the system, or force light / dark">
+      <div class="theme-seg" id="themeSeg" role="group" aria-label="Theme">
+        <button type="button" class="theme-seg-btn" data-theme-mode="auto" aria-pressed="false">Auto</button>
+        <button type="button" class="theme-seg-btn" data-theme-mode="light" aria-pressed="false">Light</button>
+        <button type="button" class="theme-seg-btn" data-theme-mode="dark" aria-pressed="false">Dark</button>
+      </div>
     </div>
     <div class="wrap">
       <header class="hpe-header">
@@ -3232,20 +3369,56 @@ data:
     </script>
     <script>
     (function() {
-      var themeLight = document.getElementById("themeLight");
-      var themeDark = document.getElementById("themeDark");
-      var themeSwitch = document.getElementById("themeSwitch");
-      function applyTheme(theme) {
-        document.documentElement.setAttribute("data-theme", theme);
-        try { localStorage.setItem("theme", theme); } catch (e) {}
-        themeSwitch.checked = theme === "dark";
-        themeLight.classList.toggle("active", theme === "light");
-        themeDark.classList.toggle("active", theme === "dark");
+      // Three modes: auto (follow the OS), light, dark. The MODE lives in
+      // localStorage and data-theme-mode; data-theme always carries the RESOLVED
+      // theme so every existing style rule and Monaco keep working untouched.
+      var root = document.documentElement;
+      var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+      var seg = document.getElementById("themeSeg");
+      function systemTheme() { return media && media.matches ? "dark" : "light"; }
+      function storedMode() {
+        try {
+          var v = localStorage.getItem("theme");
+          if (v === "light" || v === "dark" || v === "auto") return v;
+        } catch (e) {}
+        return "auto";
       }
-      applyTheme(document.documentElement.getAttribute("data-theme") || "light");
-      themeLight.addEventListener("click", function() { applyTheme("light"); });
-      themeDark.addEventListener("click", function() { applyTheme("dark"); });
-      themeSwitch.addEventListener("change", function() { applyTheme(themeSwitch.checked ? "dark" : "light"); });
+      function applyTheme(mode) {
+        if (mode !== "light" && mode !== "dark") mode = "auto";
+        var effective = mode === "auto" ? systemTheme() : mode;
+        root.setAttribute("data-theme", effective);
+        root.setAttribute("data-theme-mode", mode);
+        try { localStorage.setItem("theme", mode); } catch (e) {}
+        if (seg) {
+          var buttons = seg.querySelectorAll("[data-theme-mode]");
+          for (var i = 0; i < buttons.length; i += 1) {
+            var on = buttons[i].getAttribute("data-theme-mode") === mode;
+            buttons[i].classList.toggle("active", on);
+            buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
+          }
+        }
+        // The editor and the notebook cells are Monaco: follow the resolved theme.
+        try {
+          if (window.monaco && monaco.editor && monaco.editor.setTheme) {
+            monaco.editor.setTheme(effective === "dark" ? "vs-dark" : "vs");
+          }
+        } catch (e) {}
+        return effective;
+      }
+      window.applyTheme = applyTheme;
+      window.currentThemeMode = storedMode;
+      applyTheme(storedMode());
+      if (seg) {
+        seg.addEventListener("click", function (ev) {
+          var btn = ev.target && ev.target.closest ? ev.target.closest("[data-theme-mode]") : null;
+          if (btn) applyTheme(btn.getAttribute("data-theme-mode"));
+        });
+      }
+      if (media) {
+        var onChange = function () { if (storedMode() === "auto") applyTheme("auto"); };
+        if (media.addEventListener) media.addEventListener("change", onChange);
+        else if (media.addListener) media.addListener(onChange);
+      }
     })();
     </script>
     <footer class="hpe-footer">Powered by HPE Private Cloud AI</footer>
@@ -3325,10 +3498,18 @@ data:
     <link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,AAABAAEAEBAQAAEABAAoAQAAFgAAACgAAAAQAAAAIAAAAAEABAAAAAAAgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAiLMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABEREREREREREAAAAAAAAAEQAAAAAAAAARAAAAAAAAABEREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAA//8AAP//AAD//wAA//8AAAAAAAB//gAAf/4AAH/+AAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA">
     <script>
     (function() {
-      try {
-        var t = localStorage.getItem('theme');
-        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
-      } catch (e) {}
+      // Resolve the theme BEFORE first paint: reading it later paints light for a
+      // frame, which reads as a flicker on a dark desktop. 'auto' follows the OS
+      // through prefers-color-scheme; an explicit light/dark choice wins over it.
+      var mode = 'auto';
+      try { mode = localStorage.getItem('theme') || 'auto'; } catch (e) {}
+      if (mode !== 'light' && mode !== 'dark') mode = 'auto';
+      var dark = mode === 'dark';
+      if (mode === 'auto') {
+        try { dark = window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) {}
+      }
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme-mode', mode);
     })();
     </script>
     <style>
@@ -3375,6 +3556,21 @@ data:
     .theme-emoji-btn { width: 38px; height: 38px; margin-top: 0; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); cursor: pointer; font-size: 1.1rem; line-height: 1; opacity: 0.55; transition: opacity 0.15s ease, border-color 0.15s ease, color 0.15s ease; }
     .theme-emoji-btn:hover { border-color: var(--accent); color: var(--accent); opacity: 1; }
     .theme-emoji-btn.active { opacity: 1; border-color: var(--accent); color: var(--accent); }
+    /* Auto / Light / Dark segmented control (auto follows the OS). */
+    .theme-seg { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface-2); overflow: hidden; box-sizing: border-box; }
+    /* The pages carry a global button{} rule (accent background, its own radius and
+       padding). Everything the control needs is restated here so the active pill can
+       never grow past the track or pick up the page's button styling. */
+    .theme-seg-btn { margin: 0; border: 0; background: transparent; color: var(--text); opacity: 0.7;
+      cursor: pointer; font: inherit; font-size: 12px; font-weight: 600; line-height: 1;
+      padding: 7px 12px; border-radius: 999px; min-width: 0; box-shadow: none;
+      appearance: none; -webkit-appearance: none; box-sizing: border-box;
+      transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease; }
+    .theme-seg-btn:hover { background: transparent; color: var(--accent); opacity: 1; }
+    .theme-seg-btn.active { background: var(--accent); color: #fff; opacity: 1; }
+    .theme-seg-btn.active:hover { background: var(--accent); color: #fff; }
+    .theme-seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .theme-switch { display: flex; align-items: center; margin: 0; cursor: pointer; }
     .theme-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
     .switch-track { position: relative; width: 44px; height: 24px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); transition: background 0.2s ease; }
@@ -3386,13 +3582,12 @@ data:
     </style>
     </head>
     <body>
-    <div class="theme-controls fixed" title="Dark / light mode">
-      <button class="theme-emoji-btn" id="themeLight" aria-label="Light mode">☀️</button>
-      <label class="theme-switch">
-        <input type="checkbox" id="themeSwitch" />
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-      </label>
-      <button class="theme-emoji-btn" id="themeDark" aria-label="Dark mode">🌙</button>
+    <div class="theme-controls fixed" title="Theme: follow the system, or force light / dark">
+      <div class="theme-seg" id="themeSeg" role="group" aria-label="Theme">
+        <button type="button" class="theme-seg-btn" data-theme-mode="auto" aria-pressed="false">Auto</button>
+        <button type="button" class="theme-seg-btn" data-theme-mode="light" aria-pressed="false">Light</button>
+        <button type="button" class="theme-seg-btn" data-theme-mode="dark" aria-pressed="false">Dark</button>
+      </div>
     </div>
     <div class="wrap">
       <header class="hpe-header">
@@ -3507,20 +3702,56 @@ data:
     </script>
     <script>
     (function() {
-      var themeLight = document.getElementById("themeLight");
-      var themeDark = document.getElementById("themeDark");
-      var themeSwitch = document.getElementById("themeSwitch");
-      function applyTheme(theme) {
-        document.documentElement.setAttribute("data-theme", theme);
-        try { localStorage.setItem("theme", theme); } catch (e) {}
-        themeSwitch.checked = theme === "dark";
-        themeLight.classList.toggle("active", theme === "light");
-        themeDark.classList.toggle("active", theme === "dark");
+      // Three modes: auto (follow the OS), light, dark. The MODE lives in
+      // localStorage and data-theme-mode; data-theme always carries the RESOLVED
+      // theme so every existing style rule and Monaco keep working untouched.
+      var root = document.documentElement;
+      var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+      var seg = document.getElementById("themeSeg");
+      function systemTheme() { return media && media.matches ? "dark" : "light"; }
+      function storedMode() {
+        try {
+          var v = localStorage.getItem("theme");
+          if (v === "light" || v === "dark" || v === "auto") return v;
+        } catch (e) {}
+        return "auto";
       }
-      applyTheme(document.documentElement.getAttribute("data-theme") || "light");
-      themeLight.addEventListener("click", function() { applyTheme("light"); });
-      themeDark.addEventListener("click", function() { applyTheme("dark"); });
-      themeSwitch.addEventListener("change", function() { applyTheme(themeSwitch.checked ? "dark" : "light"); });
+      function applyTheme(mode) {
+        if (mode !== "light" && mode !== "dark") mode = "auto";
+        var effective = mode === "auto" ? systemTheme() : mode;
+        root.setAttribute("data-theme", effective);
+        root.setAttribute("data-theme-mode", mode);
+        try { localStorage.setItem("theme", mode); } catch (e) {}
+        if (seg) {
+          var buttons = seg.querySelectorAll("[data-theme-mode]");
+          for (var i = 0; i < buttons.length; i += 1) {
+            var on = buttons[i].getAttribute("data-theme-mode") === mode;
+            buttons[i].classList.toggle("active", on);
+            buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
+          }
+        }
+        // The editor and the notebook cells are Monaco: follow the resolved theme.
+        try {
+          if (window.monaco && monaco.editor && monaco.editor.setTheme) {
+            monaco.editor.setTheme(effective === "dark" ? "vs-dark" : "vs");
+          }
+        } catch (e) {}
+        return effective;
+      }
+      window.applyTheme = applyTheme;
+      window.currentThemeMode = storedMode;
+      applyTheme(storedMode());
+      if (seg) {
+        seg.addEventListener("click", function (ev) {
+          var btn = ev.target && ev.target.closest ? ev.target.closest("[data-theme-mode]") : null;
+          if (btn) applyTheme(btn.getAttribute("data-theme-mode"));
+        });
+      }
+      if (media) {
+        var onChange = function () { if (storedMode() === "auto") applyTheme("auto"); };
+        if (media.addEventListener) media.addEventListener("change", onChange);
+        else if (media.addListener) media.addListener(onChange);
+      }
     })();
     </script>
     ${grantForward}
