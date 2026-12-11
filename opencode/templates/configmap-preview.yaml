@@ -5005,13 +5005,10 @@ data:
       const tbody = document.getElementById('file-list');
       const empty = document.getElementById('empty-state');
       tbody.innerHTML = '';
-      if (entries.length === 0) {
-        empty.classList.remove('hidden');
-        return;
-      }
-      empty.classList.add('hidden');
 
-      // Parent dir row (if not at root)
+      // Parent dir row (if not at root). Drawn BEFORE the empty-state check:
+      // an empty folder still has a parent, and returning early here hid the
+      // ".." row entirely, leaving the breadcrumb as the only way up.
       if (currentRoot && currentPath !== currentRoot.path) {
         const tr = document.createElement('tr');
         tr.innerHTML = '<td></td><td colspan="4" style="color:var(--text-muted);">\u2191 ..</td>';
@@ -5021,6 +5018,12 @@ data:
         };
         tbody.appendChild(tr);
       }
+
+      if (entries.length === 0) {
+        empty.classList.remove('hidden');
+        return;
+      }
+      empty.classList.add('hidden');
 
       entries.forEach(entry => {
         const fullPath = joinPath(currentPath, entry.name);
