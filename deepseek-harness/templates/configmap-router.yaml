@@ -275,7 +275,7 @@ data:
     // dead. Resolution is DSH_HOME-first with the profile directory as the
     // fallback. Supervisor-only change (ConfigMap mount), so a re-stamp is what
     // makes existing units pick it up. Regression test: suite case 10.
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 70 }}'
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 75 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,

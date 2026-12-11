@@ -132,7 +132,7 @@ dataManager:
 #      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
 # r58: notebook cells get an insert menu (+ → markdown/code, above/below) in
 #      data_manager.html, a subPath mount — units re-stamp to pick it up.
-RUNTIME_REV: 59
+RUNTIME_REV: 61
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

@@ -228,6 +228,9 @@ data:
     // /api/read, /api/upload, ...) that r54 deleted when the notebook route sync
     // replaced the span between the nb routes and /api/write. The sync is additive
     // now, and the API suite asserts those routes are served.
+    // r60 (RUNTIME_REV): a .venv kernel starts (the bridge polls kernel_info instead
+    // of KernelClient.wait_for_ready, which gives up after its first ~1 s poll), and
+    // every form field carries an id/name and a matched <label for=...>.
     // r54 (RUNTIME_REV): notebook cells autocomplete from the live kernel and Tab
     // completes like IPython (accept / complete / Tab-Tab / indent), the suggest
     // dropdown escapes the cell via fixedOverflowWidgets, and the file editor
@@ -274,7 +277,7 @@ data:
     // Mouse reporting stays OFF, so selecting text with the mouse still copies
     // (ttyd copies on selection) and the scrollbar never steals a drag. A
     // re-stamp, because terminal_manager.{js,html} are ConfigMap subPath mounts.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 56 }}'
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 61 }}'
     const userTemplateVersion = `terminal-tab-v25-opencode-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenChamberVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------

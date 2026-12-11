@@ -291,7 +291,7 @@ data:
     // want it. mode: ttyd keeps the r40 copy-mode scrollbar stack unchanged.
     // A re-stamp, because termd.py / term_attach.py / terminal_manager.{js,html}
     // are ConfigMap subPath mounts.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 78 }}'
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 79 }}'
     const userTemplateVersion = `terminal-tab-v22-openwork-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenWorkServerVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------

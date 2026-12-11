@@ -5275,11 +5275,11 @@ data:
       <div class="dlg-body">
         <div id="dl-hint" style="display:none;font-size:12px;color:var(--text-muted);margin-bottom:10px;"></div>
         <div class="dlg-field">
-          <label>Filename (without extension)</label>
+          <label for="dl-name">Filename (without extension)</label>
           <input type="text" id="dl-name" value="archive">
         </div>
         <div class="dlg-field" id="dl-format-field">
-          <label>Format</label>
+          <label for="dl-format">Format</label>
           <select id="dl-format">
             <option value="zip">ZIP</option>
             <option value="tar.gz">TAR.GZ</option>
@@ -5297,7 +5297,7 @@ data:
       <div class="dlg-header">Rename / Move</div>
       <div class="dlg-body">
         <div class="dlg-field">
-          <label>New name</label>
+          <label for="rename-input">New name</label>
           <input type="text" id="rename-input">
         </div>
       </div>
@@ -5312,7 +5312,7 @@ data:
       <div class="dlg-header">New Folder</div>
       <div class="dlg-body">
         <div class="dlg-field">
-          <label>Folder name</label>
+          <label for="mkdir-input">Folder name</label>
           <input type="text" id="mkdir-input">
         </div>
       </div>
@@ -5327,7 +5327,7 @@ data:
       <div class="dlg-header">New File</div>
       <div class="dlg-body">
         <div class="dlg-field">
-          <label>File name</label>
+          <label for="newfile-input">File name</label>
           <input type="text" id="newfile-input">
         </div>
       </div>
@@ -6027,10 +6027,28 @@ data:
     window.addEventListener('scroll', hideContextMenu, true);
 
     // ─── Storage Panel ──────────────────────────────────
+    // The endpoint answers with an array, but a proxy or a future shape must not
+    // turn the storage panel into a TypeError in the console: accept the wrapped
+    // shapes too and say so plainly when the answer is not a list.
+    function storageList(data) {
+      if (Array.isArray(data)) return data;
+      if (data && typeof data === 'object') {
+        for (const key of ['items', 'data', 'storage', 'volumes']) {
+          if (Array.isArray(data[key])) return data[key];
+        }
+      }
+      return null;
+    }
+
     async function loadStorage() {
       try {
         const data = await api('/storage');
-        renderStorage(data);
+        const list = storageList(data);
+        if (!list) {
+          console.error('Storage load failed: unexpected payload', data);
+          return;
+        }
+        renderStorage(list);
       } catch (e) {
         console.error('Storage load failed:', e);
       }
@@ -6110,7 +6128,7 @@ data:
     // unticks the box); "Upload folder" takes a directory tree. A drop can carry
     // both files and folders. An item is { file, rel } for a file, or
     // { rel, dir: true } for an empty directory — only the drop path can see
-    // those (a <input webkitdirectory> never reports them).
+    // those (a <input id="folder-input" name="folder-input" aria-label="Upload a folder" webkitdirectory> never reports them).
     const UPLOAD_CONCURRENCY = 3;
     const UPLOAD_MAX_ROWS = 300;
     const ARCHIVE_NAME_RE = /\.(zip|tar|tar\.gz|tgz|tar\.xz|txz|tar\.zst)$/i;
@@ -7162,6 +7180,7 @@ data:
         if (onRun || onRunAdvance) {
           // Tab completes (IPython's binding), Shift+Enter runs and advances.
           ed.addCommand(monaco.KeyCode.Tab, function () { nbTab(ed); });
+          nbLabelMonacoTextarea(ed, 'Cell source');
           if (onRunAdvance) ed.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Enter, onRunAdvance);
           if (onRun) ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, onRun);
           // Belt and braces: a DOM-level capture listener fires before Monaco's own
@@ -7196,6 +7215,8 @@ data:
       }
       const ta = document.createElement('textarea');
       ta.className = 'nb-code-input';
+      ta.name = 'nb-cell-source';
+      ta.setAttribute('aria-label', 'Cell source');
       ta.spellcheck = false;
       ta.value = value;
       ta.addEventListener('input', function () { onChange(ta.value); });
@@ -7496,6 +7517,52 @@ data:
       ed.trigger('editor', 'editor.action.triggerSuggest', {});
     }
 
+    // Lighthouse flags form fields without an id/name, and Monaco's hidden textarea
+    // is one we can still label — screen readers also get a name for the editor
+    // instead of "text area".
+    function nbLabelMonacoTextarea(ed, label) {
+      try {
+        const node = ed && ed.getDomNode && ed.getDomNode();
+        if (!node) return;
+        const areas = node.querySelectorAll('textarea');
+        for (let i = 0; i < areas.length; i++) {
+          if (!areas[i].id) areas[i].id = 'monaco-input-' + Math.random().toString(36).slice(2, 8);
+          if (!areas[i].name) areas[i].name = 'monaco-input';
+          if (!areas[i].getAttribute('aria-label')) areas[i].setAttribute('aria-label', label || 'Code editor');
+        }
+      } catch (e) {}
+    }
+
+    // Monaco creates its hidden input area lazily for every editor (cells, the file
+    // editor, the raw view). Labelling them all from one place keeps the markup sane
+    // for assistive tech and clears the "field without id/name" audit.
+    function nbNameMonacoField(node, label) {
+      if (!node || node.tagName !== 'TEXTAREA') return;
+      if (!node.id) node.id = 'monaco-input-' + Math.random().toString(36).slice(2, 8);
+      if (!node.name) node.name = 'monaco-input';
+      if (!node.getAttribute('aria-label')) node.setAttribute('aria-label', label || 'Code editor');
+    }
+
+    function nbWatchMonacoFields() {
+      if (typeof MutationObserver === 'undefined' || !document.body) return;
+      const scan = function (node) {
+        if (!node || node.nodeType !== 1) return;
+        if (node.tagName === 'TEXTAREA') nbNameMonacoField(node);
+        if (node.querySelectorAll) {
+          const areas = node.querySelectorAll('textarea');
+          for (let i = 0; i < areas.length; i++) nbNameMonacoField(areas[i]);
+        }
+      };
+      try {
+        new MutationObserver(function (records) {
+          for (let r = 0; r < records.length; r++) {
+            const added = records[r].addedNodes || [];
+            for (let a = 0; a < added.length; a++) scan(added[a]);
+          }
+        }).observe(document.body, { childList: true, subtree: true });
+      } catch (e) {}
+    }
+
     function nbExecDisabled() {
       return !!(nbLimits && nbLimits.execEnabled === false);
     }
@@ -7608,9 +7675,8 @@ data:
     }
 
     // The per-cell "+" opens a small insert menu (markdown/code, above/below).
-    // The menu lives on the editor <dialog> with fixed positioning: .nb-cell has
-    // overflow:hidden (which would clip an in-cell popover on a short cell) and
-    // the dialog is opened with showModal(), so a <body> popover would sit behind it.
+    // The menu lives on <body> with fixed positioning: .nb-cell has
+    // overflow:hidden, which would clip an in-cell popover on a short cell.
     let nbAddMenuEl = null;
     let nbAddMenuFor = '';
 
@@ -7673,6 +7739,10 @@ data:
 
       const bar = nbEl('div', 'nb-bar');
       const envSel = nbEl('select', 'nb-env');
+      // form-control hygiene: an id/name plus a label for assistive tech
+      envSel.id = 'nb-env';
+      envSel.name = 'nb-env';
+      envSel.setAttribute('aria-label', 'Interpreter that runs the cells');
       envSel.title = 'Interpreter that runs the cells (a venv can pip-install)';
       (nbState.envs || []).forEach(function (env) {
         const opt = document.createElement('option');
@@ -7803,6 +7873,8 @@ data:
           if (cell.editing) {
             const ta = document.createElement('textarea');
             ta.className = 'nb-md-input';
+            ta.name = 'nb-cell-markdown';
+            ta.setAttribute('aria-label', 'Markdown cell source');
             cell._editor = { focus: function () { if (ta.focus) ta.focus(); }, dispose: function () {} };
             ta.value = cell.source;
             ta.addEventListener('input', function () { cell.source = ta.value; nbMarkDirty(); });
@@ -7979,6 +8051,7 @@ data:
       nbImpl = impl;
       nbLimits = limits;
       nbRegisterCompletion();
+      nbWatchMonacoFields();
       if (problem) {
         nbRecover(container, filePath, problem, raw);
         return;
@@ -8859,10 +8932,12 @@ data:
     import json
     import os
     import signal
+    from collections import deque
     import socket
     import subprocess
     import sys
     import tempfile
+    from queue import Empty
     import threading
     import time
     import uuid
@@ -8880,6 +8955,25 @@ data:
     EXEC_COUNT = 0
     KERNEL_READY = threading.Event()
     KERNEL_ERROR = []
+    # Last stderr lines of the kernel process. The kernel is spawned with a pipe, and
+    # an unread pipe both hides the reason a kernel refuses to start and can block it
+    # once the pipe fills; a reader thread keeps the last lines for diagnostics.
+    KERNEL_LOG = deque(maxlen=60)
+
+
+    def _drain_kernel_stderr(proc):
+        def run():
+            try:
+                for raw in iter(proc.stderr.readline, b''):
+                    try:
+                        line = raw.decode('utf-8', 'replace').rstrip()
+                    except Exception:
+                        continue
+                    if line:
+                        KERNEL_LOG.append(line)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
 
 
     def free_port():
@@ -8910,28 +9004,76 @@ data:
         return path
 
 
+    def _await_kernel_info(client, proc, timeout_s=60):
+        """Wait until the kernel answers kernel_info, or its process is gone.
+
+        KernelClient.wait_for_ready() is not usable on a bare client: it decides the
+        kernel died after its first poll window (~1 s) because there is no
+        KernelManager to ask, so a kernel that simply needs a moment — a venv with a
+        large site-packages takes ~2.5 s against 0.8 s for the system python — is
+        reported as dead and never becomes usable. Ask the kernel directly instead.
+        """
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError('the kernel exited before answering kernel_info')
+            try:
+                client.kernel_info(reply=True, timeout=5)
+                return True
+            except Exception:
+                continue
+        raise RuntimeError('the kernel did not answer kernel_info in %ds' % timeout_s)
+
+
     def start_kernel(python, cwd):
-        """Spawn ipykernel under <python> and connect the blocking client."""
+        """Spawn ipykernel under <python> and connect the blocking client.
+
+        The five rendezvous ports are chosen by the client (bind :0, read, close), so
+        the kernel has to win a race to bind them. A kernel that is slow to import —
+        a venv with a large site-packages on a network mount is the usual case —
+        loses that race now and then and exits with "Address already in use", which
+        used to look like a kernel that simply never becomes ready. Retry with fresh
+        ports, and report the kernel's own stderr instead of a bare timeout.
+        """
         global KERNEL_PROC, CLIENT, CONN_FILE
         KERNEL_READY.clear()
         del KERNEL_ERROR[:]
-        CONN_FILE = write_connection_file()
+        KERNEL_LOG.clear()
         env = dict(os.environ)
         env['PYTHONUNBUFFERED'] = '1'
-        KERNEL_PROC = subprocess.Popen(
-            [python, '-m', 'ipykernel_launcher', '-f', CONN_FILE],
-            cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
-        client = BlockingKernelClient()
-        client.load_connection_file(CONN_FILE)
-        client.start_channels()
-        try:
-            client.wait_for_ready(timeout=120)
-        except Exception as exc:
-            KERNEL_ERROR.append('%s: %s' % (type(exc).__name__, exc))
+        last_error = None
+        for _attempt in range(3):
+            CONN_FILE = write_connection_file()
+            proc = subprocess.Popen(
+                [python, '-m', 'ipykernel_launcher', '-f', CONN_FILE],
+                cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            KERNEL_PROC = proc
+            _drain_kernel_stderr(proc)
+            client = BlockingKernelClient()
+            client.load_connection_file(CONN_FILE)
+            client.start_channels()
+            try:
+                _await_kernel_info(client, proc)
+            except Exception as exc:
+                last_error = '%s: %s' % (type(exc).__name__, exc)
+                tail = ' | '.join(list(KERNEL_LOG)[-3:])
+                if tail:
+                    last_error += ' :: ' + tail[:400]
+                try:
+                    client.stop_channels()
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+                continue
+            CLIENT = client
+            KERNEL_READY.set()
             return
-        CLIENT = client
-        KERNEL_READY.set()
+        KERNEL_ERROR.append(last_error or 'the kernel did not start')
 
 
     def kernel_alive():
@@ -9006,7 +9148,13 @@ data:
         saw_idle = False
         while time.time() < deadline:
             try:
-                msg = CLIENT.get_iopub_msg(timeout=max(0.1, min(1.0, deadline - time.time())))
+                msg = CLIENT.get_iopub_msg(timeout=max(0.05, min(1.0, deadline - time.time())))
+            except Empty:
+                # Nothing arrived in this slice. That is not the end of the cell: a
+                # single numpy import or a slow mount easily exceeds one second, and
+                # breaking here reported a perfectly healthy cell as a Timeout (and
+                # interrupted it). Keep waiting until the deadline.
+                continue
             except Exception:
                 break
             if msg.get('parent_header', {}).get('msg_id') != msg_id:
