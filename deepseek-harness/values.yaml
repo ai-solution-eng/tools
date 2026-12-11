@@ -119,7 +119,7 @@ dataManager:
 # r68: dsh 0.2.2-rc.3 -> 0.2.2-rc.5 on the baked :0.2.2-rc.5-dind image. No
 #      chart-template change; the bump re-stamps anyway because dsh.version and
 #      the image tag both join userTemplateVersion.
-RUNTIME_REV: 68
+RUNTIME_REV: 70
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

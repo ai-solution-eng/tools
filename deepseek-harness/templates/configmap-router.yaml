@@ -249,7 +249,33 @@ data:
     // image (rc.4/rc.5 bug fixes). No chart-template change; the bump re-stamps
     // anyway because dsh.version and the image tag both join
     // userTemplateVersion. Same node 24.22.2 base (engines floor unchanged).
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 65 }}'
+    // 69 (0.4.68): the supervisor gains a boot-time config guard and loses the
+    // 90s settle window. A cordis.patch.yml dsh would refuse is caught BEFORE
+    // the process starts: the file is validated with dsh's own parser
+    // (@deepseek-ai/dsh-app-boot loadOptionalPatches, so !!js and the
+    // array/mapping rules match exactly), the last known-good copy kept in the
+    // state volume is restored, and the rejected bytes are preserved beside the
+    // file as .rejected-<ts>. One bad save can no longer crash-loop a unit into
+    // an unreachable environment — the only fix for that was editing a file
+    // inside the container, which is not something a user can be asked to do.
+    // The settle window is replaced by readiness: nothing restarts while the
+    // process is still starting, a queued edit is applied the moment the port
+    // answers (~1s; it used to be up to 90s), and only dsh's own post-ready
+    // bookkeeping keeps a 3s (DSH_BOOT_SETTLE_MS) window. Signatures are
+    // content hashes, so a touch is not an edit. A re-stamp, because the
+    // supervisor is a ConfigMap mount. Regression coverage:
+    // tests/suites/supervisor.mjs.
+    // 70 (0.4.69): a relative DSH_WATCH_CONFIG_FILES entry resolves against
+    // DSH_HOME, not against the profile directory. The router spells its list
+    // 'profiles/web/cordis.patch.yml' (DSH_HOME-relative), so joining it onto
+    // configDir produced 'profiles/web/profiles/web/cordis.patch.yml' — a path
+    // that never exists. The profile patch kept being watched only because the
+    // booted path is force-added to the list, which made the bug invisible: the
+    // log line named a nonsense path, and any OTHER relative entry was silently
+    // dead. Resolution is DSH_HOME-first with the profile directory as the
+    // fallback. Supervisor-only change (ConfigMap mount), so a re-stamp is what
+    // makes existing units pick it up. Regression test: suite case 10.
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 70 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,
@@ -2264,15 +2290,21 @@ data:
                     // Match the supervisor's safe watch defaults: config FILES
                     // only. dsh >= 0.2.1 has no settings.yaml — the profile
                     // patch layer (profiles/web/cordis.patch.yml) plus the
-                    // dsh.profile manifest ARE the config surface, so only
-                    // those are watched. NEVER watch the profiles/web
+                    // launch env ARE the config surface a user edits, so
+                    // only those two are watched. The package.json manifest
+                    // is deliberately NOT a trigger: the plugin manager
+                    // recomposes in process, so restarting on it would only
+                    // interrupt a session. NEVER watch the profiles/web
                     // DIRECTORY — dsh writes session/runtime state into it
                     // continuously, and restarting on our own output kills
                     // every live session (dsh hot-refreshes skills natively).
+                    // Entries are DSH_HOME-relative: the supervisor resolves them
+                    // there, not against the profile dir, so 'profiles/web/...' is
+                    // literal.
                     // Absolute: a relative '.env' resolved against the PROFILE dir,
                     // where no such file exists, so .env edits never restarted dsh.
                     // The supervisor normalizes a bare '.env' the same way.
-                    { name: 'DSH_WATCH_CONFIG_FILES', value: '/var/dsh/home/.dsh/.env,profiles/web/cordis.patch.yml,profiles/web/dsh.profile' },
+                    { name: 'DSH_WATCH_CONFIG_FILES', value: '/var/dsh/home/.dsh/.env,profiles/web/cordis.patch.yml' },
                     { name: 'DSH_WATCH_CONFIG_DIRS', value: '' },
                     { name: 'PREVIEW_DOMAIN_SUFFIX', value: previewDomainSuffix },
                     // Canonical public UI host for preview URL construction

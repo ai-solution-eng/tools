@@ -532,11 +532,14 @@ data:
 
     echo "No active preview ports detected."
   dsh_supervisor.mjs: |
+
     import { spawn } from 'node:child_process'
+    import crypto from 'node:crypto'
     import fs from 'node:fs'
     import net from 'node:net'
     import path from 'node:path'
     import { createRequire } from 'node:module'
+    import { pathToFileURL } from 'node:url'
 
     // dsh web binds loopback only (the CLI refuses --host 0.0.0.0); the
     // in-pod nginx terminates user traffic and proxies to 127.0.0.1:$uiPort.
@@ -545,30 +548,31 @@ data:
     // the headless container from trying to launch a browser.
     const primaryConfigPath = process.env.DSH_CONFIG || process.env.DSH_CONFIG_PATH || '/var/dsh/home/.dsh/profiles/web/cordis.patch.yml'
     const configDir = path.dirname(primaryConfigPath)
-    // DSH_HOME is the parent of profiles/; dsh reads `$DSH_HOME/.env` there,
+    // DSH_HOME is the parent of profiles/; dsh reads $DSH_HOME/.env there,
     // NOT in the profile directory. Watching the profile-relative path left
     // the signature permanently 'missing', so editing .env never restarted
     // dsh and new keys were never picked up.
     const dshHome = process.env.DSH_HOME || path.dirname(path.dirname(configDir))
     // The one watched file dsh never writes itself.
-    const envPath = `${dshHome}/.env`
-    // `.env` is a launch-environment layer: dsh reads it only when the
+    const envPath = dshHome + '/.env'
+    // .env is a launch-environment layer: dsh reads it only when the
     // process starts, so edits require a dsh restart to take effect —
     // watching it here gives that automatically (same UX as settings.yaml).
     //
-    // Watch model: config FILES only — $DSH_HOME/.env (absolute), the web
-    // profile's cordis.patch.yml and the dsh.profile manifest. dsh >= 0.2.1 dropped
-    // settings.yaml entirely: the profile patch layer IS the config, so
-    // there is nothing else to watch. Do NOT watch the profile tree: dsh
-    // writes session/runtime state into it continuously, and restarting on
-    // our own output is an endless loop (kills every session ~15s after it
-    // opens). Plugin add/remove changes dsh.profile (watched); deep
-    // plugin-file edits need a manual `pkill -f "dsh web"`. skills/ is not
-    // watched either — dsh hot-refreshes skills natively.
+    // Watch model: config FILES only — $DSH_HOME/.env (absolute) and the web
+    // profile's cordis.patch.yml. dsh >= 0.2.1 dropped settings.yaml entirely:
+    // the profile patch layer IS the config, so there is nothing else a user
+    // edits. Do NOT watch the profile tree: dsh writes session/runtime state
+    // into it continuously, and restarting on our own output is an endless loop
+    // (it killed every session ~15s after it opened). The package.json manifest
+    // is deliberately not a trigger either: the plugin manager recomposes in
+    // process, so a restart there would only interrupt a session. Nobody needs
+    // to poke the manifest by hand (and if someone does, a pod restart picks it
+    // up). skills/ is not watched either — dsh hot-refreshes skills natively.
     const watchedConfigFiles = [
       ...new Set(
-        (process.env.DSH_WATCH_CONFIG_FILES ||
-          `${dshHome}/.env,profiles/web/cordis.patch.yml,profiles/web/dsh.profile`)
+        (process.env.DSH_WATCH_CONFIG_FILES
+          || dshHome + '/.env,profiles/web/cordis.patch.yml')
           .split(',')
           .map((value) => value.trim())
           .filter(Boolean)
@@ -577,8 +581,13 @@ data:
           // list through DSH_WATCH_CONFIG_FILES (router template), so normalize
           // it HERE: trusting every caller to spell the absolute path is what
           // left .env watched at a path that never existed.
-          .map((value) => (value === '.env' ? `${dshHome}/.env` : value))
-          .concat(path.basename(primaryConfigPath)),
+          .map((value) => (value === '.env' ? dshHome + '/.env' : value))
+          // A relative entry resolves against DSH_HOME; an absolute one is literal.
+          .map(resolveConfigEntry)
+          // The file this process actually boots from is always watched, even
+          // when a caller points DSH_CONFIG elsewhere and forgets to say so
+          // in DSH_WATCH_CONFIG_FILES.
+          .concat(primaryConfigPath),
       ),
     ]
     const watchedConfigDirs = [
@@ -589,9 +598,20 @@ data:
           .filter(Boolean),
       ),
     ]
-    // dsh writes into profiles/web while booting; without a settle window
-    // the watcher restarts dsh mid-boot forever (2/3 pods, no token line).
-    const BOOT_SETTLE_MS = Number(process.env.DSH_BOOT_SETTLE_MS || '90000')
+    // USER files are the ones a human edits and then waits on: the launch env and
+    // the profile patch layer. Anything else we watch is dsh's own bookkeeping.
+    const userConfigFiles = new Set([envPath, primaryConfigPath])
+    // The only files dsh PARSES. A bad .env cannot stop the process; a bad patch
+    // file stops it dead (dsh fails loud rather than silently skipping a layer),
+    // which is the crash loop this supervisor exists to break.
+    const patchConfigFiles = [...new Set([primaryConfigPath, ...watchedConfigFiles.filter((file) => /\.ya?ml$/.test(file))])]
+    // This used to be a 90s boot settle window. That window existed because dsh
+    // writes into profiles/web while booting and a restart triggered by our own
+    // output killed the boot. The job is now structural — no restart is requested
+    // at all while the running process is still starting up (see maybeRestart) —
+    // so what is left is dsh's post-ready manifest churn, and 3s covers it. A USER
+    // edit never waits for this window: it is the change the user is staring at.
+    const MANIFEST_SETTLE_MS = Number(process.env.DSH_BOOT_SETTLE_MS || '3000')
     const uiPort = Number(process.env.DSH_UI_PORT || '3080')
     const portCheckHost = process.env.DSH_UI_CHECK_HOST || '127.0.0.1'
     const trustedHosts = (process.env.DSH_TRUSTED_HOSTS || '')
@@ -599,6 +619,17 @@ data:
       .map((value) => value.trim())
       .filter(Boolean)
     const BOOT_STATE_FILE = process.env.DSH_BOOT_STATE_FILE || '/var/dsh/state/dsh-boot-url'
+    // Last known-good copies sit beside the boot URL: the state directory is a
+    // persistent volume, so the recovery point survives the pod restart that an
+    // invalid config would otherwise make unrecoverable.
+    const STATE_DIR = process.env.DSH_STATE_DIR || path.dirname(BOOT_STATE_FILE)
+    const LAST_GOOD_DIR = process.env.DSH_CONFIG_LAST_GOOD_DIR || path.join(STATE_DIR, 'config-last-good')
+    // A process that exits sooner than this never got far enough to have been
+    // useful: treat it as a failed boot and try to repair the configuration.
+    const FAST_FAILURE_MS = Number(process.env.DSH_FAST_FAILURE_MS || '45000')
+    // Overridable only so the test suite can drive this exact file with a stub;
+    // production always uses the installed launcher.
+    const dshBinary = process.env.DSH_BIN || '/usr/local/bin/dsh'
     const dshArgs = [
       'web',
       '--no-open',
@@ -607,25 +638,60 @@ data:
     ]
 
     let child = null
-    let lastStartAt = 0
+    let childStartedAt = 0
+    let readyAt = 0
+    let readinessTimer = null
     let restartTimer = null
     let restartInProgress = false
     let stopping = false
+    let evaluating = false
     let lastConfigSignature = readConfigSignature()
     let restartBackoffMs = 1000
+    // A change seen while the process was still starting. It is NEVER dropped —
+    // it fires the moment the process reports ready.
+    let pendingRestart = null
+    // Consecutive boots that died on the patch file and were repaired. Bounded so
+    // a genuinely broken recovery point cannot become an endless rewrite loop.
+    let configRepairs = 0
+
+    // A relative watch entry is DSH_HOME-relative: that is how the deployment
+    // spells them ('profiles/web/cordis.patch.yml'), and DSH_HOME is the tree
+    // those names are relative to. Only when the file really sits beside the
+    // profile does the profile directory win — joining every relative entry
+    // onto configDir turned the deployment's spelling into
+    // 'profiles/web/profiles/web/cordis.patch.yml', a path that never exists,
+    // so that entry was found only by the fallback added below.
+    function resolveConfigEntry(value) {
+      if (path.isAbsolute(value)) return path.normalize(value)
+      const fromHome = path.join(dshHome, value)
+      if (fs.existsSync(fromHome)) return fromHome
+      const fromProfile = path.join(configDir, value)
+      if (fs.existsSync(fromProfile)) return fromProfile
+      return fromHome
+    }
+
+    function resolveWatchedPath(file) {
+      return path.isAbsolute(file) ? path.normalize(file) : resolveConfigEntry(file)
+    }
+
+    // Content, not mtime: dsh touching a watched file — or an editor saving the
+    // same bytes twice — must not restart the process, while a real edit must.
+    // It also catches a rename-over save (vim, kubectl cp, the push script's
+    // 'mv sibling live'), where a file watch on the old inode goes deaf.
+    function fileSignature(filePath) {
+      try {
+        const stat = fs.statSync(filePath)
+        if (!stat.isFile()) return 'not-a-file'
+        return stat.size + ':' + crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
+      } catch {
+        return 'missing'
+      }
+    }
 
     function readConfigSignature() {
       const signature = {}
       for (const file of watchedConfigFiles) {
-        // An absolute entry (the DSH_HOME .env) must not be joined to
-        // configDir: path.join('/a/b', '/c/.env') collapses to '/a/b/c/.env'.
-        const filePath = path.isAbsolute(file) ? file : path.join(configDir, file)
-        try {
-          const stat = fs.statSync(filePath)
-          signature[`file:${file}`] = `${stat.mtimeMs}:${stat.size}`
-        } catch {
-          signature[`file:${file}`] = 'missing'
-        }
+        signature[`file:${file}`] = fileSignature(resolveWatchedPath(file))
       }
       for (const dir of watchedConfigDirs) {
         signature[`dir:${dir}`] = readDirectorySignature(path.join(configDir, dir))
@@ -671,68 +737,268 @@ data:
       return entries.sort().join('|') || 'empty'
     }
 
-    function changedConfigFiles(nextSignature) {
+    // The keys keep their file:/dir: prefix. The old version stripped them and
+    // then compared against 'file:<path>', so the .env fast path never matched and
+    // a .env edit silently waited out the whole settle window.
+    function changedConfigKeys(nextSignature) {
       const keys = new Set([...Object.keys(nextSignature), ...Object.keys(lastConfigSignature)])
-      return [...keys]
-        .filter((key) => nextSignature[key] !== lastConfigSignature[key])
-        .map((key) => key.replace(/^file:/, '').replace(/^dir:/, ''))
+      return [...keys].filter((key) => nextSignature[key] !== lastConfigSignature[key])
     }
 
-    // Validate the config before restarting dsh on change. YAML is
-    // YAML (dsh's native format), NOT JSON — mirror opencode's JSON.parse
-    // validator with a real YAML parse instead of a textual guess. dsh bundles
-    // js-yaml (^4.2.0) in its install tree, so resolve it from there at
-    // runtime; if the parser is unavailable (fresh or broken install window),
-    // fall back to the non-empty sanity check. dsh itself tolerates and
-    // re-reads this file per request; a restart on change is a convenience,
-    // so a broken file simply skips the restart and dsh keeps running on the
-    // previous in-memory settings.
-    let yamlParser
-    function loadYamlParser() {
-      if (yamlParser !== undefined) return yamlParser
-      yamlParser = null
-      try {
-        const jsYaml = createRequire('/var/dsh/data/npm/lib/node_modules/@deepseek-ai/dsh/package.json')('js-yaml')
-        // Cordis patch files legitimately carry !!js expressions that dsh
-        // evaluates with its own loader; plain js-yaml rejects the unknown
-        // tag ("unknown tag tag:yaml.org,2002:js") and would permanently
-        // refuse every patch change. Register a permissive scalar type so
-        // validation stays STRUCTURAL — JS-expression correctness remains
-        // dsh's domain (it fails closed at boot with a clear error).
-        const JsTag = new jsYaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', resolve: () => true })
-        const patchAwareSchema = new jsYaml.Schema({ include: [jsYaml.DEFAULT_SCHEMA], explicit: [JsTag] })
-        yamlParser = { load: (text) => jsYaml.load(text, { schema: patchAwareSchema }) }
-      } catch (error) {
-        console.error(`[dsh] YAML validation unavailable (js-yaml not resolvable from the dsh install): ${error.message}`)
-      }
-      return yamlParser
+    function keyPath(key) {
+      return resolveWatchedPath(key.replace(/^(file|dir):/, ''))
     }
-    function isPrimaryConfigValid() {
-      try {
-        const content = fs.readFileSync(primaryConfigPath, 'utf8')
-        if (!content.trim()) {
-          console.error(`[dsh] skipping restart: ${primaryConfigPath} is empty`)
-          return false
-        }
-        const yaml = loadYamlParser()
-        if (yaml) {
+
+    function isUserKey(key) {
+      return key.startsWith('file:') && userConfigFiles.has(keyPath(key))
+    }
+
+    function describeKeys(keys) {
+      return keys.map((key) => path.relative(configDir, keyPath(key)) || keyPath(key)).join(', ')
+    }
+
+    function firstLine(text) {
+      return String(text).split('\n').find((line) => line.trim().length > 0) || 'unknown error'
+    }
+
+    // --- patch validation ------------------------------------------------------
+    //
+    // dsh validates a patch file harder than YAML does: it must parse, it must be
+    // a TOP-LEVEL ARRAY, and every entry must be a mapping. A file that fails any
+    // of those kills the process at boot ('failed to parse overlay ...'), which is
+    // how one bad save takes a whole environment offline. So the check asks dsh
+    // itself: @deepseek-ai/dsh-app-boot exports the very function boot uses
+    // (loadOptionalPatches), so this check cannot drift from the real parser —
+    // including !!js expressions, which plain YAML would reject.
+    let patchValidatorPromise
+
+    // The directory whose package.json is @deepseek-ai/dsh. The launcher can be a
+    // symlink into the package itself (.../dsh/bin/dsh), so walk up from whatever
+    // it resolves to instead of assuming an install layout.
+    function dshInstallDirs() {
+      const starts = []
+      for (const dir of (process.env.PATH || '').split(':')) {
+        if (!dir) continue
+        try { starts.push(fs.realpathSync(path.join(dir, 'dsh'))) } catch {}
+      }
+      starts.push(process.env.DSH_INSTALL_ANCHOR || '', '/opt/dsh/npm/lib/node_modules/@deepseek-ai/dsh', '/var/dsh/data/npm/lib/node_modules/@deepseek-ai/dsh')
+      const installs = []
+      for (const start of starts) {
+        if (!start) continue
+        let dir = path.dirname(start)
+        try { if (fs.statSync(start).isDirectory()) dir = start } catch {}
+        for (let depth = 0; depth < 6; depth += 1) {
           try {
-            yaml.load(content)
-          } catch (error) {
-            console.error(`[dsh] skipping restart: ${primaryConfigPath} is not valid YAML: ${error.message}`)
-            return false
+            if (JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name === '@deepseek-ai/dsh') {
+              if (!installs.includes(dir)) installs.push(dir)
+              break
+            }
+          } catch {}
+          const parent = path.dirname(dir)
+          if (parent === dir) break
+          dir = parent
+        }
+      }
+      return installs
+    }
+
+    // Fallback when the install cannot be imported: the same three rules dsh
+    // applies, checked with the js-yaml copy that ships inside that install.
+    function loadJsYaml(installs) {
+      for (const install of installs) {
+        try {
+          const jsYaml = createRequire(path.join(install, 'package.json'))('js-yaml')
+          // Cordis patch files legitimately carry !!js expressions that dsh
+          // evaluates with its own loader; plain js-yaml rejects the unknown
+          // tag ('unknown tag tag:yaml.org,2002:js') and would refuse every
+          // patch change. Register a permissive tag for every node kind so
+          // validation stays STRUCTURAL — JS-expression correctness remains
+          // dsh's domain (it still fails closed at boot).
+          const jsTypes = ['scalar', 'sequence', 'mapping'].map((kind) => new jsYaml.Type('tag:yaml.org,2002:js', { kind, construct: (data) => data }))
+          const schema = new jsYaml.Schema({ include: [jsYaml.DEFAULT_SCHEMA], explicit: jsTypes })
+          return { load: (text) => jsYaml.load(text, { schema }) }
+        } catch {}
+      }
+      return null
+    }
+
+    function assertPatchShape(file, parsed) {
+      if (!Array.isArray(parsed)) {
+        throw new Error(`${file} must be a top-level YAML array of loader patch entries`)
+      }
+      parsed.forEach((entry, index) => {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+          throw new Error(`patch entry ${index + 1} in ${file} must be a mapping (a loader patch entry)`)
+        }
+      })
+    }
+
+    async function loadPatchValidator() {
+      patchValidatorPromise ??= (async () => {
+        const installs = dshInstallDirs()
+        for (const install of installs) {
+          const modulePath = path.join(install, 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'lib', 'index.js')
+          try {
+            const mod = await import(pathToFileURL(modulePath).href)
+            if (typeof mod.loadOptionalPatches === 'function') {
+              console.log(`[dsh] patch validation via dsh-app-boot in ${install}`)
+              return {
+                source: 'dsh-app-boot',
+                validate: (file) => {
+                  // A missing file yields undefined (no layer); anything else is
+                  // the parsed list, already shape-checked by the real parser.
+                  mod.loadOptionalPatches('dsh-supervisor', file)
+                },
+              }
+            }
+          } catch {}
+        }
+        const jsYaml = loadJsYaml(installs)
+        if (jsYaml) {
+          console.error("[dsh] dsh's own patch parser is unavailable; validating with js-yaml plus the array/mapping rules")
+          return {
+            source: 'js-yaml',
+            validate: (file) => assertPatchShape(file, jsYaml.load(fs.readFileSync(file, 'utf8'))),
           }
         }
-        return true
+        console.error('[dsh] no patch parser is resolvable from the dsh install; YAML pre-checks are disabled (boot-time rollback still protects the unit)')
+        return null
+      })()
+      return patchValidatorPromise
+    }
+
+    // Never throws: a validation problem must not take the supervisor down.
+    async function validatePatchFile(file) {
+      if (!fs.existsSync(file)) return { ok: true }
+      try {
+        const validator = await loadPatchValidator()
+        // No parser: stay out of the way. The boot-time rollback is
+        // parser-independent, so the unit can still recover.
+        if (validator === null) return { ok: true, unchecked: true }
+        validator.validate(file)
+        return { ok: true, source: validator.source }
       } catch (error) {
-        if (error.code === 'ENOENT') {
-          // File removed — treat as "no settings yet"; restart is harmless
-          // and lets dsh regenerate defaults.
-          return true
-        }
-        console.error(`[dsh] skipping restart: cannot read ${primaryConfigPath}: ${error.message}`)
-        return false
+        return { ok: false, reason: String((error && error.message) || error) }
       }
+    }
+
+    async function firstInvalidPatchFile() {
+      for (const file of patchConfigFiles) {
+        const result = await validatePatchFile(file)
+        if (!result.ok) return { file, reason: result.reason }
+      }
+      return null
+    }
+
+    // --- last known good -------------------------------------------------------
+
+    function lastGoodPath(file) {
+      return path.join(LAST_GOOD_DIR, `${path.basename(file)}.last-good`)
+    }
+
+    function readLastGood(file) {
+      try {
+        return fs.readFileSync(lastGoodPath(file))
+      } catch {
+        return null
+      }
+    }
+
+    // Called only when the running process is READY: what it booted from is
+    // loadable by definition, so it becomes the recovery point for the next boot.
+    function recordLastGood(file) {
+      try {
+        if (!fs.existsSync(file)) return
+        const content = fs.readFileSync(file)
+        if (content.length === 0) return
+        fs.mkdirSync(LAST_GOOD_DIR, { recursive: true })
+        const temporary = lastGoodPath(file) + '.tmp'
+        fs.writeFileSync(temporary, content)
+        fs.renameSync(temporary, lastGoodPath(file))
+      } catch (error) {
+        console.error(`[dsh] could not record the last known-good ${path.basename(file)}: ${error.message}`)
+      }
+    }
+
+    // Keep the user's bytes before overwriting them: a rollback that silently
+    // destroys the edit someone just spent ten minutes on is its own incident.
+    function quarantine(file) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const target = `${file}.rejected-${stamp}`
+      try {
+        fs.copyFileSync(file, target)
+        return target
+      } catch (error) {
+        console.error(`[dsh] could not preserve a copy of ${file}: ${error.message}`)
+        return null
+      }
+    }
+
+    // REPLACE the file in place (same inode, like the push script's 'cat > file')
+    // so a watcher on the path keeps its target.
+    function writeInPlace(file, content) {
+      const descriptor = fs.openSync(file, 'w')
+      try {
+        fs.writeSync(descriptor, content)
+        // Best effort: a filesystem that refuses fsync (some NFS mounts) still
+        // took the write, and reporting that as a failed repair would be a lie.
+        try { fs.fsyncSync(descriptor) } catch {}
+      } finally {
+        fs.closeSync(descriptor)
+      }
+    }
+
+    // @returns repaired: whether the file was rewritten; savedAs: where the rejected copy went.
+    function repairPatchFile(file, reason) {
+      if (configRepairs >= 3) {
+        console.error(`[dsh] ${path.basename(file)} is invalid and the recovery copy has already been tried ${configRepairs} times; leaving it alone (fix the file to recover)`)
+        return { repaired: false, savedAs: null }
+      }
+      const savedAs = quarantine(file)
+      const previous = readLastGood(file)
+      try {
+        if (previous !== null) {
+          writeInPlace(file, previous)
+          console.error(`[dsh] rolled ${path.basename(file)} back to the last known-good copy after: ${firstLine(reason)}`)
+        } else {
+          // Nothing to roll back to (first boot, or the volume was reset). An
+          // empty patch list still bootstraps the app from its bundles, which is
+          // a reachable environment instead of a boot loop.
+          writeInPlace(file, '# Restored by the dsh supervisor: the previous contents could not be loaded.\n'
+            + '# The copy that failed is saved beside this file (suffix .rejected-*).\n'
+            + '[]\n')
+          console.error(`[dsh] ${path.basename(file)} had no known-good copy; starting from an empty patch after: ${firstLine(reason)}`)
+        }
+      } catch (error) {
+        console.error(`[dsh] could not repair ${file}: ${error.message}`)
+        return { repaired: false, savedAs }
+      }
+      configRepairs += 1
+      if (savedAs) console.error(`[dsh] the rejected content is saved at ${savedAs}`)
+      // The repair is OUR write, not a user edit: do not let the watcher see it.
+      lastConfigSignature = readConfigSignature()
+      return { repaired: true, savedAs }
+    }
+
+    // --- boot ------------------------------------------------------------------
+
+    // Never start dsh on a patch file dsh would refuse: the crash loop that
+    // follows is what makes an environment unreachable from the browser, and the
+    // fix (editing a file inside the container) is not something a user can be
+    // expected to do.
+    async function ensureBootableConfig() {
+      const invalid = await firstInvalidPatchFile()
+      if (invalid === null) return
+      console.error(`[dsh] refusing to start on an invalid patch file: ${firstLine(invalid.reason)}`)
+      repairPatchFile(invalid.file, invalid.reason)
+      const stillInvalid = await firstInvalidPatchFile()
+      if (stillInvalid !== null) {
+        console.error(`[dsh] ${path.basename(stillInvalid.file)} is still invalid after the repair attempt: ${firstLine(stillInvalid.reason)}`)
+      }
+    }
+
+    function looksLikePatchFailure(output) {
+      return /failed to (parse|read) (overlay|patches)|YAMLException|must be a top-level YAML array|must be a mapping \(a loader patch entry\)/.test(output)
     }
 
     function sleep(ms) {
@@ -840,9 +1106,7 @@ data:
 
       if (owners.length > 0) {
         console.log(
-          `[dsh] port ${uiPort} owners: ${owners
-            .map((owner) => `${owner.pid} ${owner.command || '<unknown>'}`)
-            .join('; ')}`,
+          '[dsh] port ' + uiPort + ' owners: ' + owners.map((owner) => owner.pid + ' ' + (owner.command || '<unknown>')).join('; '),
         )
       }
 
@@ -898,8 +1162,34 @@ data:
       }
     }
 
+    // Readiness replaces the old blind 90s window: the moment the port answers,
+    // the process is up, its own boot writes are behind us, and a queued user edit
+    // can be applied.
+    function watchReadiness(proc) {
+      readyAt = 0
+      if (readinessTimer !== null) clearInterval(readinessTimer)
+      readinessTimer = setInterval(() => {
+        void (async () => {
+          if (child !== proc || readyAt !== 0) return
+          if (!(await isPortOpen())) return
+          if (readinessTimer !== null) clearInterval(readinessTimer)
+          readinessTimer = null
+          readyAt = Date.now()
+          restartBackoffMs = 1000
+          configRepairs = 0
+          console.log(`[dsh] web process is ready after ${readyAt - childStartedAt}ms`)
+          // What it just booted from is loadable by definition.
+          for (const file of patchConfigFiles) recordLastGood(file)
+          flushPendingRestart()
+        })().catch((error) => console.error('[dsh] readiness check failed', error))
+      }, 250)
+    }
+
     async function startDsh() {
       await waitForPortFree(30000, true)
+      if (stopping || child) return
+
+      await ensureBootableConfig()
       if (stopping || child) return
 
       console.log('[dsh] starting dsh web process')
@@ -917,21 +1207,29 @@ data:
           delete dshEnv[key]
         }
       }
-      const proc = spawn('/usr/local/bin/dsh', dshArgs, {
+      const proc = spawn(dshBinary, dshArgs, {
         detached: true,
-        stdio: ['ignore', 'pipe', 'inherit'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         cwd: '/workspace/personal',
         env: dshEnv,
       })
       child = proc
-      lastStartAt = Date.now()
+      childStartedAt = Date.now()
+      readyAt = 0
       let outBuf = ''
+      // Kept only to recognise a config-caused death after the fact; the tail is
+      // enough and a bounded buffer keeps a chatty boot from growing it.
+      let bootOutput = ''
+      const capture = (text) => {
+        bootOutput = bootOutput.length > 65536 ? bootOutput.slice(-32768) + text : bootOutput + text
+      }
       proc.stdout.on('data', (chunk) => {
         const text = chunk.toString()
         // dsh prints its one-time launch URL (with ?token=...) on stdout;
         // pass it to the auth validator via the state file so the in-pod
         // nginx /__dsh_boot endpoint can exchange it for new browsers.
         process.stdout.write(text)
+        capture(text)
         outBuf += text
         const match = outBuf.match(/https?:\/\/[^\s'"<>]*token=[^\s'"<>]+/)
         if (match) {
@@ -947,22 +1245,44 @@ data:
           outBuf = outBuf.slice(-4096)
         }
       })
+      proc.stderr.on('data', (chunk) => {
+        const text = chunk.toString()
+        process.stderr.write(text)
+        capture(text)
+      })
 
       proc.on('exit', (code, signal) => {
         if (child === proc) child = null
-        if (!stopping && !restartInProgress) {
-          const delay = restartBackoffMs
-          restartBackoffMs = Math.min(restartBackoffMs * 2, 15000)
-          console.log(`[dsh] web process exited code=${code} signal=${signal}; restarting in ${delay}ms`)
-          setTimeout(() => {
-            startDsh().catch((error) => console.error('[dsh] restart failed', error))
-          }, delay)
+        readyAt = 0
+        if (readinessTimer !== null) {
+          clearInterval(readinessTimer)
+          readinessTimer = null
         }
+        if (stopping || restartInProgress) return
+        const uptime = Date.now() - childStartedAt
+        if (code !== 0 && uptime < FAST_FAILURE_MS && looksLikePatchFailure(bootOutput)) {
+          // The boot died on the patch file after all (a race, or a parser we
+          // could not load). Repair and retry at once: the user is looking at a
+          // failing environment page, so waiting out a backoff helps nobody.
+          const named = patchConfigFiles.find((candidate) => bootOutput.includes(path.basename(candidate)))
+          const outcome = repairPatchFile(named || primaryConfigPath, bootOutput)
+          if (outcome.repaired) {
+            console.log('[dsh] restarting with the repaired configuration')
+            setTimeout(() => {
+              startDsh().catch((error) => console.error('[dsh] restart failed', error))
+            }, 0)
+            return
+          }
+        }
+        const delay = restartBackoffMs
+        restartBackoffMs = Math.min(restartBackoffMs * 2, 15000)
+        console.log(`[dsh] web process exited code=${code} signal=${signal}; restarting in ${delay}ms`)
+        setTimeout(() => {
+          startDsh().catch((error) => console.error('[dsh] restart failed', error))
+        }, delay)
       })
 
-      setTimeout(() => {
-        if (child === proc) restartBackoffMs = 1000
-      }, 10000)
+      watchReadiness(proc)
     }
 
     function stopDsh() {
@@ -979,6 +1299,7 @@ data:
           done = true
           clearTimeout(timeout)
           if (child === proc) child = null
+          readyAt = 0
           await waitForPortFree(30000, true)
           resolve()
         }
@@ -1010,56 +1331,85 @@ data:
       }, 750)
     }
 
-    // User FILE edits (.env / cordis.patch.yml) detected during the boot settle
-    // window are QUEUED here and fire as soon as the window ends — never
-    // dropped. dir:profiles/web churn (dsh's own boot writes) stays absorbed.
-    let pendingRestart = null
-
-    function maybeRestart() {
-      const nextSignature = readConfigSignature()
-      const changedFiles = changedConfigFiles(nextSignature)
-      lastConfigSignature = nextSignature
-      const inGrace = Date.now() - lastStartAt < BOOT_SETTLE_MS
-      // `.env` is a USER file: dsh reads it at start and never writes it. The
-      // settle window exists to absorb dsh's OWN boot writes into profiles/web,
-      // so it must not delay a .env edit — apply it at once, boot or not.
-      if (changedFiles.includes(`file:${envPath}`)) {
-        pendingRestart = null
-        if (isPrimaryConfigValid()) scheduleRestart('.env changed')
-        return
-      }
-      const userFileEdits = changedFiles.filter((key) => key.startsWith('file:'))
-      if (inGrace) {
-        if (userFileEdits.length) pendingRestart = userFileEdits.join(', ')
-        // Log only an actual change: pendingRestart alone used to re-print this
-        // every poll for the rest of the window, which read like a failure.
-        if (changedFiles.length) {
-          console.log(`[dsh] queued until the boot settle window ends: ${changedFiles.join(', ')}`)
-        }
-        return
-      }
-      const reason = [...new Set([...(pendingRestart ? [pendingRestart] : []), ...changedFiles])].filter(Boolean).join(', ')
+    // A change that arrived while the process was still starting is applied the
+    // moment it reports ready — never dropped, never waited out on a timer.
+    function flushPendingRestart() {
+      const reason = pendingRestart
       pendingRestart = null
-      if (!reason) return
-      if (!isPrimaryConfigValid()) return
-      // Changed YAML files (e.g. profiles/web/cordis.patch.yml) must parse
-      // before dsh sees them: booting on a broken patch fails dsh startup
-      // and puts the supervisor into a restart loop. Same js-yaml as
-      // cordis.patch.yml; skipped when the parser is unavailable (the fresh/
-      // broken-install fallback), matching isPrimaryConfigValid's posture.
-      for (const changedFile of changedFiles) {
-        if (changedFile === path.basename(primaryConfigPath) || !/\.ya?ml$/.test(changedFile)) continue
-        const yaml = loadYamlParser()
-        if (!yaml) break
-        try {
-          yaml.load(fs.readFileSync(path.join(configDir, changedFile), 'utf8'))
-        } catch (error) {
-          console.error(`[dsh] skipping restart: ${changedFile} is not valid YAML: ${error.message}`)
+      if (!reason || stopping || restartInProgress) return
+      void (async () => {
+        const invalid = await firstInvalidPatchFile()
+        if (invalid !== null) {
+          console.error(`[dsh] not restarting for '${reason}': ${path.basename(invalid.file)} is not loadable`)
           return
         }
-      }
-      scheduleRestart(`config changed: ${reason}`)
+        scheduleRestart(`config changed while the process was starting: ${reason}`)
+      })().catch((error) => console.error('[dsh] deferred restart failed', error))
     }
+
+    function notePending(keys) {
+      const reason = describeKeys(keys)
+      pendingRestart = pendingRestart === null || pendingRestart === reason ? reason : `${pendingRestart}, ${reason}`
+    }
+
+    async function maybeRestart() {
+      if (stopping || evaluating) return
+      evaluating = true
+      try {
+        const nextSignature = readConfigSignature()
+        const changed = changedConfigKeys(nextSignature)
+        const previousSignature = lastConfigSignature
+        lastConfigSignature = nextSignature
+        if (changed.length === 0) return
+
+        if (restartInProgress) {
+          notePending(changed)
+          console.log(`[dsh] queued until the current restart finishes: ${describeKeys(changed)}`)
+          return
+        }
+
+        const userKeys = changed.filter(isUserKey)
+        const otherKeys = changed.filter((key) => !isUserKey(key))
+        const booting = child !== null && readyAt === 0
+
+        // dsh is still starting: absorb everything. Restarting it here is the
+        // failure mode the old settle window was papering over — and it is why a
+        // user edit made during a boot used to sit for 90 silent seconds.
+        if (booting) {
+          notePending(changed)
+          console.log(`[dsh] queued until the web process is ready: ${describeKeys(changed)}`)
+          return
+        }
+
+        // Only dsh's own bookkeeping is left: give it a short moment so a burst of
+        // post-ready manifest writes cannot restart the process in a loop.
+        if (userKeys.length === 0 && readyAt !== 0 && Date.now() - readyAt < MANIFEST_SETTLE_MS) {
+          // Keep it pending: put the old signature back so the next poll re-detects
+          // the same change once the window has passed, instead of losing it here.
+          lastConfigSignature = previousSignature
+          notePending(otherKeys)
+          return
+        }
+
+        const invalid = await firstInvalidPatchFile()
+        if (invalid !== null) {
+          console.error(`[dsh] skipping restart: ${invalid.file} is not a loadable dsh patch file`)
+          for (const line of String(invalid.reason).split('\n')) console.error(`[dsh]   ${line}`)
+          console.error('[dsh] the running process keeps its current configuration; fix the file and save it again')
+          return
+        }
+
+        const reason = pendingRestart === null ? describeKeys(changed) : `${pendingRestart}, ${describeKeys(changed)}`
+        pendingRestart = null
+        scheduleRestart(`config changed: ${reason}`)
+      } catch (error) {
+        console.error('[dsh] config watch failed', error)
+      } finally {
+        evaluating = false
+      }
+    }
+
+    console.log(`[dsh] config guard: watching ${watchedConfigFiles.map((file) => path.relative(dshHome, file) || file).join(', ')}; settle window ${MANIFEST_SETTLE_MS}ms; last known-good in ${LAST_GOOD_DIR}`)
 
     try {
       // Instant trigger for top-level files (.env). Deeper
@@ -1067,30 +1417,31 @@ data:
       // fs.watch is non-recursive on Linux. Extra triggers are cheap:
       // maybeRestart diffs signatures and no-ops when nothing watched moved.
       fs.watch(configDir, () => {
-        setTimeout(() => maybeRestart(), 250)
+        setTimeout(() => { void maybeRestart() }, 250)
       })
     } catch (error) {
       console.error('[dsh] config watch setup failed', error)
     }
 
     try {
-      // `.env` lives in DSH_HOME, outside configDir, so it needs its own
+      // .env lives in DSH_HOME, outside configDir, so it needs its own
       // trigger — otherwise the 3s poll is the floor. Watch the DIRECTORY, not
       // the file: editors save by writing a temp file and renaming it over
       // .env, which a file watch does not survive. Non-recursive, so the
       // sessions/storages churn underneath stays invisible.
       fs.watch(dshHome, () => {
-        setTimeout(() => maybeRestart(), 100)
+        setTimeout(() => { void maybeRestart() }, 100)
       })
     } catch (error) {
       console.error('[dsh] .env watch setup failed; the 3s poll still applies', error)
     }
 
-    setInterval(() => maybeRestart(), 3000)
+    setInterval(() => { void maybeRestart() }, 3000)
 
     async function shutdown(signal) {
       stopping = true
       clearTimeout(restartTimer)
+      if (readinessTimer !== null) clearInterval(readinessTimer)
       console.log(`[dsh] received ${signal}; stopping web process`)
       await stopDsh()
       process.exit(0)
@@ -1100,7 +1451,6 @@ data:
     process.on('SIGTERM', () => shutdown('SIGTERM'))
 
     startDsh().catch((error) => console.error('[dsh] start failed', error))
-
   data_manager.mjs: |
     import http from 'node:http'
     import fs from 'node:fs'
