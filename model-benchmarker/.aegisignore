@@ -1,0 +1,38 @@
+# AEGIS scan scope for ModelBenchmarker - read by every AEGIS walker, engine and reviewer
+# (aegis core/ignore.py) from the root of the tree being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/ and
+# pcai_models.py; those are not restated except where the comment says why.
+#
+# Deliberately IN scope: src/, tests/, helm templates and values, and every dependency
+# manifest and lockfile - the SCA prong reads those.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Local Python 3.14 venv used only by the PDF/sales-brief tooling: documentation/
+# make_sales_brief.py says to run it as ".venv-pdf/bin/python ...", pyvenv.cfg records
+# home=/home/andrew/.conda/envs/ML14, and site-packages holds PyPI pip, PIL, pyparsing,
+# fonttools and six. Not in the image (docker/Dockerfile COPYs only README/pyproject/
+# requirements/src/results) and not in the hardlink mirror (pcai-solutions/tools/
+# model-benchmarker/ has no .venv-pdf): vendored third-party dev scaffolding. tar's own
+# .venv exclude misses this name, which is why 20 venv files (activate scripts,
+# entry-point shims, ttx.1) still reach the scan.
+/.venv-pdf/
+
+# 47 KB root JPEG that no file in the tree references (grep over *.md/*.html/*.py/
+# *.yaml/*.txt) and that docker/Dockerfile does not COPY - media, not source; tar's
+# own --slim group ("media ... none of it is scannable") draws the same line.
+/ModelBenchmarker.jpg
+
+# NOT restated here on purpose, because a rule would be inert: this repo's
+# .dockerignore is a docker-build-context file, and the scan lists it in ignore_files,
+# so the scan honours it as scope too. Its lines 36-42 already hide helm* (every
+# template and values file), documentation/, tests/ and the four release scripts, and
+# line 10 hides **/pcai_models.py; .gitignore hides results/. That shrink contradicts
+# this file's "deliberately in scope" line - it is a scan-config defect raised to the
+# wave lead, not something an .aegisignore rule can undo (later ignore files win).

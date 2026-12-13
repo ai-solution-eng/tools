@@ -109,7 +109,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: thp-enable-scs04
-  namespace: project-user-andrew-bydlon
+  namespace: <PROJECT_NAMESPACE>
 spec:
   backoffLimit: 0
   template:

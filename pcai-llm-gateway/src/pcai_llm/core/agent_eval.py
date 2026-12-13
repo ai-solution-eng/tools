@@ -260,7 +260,7 @@ async def record(
     return verdicts
 
 
-async def evaluate_turn(request_id: str) -> list[Verdict]:
+async def evaluate_turn(request_id: str, rows_out: list[int] | None = None) -> list[Verdict]:
     """Read one request's trace rows, score them, persist (when enabled).
 
     The entry point a script or the Lead's gate calls: it owns the read so a
@@ -270,4 +270,11 @@ async def evaluate_turn(request_id: str) -> list[Verdict]:
     verdict WRITES are best-effort (see record()).
     """
     rows = await db.fetch(_SELECT_STEPS_SQL, request_id)
+    # rows_out (2026-12-12) is for callers that must tell "the trace proves
+    # NOTHING" apart from "the trace is CLEAN": score() answers [clean] for an
+    # empty row set (the right answer for a reader, and the wrong input for the
+    # playbook evidence loop, which would bank it as a SUCCESS). Optional and
+    # append-only so every existing caller is untouched.
+    if rows_out is not None:
+        rows_out.append(len(rows))
     return await record(request_id, rows)

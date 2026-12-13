@@ -25,5 +25,5 @@ uvicorn[standard]>=0.29
 
 # Dev / tests (also: pip install -e ".[dev]")
 # pytest>=8
-# aiohttp>=3.9
+# aiohttp>=3.9.4
 # uvicorn>=0.30

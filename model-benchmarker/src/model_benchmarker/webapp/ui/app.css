@@ -239,6 +239,13 @@ body {
 .combo-item-name { display: block; font-size: 11px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; }
 .combo-empty { padding: 10px; color: var(--muted); font-style: italic; font-size: 12px; }
 
+/* ---- optional scheduled start (both launcher pages) ---- */
+.sched-row { margin-top: 14px; max-width: 620px; }
+.sched-row input[type="datetime-local"] { max-width: 260px; }
+.sched-hint { font-size: 12px; line-height: 1.55; margin-top: 6px; color: var(--muted); }
+.sched-hint b { color: var(--text); font-weight: 600; }
+.sched-warn { color: var(--bad); font-weight: 600; }
+
 /* run-log full screen — the button lives inside the <summary> (clicking it must
    not toggle the details; shared.js preventDefaults). A CSS-class overlay, not
    the Fullscreen API, so it also works when the app is embedded in an iframe. */

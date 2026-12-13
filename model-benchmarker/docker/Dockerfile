@@ -67,6 +67,17 @@ RUN python -c "import model_benchmarker; print('model_benchmarker', model_benchm
 # Runs land under /data (the chart's PVC); the app writes only here.
 RUN mkdir -p /data && chown 1000:1000 /data
 
+# Drop root (AEGIS dockerfile.security.missing-user). uid/gid 1000 matches the
+# chart's pod securityContext (runAsUser/runAsGroup 1000) and the /data
+# ownership above, so the app keeps writing its results tree on the PVC. HOME
+# is re-pointed at /data because the base image's /root is not readable by
+# uid 1000 (HF_HOME is derived from the work dir, but a bare $HOME write would
+# otherwise fail). Nothing after this point needs root: /app is a+rX, the
+# system site-packages install is done, and PYTHONDONTWRITEBYTECODE=1 keeps
+# Python from writing .pyc next to the sources.
+ENV HOME=/data
+USER 1000:1000
+
 EXPOSE 8000
 
 CMD ["python", "-m", "model_benchmarker.webapp", "--host", "0.0.0.0", "--port", "8000"]

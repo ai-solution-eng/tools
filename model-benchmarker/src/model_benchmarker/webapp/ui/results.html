@@ -265,8 +265,22 @@
   });
 
   function badge(s) {
-    var cls = s === "success" ? "ok" : s === "running" ? "run" : (s === "cancelled" || s === "interrupted") ? "idle" : "bad";
+    var cls = "bad";
+    if (s === "success") cls = "ok";
+    else if (s === "running") cls = "run";
+    else if (s === "scheduled") cls = "warn";
+    else if (s === "cancelled" || s === "interrupted") cls = "idle";
     return '<span class="badge ' + cls + '">' + MB.esc(s) + "</span>";
+  }
+
+  // The time column reads "when it starts/will start": a run that never started
+  // (still queued, or cancelled/failed/interrupted before its time) has no
+  // started_utc, and its planned start is the number that matters -- marked
+  // with a clock so it is never mistaken for a real start time.
+  function whenOf(r) {
+    if (r.started_utc) return r.started_utc.replace("T", " ").slice(0, 19);
+    if (r.scheduled_for) return "\u23F0 " + r.scheduled_for.replace("T", " ").slice(0, 19);
+    return "";
   }
 
   function inSel(id) { return SELECTED.indexOf(id) >= 0; }
@@ -325,7 +339,8 @@
       var g = ensure(groupOfRun(r));
       g.runs.push(r);
       g.statuses[r.status] = (g.statuses[r.status] || 0) + 1;
-      if ((r.started_utc || "") > g.latest) g.latest = r.started_utc || "";
+      var latest = r.started_utc || r.scheduled_for || "";
+      if (latest > g.latest) g.latest = latest;
     });
     libRows.forEach(function (e) {
       var g = ensure(groupOfLib(e.s, e.model));
@@ -412,7 +427,7 @@
       "<td>" + MB.esc(r.kind) + "</td>" +
       '<td class="mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + MB.esc(r.target_url) + "</td>" +
       "<td>" + badge(r.status) + "</td>" +
-      "<td>" + MB.esc((r.started_utc || "").replace("T", " ").slice(0, 19)) + "</td>" +
+      "<td>" + MB.esc(whenOf(r)) + "</td>" +
       '<td class="num">' + (r.artifacts || []).length + "</td>" +
       '<td><a href="#" data-detail="' + MB.esc(r.run_id) + '">open</a> · ' +
         '<a href="#" data-cmp-link="' + MB.esc(r.run_id) + '">' + (checked ? "unpick" : "compare") + "</a> · " +
@@ -551,7 +566,7 @@
       "</div>" +
       '<table><thead><tr>' +
       '<th style="width:28px" title="pick 2–6 to compare"><span class="cmp-hint">cmp</span></th>' +
-      "<th>Model</th><th>Run / baseline</th><th>Kind</th><th>Target / setup</th><th>Status</th><th>Started</th><th class=\"num\">Artifacts</th><th></th></tr></thead><tbody>";
+      "<th>Model</th><th>Run / baseline</th><th>Kind</th><th>Target / setup</th><th>Status</th><th>Started / planned</th><th class=\"num\">Artifacts</th><th></th></tr></thead><tbody>";
     groups.forEach(function (g) {
       var open = !!q || EXPANDED[g.key] === true || (EXPANDED[g.key] === undefined && selCountOf(g) > 0);
       html += groupRowHtml(g, open);
@@ -1720,6 +1735,7 @@
         "</span></div>" +
         '<div class="row"><span class="k">params</span><span class="v">' + MB.esc(r.params_label || "—") + "</span></div>" +
         ((r.started_utc || "") ? '<div class="row"><span class="k">started</span><span class="v">' + MB.esc(r.started_utc.replace("T", " ").slice(0, 19)) + "</span></div>" : "") +
+        ((r.scheduled_for || "") ? '<div class="row"><span class="k">scheduled</span><span class="v">' + MB.esc(MB.fmtWhen ? MB.fmtWhen(r.scheduled_for) : r.scheduled_for) + "</span></div>" : "") +
         (r.error ? '<div class="row"><span class="k">note</span><span class="v">' + MB.esc(r.error) + "</span></div>" : "") +
         (r.knee ? '<div class="row"><span class="k">knee</span><span class="v" title="' + MB.esc(r.knee.detail || "") + '">N=' + MB.esc(r.knee.concurrency) + " (" + MB.esc(r.knee.criterion) + ")</span></div>" : "") +
         "</div>";
@@ -1949,7 +1965,14 @@
       html += '<div class="kv">' +
         '<span class="k">kind</span><span>' + MB.esc(d.kind) + "</span>" +
         '<span class="k">target</span><span class="mono">' + MB.esc(d.target_url) + "</span>" +
-        '<span class="k">started</span><span>' + MB.esc((d.started_utc || "").replace("T", " ").slice(0, 19)) + "</span>" +
+        (d.scheduled_for
+          ? '<span class="k">scheduled for</span><span>' +
+            MB.esc(MB.fmtWhen ? MB.fmtWhen(d.scheduled_for) : d.scheduled_for) + "</span>"
+          : "") +
+        ((d.started_utc || "")
+          ? '<span class="k">started</span><span>' +
+            MB.esc(d.started_utc.replace("T", " ").slice(0, 19)) + "</span>"
+          : "") +
         (d.finished_utc ? '<span class="k">finished</span><span>' + MB.esc((d.finished_utc || "").replace("T", " ").slice(0, 19)) + "</span>" : "") +
         (d.exit_code != null ? '<span class="k">exit code</span><span>' + MB.esc(d.exit_code) + "</span>" : "") +
         "</div>";

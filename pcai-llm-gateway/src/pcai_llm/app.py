@@ -202,6 +202,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     and stop() is a no-op when nothing is running).
     """
     warn_short_admin_keys()
+    # Playbook evidence loop (2026-12-12): scoring WITHOUT require-match is a
+    # configuration that MANUFACTURES evidence - the store answers an unmatched
+    # recall with its WHOLE store, so an unrelated procedure rides a clean turn
+    # and is recorded as a success against its counters. Both are operator knobs,
+    # so this is a WARNING at boot, not a refusal: the deployment stays up (the
+    # loop is fail-open by contract) and the misconfiguration is audible once.
+    if settings.playbook_score_enabled and not settings.playbook_inject_require_match:
+        log.warning(
+            "playbook scoring is ON but playbook_inject_require_match is OFF: an unmatched recall "
+            "injects the store's whole fallback and the scorer will record false evidence for it"
+        )
     await db.connect()
     # Tool-definition pins are PERSISTED (2026-11-23): a restart must not re-approve
     # a rewritten definition. The store's synchronous bridge would pay that one round
@@ -318,6 +329,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await asyncio.wait_for(drain_sticky_writes(), timeout=5.0)
         except Exception:  # shutdown must never hang on a pick write
             log.warning("sticky-write drain at shutdown did not complete cleanly", exc_info=True)
+        # Playbook scoring (2026-12-12): the evidence writes are DETACHED tasks
+        # (they must not hold a response open), so a shutdown landing mid-write
+        # would drop them silently. Loss-only - the score is evidence for a LATER
+        # turn and the answer was already written - but a rollout should not cost
+        # a batch of counters. Same guarded shape as the sticky-write drain above.
+        try:
+            from .core.playbook_score import drain_background
+
+            await asyncio.wait_for(drain_background(), timeout=5.0)
+        except Exception:  # shutdown must never hang on an evidence write
+            log.warning("playbook-scoring drain at shutdown did not complete cleanly", exc_info=True)
         # Tracing: drain in-flight OTLP exports, then close the exporter client.
         # Both are no-ops when tracing is off (no client, no pending task) and
         # neither can raise, so shutdown ordering is otherwise unchanged.

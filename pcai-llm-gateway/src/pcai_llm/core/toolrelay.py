@@ -60,6 +60,12 @@ from .context_window import text_tokens
 # failure it is handling IS the lazy import inside the try block.
 from .playbook import INJECTION_ALREADY_PRESENT, INJECTION_ERROR
 
+# The EVIDENCE-loop half (2026-12-12): the outcome vocabulary + the injected
+# writer's type live in core.playbook_score (pure decision logic, same discipline
+# as core.playbook). Imported at module scope so the binder below has the default
+# tool name even when the routes layer never reaches core.playbook_score itself.
+from .playbook_score import SCORE_TOOL_DEFAULT, PlaybookScore
+
 log = logging.getLogger(__name__)
 
 TOOLSEP = "__"
@@ -551,12 +557,86 @@ async def _playbook_recall_client(key_id: uuid.UUID | None) -> PlaybookRecall | 
     return recall
 
 
+# --- outcome scoring: the WRITE half of the evidence loop (2026-12-12) ----
+# record_playbook_outcome had ZERO call sites: injection was countable and
+# visible, but the store never LEARNED, so every playbook stayed 0/0 (unproven)
+# and ranking degenerated to newest-first. This binder is the mirror of
+# _playbook_recall_client - SAME registry row, SAME header merge, SAME session
+# helper, one MCP tool name from settings - so closing the loop adds no second
+# HTTP client and no second credential rule. The DECISION half (which ids,
+# which outcome, dedupe, fail-open) is core.playbook_score, injected into it
+# from the routes layer exactly like the recall callable above.
+
+PLAYBOOK_SCORE_DEFAULT_TIMEOUT_S = 30.0
+
+
+def _playbook_score_timeout_s() -> float:
+    """The transport bound for ONE outcome write (seconds).
+
+    settings.playbook_score_timeout_ms == 0 is "operator left it blank", NOT
+    "wait forever": each write is one DETACHED background task (it must not hold
+    the response open), so an unbounded MCP call would leak a task behind a hung
+    memory server and sit in the shutdown drain. The binder default bounds it;
+    the score is skipped past the budget either way (FAIL OPEN).
+    """
+    try:
+        ms = int(settings.playbook_score_timeout_ms or 0)
+    except (TypeError, ValueError):
+        ms = 0
+    return ms / 1000.0 if ms > 0 else PLAYBOOK_SCORE_DEFAULT_TIMEOUT_S
+
+
+async def _playbook_score_client(key_id: uuid.UUID | None) -> PlaybookScore | None:
+    """Bind record_playbook_outcome to the registered memory server.
+
+    IDENTICAL binding to _playbook_recall_client (the distiller credential path):
+    the registry row named by settings.distiller_memory_server,
+    resolve_mcp_headers' server-auth-then-key-override merge, _upstream_session,
+    and the timeout from settings.playbook_score_timeout_ms. None = no usable
+    server (the caller reports no_client and scores nothing).
+
+    Answers the tool's TEXT on success and "" on ANY failure (is_error, a
+    transport fault, or no text block). core.playbook_score treats falsy text as
+    a failed write, so the MCP error protocol never has to cross that boundary.
+    """
+    from ..api.routes_mcp import _upstream_session, resolve_mcp_headers
+    from . import enroll_memory
+
+    target = await enroll_memory.resolve_memory_server(settings.distiller_memory_server)
+    if target is None:
+        log.info("playbook score: memory server %r is not in the enabled registry", settings.distiller_memory_server)
+        return None
+    url = str(target.get("url") or "")
+    if not url:
+        return None
+    tool = str(getattr(settings, "playbook_score_tool", "") or SCORE_TOOL_DEFAULT)
+    timeout_s = _playbook_score_timeout_s()
+
+    async def score(memory_id: str, outcome: str, note: str) -> str:
+        headers = await resolve_mcp_headers(target, key_id=key_id)
+
+        async def do(session: Any) -> Any:
+            return await session.call_tool(tool, {"memory_id": memory_id, "outcome": outcome, "note": note})
+
+        result = await _upstream_session(url, headers, do, timeout_s=timeout_s)
+        if getattr(result, "is_error", False):
+            return ""
+        for block in getattr(result, "content", None) or []:
+            text = getattr(block, "text", None)
+            if isinstance(text, str) and text:
+                return text
+        return ""
+
+    return score
+
+
 async def _with_playbook_block(
     system_prefix: str,
     messages: list[dict],
     *,
     request_id: str,
     key_id: uuid.UUID | None,
+    ids_out: list[str] | None = None,
 ) -> str:
     """system_prefix + the recalled-procedure block for this turn (fail open).
 
@@ -566,6 +646,12 @@ async def _with_playbook_block(
     END of the gateway prefix so an agent profile's own prompt keeps its
     opening position; with_system_prefix then puts the whole prefix in front of
     the conversation.
+
+    ids_out (2026-12-12) receives the MEMORY IDS RENDERED into the block that
+    actually reaches the prefix (core.playbook.extract_playbook_ids over the
+    final, possibly truncated text). The routes layer scores exactly those at
+    turn completion - never the parsed candidates, which can include a record
+    the char cap cut out of what the model saw. None = no behaviour change.
     """
     if not settings.playbook_inject_enabled:
         return system_prefix
@@ -598,6 +684,12 @@ async def _with_playbook_block(
             # procedure authoritative by putting it in the system preamble. The module
             # is stdlib-only/I/O-free, so the policy is threaded in from here.
             stale_after_days=settings.playbook_stale_after_days,
+            # Require-match (2026-12-12): refuse the store's whole-store fallback,
+            # because the block is SCORED - an unrelated procedure on a clean turn
+            # would be recorded as false evidence.
+            require_match=settings.playbook_inject_require_match,
+            # Rendered ids for the evidence loop (None = the turn is not scored).
+            ids_out=ids_out,
             # The metric sink is INJECTED like the recall call itself, so
             # core.playbook stays stdlib-only and the outcome classification
             # (timeout vs error vs empty_recall) lives where it is decided.
@@ -1770,6 +1862,29 @@ async def relay_stream(
     # derivation read 0 for every X-PCAI-Stream-Events: 0 client, i.e. for
     # every strict OpenAI client. None = the caller does not want it.
     iterations_out: list[int] | None = None,
+    # --- playbook evidence loop out-params (2026-12-12) -------------------
+    # The memory ids of the playbooks that reached THIS request's rendered
+    # block: core.playbook.extract_playbook_ids over the FINAL (possibly
+    # truncated) text, never the parsed candidate list - a record cut at
+    # max_chars was never in front of the model and must not be scored. None =
+    # the caller does not want it; left EMPTY = this turn injected nothing.
+    playbook_ids_out: list[str] | None = None,
+    # The conversation thread fingerprint (core.canonical.thread_key, the same
+    # stable thread the traces group by), published once so the routes layer
+    # dedupes scored playbooks per THREAD instead of re-deriving a second,
+    # different fingerprint there. Left empty when there is no fingerprint (no
+    # key or no first user message); the caller then dedupes per request id.
+    thread_id_out: list[str] | None = None,
+    # Handback marker: appended True at the two HANDBACK terminals (pure-client
+    # and mixed batches), where the request ends by handing tool calls to the
+    # CLIENT. The list stays EMPTY on every other path, so empty == "this request
+    # terminated normally". WHY the routes layer needs it (2026-12-12): a handback
+    # request is NOT the turn - the client executes and replays, the work happens
+    # in a later request of the same thread. Scoring at stream end there would
+    # record an outcome for a procedure the turn had not used yet, and the dedupe
+    # would then suppress the actually-terminal scoring: a manufactured success
+    # per tool call. The flag lets the scorer skip instead.
+    handback_out: list[bool] | None = None,
     # conversation_state(thread_ref, final_messages, iterations_final):
     # called ONCE at loop end (handback terminals) with the FULL final
     # relay_msgs list AND the iteration count the loop reached. The routes
@@ -1919,10 +2034,18 @@ async def relay_stream(
     # the recalled-procedure block for THIS turn, computed once here and applied
     # to every model call below by with_system_prefix. Disabled => appended "",
     # i.e. the caller's prefix stays byte-for-byte what it was.
-    system_prefix = await _with_playbook_block(system_prefix, relay_msgs, request_id=request_id, key_id=key_id)
+    system_prefix = await _with_playbook_block(
+        system_prefix, relay_msgs, request_id=request_id, key_id=key_id, ids_out=playbook_ids_out
+    )
     # Conversation fingerprint for trace grouping — one long multi-turn
     # harness session = one trace thread (see _thread_key).
     thread_id = _thread_key(relay_msgs, key_id)
+    if thread_id_out is not None and thread_id:
+        # Published for the evidence loop's dedupe key: the SAME fingerprint the
+        # traces use, so a scored playbook is suppressed per conversation rather
+        # than per request. No fingerprint -> nothing published (the caller
+        # dedupes by request id instead); a bare None must never reach the list.
+        thread_id_out.append(thread_id)
     if continuation:
         # §7 phase 2A linkage: this request continues a handback loop, it is
         # not a fresh conversation. Log-only here (the trace dimension needs
@@ -3381,6 +3504,10 @@ async def relay_stream(
                 # §7 phase 2A: this request itself ANSWERED a prior handback —
                 # label the new handback as the loop continuing.
                 handback_event["pcai"]["continuation"] = True
+            if handback_out is not None:
+                # Handback terminal (see the param): this request did not finish
+                # the turn, so the routes layer must not score it.
+                handback_out.append(True)
             yield _pcai(handback_event)
             # NOTE: no reasoning delta for the handback notice — it used to
             # stream "[relay] handing back to client tools: ..." as thinking
@@ -4149,6 +4276,10 @@ async def relay_stream(
             }
             if continuation:
                 handback_event_mixed["pcai"]["continuation"] = True
+            if handback_out is not None:
+                # Mixed-batch handback terminal: same rule as the pure-client one
+                # above — the client runs the batch, a later request ends the turn.
+                handback_out.append(True)
             yield _pcai(handback_event_mixed)
             # NOTE: no reasoning delta here either — see the pure-client
             # handback above (DSH re-appends reasoning blocks per cycle, and

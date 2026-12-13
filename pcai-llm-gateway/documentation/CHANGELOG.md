@@ -5,6 +5,26 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-12 — the playbook evidence loop closes (G2)
+
+Playbooks were being written (130 in the store) and injected heavily (~2.6k
+blocks/day), but `record_playbook_outcome` had ZERO call sites: every playbook
+sat at 0/0 (unproven), ranking degenerated to newest-first, and the newest three
+were injected into unrelated turns — unproven procedures spending prompt tokens
+at scale. The loop now closes at turn completion: the playbooks actually
+injected into a turn are scored from the DETERMINISTIC agent_eval verdict
+(never the model grading itself) via `record_playbook_outcome`
+(`settings.memory.playbookScore.*` → `PCAI_LLM_PLAYBOOK_SCORE_*`), and a new
+`gateway_playbook_scores_total{outcome}` counter makes it observable next to the
+existing injection counter. Injection is require-match
+(`playbookInject.requireMatch`, ON at G2): a procedure that did not lexically
+match the task is not injected at all — otherwise the store's whole-store
+fallback would manufacture FALSE success evidence (unrelated procedure + clean
+turn = false success). FAILS OPEN: a scoring fault is one log line per request;
+the turn never fails or stalls. RESIDUAL: dedupe is per-process (in-memory TTL,
+1h) — approximate across replicas; over-suppression beats inflation, and the
+store's counter INCREMENTS.
+
 ## 2026-12-03 — /v1/responses: stateless passthrough
 
 `POST /v1/responses` answered a deliberate `501` (`responses_api_unsupported`)

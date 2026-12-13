@@ -117,6 +117,11 @@ def launch_one(base_url: str, entry: dict, api_key: str) -> str:
     """POST one run; exits with a self-describing message on 409 (busy)."""
     url = f"{base_url.rstrip('/')}/api/runs"
     body = {"kind": "chat", "target": entry["target"], "params": entry["params"]}
+    # a plan step may also name WHEN it runs ("scheduled_at", ISO-8601 with an
+    # offset): the app accepts it now and starts it at that time, and this
+    # client simply polls until the run reaches a terminal status.
+    if isinstance(entry.get("scheduled_at"), str) and entry["scheduled_at"].strip():
+        body["scheduled_at"] = entry["scheduled_at"].strip()
     try:
         status, detail = _request("POST", url, api_key, body=body)
     except ConnectionError as exc:

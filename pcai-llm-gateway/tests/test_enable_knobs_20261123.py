@@ -205,6 +205,8 @@ class TestTrackedValuesAreConservative:
     def test_behaviour_knobs_are_off(self) -> None:
         settings = _load(VALUES_YAML)["settings"]
         assert settings["memory"]["playbookInject"]["enabled"] is False
+        assert settings["memory"]["playbookInject"]["requireMatch"] is False
+        assert settings["memory"]["playbookScore"]["enabled"] is False
         assert settings["tracing"]["tracePayload"]["sampling"] == 0.0
         assert settings["tracing"]["agentEval"]["enabled"] is False
 
@@ -220,13 +222,21 @@ class TestG2ValuesAreAggressive:
             "maxChars": 2000,
             "timeoutMs": 3000,  # raised 800 -> 3000 on 2026-11-23: 800 timed out in production
             "minSuccessRate": 0.0,
+            # 2026-12-12: a no-match recall returns the WHOLE store (mm-rag), so an
+            # unrelated procedure would land in the preamble and the new automatic
+            # scorer would record a false success against it. Require-match is what
+            # makes the evidence loop's labels meaningful, so it flips with scoring.
+            "requireMatch": True,
         }
+        # The evidence loop's write half (2026-12-12): G2 scores injected playbooks
+        # from the deterministic agent_eval verdict.
+        assert settings["memory"]["playbookScore"]["enabled"] is True
         assert settings["tracing"]["tracePayload"]["sampling"] == pytest.approx(0.1)
         assert settings["tracing"]["tracePayload"]["retentionDays"] == 7
         assert settings["tracing"]["agentEval"]["enabled"] is True
 
     @pytest.mark.parametrize(
-        "key", ("toolPinMode", "toolInjectionScreen", "playbookInject", "tracePayload", "agentEval")
+        "key", ("toolPinMode", "toolInjectionScreen", "playbookInject", "playbookScore", "tracePayload", "agentEval")
     )
     def test_each_site_knob_documents_rollback_and_failure(self, key: str) -> None:
         """The brief's rule for a local site: every flip names its rollback

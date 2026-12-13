@@ -17,11 +17,14 @@ server's reported ``max_total_num_tokens`` (phase 2) closes the loop.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .dtypes import _KV_DTYPE_BYTES, kv_bytes_per_elem, normalize_dtype, weight_bytes_per_param
+
+log = logging.getLogger("memory_model")
 
 # ---------------------------------------------------------------------------
 # Model config
@@ -374,6 +377,18 @@ def checkpoint_total_bytes(model_ref: str | os.PathLike) -> tuple[int | None, st
     return None, ""
 
 
+def _strict_tls() -> bool:
+    """True when the operator pinned trust (MB_TLS_STRICT=1).
+
+    Strict mode REMOVES the unverified-TLS last resort below, so a deployment
+    whose CA bundle does not verify the chain fails loudly instead of silently
+    downgrading to an unauthenticated connection. Off by default because the
+    ladder exists for exactly that deployment (corporate TLS interception with
+    no injected root); the credential rule (below) holds either way.
+    """
+    return (os.environ.get("MB_TLS_STRICT") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _ca_bundle_candidates() -> list[str]:
     """Trust-store paths to try, most-authoritative first: the operator's
     explicit env (REQUESTS_CA_BUNDLE / SSL_CERT_FILE — the standard way to
@@ -398,9 +413,11 @@ def _https_fetch_json(url: str, timeout: float = 15.0) -> tuple[dict | list | No
     """Stdlib HTTPS GET of a small public JSON document (config.json,
     model.safetensors.index.json, hub list APIs) with the fleet trust
     ladder: default verify paths -> REQUESTS_CA_BUNDLE/SSL_CERT_FILE ->
-    certifi -> (last resort: public metadata, no token on the wire)
+    certifi -> (last resort: public metadata, NO credentials on the wire)
     unverified TLS with an explicit marker in the returned source so the
-    artifact stays honest. Returns (data | None, source_url, error) where
+    artifact stays honest. MB_TLS_STRICT=1 removes the last rung, so a
+    deployment that pins trust fails loudly instead of downgrading.
+    Returns (data | None, source_url, error) where
     data is a JSON object OR array (the hub's list APIs return arrays;
     config.json callers pass dicts onward)."""
     try:
@@ -412,16 +429,32 @@ def _https_fetch_json(url: str, timeout: float = 15.0) -> tuple[dict | list | No
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
-        attempts: list[tuple[str, ssl.SSLContext | None]] = [("system default", None)]
+        # (label, context, send_credentials). Credentials ride ONLY a verified
+        # rung: an unverified TLS connection is by definition one a man in the
+        # middle could be terminating, so a hub token is never offered on it
+        # (the ladder's last resort is PUBLIC metadata only -- the docstring
+        # above always said so; this third tuple field is what enforces it).
+        attempts: list[tuple[str, ssl.SSLContext | None, bool]] = [("system default", None, True)]
         for ca in _ca_bundle_candidates():
             bundle_ctx = ssl.create_default_context(cafile=ca)
-            attempts.append((f"CA bundle {ca}", bundle_ctx))
-        # last resort: public metadata, no credentials on the wire, marked
-        attempts.append(("unverified TLS (no CA bundle verified the chain)", ssl._create_unverified_context()))
+            attempts.append((f"CA bundle {ca}", bundle_ctx, True))
+        # last resort: public metadata, no credentials on the wire, marked in
+        # the returned source so the artifact stays honest. MB_TLS_STRICT=1
+        # drops the rung entirely (an operator who pinned a CA bundle wants a
+        # hard failure, not a silent downgrade).
+        if _strict_tls():
+            log.debug("MB_TLS_STRICT: the unverified-TLS rung is disabled")
+        else:
+            attempts.append((
+                "unverified TLS (no CA bundle verified the chain)",
+                ssl._create_unverified_context(),
+                False,
+            ))
 
         last_err = ""
-        for label, attempt_ctx in attempts:
-            req = urllib.request.Request(url, headers=headers)
+        for label, attempt_ctx, send_credentials in attempts:
+            req_headers = headers if send_credentials else {k: v for k, v in headers.items() if k != "Authorization"}
+            req = urllib.request.Request(url, headers=req_headers)
             try:
                 with urllib.request.urlopen(
                     req, timeout=timeout, context=attempt_ctx
@@ -433,8 +466,11 @@ def _https_fetch_json(url: str, timeout: float = 15.0) -> tuple[dict | list | No
                 last_err = f"{type(exc).__name__}: {exc}"[:200]
                 continue  # next trust rung
             if isinstance(data, (dict, list)):
-                verified = label.startswith(("system", "CA"))
-                return data, url if verified else url + " (unverified TLS)", ""
+                if not send_credentials:
+                    log.warning(
+                        "HF metadata fetched over UNVERIFIED TLS from %s -- no credentials were sent", url
+                    )
+                return data, url if send_credentials else url + " (unverified TLS)", ""
             return None, url, "not a JSON document"
         return None, url, last_err or "fetch failed"
     except Exception as exc:  # env/guard errors surface in the final message

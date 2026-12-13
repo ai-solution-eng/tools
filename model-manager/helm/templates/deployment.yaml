@@ -83,10 +83,27 @@ spec:
           value: {{ .Values.s3.prefix | quote }}
         - name: S3_ENDPOINT_URL
           value: {{ .Values.s3.endpointUrl | quote }}
+        # Credentials come from s3.existingSecret when it names one (the keys
+        # never touch the manifest), else from the plain-value seeds. Both env
+        # vars render either way: an s3 site with neither source gets an
+        # explicit empty credential instead of a confusing IMDS lookup.
+        {{- if .Values.s3.existingSecret.name }}
+        - name: S3_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.s3.existingSecret.name | quote }}
+              key: {{ .Values.s3.existingSecret.accessKeyIdKey | quote }}
+        - name: S3_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.s3.existingSecret.name | quote }}
+              key: {{ .Values.s3.existingSecret.secretAccessKeyKey | quote }}
+        {{- else }}
         - name: S3_ACCESS_KEY_ID
           value: {{ .Values.s3.accessKeyId | quote }}
         - name: S3_SECRET_ACCESS_KEY
           value: {{ .Values.s3.secretAccessKey | quote }}
+        {{- end }}
         {{- end }}
         # NIM profile mirroring (values: nim.*). Same S3 gate as the block
         # above: a pvc-only site has no bucket to mirror into, so the app must
@@ -184,6 +201,12 @@ spec:
           value: {{ join "," .Values.manualDelete.auth.adminGroups | quote }}
         - name: MANUAL_DELETE_ADMINS
           value: {{ join "," .Values.manualDelete.auth.admins | quote }}
+        # Group authorization from the VERIFIED token claim; the proxy header is
+        # an extra source only when opted into (mode: sso implies it).
+        - name: MANUAL_DELETE_ALLOW_HEADER_GROUPS
+          value: {{ .Values.manualDelete.auth.allowHeaderGroups | quote }}
+        - name: MANUAL_DELETE_GROUPS_CLAIM
+          value: {{ .Values.manualDelete.auth.groupsClaim | quote }}
         - name: MANUAL_DELETE_SECRET_NAME
           value: {{ .Values.manualDelete.auth.secret.name | quote }}
         # Empty namespace = the release namespace.
@@ -199,6 +222,8 @@ spec:
           value: "true"
         - name: OIDC_ISSUER
           value: {{ .Values.oidc.issuer | quote }}
+        # This deployment's own client id; empty fails the gate closed (the app
+        # refuses every JWT). See the oidc.audience comment in values.yaml.
         - name: OIDC_AUDIENCE
           value: {{ .Values.oidc.audience | quote }}
         {{- with .Values.oidc.jwksUrl }}
@@ -242,6 +267,13 @@ spec:
         {{- end }}
         - name: CATALOG_GITHUB_VERIFY_TLS
           value: {{ include "model-manager.catalogGithubVerifyTls" . | quote }}
+        # Optional PEM path (baked into the image or mounted by the site — this
+        # chart mounts no CA bundle) that keeps verification ON behind a MITM
+        # proxy: point it at the proxy's CA instead of setting verifyTls false.
+        {{- with .Values.catalog.githubCaBundle }}
+        - name: CATALOG_GITHUB_CA_BUNDLE
+          value: {{ . | quote }}
+        {{- end }}
         {{- end }}
         {{- end }}
         - name: AIOLI_DB_HOST
@@ -252,6 +284,12 @@ spec:
           value: {{ .Values.aioli.dbName | quote }}
         - name: AIOLI_DB_USER
           value: {{ .Values.aioli.dbUser | quote }}
+        # Least-privilege write guard (values: aioli.allowSuperuserWrites). The
+        # app refuses an AIOLI write that would run as a superuser unless this
+        # is truthy; the chart default is false, and the live sites acknowledge
+        # their postgres role explicitly.
+        - name: AIOLI_DB_ALLOW_SUPERUSER
+          value: {{ .Values.aioli.allowSuperuserWrites | quote }}
         - name: AIOLI_DB_SECRET_NAME
           value: {{ .Values.aioli.dbPasswordSecret.name | quote }}
         - name: AIOLI_DB_SECRET_NS

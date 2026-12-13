@@ -68,11 +68,41 @@ _LLM_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 6
 PLAYBOOK_INJECTION_OUTCOMES = (
     "injected",  # the rendered block reached the system prefix
     "empty_recall",  # the store answered, nothing was renderable
+    "no_match",  # require-match refused the store's whole-store fallback (store healthy)
     "timeout",  # the recall exceeded playbook_inject_timeout_ms
     "error",  # transport/parse fault, or a misconfigured bound
     "no_client",  # no usable memory server (recall is None)
     "no_task",  # no usable task signature (nothing to recall for)
     "already_present",  # the turn already carried a block; never injected twice
+)
+
+
+# Playbook SCORING OUTCOMES (core.playbook_score, the evidence loop, 2026-12-12).
+# Closed enum for the same reason as the injection vocabulary above: one tick per
+# scored id, and the label must never be able to hold a task signature, memory id
+# or key id (design rule 3 - a cardinality bomb AND a tenant-text leak).
+#
+# WHY A SECOND COUNTER: injection being ON says nothing about whether the store
+# ever LEARNS. Before this, record_playbook_outcome had zero call sites, so every
+# playbook stayed 0/0 (unproven) and ranking degenerated to newest-first. This
+# counter is the only way to tell "the loop is scoring" from "the flag is on and
+# nothing is written" - the same shape as the injection counter above, one step
+# further down the pipeline:
+#   success/fail   the store ACCEPTED one outcome (the counter incremented)
+#   duplicate      in-process dedupe suppressed it (already scored for this thread)
+#   skipped        the turn's verdicts carried no usable signal (not clean, not a
+#                  known failure) - nothing to infer, so nothing was scored
+#   no_client      the memory server is not registered: scoring has nothing to call
+#   error          the MCP call failed, or answered with no text (transport/MCP)
+# The strings are owned by core.playbook_score.SCORE_OUTCOMES; a test pins the two
+# tuples equal so this copy cannot drift.
+PLAYBOOK_SCORE_OUTCOMES = (
+    "success",  # one injected playbook scored SUCCESS (the turn finished cleanly)
+    "fail",  # one injected playbook scored FAIL (the turn did not finish cleanly)
+    "skipped",  # the verdicts were neither clean nor a known failure - no evidence
+    "duplicate",  # already scored for this (thread|request, memory id) recently
+    "no_client",  # no usable memory server: nothing to score through
+    "error",  # the MCP scoring call failed (fail open: the turn is unaffected)
 )
 
 
@@ -413,12 +443,45 @@ if _REAL:
         "Pre-task playbook injection outcomes, one per relay turn with the "
         "feature enabled. outcome: injected (the block reached the system "
         "prefix) | empty_recall (the store answered nothing renderable) | "
+        "no_match (require-match refused the store's whole-store fallback; the "
+        "store is healthy, the task is new to it) | "
         "timeout (recall exceeded playbook_inject_timeout_ms) | error "
         "(transport/parse fault or a misconfigured bound) | no_client (no "
         "usable memory server) | no_task (no usable task signature) | "
         "already_present (the turn already carried a block; never injected "
         "twice). The enum is PLAYBOOK_INJECTION_OUTCOMES; the label never "
         "carries a task signature, model or key.",
+        ["outcome"],
+    )
+    # --- pre-task playbook SCORING: the evidence loop (2026-12-12) ---------
+    # Injection has a counter (above); the thing the counter made visible was
+    # that injection happened and the store never LEARNED: record_playbook_outcome
+    # had zero call sites, so all 130 playbooks were 0/0 and ranking fell back to
+    # newest-first. WHAT EACH SERIES COUNTS (read this before doing arithmetic on
+    # the dashboard):
+    #   success + fail  = one tick per ID whose write the store ACCEPTED, so their
+    #                     sum IS the number of counter increments this gateway made.
+    #   duplicate       = one tick per ID suppressed by the in-process dedupe (no
+    #                     write; per ID, not per turn).
+    #   error           = one tick per ID whose write FAILED (falsy text, binder or
+    #                     MCP fault) - the store did NOT increment, so it must not
+    #                     be counted as evidence.
+    #   skipped         = ONE PER TURN, not per id: the verdicts carried no usable
+    #                     signal, so no id was attempted.
+    #   no_client       = ONE PER TURN: the memory server is not registered.
+    # Hence "how many counters moved" is success+fail alone (never total-duplicate),
+    # and the per-turn labels must not be divided into per-id figures. A long
+    # all-zero series with playbookScore.enabled=true is the exact silent death
+    # this counter exists to catch.
+    PLAYBOOK_SCORES = Counter(
+        "gateway_playbook_scores_total",
+        "Playbook evidence-loop outcomes, one per injected id handled at turn "
+        "completion. outcome: success | fail (the store accepted the outcome and "
+        "incremented its counter) | skipped (the turn's deterministic verdicts "
+        "carried no usable signal) | duplicate (already scored for this thread in "
+        "the dedupe TTL) | no_client (no usable memory server) | error (the MCP "
+        "scoring call failed; fail open). The enum is PLAYBOOK_SCORE_OUTCOMES; the "
+        "label never carries a task signature, memory id, model or key.",
         ["outcome"],
     )
     # set_function, not a periodic set(): prometheus_client calls these at
@@ -439,6 +502,7 @@ else:
     TOOL_COMPRESS: Any = _NoopMetric()  # type: ignore[no-redef]
     TOOL_COMPRESS_CHARS_SAVED: Any = _NoopMetric()  # type: ignore[no-redef]
     PLAYBOOK_INJECTIONS: Any = _NoopMetric()  # type: ignore[no-redef]
+    PLAYBOOK_SCORES: Any = _NoopMetric()  # type: ignore[no-redef]
     LATENCY: Any = _NoopMetric()  # type: ignore[no-redef]
     TTFT: Any = _NoopMetric()  # type: ignore[no-redef]
     BUDGET_REJECTIONS: Any = _NoopMetric()  # type: ignore[no-redef]
@@ -526,6 +590,19 @@ def observe_playbook_injection(outcome: str) -> None:
     tests pin the vocabulary instead.
     """
     PLAYBOOK_INJECTIONS.labels(outcome=outcome).inc()
+
+
+def observe_playbook_score(outcome: str) -> None:
+    """One playbook evidence-loop outcome (core.playbook_score, the write half).
+
+    Called once per id the loop handles at turn completion, from
+    core.playbook_score (which classifies the outcome and never raises). The
+    caller passes a value from PLAYBOOK_SCORE_OUTCOMES; this helper records an
+    unknown value verbatim rather than raising - a metrics call must never fail a
+    turn (the same no-op-safe posture every helper here shares), and the tests
+    pin the vocabulary instead.
+    """
+    PLAYBOOK_SCORES.labels(outcome=outcome).inc()
 
 
 def observe_url_guard_resolver_saturated() -> None:

@@ -4,17 +4,20 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import psycopg2
 from fastapi import FastAPI, HTTPException, Request
@@ -78,8 +81,35 @@ from .queue import JobQueue
 from .storage import DownloadedModelsCache
 from .versioning import config_fingerprint, normalize_project
 
+log = logging.getLogger(__name__)
+
+# ---- OIDC audience isolation ------------------------------------------------
+# The vendored resolver (oidc_identity.py is a SHA-pinned pcai_utils copy; see
+# tests/test_oidc_vendored.py) falls back to DEFAULT_AUDIENCE "ua" — the shared
+# platform SSO client id — when OIDC_AUDIENCE is unset, so a token minted for
+# ANY ua-fronted application passes its audience check. The vendored file must
+# not be edited here, so this repo-owned gate is the enforcement point: with the
+# IdP enabled but no audience named, every verified-token path REFUSES the token
+# (fail closed) and the misconfiguration is logged loudly.
+# Read once at import like every other setting: a values change is a pod restart.
+OIDC_AUDIENCE = (os.environ.get(oidc_identity.AUDIENCE_ENV) or "").strip()
+OIDC_AUDIENCE_MISSING = oidc_identity.oidc_enabled() and not OIDC_AUDIENCE
+if OIDC_AUDIENCE_MISSING:
+    log.error(
+        "OIDC is enabled but %s is unset: every admin/API-token request will be refused (fail-closed). "
+        'The vendored verifier would otherwise accept the shared platform client id "ua". '
+        "Set oidc.audience (env %s) to this deployment's own client id.",
+        oidc_identity.AUDIENCE_ENV,
+        oidc_identity.AUDIENCE_ENV,
+    )
+
 APP_NAMESPACE = os.environ.get("POD_NAMESPACE", "default")
-DEFAULT_NAMESPACE = os.environ.get("DEFAULT_NAMESPACE", "project-user-andrew-bydlon")
+# Namespace pre-filled in the submit form and used for the PVC-owning Jobs. No
+# tenant is baked in: an unset/blank value falls back to the pod's own namespace
+# and the chart supplies the real project namespace (live site values keep their
+# explicit project). A hardcoded project-user-* fallback would silently create
+# Jobs in someone else's namespace on a deployment that forgot the value.
+DEFAULT_NAMESPACE = os.environ.get("DEFAULT_NAMESPACE", "").strip() or APP_NAMESPACE
 JOB_TEMPLATE_CM = os.environ["JOB_TEMPLATE_CONFIGMAP"]
 JOB_TEMPLATE_CM_NS = os.environ.get("JOB_TEMPLATE_CONFIGMAP_NAMESPACE", APP_NAMESPACE)
 MAX_CONCURRENCY = int(os.environ.get("MAX_CONCURRENCY", "4"))
@@ -105,7 +135,10 @@ NIM_REGION = os.environ.get("NIM_REGION", "us-east-1").strip()
 NIM_AVAILABLE = NIM_ENABLED and bool(NIM_BUCKET) and STORAGE_BACKEND != "pvc"
 # Debug pod ("Launch debug pod" in the UI). Requires chart >= 1.2.0, which
 # renders the debug-pod.yaml template into the job-template ConfigMap.
-DEBUG_POD_ENABLED = os.environ.get("DEBUG_POD_ENABLED", "true").strip().lower() == "true"
+# Off by default: a debug pod is a shell with the models PVC mounted, and the
+# chart passes debugPod.enabled explicitly — a deployment that forgot the flag
+# must not hand that out.
+DEBUG_POD_ENABLED = os.environ.get("DEBUG_POD_ENABLED", "false").strip().lower() == "true"
 DEBUG_POD_IMAGE = os.environ.get("DEBUG_POD_IMAGE", "")
 
 # Downloaded-models listing configuration
@@ -117,6 +150,69 @@ PVC_SCAN_IMAGE = os.environ.get("PVC_SCAN_IMAGE", DEBUG_POD_IMAGE)
 PVC_SCAN_ENABLED = os.environ.get("PVC_SCAN_ENABLED", "false").strip().lower() == "true"
 PVC_REFRESH_INTERVAL = int(os.environ.get("PVC_REFRESH_INTERVAL", "60"))
 
+# ---- Catalog fetch endpoint validation (AEGIS-SAST-012 SSRF, AEGIS-LLM-001) --
+# The "Refresh from GitHub" URL is deployment configuration, not request input,
+# but it is the target of a server-side request: require https, refuse embedded
+# credentials and non-443 ports, and refuse loopback / private / link-local /
+# metadata hosts unless the operator allowlisted that exact host. The same
+# check runs again immediately before the one outbound call, so a later change
+# to the constant cannot bypass it.
+_METADATA_HOSTNAMES = frozenset(
+    {"metadata", "metadata.google.internal", "instance-data", "instance-data.ec2.internal", "metadata.azure.com"}
+)
+
+
+def _validated_catalog_endpoint(raw: str) -> tuple[str, str]:
+    """(endpoint, "") when the configured catalog URL is safe, else ("", reason).
+
+    Empty config is not an error: it just leaves the feature disabled. The
+    returned reason is operator-facing (it lands in the log and in the refresh
+    endpoint's 503), and it never echoes credentials because none are allowed.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return "", ""
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in text):
+        return "", "URL must not contain whitespace or control characters"
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError as e:
+        return "", f"URL cannot be parsed ({e})"
+    if parts.scheme.lower() != "https":
+        return "", "URL must use https"
+    if parts.username or parts.password:
+        return "", "URL must not embed credentials (userinfo)"
+    if port not in (None, 443):
+        return "", "URL must use the default https port"
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "", "URL has no host"
+    if host in CATALOG_GITHUB_ALLOWED_HOSTS:
+        return text, ""
+    if host == "localhost" or host.endswith(".localhost") or host in _METADATA_HOSTNAMES:
+        return "", f"host {host!r} is loopback/metadata; add it to CATALOG_GITHUB_ALLOWED_HOSTS to override"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Legacy IPv4 spellings ("127.1", "0x7f.0.0.1", "2130706433") are parsed
+        # by inet_aton without DNS; resolve them to the same range check instead
+        # of letting them masquerade as hostnames. Anything that is not a
+        # numeric address and not a valid hostname (an IPv6 literal with a zone
+        # id, say) is refused rather than handed to the resolver.
+        try:
+            packed = socket.inet_aton(host)
+        except OSError:
+            if ":" in host:
+                return "", f"host {host!r} is not a usable address"
+            # A DNS name: the egress proxy resolves it at fetch time.
+            return text, ""
+        address = ipaddress.ip_address(socket.inet_ntoa(packed))
+    if not address.is_global:
+        return "", f"host {host!r} is not a public address; add it to CATALOG_GITHUB_ALLOWED_HOSTS to override"
+    return text, ""
+
+
 CATALOG_PATH = os.environ.get("CATALOG_PATH", "/mnt/catalog/catalog.json")
 # Project recorded on a pushed packaged model that names none (chart:
 # catalog.defaultProject).  Empty = leave it blank, the historical behaviour.
@@ -127,12 +223,36 @@ CATALOG_PATH = os.environ.get("CATALOG_PATH", "/mnt/catalog/catalog.json")
 CATALOG_DEFAULT_PROJECT = os.environ.get("CATALOG_DEFAULT_PROJECT", "").strip()
 # "Refresh from GitHub" button: raw URL of the catalog JSON on GitHub
 # (e.g. https://raw.githubusercontent.com/<org>/<repo>/<branch>/seed_catalog.json).
-CATALOG_GITHUB_URL = os.environ.get("CATALOG_GITHUB_URL", "")
+# Read through the validator above; an invalid value disables the feature
+# (fail-safe: no fetch) instead of starting the pod with an unsafe target.
+_raw_catalog_github_url = os.environ.get("CATALOG_GITHUB_URL", "").strip()
+# Comma-separated escape hatch for a loopback/private catalog mirror (e.g. an
+# in-cluster artifact server). Public hosts never need an entry.
+CATALOG_GITHUB_ALLOWED_HOSTS = [
+    h.strip().lower() for h in os.environ.get("CATALOG_GITHUB_ALLOWED_HOSTS", "").split(",") if h.strip()
+]
 # TLS verification for that fetch. Env-var driven: the chart wires
 # CATALOG_GITHUB_VERIFY_TLS from catalog.githubVerifyTls, which defaults to
-# verify-on; behind a corporate MITM proxy with an untrusted cert a site
-# sets it false explicitly.
+# verify-on; behind a corporate MITM proxy with an untrusted cert a site sets it
+# false explicitly. That escape hatch is kept (the live site needs it) but it is
+# never silent: the context builder warns on every unverified fetch.
 CATALOG_GITHUB_VERIFY_TLS = os.environ.get("CATALOG_GITHUB_VERIFY_TLS", "true").strip().lower() == "true"
+# Preferred MITM fix: path to a PEM CA bundle the fetch should trust (chart:
+# catalog.githubCaBundle -> CATALOG_GITHUB_CA_BUNDLE). Verification stays ON
+# against the proxy's private CA instead of being disabled. Empty = system store.
+CATALOG_GITHUB_CA_BUNDLE = os.environ.get("CATALOG_GITHUB_CA_BUNDLE", "").strip()
+CATALOG_GITHUB_URL, CATALOG_GITHUB_URL_ERROR = _validated_catalog_endpoint(_raw_catalog_github_url)
+if CATALOG_GITHUB_URL_ERROR:
+    log.error(
+        "CATALOG_GITHUB_URL %r is invalid (%s) — Refresh from GitHub is disabled until it is fixed",
+        _raw_catalog_github_url,
+        CATALOG_GITHUB_URL_ERROR,
+    )
+elif CATALOG_GITHUB_VERIFY_TLS is False:
+    log.warning(
+        "CATALOG_GITHUB_VERIFY_TLS=false: the catalog GitHub fetch runs WITHOUT certificate verification "
+        "(MITM exposure). Prefer CATALOG_GITHUB_CA_BUNDLE / catalog.githubCaBundle."
+    )
 
 
 def _resolve_mlis_url(raw: str) -> str:
@@ -224,7 +344,28 @@ MANUAL_DELETE_JOB_DEADLINE = int(os.environ.get("MANUAL_DELETE_JOB_DEADLINE", "3
 # note). The chart sets this to the app image; an empty value is a
 # misconfiguration the commit endpoint refuses rather than guesses at.
 MANUAL_DELETE_IMAGE = os.environ.get("MANUAL_DELETE_IMAGE", "")
-MANUAL_DELETE_AUTH_MODE = (os.environ.get("MANUAL_DELETE_AUTH_MODE", "sso") or "sso").strip().lower()
+# How a delete request proves WHO is deleting: secret | sso | oidc.
+# The default is the verified-token mode. It used to be "sso", which — with no
+# IdP configured — took the caller's identity from a proxy-injected header that
+# anything able to reach the Service can forge. The header fallback is now an
+# explicit opt-in: MANUAL_DELETE_AUTH_MODE=sso (the chart always wires the mode
+# explicitly when the feature is on) or MANUAL_DELETE_ALLOW_HEADER_AUTH=true.
+# The mode is read per request (a monkeypatched/settings-updated mode must take
+# effect immediately); the extra opt-in flag is deployment configuration.
+MANUAL_DELETE_AUTH_MODE = (os.environ.get("MANUAL_DELETE_AUTH_MODE", "").strip().lower()) or "oidc"
+MANUAL_DELETE_ALLOW_HEADER_AUTH = os.environ.get("MANUAL_DELETE_ALLOW_HEADER_AUTH", "").strip().lower() == "true"
+# Group-based admin authorization has TWO sources and they are NOT equivalent
+# (design note §6.5): the "groups" claim of the VERIFIED bearer token, and the
+# oauth2-proxy header — which anything in-cluster that can reach the Service can
+# forge. The verified claim always wins; the header is added only when header
+# trust is itself opted into (mode=sso, e.g. the PCAI g2 posture) or explicitly
+# allowed by this flag. Default false: an "oidc" deployment never authorizes an
+# admin from a bare header, so a holder of a valid non-admin token cannot stamp
+# their own group.
+MANUAL_DELETE_ALLOW_HEADER_GROUPS = os.environ.get("MANUAL_DELETE_ALLOW_HEADER_GROUPS", "").strip().lower() == "true"
+# Claim the verified groups are read from. Keycloak puts them in "groups";
+# oauth2-proxy forwards that same claim as X-Auth-Request-Groups.
+MANUAL_DELETE_GROUPS_CLAIM = os.environ.get("MANUAL_DELETE_GROUPS_CLAIM", "groups").strip() or "groups"
 MANUAL_DELETE_ADMIN_GROUPS = [g for g in os.environ.get("MANUAL_DELETE_ADMIN_GROUPS", "").split(",") if g.strip()]
 MANUAL_DELETE_ADMINS = [a for a in os.environ.get("MANUAL_DELETE_ADMINS", "").split(",") if a.strip()]
 MANUAL_DELETE_SECRET_NAME = os.environ.get("MANUAL_DELETE_SECRET_NAME", "model-delete-key")
@@ -240,8 +381,6 @@ SSO_GROUP_HEADERS = ("X-Auth-Request-Groups", "kubeflow-groups")
 MANUAL_DELETE_VERDICT_TTL = int(os.environ.get("MANUAL_DELETE_VERDICT_TTL", "900"))
 # Cap on concurrent pinned previews; each one can hold a resolved target list.
 _MANUAL_DELETE_MAX_PREVIEWS = 32
-
-log = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -371,6 +510,24 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Model Manager", lifespan=lifespan)
 
+# ---- Submission path policy (AEGIS-LLM-005) --------------------------------
+# The download Job mounts the shared models PVC at /mnt and writes to
+# /mnt/<PVC_SUBPATH>/<model_name> unless the caller supplied a custom
+# cache_root (an absolute path INSIDE that mount). The app pod never mounts the
+# volume, so containment is checked lexically against the Job's container
+# paths: any '.'/'..' segment is rejected and the joined path must stay under
+# its root. (A filesystem resolve() would inspect the app pod's own root, not
+# the Job's mount, so it would be both wrong and symlink-attackable.)
+PVC_MOUNT_ROOT = PurePosixPath("/mnt")
+MODELS_ROOT = PVC_MOUNT_ROOT / PVC_SUBPATH
+
+
+def _contained(path: PurePosixPath, root: PurePosixPath) -> bool:
+    """True when *path* stays under *root* with no '.'/'..' segment."""
+    if any(part in (".", "..") for part in path.parts):
+        return False
+    return path.is_relative_to(root)
+
 
 class SubmitRequest(BaseModel):
     namespace: str
@@ -406,8 +563,18 @@ class SubmitRequest(BaseModel):
     def _valid_model(cls, v: str) -> str:
         # Empty is legal for a NIM submission; the model validator requires it
         # for hf and fills it from nim_image for nim.
-        if v and not re.match(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$", v):
+        if not v:
+            return v
+        if not re.match(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$", v):
             raise ValueError("model_name must be 'org/Repo-Name'")
+        # The alphabet alone would accept '.' and '..' as segments ("../x"
+        # matches the regex), and the Job joins the name onto its cache root —
+        # so reject dot segments and re-check containment under the models root.
+        # The raw split() matters: PurePosixPath silently drops "." segments.
+        if any(seg in (".", "..") for seg in v.split("/")):
+            raise ValueError("model_name must not contain '.' or '..' path segments")
+        if not _contained(MODELS_ROOT / v, MODELS_ROOT):
+            raise ValueError("model_name escapes the models directory")
         return v
 
     @field_validator("nim_image")
@@ -469,8 +636,12 @@ class SubmitRequest(BaseModel):
         v = v.strip().rstrip("/")
         if not v:
             return ""
-        if not v.startswith("/") or ".." in v.split("/"):
-            raise ValueError("cache_root must be an absolute path and must not contain '..'")
+        if not v.startswith("/") or any(seg in (".", "..") for seg in v.split("/")):
+            raise ValueError("cache_root must be an absolute path and must not contain '.' or '..'")
+        # The Job mounts the PVC at /mnt, so a cache root outside that mount
+        # writes into the container filesystem instead of the shared volume.
+        if not _contained(PurePosixPath(v), PVC_MOUNT_ROOT):
+            raise ValueError("cache_root must stay under the models volume mount (/mnt)")
         return v
 
     @model_validator(mode="after")
@@ -1096,8 +1267,8 @@ async def _resolve_user_namespace(request: Request) -> str:
     return DEFAULT_NAMESPACE
 
 
-async def _verified_subject(request: Request) -> str:
-    """The subject of a VERIFIED OIDC bearer token, or "".
+async def _verified_claims(request: Request) -> dict:
+    """Claims of a VERIFIED OIDC bearer token, or {} when there is none.
 
     oauth2-proxy injects `Authorization: Bearer <id_token>` alongside the
     identity headers, so the app can verify the token instead of trusting a
@@ -1107,18 +1278,42 @@ async def _verified_subject(request: Request) -> str:
 
     The JWKS fetch is blocking, so it runs in a worker thread; the module caches
     keys (and negative-caches failures), so this is cheap after the first call.
+
+    Fail-closed audience enforcement lives here too: OIDC_AUDIENCE_MISSING (see
+    the banner at the top of this module) makes every verified-token path refuse
+    the caller, because the vendored verifier would otherwise accept the shared
+    "ua" platform client id.
     """
+    if OIDC_AUDIENCE_MISSING:
+        return {}
     header = request.headers.get("Authorization") or ""
     if not header.lower().startswith("bearer "):
-        return ""
+        return {}
     token = header[7:].strip()
     if not token:
-        return ""
+        return {}
     claims = await asyncio.to_thread(oidc_identity.verify_and_decode, token)
+    return claims or {}
+
+
+def _claim_groups(claims: dict) -> set[str]:
+    """Group names from the VERIFIED token's claim (a list or a delimited string)."""
+    raw = claims.get(MANUAL_DELETE_GROUPS_CLAIM) if claims else None
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()
+    elif isinstance(raw, list | tuple | set):
+        parts = [str(item) for item in raw]
+    else:
+        return set()
+    return {part.strip() for part in parts if part.strip()}
+
+
+async def _verified_subject(request: Request) -> str:
+    """The subject of a VERIFIED OIDC bearer token, or ""."""
+    claims = await _verified_claims(request)
     if not claims:
         return ""
-    name = str(claims.get(oidc_identity.DEFAULT_IDENTITY_CLAIM) or claims.get("sub") or "").strip()
-    return name
+    return str(claims.get(oidc_identity.DEFAULT_IDENTITY_CLAIM) or claims.get("sub") or "").strip()
 
 
 def _require_endpoint_tokens() -> None:
@@ -1137,6 +1332,7 @@ async def _endpoint_token_actor(request: Request) -> str:
     admin-only, and this mirrors it.  The check runs before any Kubernetes call,
     so a non-admin never causes a ServiceAccount to exist.
     """
+    _require_oidc_audience()
     if oidc_identity.oidc_enabled():
         user = await _verified_subject(request)
         if not user:
@@ -1186,21 +1382,73 @@ async def _endpoint_target(request: Request, deployment_id: str) -> tuple[str, s
     return name, namespace
 
 
+def _require_oidc_audience() -> None:
+    """Refuse token-based admin identity when no OIDC audience is configured.
+
+    Without an explicit audience the vendored verifier defaults to the shared
+    platform client id "ua", so a token minted for any co-tenant application
+    would pass. The vendored module cannot be edited here, so the gate fails
+    closed instead (AEGIS-LLM-001 / fnd_bcc07dc46352).
+    """
+    if OIDC_AUDIENCE_MISSING:
+        log.warning(
+            "refusing token-based admin action: OIDC is enabled but %s is unset (fail-closed)",
+            oidc_identity.AUDIENCE_ENV,
+        )
+        raise HTTPException(
+            403,
+            "OIDC_AUDIENCE is unset on this deployment, so a token's audience cannot be isolated "
+            '(the shared "ua" platform client id would be accepted). Set oidc.audience to this '
+            "deployment's own client id; admin actions are refused until then — or use "
+            "manualDelete.auth.mode=secret for a shared-key gate.",
+        )
+
+
 async def _actor_from_sso(request: Request) -> str:
-    """The caller's identity, or a 403 that names the misconfiguration."""
+    """The caller's identity, or a 403 that names the misconfiguration.
+
+    Authorization has two inputs and they do not carry the same trust:
+
+    * the caller's NAME — from the verified token when an IdP is configured,
+      otherwise from the proxy header after an explicit opt-in;
+    * the caller's GROUPS — from the verified token's claim when the token
+      carries one (§6.5 of the design note: the claim outranks the header);
+      the proxy header is only an additional source when header trust is itself
+      opted into (mode=sso) or explicitly allowed (MANUAL_DELETE_ALLOW_HEADER_GROUPS).
+
+    That split is the point: verifying a non-admin's token and then trusting a
+    group header they can forge would leave the group path as weak as before.
+    """
+    _require_oidc_audience()
+    verified_groups: set[str] = set()
     if oidc_identity.oidc_enabled():
         # A verified token is REQUIRED when an IdP is configured: a bare header
         # is forgeable by anything that can reach the Service directly.
-        user = await _verified_subject(request)
+        claims = await _verified_claims(request)
+        user = (
+            str(claims.get(oidc_identity.DEFAULT_IDENTITY_CLAIM) or claims.get("sub") or "").strip() if claims else ""
+        )
         if not user:
             raise HTTPException(
                 403,
                 "SSO token missing or not verifiable — admin actions require a valid "
                 "OIDC bearer token (set oidc.issuer/audience, or manualDelete.auth.mode=secret)",
             )
+        verified_groups = _claim_groups(claims)
     else:
-        # No IdP configured: fall back to the proxy-injected header. Weaker by
-        # construction — the Service must not be reachable except via the ingress.
+        # No IdP configured: the proxy-injected header is forgeable by anything
+        # that can reach the Service, so it is trusted only after an explicit
+        # opt-in: the mode is exactly "sso" (what the chart wires when the
+        # feature is on), or MANUAL_DELETE_ALLOW_HEADER_AUTH=true. The default
+        # "oidc" mode never falls back to the header.
+        if MANUAL_DELETE_AUTH_MODE != "sso" and not MANUAL_DELETE_ALLOW_HEADER_AUTH:
+            raise HTTPException(
+                403,
+                "no IdP is configured and the proxy-header identity fallback is not enabled — "
+                "a bare identity header is forgeable here. Set manualDelete.auth.mode=sso "
+                "(MANUAL_DELETE_ALLOW_HEADER_AUTH=true) only when the Service is reachable solely "
+                "through oauth2-proxy, or use manualDelete.auth.mode=secret",
+            )
         user = _sso_subject(request)
     if not user:
         raise HTTPException(
@@ -1215,16 +1463,32 @@ async def _actor_from_sso(request: Request) -> str:
         )
     if user in MANUAL_DELETE_ADMINS:
         return user
-    groups: set[str] = set()
-    for header in SSO_GROUP_HEADERS:
-        raw = request.headers.get(header) or ""
-        for part in raw.replace(",", " ").split():
-            part = part.strip()
-            if part:
-                groups.add(part)
+    groups: set[str] = set(verified_groups)
+    # Header groups are trusted exactly where header identity is trusted: the
+    # explicit mode=sso opt-in, the dedicated group flag, or — with no IdP at
+    # all — the header-identity opt-in itself (the header is then the only
+    # identity source, so its groups carry the same trust as its username).
+    header_groups_allowed = (
+        MANUAL_DELETE_AUTH_MODE == "sso"
+        or MANUAL_DELETE_ALLOW_HEADER_GROUPS
+        or (not oidc_identity.oidc_enabled() and MANUAL_DELETE_ALLOW_HEADER_AUTH)
+    )
+    if header_groups_allowed:
+        for header in SSO_GROUP_HEADERS:
+            raw = request.headers.get(header) or ""
+            for part in raw.replace(",", " ").split():
+                part = part.strip()
+                if part:
+                    groups.add(part)
     if groups & set(MANUAL_DELETE_ADMIN_GROUPS):
         return user
-    raise HTTPException(403, f"admin required: {user} is not in an admin group")
+    hint = ""
+    if oidc_identity.oidc_enabled() and not header_groups_allowed:
+        hint = (
+            f" (groups are read from the verified token's {MANUAL_DELETE_GROUPS_CLAIM!r} claim here; "
+            "the proxy header is only used in mode=sso or with MANUAL_DELETE_ALLOW_HEADER_GROUPS=true)"
+        )
+    raise HTTPException(403, f"admin required: {user} is not in an admin group{hint}")
 
 
 async def _delete_actor(request: Request) -> str:
@@ -1741,8 +2005,87 @@ async def remove_catalog_entry(catalog_id: str):
     return {"ok": True}
 
 
-def _fetch_github_catalog(url: str) -> bytes:
-    """Blocking fetch of the catalog JSON from GitHub.
+def _catalog_tls_context() -> ssl.SSLContext:
+    """TLS context for the catalog fetch: CA bundle, then verify-on, then loud off.
+
+    Order matters: a configured private CA (chart: catalog.githubCaBundle ->
+    CATALOG_GITHUB_CA_BUNDLE) keeps verification ON while trusting the MITM
+    proxy — the correct fix for an interception problem. Disabling verification
+    stays possible for a site whose proxy cannot be pinned to a bundle, but it
+    is never silent.
+    """
+    if CATALOG_GITHUB_CA_BUNDLE:
+        try:
+            return ssl.create_default_context(cafile=CATALOG_GITHUB_CA_BUNDLE)
+        except OSError as e:
+            log.error(
+                "CATALOG_GITHUB_CA_BUNDLE %r could not be loaded (%s) — falling back to the system trust store",
+                CATALOG_GITHUB_CA_BUNDLE,
+                e,
+            )
+    if CATALOG_GITHUB_VERIFY_TLS:
+        return ssl.create_default_context()
+    log.warning(
+        "CATALOG_GITHUB_VERIFY_TLS=false: fetching the catalog WITHOUT certificate verification — "
+        "an on-path attacker can rewrite it. Set CATALOG_GITHUB_CA_BUNDLE (catalog.githubCaBundle) "
+        "to the proxy's CA instead."
+    )
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+class UnsafeCatalogRedirect(Exception):
+    """A catalog fetch redirect target failed the catalog URL validation.
+
+    Raised by _CatalogRedirectHandler and surfaced by the refresh endpoint as a
+    502. It is deliberately NOT an HTTPError/URLError: the operator must see
+    "refused an unsafe redirect", not "GitHub returned HTTP 302".
+    """
+
+
+class _CatalogRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a catalog redirect ONLY when the target passes the same URL gate.
+
+    urllib's default redirect handler follows 301/302/303/307/308 to any host
+    and any scheme, so validating the configured URL alone still left an SSRF
+    pivot: a redirect to http://169.254.169.254/ (or to an in-cluster name)
+    would be fetched by the pod with the pod's own network position. Every hop
+    is re-validated here with _validated_catalog_endpoint — https only, no
+    userinfo, default port, loopback/private/link-local/metadata refused — and
+    a refused hop raises instead of being followed. max_redirections caps the
+    chain (urllib's default is 10).
+    """
+
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        checked, reason = _validated_catalog_endpoint(target)
+        if not checked:
+            log.warning("refusing catalog redirect %s -> %r: %s", req.full_url, target, reason)
+            raise UnsafeCatalogRedirect(f"redirect to {target!r} is not allowed: {reason}")
+        return super().redirect_request(req, fp, code, msg, headers, checked)
+
+
+def _catalog_opener() -> urllib.request.OpenerDirector:
+    """Opener for the catalog fetch: validating redirects + the catalog TLS context."""
+    return urllib.request.build_opener(
+        _CatalogRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_catalog_tls_context()),
+    )
+
+
+def _fetch_github_catalog(endpoint: str) -> bytes:
+    """Blocking fetch of the catalog JSON from GitHub — the ONE outbound call.
+
+    'endpoint' is the validated CATALOG_GITHUB_URL; it is re-validated here
+    immediately before use (https, no userinfo, no loopback/private/metadata
+    host) so the SSRF surface is the checked configuration value only and a
+    later change to the constant cannot bypass the check. The opener then
+    re-validates every redirect hop the same way (see _CatalogRedirectHandler),
+    so a 302 cannot pivot the fetch to an internal address either.
 
     MUST run via asyncio.to_thread: network I/O on the event loop freezes the
     whole app (every endpoint, incl. /api/healthz) for as long as the
@@ -1750,13 +2093,11 @@ def _fetch_github_catalog(url: str) -> bytes:
     black-holes, probes starve, and kubelet kills the pod. (This exact bug
     restarted the g2 pod on every refresh click before 1.4.1.)
     """
-    if CATALOG_GITHUB_VERIFY_TLS:
-        with urllib.request.urlopen(url, timeout=30) as resp:
-            return resp.read()
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    with urllib.request.urlopen(url, timeout=30, context=ctx) as resp:
+    checked, reason = _validated_catalog_endpoint(endpoint)
+    if not checked:
+        raise ValueError(f"refusing catalog endpoint: {reason or 'not configured'}")
+    opener = _catalog_opener()
+    with opener.open(checked, timeout=30) as resp:
         return resp.read()
 
 
@@ -1769,13 +2110,18 @@ async def refresh_catalog_from_github():
     don't resurrect removed ones.  Returns per-source counters for the UI.
     """
     if not CATALOG_GITHUB_URL:
-        raise HTTPException(503, "CATALOG_GITHUB_URL is not configured")
+        detail = "CATALOG_GITHUB_URL is not configured"
+        if CATALOG_GITHUB_URL_ERROR:
+            detail = f"CATALOG_GITHUB_URL is invalid: {CATALOG_GITHUB_URL_ERROR}"
+        raise HTTPException(503, detail)
     try:
         body = await asyncio.to_thread(_fetch_github_catalog, CATALOG_GITHUB_URL)
         entries = json.loads(body.decode("utf-8"))
         return catalog.merge_entries(entries, source="github")
     except urllib.error.HTTPError as e:
         raise HTTPException(502, f"GitHub returned HTTP {e.code} for {CATALOG_GITHUB_URL}") from e
+    except UnsafeCatalogRedirect as e:
+        raise HTTPException(502, f"refused an unsafe catalog redirect: {e}") from e
     except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError) as e:
         raise HTTPException(502, f"could not reach GitHub: {e}") from e
     except (ValueError, TypeError, json.JSONDecodeError) as e:

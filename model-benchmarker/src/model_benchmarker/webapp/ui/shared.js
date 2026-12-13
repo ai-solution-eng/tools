@@ -167,6 +167,61 @@
     });
   } catch (e) { /* very old browser: the media query still themes the page */ }
 
+  // --- time formatting (the server stores UTC; humans read local time) -----
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+
+  function tzShort(d) {
+    try {
+      var parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(d);
+      for (var i = 0; i < parts.length; i++) if (parts[i].type === "timeZoneName") return parts[i].value;
+    } catch (e) { /* older browser: no zone label */ }
+    return "";
+  }
+
+  function utcOffset(d) {
+    var mins = -d.getTimezoneOffset();
+    var sign = mins < 0 ? "-" : "+";
+    mins = Math.abs(mins);
+    return "UTC" + sign + pad2(Math.floor(mins / 60)) + ":" + pad2(mins % 60);
+  }
+
+  // "2026-12-13 02:00 EST (UTC-05:00)" -- the viewer's clock, zone named
+  function fmtLocal(d, withSeconds) {
+    var t = d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + (withSeconds ? ":" + pad2(d.getSeconds()) : "");
+    var zone = tzShort(d);
+    return t + (zone ? " " + zone : "") + " (" + utcOffset(d) + ")";
+  }
+
+  // "2026-12-13 07:00 UTC" -- what the API/records carry, no guesswork
+  function fmtUtc(d, withSeconds) {
+    return d.toISOString().slice(0, withSeconds ? 19 : 16).replace("T", " ") + " UTC";
+  }
+
+  // an ISO-8601 server timestamp -> "local = UTC" (both, so a shared link is
+  // readable from a machine in another timezone)
+  function fmtWhen(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return fmtLocal(d) + " = " + fmtUtc(d);
+  }
+
+  // "2 h 05 m" / "3 d 4 h" -- coarse on purpose: a countdown, not a clock
+  function fmtDelta(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    var days = Math.floor(s / 86400);
+    s -= days * 86400;
+    var hours = Math.floor(s / 3600);
+    s -= hours * 3600;
+    var mins = Math.floor(s / 60);
+    s -= mins * 60;
+    if (days) return days + " d " + hours + " h";
+    if (hours) return hours + " h " + pad2(mins) + " m";
+    if (mins) return mins + " m " + pad2(s) + " s";
+    return s + " s";
+  }
+
   function fmtBytes(n) {
     if (n == null) return "-";
     if (n < 1024) return n + " B";
@@ -313,6 +368,160 @@
     };
   }
 
+  // --- optional scheduled start (both launcher pages) -----------------------
+  // Sharing a backend with another team is a WHEN problem: the box may be
+  // saturated now and quiet at 02:00. Checking the box reveals a
+  // datetime-local input -- always the BROWSER's local time -- plus a live
+  // hint that prints the current time next to the instant the server will
+  // store, so "did I mean 02:00 my time or the cluster's?" is answerable at a
+  // glance. The launcher sends scheduled_at as ISO-8601 UTC (toISOString),
+  // which is exactly what POST /api/runs validates.
+  function scheduleField(opts) {
+    opts = opts || {};
+    var toggle = document.getElementById(opts.toggle);
+    var row = document.getElementById(opts.row);
+    var input = document.getElementById(opts.input);
+    var hint = document.getElementById(opts.hint);
+    if (!toggle || !row || !input || !hint) return null;
+    var timer = 0;
+
+    // the value datetime-local reads back: "YYYY-MM-DDTHH:MM" in LOCAL time
+    function localInput(d) {
+      return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
+        "T" + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    }
+
+    // a date-time WITHOUT an offset parses as the browser's local time
+    function picked() {
+      var v = String(input.value || "").trim();
+      if (!v) return null;
+      var d = new Date(v);
+      return isNaN(d.getTime()) ? null : d;
+    }
+
+    // The hint is built ONCE as three nodes: the per-second clock (decorative,
+    // never announced), a role="status" line updated ONLY when the picked
+    // instant changes (so a screen reader speaks it once, not every second),
+    // and the static caveat. Rebuilding the whole block each tick inside an
+    // aria-live region would re-announce several sentences per second.
+    var elClock = null;
+    var elStart = null;
+    var startLine = "";
+
+    function buildHint() {
+      hint.innerHTML = "";
+      elClock = document.createElement("div");
+      elStart = document.createElement("div");
+      elStart.setAttribute("role", "status");
+      var elNote = document.createElement("div");
+      elNote.innerHTML = "The run is queued now and starts by itself at that time. Scheduled runs live " +
+        "in this app pod, so an app restart before the start time marks the run interrupted; if the " +
+        "target is still busy then, the run waits briefly for a free slot before giving up (the " +
+        "reason lands in its log).";
+      hint.appendChild(elClock);
+      hint.appendChild(elStart);
+      hint.appendChild(elNote);
+    }
+
+    function setStartLine(html) {
+      if (html === startLine) return;
+      startLine = html;
+      elStart.innerHTML = html;
+    }
+
+    function renderHint() {
+      if (!toggle.checked) return;
+      if (!elClock) buildHint();
+      var now = new Date();
+      var d = picked();
+      var countdown = "";
+      if (d && d.getTime() > now.getTime()) {
+        countdown = " - starts in <b>" + esc(fmtDelta(d.getTime() - now.getTime())) + "</b>";
+      }
+      elClock.innerHTML = "Your local time now: <b>" + esc(fmtLocal(now, true)) + "</b> = " +
+        esc(fmtUtc(now, true)) + countdown + ".";
+      if (!d) {
+        setStartLine("Pick the date and time to start; minutes are enough, up to 30 days ahead.");
+      } else if (d.getTime() <= now.getTime()) {
+        setStartLine('<span class="sched-warn">That time has already passed - pick a future date and time.</span>');
+      } else {
+        setStartLine("Starts " + esc(fmtLocal(d)) + " = " + esc(fmtUtc(d)) + ".");
+      }
+    }
+
+    function tick() {
+      if (!toggle.checked) { timer = 0; return; }
+      renderHint();
+      timer = setTimeout(tick, 1000);
+    }
+
+    function setEnabled(on) {
+      row.style.display = on ? "" : "none";
+      if (on) {
+        // prefill one hour ahead: the picker then opens with a usable value
+        // instead of an empty box the user has to build from scratch
+        if (!picked()) input.value = localInput(new Date(Date.now() + 3600000));
+        renderHint();
+        if (!timer) tick();
+        try { input.focus(); } catch (e) { /* no focus in some embeds */ }
+      } else if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
+    }
+
+    function reset() {
+      toggle.checked = false;
+      setEnabled(false);
+    }
+
+    toggle.addEventListener("change", function () { setEnabled(toggle.checked); });
+    input.addEventListener("input", renderHint);
+    input.addEventListener("change", renderHint);
+    setEnabled(toggle.checked); // bfcache restore / reload with the box checked
+
+    return {
+      enabled: function () { return !!toggle.checked; },
+      // "" when the schedule is usable (or off): the launcher blocks on it
+      error: function () {
+        if (!toggle.checked) return "";
+        var d = picked();
+        if (!d) return "pick the date and time to start the benchmark";
+        if (d.getTime() <= Date.now()) return "that start time has already passed - pick a future time";
+        return "";
+      },
+      // ISO-8601 UTC for POST /api/runs; "" when scheduling is off
+      payload: function () {
+        if (!toggle.checked) return "";
+        var d = picked();
+        return d ? d.toISOString() : "";
+      },
+      // human summary for the launch confirmation ("scheduled ... for <this>")
+      summary: function () {
+        var d = picked();
+        return d ? fmtLocal(d) + " = " + fmtUtc(d) : "";
+      },
+      reset: reset,
+      refresh: renderHint,
+    };
+  }
+
+  // Status -> badge class for this file's strips. The pages keep a one-line
+  // copy each (a stale cached shared.js must not brick a launcher), so a NEW
+  // status has to be added here AND in results.html + both launcher pages:
+  // "scheduled" is pending (amber), not a failure (red).
+  function statusClass(s) {
+    if (s === "success") return "ok";
+    if (s === "running") return "run";
+    if (s === "scheduled") return "warn";
+    if (s === "cancelled" || s === "interrupted") return "idle";
+    return "bad";
+  }
+
+  function statusBadge(s) {
+    return '<span class="badge ' + statusClass(s) + '">' + esc(s) + "</span>";
+  }
+
   // Recent-runs restore: the run panel was tab-local, so leaving the page
   // "lost" a running benchmark. This re-attaches: lists the latest runs and
   // offers Open (loads it into the run panel + resumes polling) / Cancel.
@@ -324,10 +533,7 @@
       .then(function (d) {
         var runs = (d.runs || []).slice(0, 6);
         if (!runs.length) return;
-        var badge = function (s) {
-          var cls = s === "success" ? "ok" : s === "running" ? "run" : s === "cancelled" || s === "interrupted" ? "idle" : "bad";
-          return '<span class="badge ' + cls + '">' + esc(s) + "</span>";
-        };
+        var badge = statusBadge;
         var rows = runs
           .map(function (r) {
             return (
@@ -365,13 +571,13 @@
       .then(function (d) {
         var runs = (d.runs || []).slice(0, max || 5);
         if (!runs.length) { box.innerHTML = ""; return; }
-        var badge = function (s) {
-          var cls = s === "success" ? "ok" : s === "running" ? "run" : (s === "cancelled" || s === "interrupted") ? "idle" : "bad";
-          return '<span class="badge ' + cls + '">' + esc(s) + "</span>";
-        };
+        var badge = statusBadge;
         var rows = runs
           .map(function (r) {
-            var when = (r.started_utc || "").replace("T", " ").slice(0, 16);
+            // a run that never started has no start time: show when it WILL
+            // start, marked so it is never read as a real start time
+            var iso = r.started_utc || r.scheduled_for || "";
+            var when = (r.started_utc ? "" : "\u23F0 ") + iso.replace("T", " ").slice(0, 16);
             return (
               '<tr><td>' + esc(r.kind) + "</td>" +
               '<td class="mono" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(r.target_url) + "</td>" +
@@ -383,7 +589,7 @@
           .join("");
         box.innerHTML =
           '<div class="panel"><h2 style="margin-top:0">Recent results</h2>' +
-          '<table><thead><tr><th>Kind</th><th>Target</th><th>Status</th><th>Started</th><th></th></tr></thead>' +
+          '<table><thead><tr><th>Kind</th><th>Target</th><th>Status</th><th>Started / planned</th><th></th></tr></thead>' +
           "<tbody>" + rows + "</tbody></table>" +
           '<p style="margin:8px 0 0"><a href="/results">All results \u2192</a></p></div>';
       })
@@ -443,8 +649,11 @@
 
   window.MB = { recentRuns: recentRuns, recentResults: recentResults,
     combobox: combobox,
+    scheduleField: scheduleField,
     api: api, esc: esc, header: header, getKey: getKey, setKey: setKey,
     fmtBytes: fmtBytes, fmtNum: fmtNum, downloadArtifact: downloadArtifact, applyTheme: applyTheme,
+    fmtLocal: fmtLocal, fmtUtc: fmtUtc, fmtWhen: fmtWhen, fmtDelta: fmtDelta,
+    statusClass: statusClass, statusBadge: statusBadge,
     logView: logView, setLogFull: setLogFull, wireLogFullscreen: wireLogFullscreen,
   };
 })();

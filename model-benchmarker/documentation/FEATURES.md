@@ -148,6 +148,12 @@ restart.
 
 Capabilities beyond "button that runs the CLI":
 
+- **Scheduled start:** either launcher can queue a run for a date and time
+  instead of firing it now (an optional checkbox plus a local-time picker
+  showing the current time underneath), so a load benchmark can land in a
+  quiet window rather than on top of another team's traffic. The pending
+  run is visible as "scheduled" everywhere, cancels like any other, and is
+  admitted with the usual one-run-per-endpoint rule when its time comes.
 - **Target model, not a URL whitelist:** the combobox offers
   `bench.suggestions` (advisory); any http(s) URL is acceptable,
   validated (scheme/host, no embedded credentials). Protected endpoints

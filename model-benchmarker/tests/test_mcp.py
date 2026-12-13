@@ -7,9 +7,12 @@ REST URL — which is exactly the fix over the original benchmark script.
 from __future__ import annotations
 
 import asyncio
+import logging
+import ssl
 
 import pytest
 
+from model_benchmarker.endpoint_benchmarker import mcp_driver
 from model_benchmarker.endpoint_benchmarker.cli import main
 from model_benchmarker.endpoint_benchmarker.mcp_driver import resolve_mcp_target, run_user_mcp
 from model_benchmarker.endpoint_benchmarker.queries import load_queries
@@ -162,3 +165,55 @@ def test_mcp_unreachable_server_fails_cleanly(tmp_path, capsys):
     assert rc in (1, 2)
     err = capsys.readouterr().err
     assert "Error" in err or rc == 1
+
+
+def test_sse_client_factory_derives_verify_from_the_flag(monkeypatch):
+    """AEGIS-SAST-014 regression guard: verify derives from the insecure flag only.
+
+    The old SSE factory hardcoded ``verify=False``.  Verification must stay ON
+    for the default target and go OFF only when ``insecure=True`` was passed.
+    The client constructor is recorded, so this asserts the exact policy the
+    factory hands to httpx2 without opening a socket and without depending on
+    httpx2 private internals.
+    """
+    seen: list[dict] = []
+
+    class _RecordingClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+    monkeypatch.setattr(mcp_driver.httpx2, "AsyncClient", _RecordingClient)
+    mcp_driver._sse_http_client_factory()(headers={"X-A": "1"}, timeout=None, auth=None)
+    mcp_driver._sse_http_client_factory(insecure=True)(headers=None, timeout=None, auth=None)
+    assert seen[0]["verify"] is True
+    assert seen[1]["verify"] is False
+    assert seen[0]["headers"] == {"X-A": "1"}
+
+
+def test_sse_client_factory_builds_a_verifying_client():
+    """End-to-end companion: the REAL client verifies peers by default.
+
+    Reads the connection pool SSL context (httpx2 internal), so it is SKIPPED,
+    not failed, if a future httpx2 moves it -- the kwargs test above is the
+    load-bearing regression guard.
+    """
+
+    async def _pool_verify_mode():
+        async with mcp_driver._sse_http_client_factory()() as client:
+            ctx = getattr(getattr(getattr(client, "_transport", None), "_pool", None), "_ssl_context", None)
+            return None if ctx is None else ctx.verify_mode
+
+    mode = asyncio.run(_pool_verify_mode())
+    if mode is None:
+        pytest.skip("httpx2 connection-pool internals changed; see the kwargs test")
+    assert mode == ssl.CERT_REQUIRED
+
+
+def test_insecure_target_warns_once(monkeypatch, caplog):
+    """Opening an insecure target says so in the log - once, not per simulated user."""
+    monkeypatch.setattr(mcp_driver, "_INSECURE_WARNED", set())
+    target = McpTarget(url="https://self-signed.bench.local/mcp", insecure=True)
+    with caplog.at_level(logging.WARNING, logger="endpoint_benchmarker"):
+        mcp_driver._warn_insecure_once(target)
+        mcp_driver._warn_insecure_once(target)
+    assert sum("verification is DISABLED" in msg for msg in caplog.messages) == 1

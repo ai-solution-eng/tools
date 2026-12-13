@@ -132,6 +132,34 @@ class TestManualDeleteEnabled:
         data = _render("manualDelete.enabled=true")
         assert "manual-delete-job.yaml" in data
 
+    def test_auth_mode_defaults_to_the_verified_token_mode(self):
+        # AEGIS-LLM-007 / review R2: the chart must not ship the forgeable
+        # header mode as its default; a proxy-fronted site opts in explicitly.
+        env = _deployment_env(_render_docs("manualDelete.enabled=true"))
+        assert env["MANUAL_DELETE_AUTH_MODE"] == "oidc"
+
+    def test_group_authorization_defaults_to_the_verified_claim(self):
+        # Design note §6.5 / wave-2: the group header must not authorize unless
+        # the site opts in; groups come from the verified token's claim.
+        env = _deployment_env(_render_docs("manualDelete.enabled=true"))
+        assert env["MANUAL_DELETE_ALLOW_HEADER_GROUPS"] == "false"
+        assert env["MANUAL_DELETE_GROUPS_CLAIM"] == "groups"
+
+    def test_group_header_authorization_can_be_opted_into(self):
+        sets = (
+            "manualDelete.enabled=true",
+            "manualDelete.auth.allowHeaderGroups=true",
+            "manualDelete.auth.groupsClaim=realm_roles",
+        )
+        env = _deployment_env(_render_docs(*sets))
+        assert env["MANUAL_DELETE_ALLOW_HEADER_GROUPS"] == "true"
+        assert env["MANUAL_DELETE_GROUPS_CLAIM"] == "realm_roles"
+
+    def test_sso_mode_still_renders_for_an_explicit_opt_in(self):
+        sets = ("manualDelete.enabled=true", "manualDelete.auth.mode=sso")
+        env = _deployment_env(_render_docs(*sets))
+        assert env["MANUAL_DELETE_AUTH_MODE"] == "sso"
+
     def test_placeholders_admission_and_shape(self):
         job = _job(_render("manualDelete.enabled=true"), "manual-delete-job.yaml")
         for ph in (

@@ -7,10 +7,13 @@
 #  ### REQUIRED ### — fill these before applying on a customer trial
 #   1. defaultNamespace — the customer project-user-* namespace that owns
 #      `models-pvc`.
-#   2. s3.accessKeyId / s3.secretAccessKey — the customer MinIO credentials.
+#   2. s3.existingSecret (preferred) or the s3.accessKeyId / s3.secretAccessKey
+#      seeds — the customer MinIO credentials. The keys belong in a Secret the
+#      customer creates, never in this file.
 #   3. aioli.dbPasswordSecret — name/namespace/key of an EXISTING Secret.
 #   4. ezua.virtualService.endpoint — RENDER FAILS without it while ezua.enabled.
-#   5. Platform Kyverno: the customer `protect-models-pvc` policy must admit the
+#   5. oidc.audience — this deployment's own OIDC client id (not the shared "ua").
+#   6. Platform Kyverno: the customer `protect-models-pvc` policy must admit the
 #      downloader/debug/scanner Jobs — see README.md before deploying.
 
 #  ### OPTIONAL ###
@@ -30,7 +33,7 @@ fullnameOverride: ""
 # Tags are packaged with the chart — change only if you build your own images.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v3.1.3
+  tag: v3.2.0
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -66,13 +69,20 @@ storage:
   default: pvc
 
 # Customer S3/MinIO endpoint, bucket and credentials. The bucket must already
-# exist; fill the two credential keys at apply time and never publish them.
+# exist. Credentials: create the Secret and name it here — the keys then never
+# appear in the pod spec or the Job-template ConfigMap — or, only as a
+# fallback, fill the two plain-value seeds. The Secret must exist in the
+# release namespace AND in every namespace a downloader/NIM Job runs in.
 s3:
   endpointUrl: "http://minio.minio.svc.cluster.local:9000"  # MinIO / S3-compatible URL
   bucket: "mlis-models"  # bucket must already exist
   prefix: "large-models"  # objects land at s3://<bucket>/<prefix>/<org>/<Model>/
-  accessKeyId: "<MINIO_ACCESS_KEY>"  # MinIO access key
-  secretAccessKey: "<MINIO_PASSWORD>"  # MinIO secret key
+  existingSecret:
+    name: ""  # existing Secret holding the two keys
+    accessKeyIdKey: "access-key-id"
+    secretAccessKeyKey: "secret-access-key"
+  accessKeyId: ""  # plain-value fallback, only when existingSecret.name is ""
+  secretAccessKey: ""
 
 # Lists models physically present on the PVC (scanner Job) and/or S3. One row per model.
 downloadList:
@@ -195,7 +205,11 @@ manualDelete:
 oidc:
   enabled: true
   issuer: "https://keycloak.${DOMAIN_NAME}/realms/UA"
-  audience: "ua"
+  # This deployment's own OIDC client id (the token's `aud` claim). Empty fails
+  # the admin gate closed. "ua" is the shared platform client that every
+  # ua-fronted app's token carries — name it only if the customer IdP exposes
+  # nothing else; the install NOTES then warn that it is no isolation boundary.
+  audience: ""
   jwksUrl: "http://keycloak-headless.keycloak.svc.cluster.local:8080/realms/UA/protocol/openid-connect/certs"
   identityClaim: "preferred_username"
 
@@ -227,6 +241,11 @@ catalog:
   storageClassName: ""
   # Raw URL of the seed catalog JSON; a trial without GitHub egress can clear it.
   githubUrl: "https://raw.githubusercontent.com/ai-solution-eng/tools/main/model-manager/src/model_manager/app/seed_catalog.json"
+  # Path INSIDE the pod to a PEM CA bundle for that fetch (a customer MITM
+  # proxy's CA) — keeps verification ON instead of setting githubVerifyTls
+  # false. The chart mounts no CA bundle, so the file must already be in the
+  # pod. Empty = system trust store.
+  githubCaBundle: ""
 
 # ============================================================================
 # MLIS deployment control
@@ -270,6 +289,11 @@ aioli:
   dbPort: 5432
   dbName: aioli
   dbUser: postgres
+  # The least-privilege write guard: application writes (Push to MLIS) are
+  # refused when the role is a superuser unless this is true (502 naming the
+  # remedy). Leave false unless your site's AIOLI credential must stay postgres;
+  # a role with INSERT/UPDATE on packaged_models is the safer answer.
+  allowSuperuserWrites: false
 
   dbPasswordSecret:
     name: aioli-db-password

@@ -1,0 +1,41 @@
+# AEGIS scan scope for Model Manager (HPE AI Essentials gateway front end) - read by
+# every AEGIS walker, engine and reviewer (aegis core/ignore.py) from the root of the
+# tree being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment says why.
+#
+# Deliberately IN scope: src/ (the image ships it), tests/ (they pin the security
+# properties), helm templates + values.yaml/values-examples/, documentation/, and
+# docker/requirements.txt - the SCA prong reads the manifest.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific deployment values. helm/local/README.md: "per-cluster /
+# per-customer values files that must never leave this machine: client credentials,
+# site endpoints, cluster names, tokens". .gitignore ignores helm*/local/* and
+# helm/.helmignore keeps local/ out of the packaged chart; this restates the scan
+# config's own helm*/local/ so the scope travels with the repo instead of depending
+# on how the scan was created. The two paths this leaves in scope are the tracked
+# README.md and the sanitized values.example.yaml, which .gitignore deliberately
+# re-includes - neither carries a credential.
+helm*/local/
+
+# Test-run output, not source. tests/test_provenance_manifest.py:34 sets
+# WORK = <tests>/work and builds a synthetic HF cache there on every run (11 MB: five
+# 2 MiB blobs/lfsblob of "W" filler plus snapshots/, refs/, absolute symlinks and one
+# deliberately dangling link per case). pytest generates it, nothing ships it
+# (docker/Dockerfile copies only src/model_manager/app/), and it is recreated by the
+# next run. tests/ itself stays in scope - those tests are what pin the hardened paths.
+tests/work/
+
+# Local screenshot scratch from a UI version-chip comparison run (before/after images
+# of the version selector). Same class of local scratch as .scratch/, which tar drops
+# by name; this sibling name is not on tar's list, nothing references the images,
+# and a PNG has no code to review.
+.scratch-pm-versions/

@@ -519,6 +519,50 @@ class Settings(BaseSettings):
     # can see what is being withheld and why.
     playbook_stale_after_days: int = 90
 
+    # --- procedural memory: the EVIDENCE loop (2026-12-12) ----------------
+    # Distillation WRITES outcome-labelled playbooks and the relay READS them
+    # back into the preamble, but nothing ever wrote the counters:
+    # record_playbook_outcome had zero call sites, every playbook stayed 0/0
+    # (unproven), and ranking degenerated to newest-first. This block lets the
+    # gateway SCORE the playbooks it actually injected, from the DETERMINISTIC
+    # agent_eval verdict (never the model grading itself).
+    #
+    # Default OFF, and the tracked chart keeps it off: a tracked default must not
+    # change what a deployment does. FAIL OPEN: any scoring fault is one log line
+    # and the turn proceeds - a slow or broken memory store must never delay or
+    # fail an answer. ROLLBACK: enabled false.
+    playbook_score_enabled: bool = False
+    # The mm-rag MCP tool that records one outcome. Kept a setting for the same
+    # reason as playbook_inject_recall_tool: a fleet that renames the store-side
+    # tool must not need a code change to keep the loop closed.
+    playbook_score_tool: str = "record_playbook_outcome"
+    # Per-write MCP budget. Turn completion is still on the response path, so a
+    # hung memory server must be abandoned, not awaited; past this the score is
+    # skipped (fail open). 0 = the binder default (30s), never unbounded.
+    playbook_score_timeout_ms: int = 3_000
+    # Cap on ids scored per turn. The rendered block can carry more (k=3 by
+    # default, so this is belt-and-braces); 0 disables scoring entirely, which
+    # is the documented rollback for a site that wants the call site inert.
+    playbook_score_max_ids: int = 3
+    # In-PROCESS dedupe window (seconds), keyed by (thread id, memory id). The
+    # store counter INCREMENTS, so a handback continuation replaying the same
+    # prefix would double-score the same procedure; this suppresses the repeat.
+    # APPROXIMATE ACROSS REPLICAS: N pods can score one id up to N times inside
+    # the window. Deliberately biased toward over-suppression (a lost tick) over
+    # inflation (a corrupted ranking signal). 0 disables dedupe - single-replica
+    # only. ROLLBACK: raise it (less data loss) or 0 (no suppression).
+    playbook_score_dedupe_ttl_s: int = 3_600
+    # Refuse to inject a record that did not LEXICALLY match the task (the
+    # store's own token rule). WHY: when nothing matches, mm-rag recall_playbooks
+    # deliberately falls back to the WHOLE store - right for an agent that asked,
+    # wrong for a preamble, and with scoring ON it is worse than wrong: an
+    # unrelated procedure riding a clean turn would be recorded as a FALSE
+    # SUCCESS. Scoring therefore EXPECTS this ON; enabling score without it
+    # manufactures evidence. Default false = byte-identical pre-2026-12-12
+    # behaviour. ROLLBACK: false. FAILURE: a useful but off-signature procedure
+    # is no longer injected - injection goes quieter, never wrong.
+    playbook_inject_require_match: bool = False
+
     # --- agent trace payloads (2026-11-23) --------------------------------
     # agent_traces records WHAT the agent did and WHAT IT COST, never WHAT IT
     # SAW: no arguments, no results, no outcome. Without payloads there is no

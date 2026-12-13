@@ -173,6 +173,18 @@
         </label>
       </div>
     </div>
+    <div class="sched-row" id="c-sched-wrap">
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer;margin:0">
+        <input type="checkbox" id="c-sched" style="width:auto">
+        <span>Schedule for later — queue this benchmark now and start it at a date and time you pick
+          (for example a quiet window, so other users are not contending with the run)</span>
+      </label>
+      <div id="c-sched-row" style="display:none;margin-top:10px">
+        <label for="c-sched-at">Start at — <span class="mono">your local time</span></label>
+        <input id="c-sched-at" type="datetime-local" step="60">
+        <div id="c-sched-hint" class="sched-hint"></div>
+      </div>
+    </div>
     <div style="margin-top:14px">
       <button id="c-go">Launch benchmark</button>
       <span id="c-msg" class="muted" style="margin-left:8px"></span>
@@ -204,6 +216,17 @@
   // optional enhancement — a browser-cached stale shared.js must not brick the
   // page init (that took the launch button down with it once)
   if (MB.wireLogFullscreen) MB.wireLogFullscreen("c-run");
+  var fmtWhen = MB.fmtWhen || function (iso) { return String(iso || ""); };
+  var fmtDelta = MB.fmtDelta || function () { return ""; };
+
+  // optional scheduled start (shared widget, same on the endpoint page):
+  // unchecked = launch now, checked = queue for the picked local time
+  var schedule = MB.scheduleField
+    ? MB.scheduleField({ toggle: "c-sched", row: "c-sched-row", input: "c-sched-at", hint: "c-sched-hint" })
+    : null;
+  // a stale cached shared.js leaves no widget: hide the row rather than show a
+  // checkbox that does nothing (the run would simply launch now)
+  if (!schedule) $("c-sched-wrap").style.display = "none";
 
   // searchable combobox over operator-curated targets (free text always allowed)
   var chatTargets = [];
@@ -367,18 +390,30 @@
   }
 
   function badge(status) {
-    var cls = status === "success" ? "ok" : status === "running" ? "run" : status === "cancelled" ? "idle" : "bad";
+    var cls = "bad";
+    if (status === "success") cls = "ok";
+    else if (status === "running") cls = "run";
+    else if (status === "scheduled") cls = "warn";
+    else if (status === "cancelled" || status === "interrupted") cls = "idle";
     return '<span class="badge ' + cls + '">' + MB.esc(status) + "</span>";
   }
 
   function renderRun(d) {
     var view = MB.logView ? MB.logView("c-run") // capture before the poll's innerHTML swap
       : { open: true, expanded: false, atBottom: true, top: 0, apply: function () {} };
+    var scheduled = d.status === "scheduled";
     var html = '<div class="panel"><h2 style="margin-top:0">Run ' + MB.esc(d.run_id) + " " + badge(d.status) + "</h2>";
     html += '<div class="kv">' +
       '<span class="k">endpoint</span><span>' + MB.esc(d.endpoint) + "</span>" +
       '<span class="k">target</span><span class="mono">' + MB.esc(d.target_url) + "</span>" +
-      '<span class="k">started</span><span>' + MB.esc(d.started_utc) + "</span>" +
+      // a run that never started has no start time: show the planned start
+      // (with a countdown while it is still queued)
+      (d.scheduled_for && !d.started_utc
+        ? '<span class="k">scheduled for</span><span>' + MB.esc(fmtWhen(d.scheduled_for)) +
+          (scheduled && new Date(d.scheduled_for) > new Date()
+            ? " — starts in " + MB.esc(fmtDelta(new Date(d.scheduled_for) - Date.now()))
+            : "") + "</span>"
+        : '<span class="k">started</span><span>' + MB.esc(d.started_utc ? fmtWhen(d.started_utc) : "") + "</span>") +
       (d.finished_utc ? '<span class="k">finished</span><span>' + MB.esc(d.finished_utc) + "</span>" : "") +
       (d.exit_code != null ? '<span class="k">exit code</span><span>' + MB.esc(d.exit_code) + "</span>" : "") +
       "</div>";
@@ -393,8 +428,9 @@
       });
       html += "</tbody></table>";
     }
-    if (d.status === "running") {
-      html += '<div style="margin-top:10px"><button id="c-cancel" class="danger">Cancel run</button></div>';
+    if (d.status === "running" || d.status === "scheduled") {
+      html += '<div style="margin-top:10px"><button id="c-cancel" class="danger">' +
+        (d.status === "scheduled" ? "Cancel scheduled run" : "Cancel run") + "</button></div>";
     }
     html += "</div>";
     $("c-run").innerHTML = html;
@@ -410,11 +446,13 @@
     if (!currentRun) return;
     MB.api("/api/runs/" + encodeURIComponent(currentRun)).then(function (d) {
       renderRun(d);
-      if (d.status === "running") {
-        pollTimer = setTimeout(poll, 3000);
-        document.title = "⏳ " + (d.endpoint || "benchmark") + " — HPE Model Benchmarker";
+      if (d.status === "running" || d.status === "scheduled") {
+        // a queued run may be hours away: poll slowly until it actually starts
+        pollTimer = setTimeout(poll, d.status === "scheduled" ? 15000 : 3000);
+        document.title = (d.status === "scheduled" ? "⏰ " : "⏳ ") + (d.endpoint || "benchmark") +
+          " — HPE Model Benchmarker";
       } else {
-        document.title = (d.status === "success" ? "✅ " : "❌ ") + document.title.replace(/^[⏳✅❌] /, "");
+        document.title = (d.status === "success" ? "✅ " : "❌ ") + document.title.replace(/^[⏳⏰✅❌] /, "");
         refreshRecent();
       }
     }).catch(function (e) {
@@ -486,17 +524,22 @@
 
   $("c-go").addEventListener("click", function () {
     var btn = this;
-    btn.disabled = true;
     $("c-msg").textContent = "";
     var target = $("c-target").value.trim();
     if (!target) { $("c-msg").textContent = "a target URL is required"; return; }
-    MB.api("/api/runs", {
-      method: "POST",
-      body: JSON.stringify({ kind: "chat", target: target, params: collect() }),
-    })
+    var schedError = schedule ? schedule.error() : "";
+    if (schedError) { $("c-msg").textContent = schedError; return; }
+    var body = { kind: "chat", target: target, params: collect() };
+    var scheduledAt = schedule ? schedule.payload() : "";
+    if (scheduledAt) body.scheduled_at = scheduledAt;
+    btn.disabled = true;
+    MB.api("/api/runs", { method: "POST", body: JSON.stringify(body) })
       .then(function (d) {
         currentRun = d.run_id;
-        $("c-msg").textContent = "launched " + d.run_id;
+        $("c-msg").textContent = d.status === "scheduled"
+          ? "scheduled " + d.run_id + " to start " + (schedule ? schedule.summary() : "")
+          : "launched " + d.run_id;
+        if (d.status === "scheduled" && schedule) schedule.reset();
         poll();
       })
       .catch(function (e) { $("c-msg").textContent = e.message; })

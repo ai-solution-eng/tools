@@ -554,6 +554,12 @@ can cause in a comment beside it.
   off-signature procedure steers a turn down the wrong path while looking
   authoritative — the cap and the floor are guards, not substitutes for a
   store that matches the traffic served.
+  **Evidence loop closed** (2026-12-12): the injected playbook is scored at turn
+  completion from the DETERMINISTIC agent_eval verdict — never self-graded — via
+  `record_playbook_outcome` (`settings.memory.playbookScore.*`), so its counters
+  finally accumulate from real turns; and on G2 injection is require-match
+  (`requireMatch: true`): a procedure that did not lexically match the task is
+  not injected, so the scorer can never manufacture false success evidence.
 - **Agent trace payloads** (`settings.tracing.tracePayload.*` →
   `PCAI_LLM_TRACE_PAYLOAD_*`) add what the agent SAW — tool arguments and
   results — to what `agent_traces` already records (what it did and what it

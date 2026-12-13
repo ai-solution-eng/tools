@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from mcp.server.transport_security import TransportSecuritySettings  # lazy at runtime
 
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 UNIVERSAL_API_KEYS_ENV = "MCP_API_KEYS"
 
 UNAUTHORIZED_BODY = b'{"error": "unauthorized: missing or invalid API key"}'

@@ -32,7 +32,7 @@ path answers no-block (FAIL OPEN).
 INJECTION OUTCOMES (2026-11-24): the same recall call also takes an INJECTED
 outcome reporter (the relay binds the gateway's metric helper to it), and
 reports exactly one value from INJECTION_OUTCOMES per attempt - injected,
-empty_recall, timeout, error, no_client or no_task. That keeps the
+empty_recall, no_match, timeout, error, no_client or no_task. That keeps the
 STDLIB-ONLY invariant intact (this module still imports no pcai_llm) while
 making the feature's outcome countable: an enabled-but-silent injection can
 now be told apart from a store outage, a timeout and an empty store.
@@ -681,6 +681,12 @@ RecallPlaybooks = Callable[[str, int], Awaitable[str]]
 # recall timed out invisibly).
 INJECTION_INJECTED = "injected"  # the rendered block reached the system prefix
 INJECTION_EMPTY_RECALL = "empty_recall"  # the store answered, nothing renderable
+# The store answered with records, but NONE of them lexically matched the task
+# and the operator requires a match. Its own label rather than "empty_recall"
+# because the operator action is opposite: the store is healthy and the task
+# is simply new to it, so a rising no_match rate during a rollout means
+# "nothing written for this traffic yet", not "go inspect the memory server".
+INJECTION_NO_MATCH = "no_match"
 INJECTION_TIMEOUT = "timeout"  # the recall exceeded the caller's budget
 INJECTION_ERROR = "error"  # transport/parse fault, or a misconfigured bound
 INJECTION_NO_CLIENT = "no_client"  # no usable memory server (recall is None)
@@ -689,6 +695,7 @@ INJECTION_ALREADY_PRESENT = "already_present"  # the turn already carried a bloc
 INJECTION_OUTCOMES = (
     INJECTION_INJECTED,
     INJECTION_EMPTY_RECALL,
+    INJECTION_NO_MATCH,
     INJECTION_TIMEOUT,
     INJECTION_ERROR,
     INJECTION_NO_CLIENT,
@@ -863,6 +870,71 @@ def _staleness(row: dict, stale_after_days: int, now: float) -> dict[str, Any]:
     return {}
 
 
+# --- require-match filtering (2026-12-12) ---------------------------------
+# WHY THIS EXISTS: the store (mm-rag recall_playbooks) matches candidates by
+# TOKEN OVERLAP against each playbook's task_signature + applies_when, and when
+# NOTHING matches it deliberately falls back to the WHOLE store (ranked by
+# evidence, with a note saying so). That fallback is right for an agent that
+# CALLS the tool and can judge relevance itself - and wrong for a PREAMBLE:
+# it puts a procedure for a different task in the system prompt, where it reads
+# as authoritative. With the evidence loop ON (core.playbook_score) the next
+# clean turn then SCORES that unrelated procedure "success" - manufactured
+# evidence, which is worse than no evidence. So the operator can require a
+# lexical match (playbook_inject_require_match); these helpers apply the
+# STORE'S OWN rule rather than inventing a richer one, because a gateway that
+# matched more generously than the store would re-admit exactly the fallback
+# noise this filter exists to refuse.
+#
+# FAIL OPEN IS INVERTED HERE, ON PURPOSE: every other path in this module
+# answers "no block" on doubt, and so does this one - a record that cannot be
+# matched is not injected and the call reports INJECTION_NO_MATCH. The block is
+# the thing being refused, so "when in doubt, do not inject" is the same
+# posture seen from the other side.
+
+
+def _task_tokens(value: Any) -> set[str]:
+    """The token set the store matches with, EXACTLY (same regex, same floor).
+
+    Mirrors mm-rag mcp_server.recall_playbooks._tokens:
+    re.findall(r"[a-z0-9_]{2,}", str(value or "").lower()). A cross-repo
+    contract, not an implementation detail: same tokens in, same matches out.
+    """
+    return set(re.findall(r"[a-z0-9_]{2,}", str(value or "").lower()))
+
+
+def records_matching(signature: str, records: list[dict]) -> list[dict]:
+    """Records whose task_signature/applies_when share >=1 token with signature.
+
+    Deliberate MIRROR of the store's matching rule (see the section comment):
+    the store builds its haystack as task_signature plus every applies_when
+    entry, tokenises both sides with _task_tokens, and keeps the records whose
+    overlap is non-zero. This keeps exactly those, in the store's order, so the
+    gateway injects what the store would have called a MATCH and never the
+    store's whole-store fallback.
+
+    A record carrying neither field cannot match a non-empty signature and is
+    dropped. An empty signature matches nothing (the caller never gets here: no
+    task signature means no recall). NEVER raises - junk records are skipped,
+    not blamed on the turn.
+    """
+    wanted = _task_tokens(signature)
+    if not wanted:
+        return []
+    matched: list[dict] = []
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        applies = record.get("applies_when")
+        parts: list[str] = [str(record.get("task_signature") or "")]
+        if isinstance(applies, (list, tuple)):
+            parts.extend(str(item) for item in applies)
+        elif applies is not None:
+            parts.append(str(applies))
+        if _task_tokens(" ".join(parts)) & wanted:
+            matched.append(record)
+    return matched
+
+
 def parse_recall_records(
     raw: str,
     *,
@@ -932,6 +1004,10 @@ def parse_recall_records(
             "task_signature": signature[:SIGNATURE_MAX_CHARS],
             "steps": steps,
             "failure_modes": _text_list(row.get("failure_modes")),
+            # The store's SECOND match field (records_matching needs both halves
+            # of the rule it mirrors). It is never rendered, so the injected
+            # block stays byte-identical.
+            "applies_when": _text_list(row.get("applies_when")),
             "success_count": _evidence_count(row.get("success_count")),
             "fail_count": _evidence_count(row.get("fail_count")),
             "score": rate,
@@ -1015,6 +1091,14 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
     return head.rstrip() + TRUNCATION_MARKER
 
 
+# The scoring handle inside a rendered TASK line: " | id: <memory_id>". The
+# id charset is POSITIVE (letters/digits plus the uuid/hex punctuation the store
+# mints), never \S+: a greedy class would swallow whatever follows a clipped id
+# and hand record_playbook_outcome a string no row carries, while a positive
+# class ends exactly where the id ends. extract_playbook_ids requires the line
+# terminator as well, so a fragment cut by max_chars is recognisable.
+_PLAYBOOK_ID_RE = re.compile(r"\| id: ([A-Za-z0-9][A-Za-z0-9._:-]*)")
+
 def _id_label(record: dict) -> str:
     """The scoring handle on a rendered TASK line: " | id: <memory_id>".
 
@@ -1027,6 +1111,49 @@ def _id_label(record: dict) -> str:
     memory_id = _one_line(record.get("memory_id"), MEMORY_ID_MAX_CHARS)
     return " | id: " + memory_id if memory_id else ""
 
+
+def extract_playbook_ids(block: str) -> list[str]:
+    """The memory ids of the playbooks actually RENDERED into `block`, in order.
+
+    THE POINT IS THE FINAL BLOCK, NOT THE CANDIDATE LIST (2026-12-12): a turn
+    is scored on the procedures the model SAW, and render_playbook_block may
+    CUT the block at max_chars - a record past the cut was never in front of
+    the model and must not be scored (scoring it would credit a procedure the
+    model never read). So this parses the rendered text, after every filtering
+    decision, instead of trusting the parsed records.
+    THE BOUNDARY CASE, stated rather than hidden: a cap that cuts a record's STEPS
+    (but not its TASK line) still yields that id, because the TASK line - the task
+    signature this id names - is what the model read. At most one record per block
+    can be in that state (the cut happens once), so the residual is <=1 id, and the
+    signature alone is still a claim about which task class the procedure covers.
+    An earlier draft implied only whole records survive a cut, which is not what
+    the code does.
+
+    Every id must be COMPLETE: truncation can stop mid-handle, so a match whose
+    next character is not the line's newline is a cut id and is skipped rather
+    than handed to record_playbook_outcome (a fragmented id cannot address a
+    store row, and a WRONG id would score someone else's procedure). Ids are
+    bounded to MEMORY_ID_MAX_CHARS (what the renderer itself can emit), deduped
+    in first-seen order, and a non-string block yields []. NEVER raises.
+    """
+    if not isinstance(block, str) or not block:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    try:
+        for match in _PLAYBOOK_ID_RE.finditer(block):
+            # A rendered handle is the LAST field on its line, so a complete id
+            # is followed by the newline. Anything else (end of text, the
+            # truncation marker, another character) is a cut id.
+            if match.end() >= len(block) or block[match.end()] != "\n":
+                continue
+            memory_id = match.group(1)[:MEMORY_ID_MAX_CHARS]
+            if memory_id and memory_id not in seen:
+                seen.add(memory_id)
+                found.append(memory_id)
+    except Exception:  # pragma: no cover - defensive: never raise
+        return []
+    return found
 
 def _evidence_label(record: dict) -> str:
     """The compact evidence suffix on a rendered playbook TASK line."""
@@ -1086,7 +1213,9 @@ async def recall_playbook_block(
     timeout_ms: int = 800,
     request_id: str = "",
     stale_after_days: int | None = None,
+    require_match: bool = False,
     on_outcome: InjectionOutcome | None = None,
+    ids_out: list[str] | None = None,
 ) -> str:
     """The rendered pre-task block for one turn; "" on ANY failure (FAIL OPEN).
 
@@ -1103,11 +1232,26 @@ async def recall_playbook_block(
     stdlib-only and importable without pcai_llm. The relay binds it from
     settings.playbook_stale_after_days.
 
+    require_match (2026-12-12) is the operator gate against the store's
+    whole-store fallback: when true, a record survives only if it lexically
+    matched the task signature (records_matching). A response whose records ALL
+    fail that test answers "" and reports INJECTION_NO_MATCH - the store is
+    healthy, the task is just new to it. This exists because the injected block
+    is SCORED (core.playbook_score): an unrelated procedure riding a clean turn
+    would be recorded as a false SUCCESS. False => byte-identical to the
+    pre-2026-12-12 behaviour (the store's fallback is injected as before).
+
+    ids_out (optional) is the RENDERED-ID out-param: extended with the memory
+    ids of the records that actually survived into the block (extract_playbook_ids
+    over the FINAL, possibly truncated text), in render order. Never the parsed
+    candidates: a record cut at max_chars was not seen by the model and must not
+    be scored. None => nothing is written (the pre-2026-12-12 behaviour).
+
     on_outcome (optional) is the OUTCOME REPORTER: exactly one call per
     invocation with a value from INJECTION_OUTCOMES, so the relay can count
-    injected vs empty_recall vs timeout vs error without this module importing
-    the metrics layer. A reporter fault is swallowed (FAIL OPEN applies to
-    observability too).
+    injected vs empty_recall vs no_match vs timeout vs error without this module
+    importing the metrics layer. A reporter fault is swallowed (FAIL OPEN applies
+    to observability too).
     """
     try:
         wanted = int(k)
@@ -1156,7 +1300,36 @@ async def recall_playbook_block(
         _report_injection(on_outcome, INJECTION_ERROR)
         return ""
     records = parse_recall_records(raw, min_success_rate=floor, k=wanted, stale_after_days=stale_days)
+    if require_match:
+        # The store's no-match answer is its WHOLE STORE, ranked by evidence
+        # (mm-rag recall_playbooks' documented fallback). Injecting that is how
+        # an unrelated procedure reaches the preamble and then gets scored
+        # against this turn's verdict, so a requiring operator gets no block
+        # instead. Reported as its own outcome: the store is fine, the task is
+        # new to it (see INJECTION_NO_MATCH).
+        records = records_matching(signature, records)
+        if not records:
+            _report_injection(on_outcome, INJECTION_NO_MATCH)
+            return ""
     block = render_playbook_block(records, max_chars=cap)
+    if block and ids_out is not None:
+        # RENDERED ids, never the candidate list: the cap may have cut whole
+        # records out of the block, and only what the model saw may be scored.
+        #
+        # STALE RECORDS ARE EXCLUDED BY RECORD, NOT BY PARSING [stale] OUT OF THE
+        # LINE (2026-12-12): a stale record still renders a TASK line (its steps
+        # are WITHHELD and the line says [stale] so an operator can see what was
+        # suppressed), which means its id IS in the text while the procedure was
+        # NOT injected. The renderer happens to print [stale] right AFTER the id,
+        # so extract_playbook_ids' line-terminator rule already rejects those
+        # handles - this record-level filter is the guard that does not depend on
+        # that formatting coincidence. Scoring it would credit evidence to a procedure the model
+        # could not follow - and one that was withheld for being too old to
+        # trust, i.e. exactly the record whose counters must not move.
+        withheld = {str(record.get("memory_id") or "") for record in records if record.get("stale")}
+        ids_out.extend(
+            memory_id for memory_id in extract_playbook_ids(block) if memory_id not in withheld
+        )
     # ONE report per attempt, on the way out: "injected" means the block is
     # about to reach the model's system prefix; "empty_recall" means the store
     # answered but nothing was renderable (empty, filtered by the success-rate

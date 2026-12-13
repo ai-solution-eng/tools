@@ -17,7 +17,7 @@ import logging
 from typing import Any
 
 from pcai_llm.config import settings
-from pcai_llm.core import playbook, toolrelay
+from pcai_llm.core import playbook, playbook_score, toolrelay
 
 RECORD: dict[str, Any] = {
     "memory_id": "m1",
@@ -354,6 +354,7 @@ def _drive_relay(
     model: list[dict] | None = None,
     grants: set[tuple[str, str]] | None = None,
     exec_results: list[tuple[bool, Any]] | None = None,
+    catalog: list[dict] | None = None,
     **kwargs: Any,
 ) -> str:
     """Drive the PRODUCTION relay loop with a scripted model stream.
@@ -403,7 +404,7 @@ def _drive_relay(
             async for chunk in toolrelay.relay_stream(
                 messages,
                 grants or set(),
-                [],
+                catalog or [],
                 stream_once,
                 execute,
                 "rid",
@@ -577,3 +578,323 @@ def test_recall_client_reads_an_mcp_error_as_no_recall(monkeypatch: Any) -> None
     recall = asyncio.run(toolrelay._playbook_recall_client(None))
     assert recall is not None
     assert asyncio.run(recall("recover a stuck pod", 2)) == ""
+
+
+# ---------------------------------------------------------------------------
+# require-match: never inject the store's whole-store fallback (2026-12-12)
+# ---------------------------------------------------------------------------
+# The evidence loop SCORES what this block carries. The store answers a task it
+# has nothing for with its WHOLE STORE (ranked by evidence, with a note saying
+# so) - correct for an agent that asked, WRONG in a preamble: an unrelated
+# procedure + a clean turn = FALSE SUCCESS evidence. require_match applies the
+# store's own token rule and refuses that fallback.
+
+OTHER_RECORD: dict[str, Any] = {
+    "memory_id": "m2",
+    "playbook_key": "k2",
+    "task_signature": "rotate a database password",
+    "applies_when": ["a credential expired"],
+    "steps": ["rotate the secret in the vault", "restart every consumer"],
+    "failure_modes": [],
+    "success_count": 1,
+    "fail_count": 0,
+    "score": 2 / 3,
+}
+
+
+def test_task_tokens_mirror_the_store_tokenisation() -> None:
+    """Same regex, same 2-char floor as mm-rag recall_playbooks._tokens."""
+    assert playbook._task_tokens("Recover-a STUCK pod! v2") == {"recover", "stuck", "pod", "v2"}
+    assert playbook._task_tokens(None) == set()  # type: ignore[arg-type]
+
+
+def test_records_matching_keeps_only_a_real_token_overlap() -> None:
+    records = playbook.parse_recall_records(_envelope([RECORD, OTHER_RECORD]), k=5)
+    matched = playbook.records_matching(TASK, records)
+    assert [r["memory_id"] for r in matched] == ["m1"]
+    assert playbook.records_matching("an unrelated quantum task", records) == []
+    assert playbook.records_matching("", records) == [], "no signature never matches"
+
+
+def test_records_matching_reads_applies_when_too() -> None:
+    """The store matches task_signature + applies_when; a playbook whose signature
+    says nothing but whose PRECONDITION names the task is still a match."""
+    record = {**RECORD, "task_signature": "handle the incident", "applies_when": ["a pod is Terminating"]}
+    parsed = playbook.parse_recall_records(_envelope([record]))
+    assert "pod" not in record["task_signature"]
+    assert playbook.records_matching(TASK, parsed)
+
+
+def test_require_match_refuses_the_whole_store_fallback() -> None:
+    """The store answered (records exist), nothing matched, require_match is on:
+    no block, and the outcome is the DISTINCT no_match (the store is healthy)."""
+    outcomes: list[str] = []
+    block = asyncio.run(
+        playbook.recall_playbook_block(
+            TASK, recall=_Recall(_envelope([OTHER_RECORD])), require_match=True, on_outcome=outcomes.append
+        )
+    )
+    assert block == ""
+    assert outcomes == [playbook.INJECTION_NO_MATCH]
+    # ... and the same response IS injected when the operator does not require a match
+    fallback = asyncio.run(playbook.recall_playbook_block(TASK, recall=_Recall(_envelope([OTHER_RECORD]))))
+    assert "rotate a database password" in fallback
+
+
+def test_require_match_still_renders_the_matching_records() -> None:
+    outcomes: list[str] = []
+    block = asyncio.run(
+        playbook.recall_playbook_block(
+            TASK,
+            recall=_Recall(_envelope([RECORD, OTHER_RECORD])),
+            require_match=True,
+            on_outcome=outcomes.append,
+        )
+    )
+    assert "recover a stuck pod" in block
+    assert "rotate a database password" not in block, "the off-signature record was injected"
+    assert outcomes == [playbook.INJECTION_INJECTED], "one outcome per attempt"
+
+
+# ---------------------------------------------------------------------------
+# rendered-id extraction: score what the model SAW, not what was fetched
+# ---------------------------------------------------------------------------
+
+
+def test_extract_playbook_ids_reads_the_rendered_task_lines() -> None:
+    assert playbook.extract_playbook_ids(_block()) == ["m1"]
+
+
+def test_extract_playbook_ids_ignores_a_truncated_partial_id() -> None:
+    """max_chars can cut mid-handle; a fragment cannot address a store row and a
+    WRONG id would score someone else's procedure, so it is skipped."""
+    block = _block()
+    cut = block.index("| id: m1") + len("| id: m")
+    assert block[cut - 1] == "m", "the cut landed inside the id"
+    assert playbook.extract_playbook_ids(block[:cut]) == []
+    assert playbook.extract_playbook_ids(block) == ["m1"], "the full block still parses"
+
+
+def test_extract_playbook_ids_dedupes_and_preserves_order() -> None:
+    block = (
+        "## Recalled playbooks\n"
+        "- TASK: first | id: m1\n"
+        "- TASK: second | id: m2\n"
+        "- TASK: first again | id: m1\n"
+    )
+    assert playbook.extract_playbook_ids(block) == ["m1", "m2"]
+    assert playbook.extract_playbook_ids("") == []
+    assert playbook.extract_playbook_ids(None) == []  # type: ignore[arg-type]
+    assert playbook.extract_playbook_ids("- TASK: dangling | id: \n") == []
+
+
+def test_ids_follow_the_FINAL_block_not_the_candidate_list() -> None:
+    """WHY THE IDS COME FROM THE RENDERED TEXT: the char cap can cut whole records
+    out of the block; scoring those would credit a procedure the model never saw."""
+    rows = [
+        {**RECORD, "playbook_key": "k" + str(i), "memory_id": "m" + str(i), "task_signature": "recover a stuck pod " + str(i)}
+        for i in range(6)
+    ]
+    ids: list[str] = []
+    block = asyncio.run(
+        playbook.recall_playbook_block(TASK, recall=_Recall(_envelope(rows)), k=6, max_chars=260, ids_out=ids)
+    )
+    assert playbook.TRUNCATION_MARKER in block
+    assert ids, "at least the first record must survive a 200-char cap"
+    assert ids == playbook.extract_playbook_ids(block), "ids must be the RENDERED ids"
+    assert len(ids) < len(rows), "the cap did not cut any record out of this block (test is blind)"
+
+
+# ---------------------------------------------------------------------------
+# the relay seam + the loop: ids, thread, handback marker
+# ---------------------------------------------------------------------------
+
+
+def _seam_ids(monkeypatch: Any, records: list[dict], **overrides: Any) -> tuple[str, list[str]]:
+    """Run the relay seam with the feature ON; return (prefix, rendered ids)."""
+    monkeypatch.setattr(settings, "playbook_inject_enabled", True)
+    for name, value in overrides.items():
+        monkeypatch.setattr(settings, name, value)
+    recall = _Recall(_envelope(records))
+
+    async def _client(_key_id: Any) -> Any:
+        return recall
+
+    monkeypatch.setattr(toolrelay, "_playbook_recall_client", _client)
+    ids: list[str] = []
+    out = asyncio.run(
+        toolrelay._with_playbook_block(
+            "AGENT PROMPT\n",
+            [{"role": "user", "content": TASK}],
+            request_id="rid",
+            key_id=None,
+            ids_out=ids,
+        )
+    )
+    return out, ids
+
+
+def test_relay_seam_publishes_the_rendered_ids(monkeypatch: Any) -> None:
+    out, ids = _seam_ids(monkeypatch, [RECORD, OTHER_RECORD])
+    assert out.startswith("AGENT PROMPT\n" + playbook.PLAYBOOK_BLOCK_HEADER)
+    assert ids == ["m1", "m2"], "every rendered record's id, in block order"
+
+
+def test_relay_seam_wires_the_require_match_knob(monkeypatch: Any) -> None:
+    """The operator knob must reach core.playbook, and an all-fallback response
+    must leave the prefix untouched AND publish no ids (nothing was rendered)."""
+    out, ids = _seam_ids(monkeypatch, [OTHER_RECORD], playbook_inject_require_match=True)
+    assert out == "AGENT PROMPT\n"
+    assert ids == []
+    # Off (the shipped default) the same response is injected - byte-identical
+    # to the pre-2026-12-12 behaviour.
+    out_off, ids_off = _seam_ids(monkeypatch, [OTHER_RECORD], playbook_inject_require_match=False)
+    assert "rotate a database password" in out_off
+    assert ids_off == ["m2"]
+
+
+def test_relay_publishes_the_thread_fingerprint(monkeypatch: Any) -> None:
+    """ONE fingerprint, computed once in the relay: the dedupe key must be the
+    SAME stable thread the traces group by, never a second one derived later."""
+    monkeypatch.setattr(settings, "playbook_inject_enabled", False)
+    messages = [{"role": "user", "content": TASK}]
+    threads: list[str] = []
+    _drive_relay(messages, [], thread_id_out=threads)
+    assert threads == [toolrelay._thread_key(messages, None)]
+    assert threads[0], "a user message yields a real fingerprint"
+
+
+def test_relay_leaves_the_handback_marker_empty_on_a_normal_turn(monkeypatch: Any) -> None:
+    """Empty == "this request terminated normally" is the scorer's permission to
+    score; a normal turn must never set it."""
+    monkeypatch.setattr(settings, "playbook_inject_enabled", False)
+    handbacks: list[bool] = []
+    _drive_relay([{"role": "user", "content": TASK}], [], handback_out=handbacks)
+    assert handbacks == []
+
+
+def test_relay_marks_a_pure_client_handback(monkeypatch: Any) -> None:
+    """A client handback is NOT the turn (the client executes and replays): the
+    marker is what stops the scorer from recording success for work not yet done."""
+    monkeypatch.setattr(settings, "playbook_inject_enabled", False)
+    client_tools = [{"type": "function", "function": {"name": "run_code", "parameters": {"type": "object"}}}]
+    model = [
+        {
+            "content": None,
+            "tool_calls": [{"id": "c1", "function": {"name": "run_code", "arguments": "{}"}}],
+        }
+    ]
+    handbacks: list[bool] = []
+    seen: list[list[dict]] = []
+    _drive_relay(
+        [{"role": "user", "content": TASK}],
+        seen,
+        model=model,
+        client_tools=client_tools,
+        handback_out=handbacks,
+    )
+    assert handbacks == [True]
+
+
+def test_relay_marks_a_mixed_batch_handback(monkeypatch: Any) -> None:
+    """The second handback terminal (client + cloud calls in one batch) must mark
+    the request too, or that request would be scored as a terminal turn."""
+    monkeypatch.setattr(settings, "playbook_inject_enabled", False)
+    client_tools = [{"type": "function", "function": {"name": "run_code", "parameters": {"type": "object"}}}]
+    catalog = [{"server": "logsearch", "tool": "search_logs", "description": "search"}]
+    model = [
+        {
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "function": {"name": "run_code", "arguments": "{}"}},
+                {"id": "c2", "function": {"name": "logsearch__search_logs", "arguments": "{}"}},
+            ],
+        }
+    ]
+    handbacks: list[bool] = []
+    seen: list[list[dict]] = []
+    text = _drive_relay(
+        [{"role": "user", "content": TASK}],
+        seen,
+        model=model,
+        grants={("logsearch", "search_logs")},
+        catalog=catalog,
+        client_tools=client_tools,
+        exec_results=[(True, {"hits": 1})],
+        handback_out=handbacks,
+    )
+    assert "handback" in text
+    # BRANCH PROVER: the mixed terminal is the one under test. It is the only one
+    # that emits the consolidated iteration event (the pure-client terminal has no
+    # in-cluster results to summarise), so this assertion fails if the scenario
+    # drifts onto the pure-client path and leaves the mixed append untested.
+    assert '"event": "iteration"' in text
+    assert handbacks == [True]
+
+
+# ---------------------------------------------------------------------------
+# the mm-rag outcome binder: same credential path as recall, no second client
+# ---------------------------------------------------------------------------
+
+
+def test_score_client_uses_the_distiller_mcp_path(monkeypatch: Any) -> None:
+    calls: dict[str, Any] = {}
+    _patch_mcp_path(monkeypatch, calls, text='{"status": "recorded"}')
+    score = asyncio.run(toolrelay._playbook_score_client(None))
+    assert score is not None
+    note = "auto: agent_eval clean (request=rid)"
+    text = asyncio.run(score("m1", "success", note))
+    assert text == '{"status": "recorded"}'
+    assert calls["server"] == settings.distiller_memory_server
+    assert calls["url"] == "http://mm-rag.test/mcp"
+    assert calls["headers"] == {"X-API-Key": "k"}
+    assert calls["tool"] == playbook_score.SCORE_TOOL_DEFAULT
+    assert calls["arguments"] == {"memory_id": "m1", "outcome": "success", "note": note}
+    assert calls["timeout_s"] == settings.playbook_score_timeout_ms / 1000.0
+
+
+def test_score_client_is_none_when_the_memory_server_is_absent(monkeypatch: Any) -> None:
+    from pcai_llm.core import enroll_memory
+
+    async def _resolve(_server_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(enroll_memory, "resolve_memory_server", _resolve)
+    assert asyncio.run(toolrelay._playbook_score_client(None)) is None
+
+
+def test_score_client_reads_an_mcp_error_as_a_failed_write(monkeypatch: Any) -> None:
+    """The binder collapses every failure to ""; core.playbook_score treats falsy
+    text as a failed write, so the MCP error protocol never crosses that boundary."""
+    calls: dict[str, Any] = {}
+    _patch_mcp_path(monkeypatch, calls, text="refused", is_error=True)
+    score = asyncio.run(toolrelay._playbook_score_client(None))
+    assert score is not None
+    assert asyncio.run(score("m1", "fail", "note")) == ""
+
+
+def test_a_stale_record_renders_but_is_never_published_for_scoring() -> None:
+    """A stale record still renders a TASK line - steps WITHHELD, line marked
+    [stale], so an operator can see what was suppressed - which means its id IS in
+    the block while the procedure was NOT injected. Publishing it would let the
+    evidence loop score the one record the store deliberately withholds for being
+    too old to trust: the model never saw the steps, and a clean turn would then
+    credit a procedure it could not have followed."""
+    stale_row = {**RECORD, "memory_id": "aged", "memory_ts": 1_600_000_000}  # 2020: far past any limit
+    fresh_row = {**RECORD, "memory_id": "fresh"}
+    ids: list[str] = []
+    block = asyncio.run(
+        playbook.recall_playbook_block(
+            TASK,
+            recall=_Recall(_envelope([fresh_row, stale_row])),
+            k=4,
+            stale_after_days=90,
+            ids_out=ids,
+        )
+    )
+    # Operator visibility: the withheld record is still SHOWN, with its id.
+    assert "id: aged" in block, "the stale handle must still render - if it does not, this test is blind"
+    # ...but it is not published for scoring. The renderer puts [stale] AFTER the
+    # id, so the line-terminator rule already rejects that handle; the record-level
+    # filter is what keeps this true if the rendering order ever changes.
+    assert ids == ["fresh"], "a stale record's steps were withheld, so it must never be scored"

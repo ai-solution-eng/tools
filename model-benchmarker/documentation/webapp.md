@@ -7,8 +7,8 @@ API-key-gated benchmark launcher pages, a public results page, and the
 | Page | Path | Access | What it does |
 |---|---|---|---|
 | **LLM memory estimator** (the default page) | / | public | Deterministic fit / KV-token / concurrency math from a model's config.json + your serving parameters. The same math as the memory-estimate CLI. |
-| **Chat benchmark** | /benchmark/chat | API key | Fire benchmark_chat (TTFT / tokens-s / ITL / TPOT / goodput) at an OpenAI-compatible endpoint -- closed- or open-loop. |
-| **Endpoint benchmark** | /benchmark/endpoint | API key | Fire endpoint_benchmarker (any REST endpoint or MCP server, sweeps, GPU scaling curve) at a validated target. |
+| **Chat benchmark** | /benchmark/chat | API key | Fire benchmark_chat (TTFT / tokens-s / ITL / TPOT / goodput) at an OpenAI-compatible endpoint -- closed- or open-loop; now, or **scheduled** for a named date/time. |
+| **Endpoint benchmark** | /benchmark/endpoint | API key | Fire endpoint_benchmarker (any REST endpoint or MCP server, sweeps, GPU scaling curve) at a validated target; now, or **scheduled** for a named date/time. |
 | **Results** | /results | public | Every run on the PVC + the committed library, the compare flow and the atom browser (measurement store). |
 | **Unlock** | /unlock | public | The key form browsers use once; stores the key in the mb-key cookie. |
 
@@ -251,7 +251,8 @@ auto-generated one) protects exactly the surface that *starts or mutates*
 work:
 
 - **Gated:** the launcher pages (`/benchmark/chat`, `/benchmark/endpoint`);
-  `POST /api/runs` (launch); `POST /api/runs/{id}/cancel`; `GET /api/targets`
+  `POST /api/runs` (launch, immediate or scheduled); `POST /api/runs/{id}/cancel`;
+  `GET /api/targets`
   (the launch-advice catalog); `POST /api/models` (the chat page's model-list
   probe -- same trust as a launch); `POST /api/results/hidden` (hiding
   entries changes the shared page for every viewer).
@@ -299,6 +300,62 @@ Different endpoints can run in parallel, up to
 BENCH_MAX_CONCURRENT_RUNS (default 2). A deployment-wide cap
 (BENCH_MAX_RUN_SECONDS, default 7200 s) hard-stops runaway runs.
 
+## Scheduling a run for later
+
+A benchmark is a load generator, so running one on top of somebody else's
+traffic spoils both parties' numbers. Both launcher pages therefore take an
+optional start time: tick **Schedule for later**, pick a date and time, and
+press Launch. The input is in *your browser's* local time (the line
+underneath shows the current time on that same clock next to its UTC
+equivalent, so "02:00 my time or the cluster's?" is answerable at a
+glance); the page sends it to the server as ISO-8601 UTC. The run is
+accepted immediately, shows up as **scheduled** (amber) in the results list
+and the launcher's run panel, and starts by itself at that time. The
+run panel's Cancel button cancels it while it is still queued.
+
+API: `POST /api/runs` takes a top-level `scheduled_at` (next to `kind`,
+`target`, `params`) -- ISO-8601 **with an offset or a trailing `Z`**. A
+naive timestamp is refused rather than reinterpreted in the server's
+timezone, the instant must be in the future, and the horizon is 30 days;
+anything else answers 400 with the reason. The response is the usual 202
+with `"status": "scheduled"` plus the stored `scheduled_for`.
+`GET /api/runs/{id}` carries `scheduled_for` and `created_utc` (when the
+launch was accepted); the public results index carries `scheduled_for` too,
+so a queued run is visible -- and cancellable -- to everyone looking at
+/results. At most 100 starts can be queued at once (`MAX_SCHEDULED`, in
+runner.py); beyond that a launch is refused with 429 rather than letting
+the queue grow without bound.
+
+Behaviour worth knowing:
+
+- **A future start reserves nothing.** The target stays available to
+  immediate launches and to other scheduled runs; the single-flight and
+  concurrency admission is re-run when the time comes, so two runs due at
+  the same moment on one endpoint never overlap (the second waits).
+- **A busy target is waited for inside a grace window**
+  (`BENCH_SCHEDULE_GRACE_SECONDS`, default 900 s) instead of failing at
+  02:00 because another run is still in flight. When the window closes the
+  run is marked `failed` and the reason ("target ... is still busy with run
+  ...") is written into its own `run.log` -- visible in the run panel and
+  on /results. A queued run logs a line when it is accepted (and another if
+  it is cancelled or never starts); once the run really runs, the bench
+  CLI's own log replaces that file.
+- **Everything a launch can get wrong is validated at request time**, not at
+  start time: target, params, argv and the resume source are checked when
+  you press Launch, so a scheduled launch that would fail is rejected while
+  you are still looking at the form.
+- **The grace window is wall-clock** (a start time is a wall-clock instant),
+  so a large system-clock step can fail a waiting run early or delay one;
+  the run deadline itself is monotonic once it starts.
+- **The queue lives in the app pod, not on the PVC.** A pending launch holds
+  argv and environment, which can carry the endpoint API key, so it is
+  deliberately never written to disk: an app restart before the start time
+  marks the run `interrupted` (with a line in its log) instead of starting a
+  subprocess hours later. Schedule inside normal pod uptime; re-launch after
+  an upgrade, and keep `replicaCount: 1` (a queued run belongs to the pod
+  that accepted it). The waiter thread exists only while something is
+  queued.
+
 ## Prometheus telemetry (the scaling curve)
 
 bench.prometheusUrl is operator-configured (the browser never picks the
@@ -318,15 +375,16 @@ window -- the hosted-trial scaling curve -- exactly as the CLI's --prom-url.
 | security.existingSecret | Your Secret holding BENCH_API_KEYS (recommended). |
 | security.apiKey | Inline seed for the auto-managed release Secret (first install). |
 | persistence.* | Run-artifact PVC (kept on release delete: resource-policy: keep). |
-| extraEnv | Pass-through: BENCH_MAX_CONCURRENT_RUNS, BENCH_MAX_RUN_SECONDS. |
+| extraEnv | Pass-through: BENCH_MAX_CONCURRENT_RUNS, BENCH_MAX_RUN_SECONDS, BENCH_SCHEDULE_GRACE_SECONDS. |
 | proxy.http/.https/.noProxy | Per-key corporate-proxy wiring for the estimator's outbound fetches — only `.noProxy` (no_proxy/NO_PROXY) and `.https` (https_proxy/HTTPS_PROXY + http_proxy/HTTP_PROXY) render; `.http` is not read by the chart (drift, flagged in the wave report). Each key injected only when non-empty; `proxy: {}` = direct egress, nothing rendered. |
 
 ## Runs and artifacts
 
 Every run writes to <persistence.mountPath>/runs/<run-id>/:
 
-- run_meta.json -- status/params (redacted); the registry re-reads these on
-  pod restart, so history survives updates;
+- run_meta.json -- status/params (redacted), plus `created_utc` and (for a
+  scheduled launch) `scheduled_for`; the registry re-reads these on pod
+  restart, so history survives updates;
 - run.log -- the CLI's full log (streamed as a tail in the UI);
 - chat: report.md -- the results-tree artifact;
 - endpoint: run.json, run.csv, report.md, report.html.
@@ -338,12 +396,17 @@ their parameters, settle delays between runs, stop-on-failure) against the
 web app's API with its own key (MB_API_KEY) -- the scripted version of
 "run the whole capacity suite overnight" without a browser. Each plan
 step is exactly what a browser launch would do: same gating, same
-one-endpoint-at-a-time rules, same artifacts.
+one-endpoint-at-a-time rules, same artifacts. A step may also carry
+`"scheduled_at"` (ISO-8601 with an offset): the app queues that run instead
+of starting it, and the sequencer keeps polling until the run is terminal,
+so the plan's own sequencing is unchanged.
 
 ## Honest boundaries
 
-- The webapp starts runs; it is not a job scheduler. A killed pod marks its
-  in-flight runs "interrupted" on restart.
+- The webapp starts runs; it is not a job scheduler. A scheduled start is a
+  timer in the app pod (no durable queue, no cron): a restart before the
+  start time marks the queued run "interrupted". A killed pod likewise marks
+  its in-flight runs "interrupted" on restart.
 - Chat benchmarks have no GPU-telemetry join (the CLI doesn't either -- yet;
   roadmap item 2 fuses the engines).
 - The registry's single-flight guarantee is per-pod-state: with

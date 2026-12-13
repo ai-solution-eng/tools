@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-benchmarker"
-version = "1.2.3"
+version = "1.3.1"
 description = "PCAI model benchmarking app: universal endpoint load benchmarker (REST/MCP + GPU scaling curves), chat streaming benchmarker (TTFT / tokens-per-second), deterministic memory estimation, and a deployable web app (memory estimator + API-key-gated benchmark launchers)."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,7 +27,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
-    "aiohttp>=3.9",
+    # trivy CVE-2024-23334 (aiohttp static-file handler path traversal); fixed in 3.9.4.
+    "aiohttp>=3.9.4",
     "uvicorn>=0.30",
     "ruff",
     "mypy",

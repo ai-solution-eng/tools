@@ -1,0 +1,39 @@
+# AEGIS scan scope for PCAI LLM GATEWAY (pcai-llm-gateway) - read by every AEGIS walker,
+# engine and reviewer (aegis core/ignore.py) from the root of the tree being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment says why.
+#
+# Deliberately IN scope: src/, tests/, helm templates and values-examples, scripts/,
+# and every dependency manifest and lockfile - the SCA prong reads those.
+# Pre-existing caveat, NOT this file's doing: the image-oriented .dockerignore hides
+# tests/, documentation/ and the fleet-shared tooling from every scan (288 archived
+# files, 215 of them code/config). That is a coverage GAP to fix in .dockerignore,
+# not to widen here - .dockerignore is read AFTER this file, so a '!' here loses.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific deployment values: helm/local/ holds the per-site credential
+# files - secrets.alaris.yaml carries the real Postgres password (and the admin key)
+# in Kubernetes Secrets, and README.md: 'helm/local/README.md (site-local, gitignored)
+# | Where per-site credentials-bearing values live (never packaged; not in a clone by
+# design)'. .gitignore, helm/.helmignore and the scan config each guard helm*/local/
+# on their own; the 2026-12-10 scan (created without .gitignore) read
+# helm/local/secrets.alaris.yaml and recorded that password as SECRET-010 (masked).
+# Deliberate restatement, per the fleet convention: the boundary then travels with the
+# repo instead of depending on how the scan was created. All 7 files here are also
+# .gitignore'd, so on today's spec this rule is belt-and-braces, not new coverage.
+helm*/local/
+
+# Not source: a stale untracked 2026-12-02 backup copy of shipped code
+# (src/pcai_llm/core/playbook.py is 1166 lines, the .bak is 1146), imported by nothing
+# and shipped nowhere (docker/Dockerfile COPYs only src/, README.md, pyproject.toml and
+# docker/requirements.lock), yet it would duplicate every playbook.py finding onto a
+# dead file. Covered by neither ignore input, and tar keeps it because
+# DEFAULT_EXCLUDES' '*.bak' does not match a '.bak-<timestamp>' suffix.
+src/pcai_llm/core/playbook.py.bak-*

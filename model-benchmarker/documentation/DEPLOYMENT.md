@@ -231,6 +231,7 @@ Secrets are configured. What each variable does in the app:
 | `BENCH_PROM_URL` | ConfigMap ← `bench.prometheusUrl` (only when non-empty) | The GPU-join Prometheus URL (operator-fixed; the user picks only the label selector) |
 | `BENCH_MAX_CONCURRENT_RUNS` | `extraEnv` (default 2) | Deployment-wide cap on in-flight benchmark runs (429 beyond it) |
 | `BENCH_MAX_RUN_SECONDS` | `extraEnv` (default 7200) | Hard stop for a single run |
+| `BENCH_SCHEDULE_GRACE_SECONDS` | `extraEnv` (default 900) | How long a **scheduled** run keeps waiting for a busy target before it gives up (the reason lands in its log) |
 | `BENCH_CATALOG_PATH` | `extraEnv` | Override the seed-catalog location (default: env → repo discovery → image snapshot) |
 | `HF_TOKEN` | `extraEnv` | HuggingFace token for `config.json` fetches of gated model repos |
 | `http_proxy`/…/`no_proxy` | ConfigMap ← `proxy.*` (per-key) | Egress proxying |

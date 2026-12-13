@@ -9,7 +9,8 @@ Surfaces:
 * POST /api/estimate       memory-estimate JSON API backing the default page
 * GET /api/endpoints       the operator-configured endpoint allowlist (gated)
 * POST /api/models         model ids an endpoint advertises (gated; chat page dropdown)
-* POST /api/runs           launch a benchmark (gated) -- one per endpoint
+* POST /api/runs           launch a benchmark now or at a named future time
+                           (gated, "scheduled_at") -- one per endpoint
 * GET /api/runs            run history (gated)
 * GET /api/runs/{id}       status + log tail + artifacts (gated)
 * POST /api/runs/{id}/cancel  (gated)
@@ -22,6 +23,8 @@ constant-time, and are RE-READ PER REQUEST so a Secret rotation reaches a
 running pod without a restart. No keys configured -> benchmark routes stay
 gated-OPEN with a loud startup warning (local development mode) -- the chart
 wires the Secret unconditionally so shared deployments never start open.
+BENCH_REQUIRE_AUTH (1/true/yes/on) flips that default fail-closed: when no
+keys are configured, create_app() refuses to start instead of serving open.
 
 The benchmark HTML pages are part of the protected surface: a browser without
 the key gets the fleet's 401 on the page fetch itself; the page then asks for
@@ -76,13 +79,58 @@ from .runner import BenchError, BusyEndpointError, MaxRunsError, RunManager, man
 _UI_DIR = Path(__file__).parent / "ui"
 DEFAULT_CONTEXTS = (4096, 16384, 65536, 262144, 1048576)
 AUTH_ENV_NAMES = ("MCP_API_KEYS", "BENCH_API_KEYS")
+REQUIRE_AUTH_ENV = "BENCH_REQUIRE_AUTH"  # truthy (1/true/yes/on) -> refuse to start open
+
+# Conservative response CSP (DAST AEGIS-DAST-001). 'unsafe-inline' is
+# REQUIRED: the UI pages carry inline <script>/<style> blocks, and a strict
+# policy would break every page; 'self' everywhere else keeps the surface
+# tight.
+_SECURITY_CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' 'unsafe-inline'; connect-src 'self'"
+)
+
+# The five headers the DAST finding names (AEGIS-DAST-001), as ASGI byte pairs.
+# Two layers set them: the FastAPI middleware below (app responses) and
+# _GatedApp (the 401/302 the auth gate synthesizes OUTSIDE the app, which no
+# app middleware can decorate). Permissions-Policy is the fifth: a
+# benchmarker uses none of those browser features.
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"content-security-policy", _SECURITY_CSP.encode("ascii")),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+)
+
+
+def _add_security_headers(message: dict) -> dict:
+    """Return *message* (an ASGI ``http.response.start``) carrying every
+    security header it does not already have. Non-start messages pass
+    through untouched; a header a route set itself always wins."""
+    if message.get("type") != "http.response.start":
+        return message
+    headers = list(message.get("headers") or [])
+    present = {k.lower() for k, _ in headers}
+    extra = [(k, v) for k, v in _SECURITY_HEADERS if k not in present]
+    if not extra:
+        return message
+    return {**message, "headers": headers + extra}
 
 MAX_RUN_CONCURRENT = int(os.environ.get(R.MAX_CONCURRENT_ENV) or R.DEFAULT_MAX_CONCURRENT)
 MAX_RUN_SECONDS = float(os.environ.get(R.MAX_RUN_SECONDS_ENV) or R.DEFAULT_RUN_TIMEOUT_S)
+# how long a scheduled run waits for a busy target before it gives up
+MAX_SCHEDULE_GRACE = float(os.environ.get(R.SCHEDULE_GRACE_ENV) or R.DEFAULT_SCHEDULE_GRACE_S)
 
 
 def auth_enabled() -> bool:
     return bool(_mcp_auth.configured_keys(AUTH_ENV_NAMES))
+
+
+def _env_truthy(name: str) -> bool:
+    """A boolean env flag: 1/true/yes/on (case-insensitive) are truthy;
+    anything else -- including unset/empty -- is false."""
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _page(name: str) -> str:
@@ -104,6 +152,7 @@ def _status_payload() -> dict:
         "app": "model-benchmarker",
         "version": __version__,
         "auth_required": auth_enabled(),
+        "require_auth": _env_truthy(REQUIRE_AUTH_ENV),
         "telemetry": bool((os.environ.get(R.PROM_URL_ENV) or "").strip()),
         "max_concurrent_runs": MAX_RUN_CONCURRENT,
         "max_run_seconds": MAX_RUN_SECONDS,
@@ -111,6 +160,17 @@ def _status_payload() -> dict:
 
 
 def create_app(work_dir: str | None = None) -> Any:
+    # Fail-closed switch (AEGIS-LLM-005): BENCH_REQUIRE_AUTH truthy with NO
+    # keys configured -> a keyless deployment is a misconfiguration, not a
+    # dev environment, so refuse to start open. Unset -> today's behavior
+    # (gated-open + the loud warn_if_open below). Checked BEFORE any setup
+    # so a refused start has no side effects.
+    if _env_truthy(REQUIRE_AUTH_ENV) and not auth_enabled():
+        raise RuntimeError(
+            "BENCH_REQUIRE_AUTH is set but no API keys are configured -- refusing to start "
+            "open. Set MCP_API_KEYS or BENCH_API_KEYS (comma-separated, normally from a "
+            "Secret), or unset BENCH_REQUIRE_AUTH to keep the gated-open local-development mode."
+        )
     app = FastAPI(title="ModelBenchmarker", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
     manager: RunManager = manager_from_env(work_dir)
 
@@ -139,6 +199,17 @@ def create_app(work_dir: str | None = None) -> Any:
             response.headers.setdefault("Cache-Control", "public, max-age=300")
         elif request.method == "GET" and response.headers.get("content-type", "").startswith("text/html"):
             response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next: Any) -> Any:
+        """The five security response headers from AEGIS-DAST-001 on every
+        APP response (the auth gate synthesizes its own 401/302 outside this
+        stack -- _GatedApp decorates those with the same table). setdefault:
+        nothing today sets these, but a route that did would win."""
+        response = await call_next(request)
+        for name, value in _SECURITY_HEADERS:
+            response.headers.setdefault(name.decode("ascii"), value.decode("ascii"))
         return response
 
     # ------------------------------------------------------------------ public
@@ -440,6 +511,15 @@ def create_app(work_dir: str | None = None) -> Any:
         params = payload.get("params") or {}
         if not isinstance(params, dict):
             raise HTTPException(status_code=400, detail="params must be an object")
+        # scheduled_at is a LAUNCH property (when the run happens), not one of
+        # the bench CLI flags that params carries. Silently ignoring a stray
+        # entry there would run the benchmark immediately while the caller
+        # believes it was queued -- the one outcome worth refusing loudly.
+        if "scheduled_at" in params:
+            raise HTTPException(
+                status_code=400,
+                detail="scheduled_at is a top-level field of the launch body, not a params entry",
+            )
 
         if kind not in R.KINDS:
             raise HTTPException(status_code=400, detail=f"kind must be one of: {', '.join(R.KINDS)}")
@@ -447,9 +527,27 @@ def create_app(work_dir: str | None = None) -> Any:
             R.validate_target(target_url)
         except R.BenchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        # optional SCHEDULED start: "run this at 02:00" instead of "run now",
+        # so a load run can land in a quiet window. A top-level field (not a
+        # CLI param): it changes WHEN the run happens, not how it measures.
+        scheduled_for = None
+        raw_scheduled = payload.get("scheduled_at")
+        if raw_scheduled is not None and raw_scheduled != "":
+            if not isinstance(raw_scheduled, str):
+                raise HTTPException(status_code=400, detail="scheduled_at must be an ISO-8601 string")
+            try:
+                scheduled_for = R.parse_scheduled_at(raw_scheduled)
+            except R.BenchError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
         try:
             rec = manager.launch(
-                kind, target_url, params, max_concurrent=MAX_RUN_CONCURRENT, max_run_seconds=MAX_RUN_SECONDS
+                kind,
+                target_url,
+                params,
+                max_concurrent=MAX_RUN_CONCURRENT,
+                max_run_seconds=MAX_RUN_SECONDS,
+                scheduled_for=scheduled_for,
+                schedule_grace_seconds=MAX_SCHEDULE_GRACE,
             )
         except BusyEndpointError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -458,7 +556,13 @@ def create_app(work_dir: str | None = None) -> Any:
         except BenchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         return JSONResponse(
-            {"run_id": rec.run_id, "status": rec.status, "endpoint": rec.endpoint, "kind": rec.kind},
+            {
+                "run_id": rec.run_id,
+                "status": rec.status,
+                "endpoint": rec.endpoint,
+                "kind": rec.kind,
+                "scheduled_for": rec.scheduled_for,
+            },
             status_code=202,
         )
 
@@ -550,6 +654,13 @@ class _GatedApp:
         self.routes = routes
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        # Everything this wrapper (and the gate inside it) emits goes through
+        # here, so the 401 JSON and the /unlock redirect carry the same
+        # security headers as app responses (AEGIS-DAST-001 covers exactly the
+        # responses a prober sees first, which are these).
+        async def send_decorated(message: Any) -> None:
+            await send(_add_security_headers(message))
+
         if scope.get("type") == "http" and self._is_browser_navigation(scope):
             # lift the mb-key cookie into X-API-Key
             headers = [(k, v) for k, v in scope.get("headers", []) if k.lower() != b"x-api-key"]
@@ -566,18 +677,18 @@ class _GatedApp:
                 if message["type"] == "http.response.start":
                     state["status"] = message["status"]
                     if message["status"] != 401:
-                        await send(message)
+                        await send_decorated(message)
                     return
                 if message["type"] == "http.response.body" and state.get("status") == 401:
                     return  # swallow the JSON body
-                await send(message)
+                await send_decorated(message)
 
             await self._middleware(nav_scope, receive, send_intercept)
             if state.get("status") == 401:
                 from urllib.parse import quote as _quote
 
                 target = scope.get("path", "/benchmark/chat")
-                await send(
+                await send_decorated(
                     {
                         "type": "http.response.start",
                         "status": 302,
@@ -585,9 +696,9 @@ class _GatedApp:
                         # consume the receive chain cleanly for the server
                     }
                 )
-                await send({"type": "http.response.body", "body": b""})
+                await send_decorated({"type": "http.response.body", "body": b""})
             return
-        await self._middleware(scope, receive, send)
+        await self._middleware(scope, receive, send_decorated)
 
     @staticmethod
     def _is_browser_navigation(scope: Any) -> bool:

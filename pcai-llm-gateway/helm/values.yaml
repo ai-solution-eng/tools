@@ -39,7 +39,7 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.7.1
+  tag: v4.7.2
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -492,6 +492,30 @@ settings:
       maxChars: 2000        # hard cap on the injected block (truncation keeps a marker)
       timeoutMs: 800        # recall is a network hop; 0 disables the timeout (not recommended)
       minSuccessRate: 0.0   # smoothed-success floor for a candidate; 0.0 = no filter
+      # Require-match filter (2026-12-12): refuse to inject a procedure that did not
+      # lexically match the task signature. TRACKED DEFAULT false = today's behaviour,
+      # preserved exactly. It exists so the playbook SCORE below can never manufacture
+      # false evidence: without it the store's whole-store fallback injects unrelated
+      # procedures, and a clean turn scores them as false successes. A site that turns
+      # scoring on must turn this on with it.
+      requireMatch: false
+
+    # Procedural memory, WRITE half (2026-12-12): score the playbooks actually injected
+    # into a turn from the DETERMINISTIC agent_eval verdict computed at turn completion
+    # (never the model grading itself) via record_playbook_outcome. Distillation has
+    # always WRITTEN outcome-labelled playbooks, but nothing ever SCORED them — this
+    # closes the loop on what the READ side injects.
+    # TRACKED DEFAULT OFF — a tracked default must not change what a deployment DOES.
+    # Scoring WITHOUT playbookInject.requireMatch manufactures false evidence (an
+    # unrelated procedure + a clean turn = false success), so score_enabled expects
+    # require_match ON. FAILS OPEN: a scoring fault is one log line per request and
+    # the turn never fails or stalls.
+    playbookScore:
+      enabled: false
+      tool: "record_playbook_outcome"  # mm-rag tool that increments the playbook counters
+      timeoutMs: 3000        # per scoring MCP session; past it the score is skipped (fail open)
+      maxIds: 3              # cap on ids scored per turn (the rendered block can carry more)
+      dedupeTtlS: 3600       # in-process dedupe window; approximate across replicas
 
   # --- Off-peak billing ----------------------------------------------------
   # Needs a registered Prometheus MCP server: GPU util under enterPct scales budget

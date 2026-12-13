@@ -5,6 +5,20 @@ Kyverno policy: {{ include "model-manager.kyvernoEnabled" . }}
 Ezua ingress:   {{ include "model-manager.ezuaEnabled" . }}
 Storage:        {{ .Values.storage.backend }} (default: {{ .Values.storage.default }})
 Max downloads:  {{ .Values.maxConcurrency }}
+{{- if .Values.oidc.enabled }}
+{{- $aud := toString (default "" .Values.oidc.audience) | trim }}
+{{- if eq $aud "" }}
+
+WARNING: oidc.audience is EMPTY — the admin gate fails CLOSED (no JWT verifies).
+  Set it to this deployment's own OIDC client id (the token's `aud` claim).
+{{- else if eq $aud "ua" }}
+
+WARNING: oidc.audience is "ua", the SHARED platform SSO client id.
+  Every ua-fronted application's token carries it, so a token minted for any
+  co-tenant app is accepted here. Set oidc.audience to this deployment's own
+  OIDC client id where the IdP exposes one.
+{{- end }}
+{{- end }}
 
 Service:  {{ include "model-manager.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
 

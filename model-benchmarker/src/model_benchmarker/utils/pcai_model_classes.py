@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -1603,6 +1603,19 @@ class VoiceModel(BaseModel):
 
     Note that .model raises on purpose: speech calls do not go through an
     adapter. Use .client, or the *_function_call helpers below.
+
+    Two transcript shapes are supported. ``asr_function_call`` asks for the
+    default JSON body, whose only useful field is ``.text``.
+    ``asr_verbose_function_call`` pins ``response_format="verbose_json"``, so
+    the reply also carries ``language``, ``duration`` and - when requested via
+    ``timestamp_granularities=["word"]`` - per-word timings;
+    ``asr_word_timestamps_function_call`` returns just those timings as plain
+    dicts. Engines differ in what they can produce (the vLLM server behind
+    cohere-transcribe-2.0 answers word granularity but returns no segments and
+    rejects ``diarized_json``). Two outcomes that look alike but are not: a 200
+    carrying no ``words`` means this engine returned none (the helpers hand back
+    an empty list), while an engine that does not implement the format or the
+    granularity answers 400 and the call raises.
     """
 
     model_instantiation_class: Callable = field(default_factory=lambda: _openai_client_class("OpenAI"))
@@ -1627,6 +1640,8 @@ class VoiceModel(BaseModel):
         "tts_async_function",
         "asr_function",
         "asr_async_function",
+        "asr_verbose_function",
+        "asr_verbose_async_function",
     )
 
     allowable_modalities = (
@@ -1818,6 +1833,198 @@ class VoiceModel(BaseModel):
         """
         return self.asr_async_function(file=file, **chat_kwargs)
 
+    @cached_property
+    def asr_verbose_function(self) -> Callable:
+        """Transcription call pinned to ``response_format="verbose_json"``.
+
+        ``asr_function`` returns a body whose only useful field is ``.text``.
+        This one asks for the verbose shape, which additionally carries
+        ``language``, ``duration`` and whatever timings were requested through
+        ``timestamp_granularities``.  The format is pinned in the partial AND
+        re-asserted by the ``*_function_call`` helpers below, because partial
+        kwargs are only defaults: a call-site ``response_format`` would
+        otherwise silently replace it and drop the timings.
+        """
+        assert self.model_type != "TTS", "No `asr_function` is available for TTS model_type."
+        return partial(
+            self.client.audio.transcriptions.create,
+            model=self.model_name,
+            response_format="verbose_json",
+        )
+
+    def asr_verbose_function_call(
+        self,
+        file,
+        *,
+        timestamp_granularities: Sequence[Literal["word", "segment"]] | str | None = None,
+        **chat_kwargs,
+    ):
+        """Transcribe audio with the verbose (timestamped) response (blocking).
+
+        Parameters
+        ----------
+        file:
+            The audio to transcribe: a file path, a file-like object, or a
+            (filename, bytes) tuple, as accepted by the OpenAI SDK.
+        timestamp_granularities:
+            The timings to request: ``["word"]``, ``["segment"]`` or both.
+            Left out of the request entirely when None, which is the cheapest
+            call and lets the server apply its own default.
+        **chat_kwargs:
+            Extra Audio.transcriptions.create parameters: language, prompt,
+            temperature.
+
+        Returns
+        -------
+        openai.types.audio.TranscriptionVerbose
+            ``.text``, ``.language``, ``.duration`` plus ``.words`` /
+            ``.segments`` when they were requested (``None`` otherwise).
+
+        Raises
+        ------
+        AssertionError
+            model_type is "TTS": this model cannot transcribe.
+
+        Notes
+        -----
+        What an engine can actually produce varies: the vLLM transcription
+        server behind cohere-transcribe-2.0 answers
+        ``timestamp_granularities=["word"]`` with word timings, returns an
+        empty ``segments`` list, and rejects ``response_format="diarized_json"``.
+        Two distinct outcomes, do not conflate them: an engine that does not
+        implement the format or the granularity raises (a 400 from the API),
+        while a 200 whose body simply has no ``words`` yields an empty list.
+        For the common case prefer
+        ``asr_word_timestamps_function_call``, which hides the SDK's optional
+        field handling.
+        """
+        if timestamp_granularities is not None:
+            chat_kwargs["timestamp_granularities"] = self._as_granularity_list(timestamp_granularities)
+        # partial() keyword defaults are overridable, so the verbose format is
+        # re-asserted here: this helper exists to return timings, and a stray
+        # response_format='json' would drop them without a word.
+        chat_kwargs["response_format"] = "verbose_json"
+        return self.asr_verbose_function(file=file, **chat_kwargs)
+
+    @cached_property
+    def asr_verbose_async_function(self) -> Callable:
+        """Awaitable twin of ``asr_verbose_function``."""
+        assert self.model_type != "TTS", "No `asr_function` is available for TTS model_type."
+        return partial(
+            self.async_client.audio.transcriptions.create,
+            model=self.model_name,
+            response_format="verbose_json",
+        )
+
+    async def asr_verbose_async_function_call(
+        self,
+        file,
+        *,
+        timestamp_granularities: Sequence[Literal["word", "segment"]] | str | None = None,
+        **chat_kwargs,
+    ):
+        """Awaitable form of ``asr_verbose_function_call`` (see its Notes)."""
+        if timestamp_granularities is not None:
+            chat_kwargs["timestamp_granularities"] = self._as_granularity_list(timestamp_granularities)
+        chat_kwargs["response_format"] = "verbose_json"
+        return await self.asr_verbose_async_function(file=file, **chat_kwargs)
+
+    @staticmethod
+    def _as_granularity_list(timestamp_granularities: Sequence[Literal["word", "segment"]] | str) -> list[str]:
+        """Normalise the granularity argument to the list the API expects.
+
+        A bare string is a cheap mistake to make (``timestamp_granularities="word"``)
+        and ``list("word")`` would send four one-letter granularities that the
+        server rejects with an unhelpful message, so a single string is wrapped
+        instead of being splatted.
+        """
+        return [timestamp_granularities] if isinstance(timestamp_granularities, str) else list(timestamp_granularities)
+
+    @staticmethod
+    def _word_timestamps(result: Any) -> list[dict[str, Any]]:
+        """Normalise a verbose transcription's word timings into plain dicts.
+
+        Three shapes reach us and all are legitimate: ``TranscriptionWord``
+        objects from the SDK, raw dicts from an HTTP-level caller, and ``words``
+        being ``None`` (or absent) because the engine does not do word
+        granularity (cohere-transcribe-2.0 answers ``"words": null`` when only
+        segment granularity was requested).  None of those is an error, so this
+        returns ``[]`` rather than raising, and drops entries with no word text.
+
+        The token field is spelled ``word`` by OpenAI and by the vLLM server behind
+        cohere-transcribe-2.0, but some compatible servers answer ``text``, so both
+        are accepted and the normalised key is always ``word``.
+        """
+        words = result.get("words") if isinstance(result, dict) else getattr(result, "words", None)
+        normalised: list[dict[str, Any]] = []
+        for word in words or []:
+            if isinstance(word, dict):
+                text = word.get("word") or word.get("text") or ""
+                start, end = word.get("start"), word.get("end")
+            else:
+                text = getattr(word, "word", None) or getattr(word, "text", None) or ""
+                start, end = getattr(word, "start", None), getattr(word, "end", None)
+            if text:
+                normalised.append({"word": text, "start": start, "end": end})
+        return normalised
+
+    def asr_word_timestamps_function_call(self, file, **chat_kwargs) -> list[dict[str, Any]]:
+        """Transcribe audio and return word-level timings (blocking).
+
+        The alignment shape of ``asr_verbose_function_call``: one entry per
+        recognised word, in spoken order.
+
+        Parameters
+        ----------
+        file:
+            The audio to transcribe: a file path, a file-like object, or a
+            (filename, bytes) tuple.
+        **chat_kwargs:
+            Extra Audio.transcriptions.create parameters: language, prompt,
+            temperature.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            ``[{"word": str, "start": float | None, "end": float | None}, ...]``,
+            in spoken order; empty when the engine returns no word timings.
+
+        Raises
+        ------
+        AssertionError
+            model_type is "TTS": this model cannot transcribe.
+
+        Examples
+        --------
+        Highlight words as they are spoken::
+
+            for word in asr.asr_word_timestamps_function_call(file=audio):
+                print(word["start"], word["word"])
+        """
+        if chat_kwargs.pop("timestamp_granularities", None) is not None:
+            # Splatting the pinned granularity together with a forwarded one raises
+            # `TypeError: got multiple values for keyword argument`, which reads like a
+            # library bug; this helper has exactly one supported granularity.
+            # (A forwarded None is 'not provided', so it is popped and ignored.)
+            raise ValueError(
+                "asr_word_timestamps_function_call always requests word granularity; do not pass "
+                "timestamp_granularities - use asr_verbose_function_call for other granularities."
+            )
+        verbose = self.asr_verbose_function_call(file=file, timestamp_granularities=("word",), **chat_kwargs)
+        return self._word_timestamps(verbose)
+
+    async def asr_word_timestamps_async_function_call(self, file, **chat_kwargs) -> list[dict[str, Any]]:
+        """Awaitable form of ``asr_word_timestamps_function_call``."""
+        if chat_kwargs.pop("timestamp_granularities", None) is not None:
+            raise ValueError(
+                "asr_word_timestamps_async_function_call always requests word granularity; do not pass "
+                "timestamp_granularities - use asr_verbose_async_function_call for other granularities."
+            )
+        verbose = await self.asr_verbose_async_function_call(
+            file=file, timestamp_granularities=("word",), **chat_kwargs
+        )
+        return self._word_timestamps(verbose)
+
     def base_curl_operations(self, usage: Literal["local", "remote"] | None = None) -> dict[str, CurlOperation]:
         """ASR, TTS and the voice list, filtered by this model's model_type.
 
@@ -1836,6 +2043,20 @@ class VoiceModel(BaseModel):
                 form={"model": model},
                 file_field=("file", "audio.wav"),
                 note="replace audio.wav with the recording to transcribe",
+            )
+            operations["asr_verbose"] = CurlOperation(
+                name="asr_verbose",
+                method="POST",
+                url=self._curl_url("/v1/audio/transcriptions", usage),
+                python_call="asr_verbose_function_call",
+                form={
+                    "model": model,
+                    "response_format": "verbose_json",
+                    "timestamp_granularities[]": "word",
+                },
+                file_field=("file", "audio.wav"),
+                note="word timings land in .words; repeat the timestamp_granularities[] field with segment "
+                "for segment timings, drop it for text/language/duration only",
             )
         if self.model_type != "ASR":
             operations["tts"] = CurlOperation(
@@ -1921,6 +2142,28 @@ class VoiceModel(BaseModel):
                     return {"error": "Either audio_base64 or audio_url must be provided."}
 
                 buf = _NamedBytesIO(audio_bytes)
+                if arguments.get("word_timestamps"):
+                    # An engine without verbose_json / word granularity answers 400.
+                    # A tool call should still return the transcript in that case, with
+                    # the timings reported as unavailable, rather than failing the agent
+                    # loop over a capability the caller only asked for as an extra.
+                    try:
+                        verbose = await self.asr_verbose_async_function_call(file=buf, timestamp_granularities=["word"])
+                    except Exception as e:
+                        logger.warning("Word timestamps unavailable for %s: %s", self.model_name, e)
+                        buf.seek(0)
+                        plain = await self.asr_async_function_call(file=buf)
+                        return {
+                            "text": plain.text,
+                            "model": self.model_name,
+                            "words": [],
+                            "word_timestamps_unavailable": str(e)[:200],
+                        }
+                    return {
+                        "text": verbose.text,
+                        "model": self.model_name,
+                        "words": self._word_timestamps(verbose),
+                    }
                 result = await self.asr_async_function_call(file=buf)
                 return {
                     "text": result.text,
@@ -1941,6 +2184,12 @@ class VoiceModel(BaseModel):
                             "audio_url": {
                                 "type": "string",
                                 "description": "URL of the audio file to transcribe.",
+                            },
+                            "word_timestamps": {
+                                "type": "boolean",
+                                "description": (
+                                    "Also return word-level timings as words: [{word, start, end}]. Off by default: one entry per word is a lot of tokens."
+                                ),
                             },
                         },
                     },

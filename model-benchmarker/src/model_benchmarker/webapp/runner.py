@@ -6,11 +6,21 @@ Security posture (the webapp is a load generator behind an API-key gate):
 * Targets are FREE TEXT from the user (any http(s) URL -- the point of the
   universal benchmarker), validated to scheme+host and rejected when they
   embed credentials (use the API-key field / headers instead, so the value
-  is redacted from artifacts).
+  is redacted from artifacts). Cloud-metadata / link-local targets are
+  additionally refused (SSRF guard); loopback and private ranges stay
+  allowed because in-cluster model servers and the test suite use them.
 * ONE benchmark per endpoint at a time -- THE contention rule: a second run
   against the same endpoint ORIGIN is refused (HTTP 409) while one is in
   flight, because concurrent sweeps against the same backend would
   contaminate each other's measurements (and load it unpredictably).
+* A launch may name a FUTURE start time instead of starting now. The request
+  is accepted immediately, held by THIS process until its time comes, and then
+  admitted exactly like an immediate launch (same contention rule, same
+  artifacts). Nothing is reserved while it waits -- an immediate run may take
+  the target first, in which case the scheduled run waits for the free slot
+  inside a bounded grace window. The pending launch is memory-only (its argv
+  carries the endpoint API key, which never reaches the PVC): a pod restart
+  marks it "interrupted" instead of reviving a subprocess hours later.
 * Every client-supplied value is validated against a whitelist and handed
   to the bench CLIs as argv elements (subprocess list form, never a shell).
 * Target API keys travel per-process env (PCAI_API_KEY) or headers, never
@@ -23,10 +33,12 @@ CLI invocation (python -m model_benchmarker.benchmark_chat /
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -56,6 +68,20 @@ MAX_NOTES = 5
 MAX_MODELS = 500  # /api/models answer cap (a gateway may advertise thousands)
 DEFAULT_RUN_TIMEOUT_S = 7200.0
 DEFAULT_MAX_CONCURRENT = 2
+
+# Scheduling (a launch may name a future start time instead of "now"). The
+# waiter is a thread in THIS process -- a convenience for landing a load run
+# in a quiet window, not a durable job queue (see the module docstring).
+SCHEDULED_STATUS = "scheduled"  # accepted, waiting for its start time
+# statuses with no finished artifact yet: they own no measurement rows, so the
+# results listing shows them as their own entry and never folds them into a
+# fused/compare group
+UNFINISHED_STATUSES = ("running", SCHEDULED_STATUS)
+SCHEDULER_TICK_S = 1.0  # how often a pending start is reconsidered
+SCHEDULE_GRACE_ENV = "BENCH_SCHEDULE_GRACE_SECONDS"  # how long a late start waits
+DEFAULT_SCHEDULE_GRACE_S = 900.0  # ... for a busy target, then fail with the reason
+SCHEDULE_MAX_AHEAD_S = 30 * 86400.0  # a named start time must be within 30 days
+MAX_SCHEDULED = 100  # queued starts a deployment holds at once (they hold no slot)
 
 # Results-page page management: ids hidden from the run list. This is NOT
 # deletion -- the artifacts stay on the PVC and stay comparable by id; it only
@@ -104,6 +130,72 @@ class MaxRunsError(BenchError):
 
 TARGET_MAX_LEN = 2048
 
+# Cloud-metadata / link-local targets the webapp must never reach (SSRF
+# guard, AEGIS-LLM-005): a load generator pointed at the instance-metadata
+# endpoints could exfiltrate instance identity, and the app runs on clouds
+# where those endpoints exist. Loopback and RFC1918 hosts are deliberately
+# NOT blocked: the app benchmarks in-cluster / local model servers, and the
+# test suite launches runs against http://127.0.0.1:<port>.
+_METADATA_NET_V4 = ipaddress.ip_network("169.254.0.0/16")  # AWS/Azure metadata + link-local
+_METADATA_ADDR_V4 = ipaddress.ip_address("100.100.100.200")  # Alibaba metadata (not link-local)
+_METADATA_ADDR_V6 = ipaddress.ip_address("fd00:ec2::254")  # Azure metadata (IPv6)
+_METADATA_NET_V6 = ipaddress.ip_network("fe80::/10")  # IPv6 link-local
+_METADATA_HOSTS = frozenset(
+    {"metadata.google.internal", "metadata.goog", "instance-data", "kubernetes.default.svc"}
+)
+
+
+def _address_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address *host* denotes, or None when it is a name -- all WITHOUT DNS.
+
+    ``ipaddress`` alone is not enough: libc (and every browser) also accepts a
+    bare 32-bit integer, per-part hex/octal, and 2-4 part forms, so
+    ``http://2852039166/``, ``http://0xa9fea9fe/`` and
+    ``http://0251.0376.0251.0376/`` all reach 169.254.169.254 while
+    ``ipaddress`` rejects every one of them. That rewrite was the bypass found
+    by the cross-validation wave of 2026-12-10. ``inet_aton`` is the libc
+    parser WITHOUT the resolver, so it canonicalizes exactly the shapes a
+    browser would accept; a name makes it raise, which is the permissive
+    return below -- by design.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except OSError:
+        return None
+
+
+def _blocked_target_reason(host: str) -> str | None:
+    """Why a target host is refused, or None when it is allowed.
+
+    The blocklist is cloud-metadata and link-local ONLY: addresses in
+    169.254.0.0/16 (including the decimal / hex / octal / 32-bit-integer
+    rewrites that reach it), 100.100.100.200, fd00:ec2::254, IPv6 link-local
+    (fe80::/10), the IPv4-mapped IPv6 forms of the IPv4 entries, and the
+    well-known metadata DNS names (exact match, trailing dot ignored).
+    Anything else is allowed: arbitrary hosts are by design for a universal
+    benchmarker. A NAME that RESOLVES to a blocked address is not caught here
+    (this runs before any resolution), so the guard is an address-class guard,
+    not a DNS guard.
+    """
+    if host in _METADATA_HOSTS:
+        return "names a blocked cloud-metadata host"
+    ip = _address_literal(host)
+    if ip is None:
+        return None  # a name: only the exact names above are blocked
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped  # catch the IPv4-mapped forms of the IPv4 entries
+    if isinstance(ip, ipaddress.IPv6Address):
+        blocked = ip in _METADATA_NET_V6 or ip == _METADATA_ADDR_V6
+    else:
+        blocked = ip in _METADATA_NET_V4 or ip == _METADATA_ADDR_V4
+    if blocked:
+        return "is a blocked cloud-metadata or link-local address"
+    return None
+
 
 def validate_target(url: str) -> str:
     """Validate a free-text benchmark target. Returns the cleaned URL.
@@ -112,6 +204,11 @@ def validate_target(url: str) -> str:
     would land UNREDACTED in artifacts -- the API-key field and headers are
     the supported, redacted channels); length-capped; no whitespace or
     control characters anywhere in the URL.
+
+    Arbitrary hosts are BY DESIGN (any http(s) endpoint the operator wants
+    to load-test); the one hard refusal is cloud-metadata / link-local
+    targets (see _blocked_target_reason) -- benchmarking them would turn a
+    load generator into an SSRF. Loopback and private ranges stay allowed.
     """
     u = str(url or "").strip()
     if not u:
@@ -120,11 +217,30 @@ def validate_target(url: str) -> str:
         raise BenchError(f"target URL is limited to {TARGET_MAX_LEN} characters")
     if any(ch.isspace() or ord(ch) < 32 for ch in u):
         raise BenchError("target URL contains whitespace or control characters")
-    parsed = urllib.parse.urlsplit(u)
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except ValueError as exc:
+        # Python 3.14 urlsplit raises for a bracketed host that is not a strict
+        # IPv6 literal (http://[example.com]/, http://[0x1]/). Uncaught it was a
+        # 500 on the launch/probe routes for a key-holder paste typo; a bad
+        # target is a BenchError (400), never a server error.
+        raise BenchError(f"target URL is not a valid URL: {exc}") from None
     if parsed.scheme not in ("http", "https"):
         raise BenchError("target URL must start with http:// or https://")
     if not parsed.hostname:
         raise BenchError("target URL needs a hostname")
+    # A trailing dot is the fully-qualified spelling of the same name
+    # (metadata.google.internal. resolves identically), so canonicalize before
+    # the name set is consulted.
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise BenchError("target URL needs a hostname")
+    if (reason := _blocked_target_reason(host)) is not None:
+        raise BenchError(
+            f"target host {host!r} {reason} -- refused: the webapp does not benchmark "
+            "cloud-metadata or link-local targets (169.254.0.0/16, 100.100.100.200, "
+            "fd00:ec2::254 or their metadata DNS names)"
+        )
     if parsed.username is not None or parsed.password is not None:
         raise BenchError(
             "target URL must not embed credentials (user:pass@host) -- put them "
@@ -524,6 +640,46 @@ def _redact(params: dict) -> dict:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# scheduling: a launch may name the moment it starts
+# ---------------------------------------------------------------------------
+
+
+def parse_scheduled_at(raw: str, *, now: datetime | None = None) -> datetime:
+    """Parse a launch's requested start time into an aware UTC datetime.
+
+    The value MUST carry a timezone (an ISO-8601 offset or a trailing Z).
+    A naive timestamp is refused rather than guessed: reinterpreting "02:00"
+    in the server's timezone is exactly the bug that makes a scheduled run
+    start hours off, and the browser always has an offset to send. Raises
+    BenchError with a user-facing reason, so the API answers 400."""
+    text = str(raw or "").strip()
+    if not text:
+        raise BenchError("scheduled_at is empty")
+    if len(text) > 64:
+        raise BenchError("scheduled_at is too long")
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        raise BenchError(
+            "scheduled_at must be an ISO-8601 timestamp with a timezone offset, "
+            "e.g. 2026-12-13T02:00:00Z (in a browser: new Date(picked).toISOString())"
+        ) from None
+    if when.tzinfo is None:
+        raise BenchError(
+            "scheduled_at must include a timezone offset (a trailing Z or +hh:mm) -- "
+            "a naive local time would be reinterpreted in the server's timezone"
+        )
+    when = when.astimezone(UTC)
+    reference = (now or datetime.now(UTC)).astimezone(UTC)
+    if when <= reference:
+        raise BenchError("scheduled_at must be in the future")
+    ahead = (when - reference).total_seconds()
+    if ahead > SCHEDULE_MAX_AHEAD_S:
+        raise BenchError(f"scheduled_at is too far in the future (max {int(SCHEDULE_MAX_AHEAD_S // 86400)} days)")
+    return when
 
 
 # ---------------------------------------------------------------------------
@@ -944,8 +1100,13 @@ class RunRecord:
     endpoint: str  # the contention ORIGIN (scheme://host:port)
     target_url: str
     params: dict
-    started_utc: str
-    status: str = "running"  # running|success|failed|cancelled|timeout|interrupted
+    started_utc: str  # when the subprocess actually started ("" while scheduled)
+    # when the launch was accepted: set by launch()/_scan_workdir; "" only on a
+    # hand-built record (sorting falls back to started_utc)
+    created_utc: str = ""
+    scheduled_for: str | None = None  # requested start time (ISO UTC); None = immediate
+    # scheduled|running|success|failed|cancelled|timeout|interrupted
+    status: str = "running"
     exit_code: int | None = None
     finished_utc: str | None = None
     pid: int | None = None
@@ -960,11 +1121,27 @@ META_FIELDS = (
     "endpoint",
     "target_url",
     "params",
+    "created_utc",
     "started_utc",
+    "scheduled_for",
     "status",
     "exit_code",
     "finished_utc",
 )
+
+
+@dataclass
+class _PendingLaunch:
+    """The in-memory half of a scheduled run: what an immediate launch would
+    have started with, held until the requested time. It carries argv, which
+    may hold the endpoint API key -- that is why it is never persisted."""
+
+    argv: list[str]
+    env_extra: dict[str, str]
+    due: datetime
+    max_run_seconds: float
+    max_concurrent: int
+    grace_seconds: float
 
 
 class RunManager:
@@ -977,7 +1154,14 @@ class RunManager:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunRecord] = {}
         self._busy: dict[str, str] = {}
+        # scheduled starts waiting for their time: memory-only (argv carries
+        # the endpoint key), guarded by _lock like the rest of the registry
+        self._pending: dict[str, _PendingLaunch] = {}
         self._lock = threading.Lock()
+        # the waiter thread starts on demand and stands down when nothing is
+        # pending, so a deployment that never schedules pays no thread
+        self._sched_lock = threading.Lock()
+        self._sched_thread: threading.Thread | None = None
         self._scan_workdir()
 
     # -- persistence ---------------------------------------------------------
@@ -992,7 +1176,11 @@ class RunManager:
     def _scan_workdir(self) -> None:
         """Adopt run directories written by previous processes (the in-memory
         registry is per-process by design; the artifacts on the PVC are the
-        record). A 'running' entry from a dead process becomes 'interrupted'."""
+        record). A 'running' entry from a dead process becomes 'interrupted',
+        and so does a SCHEDULED one: its argv/env (which carry the endpoint
+        key) lived only in the dead process, so it cannot be revived -- better
+        an honest 'interrupted' than a subprocess starting hours later, or a
+        silent no-op."""
         for meta_path in sorted(self.runs_dir.glob("*/run_meta.json")):
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1004,7 +1192,11 @@ class RunManager:
                 endpoint=str(meta.get("endpoint") or "?"),
                 target_url=str(meta.get("target_url") or ""),
                 params=meta.get("params") or {},
+                # runs written before created_utc existed: the accept time
+                # WAS the start time then, so the fallback keeps them sorted
+                created_utc=str(meta.get("created_utc") or meta.get("started_utc") or ""),
                 started_utc=str(meta.get("started_utc") or ""),
+                scheduled_for=(str(meta["scheduled_for"]) if meta.get("scheduled_for") else None),
                 status=str(meta.get("status") or "failed"),
                 exit_code=meta.get("exit_code"),
                 finished_utc=meta.get("finished_utc"),
@@ -1012,6 +1204,15 @@ class RunManager:
             if rec.status == "running":
                 rec.status = "interrupted"
                 self._write_meta(rec)
+            elif rec.status == SCHEDULED_STATUS:
+                # cannot be revived (see the docstring): say why in its log
+                rec.status = "interrupted"
+                rec.finished_utc = _now()
+                self._write_meta(rec)
+                self._log_note(
+                    rec.run_id,
+                    f"never started: the app restarted before its scheduled time {rec.scheduled_for}",
+                )
             self._runs[rec.run_id] = rec
 
     # -- lifecycle -------------------------------------------------------------
@@ -1027,7 +1228,15 @@ class RunManager:
         *,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
         max_run_seconds: float = DEFAULT_RUN_TIMEOUT_S,
+        scheduled_for: datetime | None = None,
+        schedule_grace_seconds: float = DEFAULT_SCHEDULE_GRACE_S,
     ) -> RunRecord:
+        """Admit a launch and (for an immediate one) start it. With
+        ``scheduled_for`` the run is accepted now as status "scheduled" and
+        started by the scheduler thread when the time comes (or when the
+        target frees up inside the grace window). Everything a launch can get
+        wrong -- target, params, argv -- is still validated NOW, so a broken
+        scheduled launch never sits for hours before failing."""
         if kind not in KINDS:
             raise BenchError(f"kind must be one of: {', '.join(KINDS)}")
         url = validate_target(target_url)
@@ -1066,35 +1275,211 @@ class RunManager:
         resolved_url = argv[argv.index("--url") + 1]
         redacted = {**redacted, "target_url_input": url}
 
+        # a requested start time turns this launch into a QUEUED record; the
+        # argv/env wait in memory and admission happens again at start time
+        due = scheduled_for.astimezone(UTC) if scheduled_for is not None else None
+        grace = max(0.0, float(schedule_grace_seconds))
+        created = _now()
+        rec = RunRecord(
+            run_id=run_id,
+            kind=kind,
+            endpoint=origin,
+            target_url=resolved_url,
+            # note the resolved usage in the record (redacted-safe)
+            params={**redacted, "target_usage": str(params.get("target_usage") or "remote")},
+            created_utc=created,
+            started_utc="" if due is not None else created,
+            scheduled_for=due.isoformat() if due is not None else None,
+            status=SCHEDULED_STATUS if due is not None else "running",
+            deadline=0.0 if due is not None else time.monotonic() + max_run_seconds,
+        )
+        rec.meta = {"work_dir": str(run_dir)}
+        if due is not None:
+            # persist BEFORE the record can be seen by the waiter (a tick that
+            # started it first would write "running"; this write would then
+            # leave a stale "scheduled" meta behind). Deliberately OUTSIDE the
+            # registry lock: it is PVC I/O and must not stall every launch.
+            self._write_meta(rec)
         with self._lock:
-            busy = self._busy.get(origin)
-            if busy:
-                shutil.rmtree(run_dir, ignore_errors=True)
-                raise BusyEndpointError(origin, busy)
-            if self._active_count() >= max_concurrent:
+            if due is None:
+                busy = self._busy.get(origin)
+                if busy:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                    raise BusyEndpointError(origin, busy)
+                if self._active_count() >= max_concurrent:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                    raise MaxRunsError(
+                        f"the deployment allows {max_concurrent} concurrent benchmark(s); try again when one finishes"
+                    )
+            elif len(self._pending) >= MAX_SCHEDULED:
+                # a queued launch holds no slot, so BENCH_MAX_CONCURRENT_RUNS
+                # never bounds it: the assumption queue needs its own cap
                 shutil.rmtree(run_dir, ignore_errors=True)
                 raise MaxRunsError(
-                    f"the deployment allows {max_concurrent} concurrent benchmark(s); try again when one finishes"
+                    f"{MAX_SCHEDULED} scheduled benchmark starts are already queued; "
+                    "wait for one to start or cancel one"
                 )
-            rec = RunRecord(
-                run_id=run_id,
-                kind=kind,
-                endpoint=origin,
-                target_url=resolved_url,
-                # note the resolved usage in the record (redacted-safe)
-                params={**redacted, "target_usage": str(params.get("target_usage") or "remote")},
-                started_utc=_now(),
-                deadline=time.monotonic() + max_run_seconds,
-            )
-            rec.meta = {"work_dir": str(run_dir)}
             self._runs[run_id] = rec
-            self._busy[origin] = run_id
+            if due is not None:
+                # a future start reserves NOTHING: the target stays open to
+                # immediate runs, and admission runs again when the time comes
+                self._pending[run_id] = _PendingLaunch(
+                    argv=argv,
+                    env_extra=env_extra,
+                    due=due,
+                    max_run_seconds=max_run_seconds,
+                    max_concurrent=max_concurrent,
+                    grace_seconds=grace,
+                )
+            else:
+                self._busy[origin] = run_id
 
+        if due is not None:
+            self._log_note(
+                run_id,
+                f"scheduled for {rec.scheduled_for} (UTC); waiting for the start time "
+                f"(waits up to {int(grace)} s for a busy target before giving up)",
+            )
+            self.ensure_scheduler()
+            return rec
         self._write_meta(rec)
         threading.Thread(
             target=self._supervise, args=(rec, argv, env_extra), daemon=True, name=f"bench-{run_id}"
         ).start()
         return rec
+
+    # -- scheduling (a launch that names a future start time) ----------------
+
+    def _scheduled_records(self) -> list[RunRecord]:
+        """Runs accepted with a future start time that have not gone yet."""
+        with self._lock:
+            return [r for r in self._runs.values() if r.status == SCHEDULED_STATUS]
+
+    def ensure_scheduler(self) -> None:
+        """Make sure the waiter thread runs while anything is pending.
+
+        Idempotent and cheap: the thread stands itself down when the last
+        pending start leaves, so a deployment that never schedules a run
+        carries no extra thread."""
+        with self._sched_lock:
+            if self._sched_thread is not None and self._sched_thread.is_alive():
+                return
+            self._sched_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="bench-scheduler")
+            self._sched_thread.start()
+
+    def _scheduler_loop(self) -> None:
+        while True:
+            try:
+                self.scheduler_tick()
+            except Exception as exc:  # one bad record must never kill the waiter
+                print(
+                    f"[schedule] tick failed: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(SCHEDULER_TICK_S)
+            with self._sched_lock:
+                # Re-check under the lock ensure_scheduler() takes: a start
+                # registered while we looked is then never stranded without
+                # a thread (launch registers the record BEFORE calling
+                # ensure_scheduler, so one of the two always sees the other).
+                if self._scheduled_records():
+                    continue
+                self._sched_thread = None
+                return
+
+    def scheduler_tick(self, now: datetime | None = None) -> None:
+        """Start (or give up on) every pending run whose time has come.
+
+        Public so tests -- and an operator poking a stuck deployment -- can
+        advance the clock deterministically instead of sleeping."""
+        when = (now or datetime.now(UTC)).astimezone(UTC)
+        for rec in self._scheduled_records():
+            pending = self._pending.get(rec.run_id)
+            if pending is None:
+                # no argv in this process (adopted from disk): cannot start it
+                self._fail_scheduled(rec, "the pending launch details were lost (app restarted)")
+                continue
+            if when < pending.due:
+                continue
+            self._start_scheduled(rec, pending, when)
+
+    def _start_scheduled(self, rec: RunRecord, pending: _PendingLaunch, now: datetime) -> None:
+        """Admission at START time: the same rules as an immediate launch,
+        except that a busy target or a full slot is WAITED for inside the
+        grace window instead of failing the request. Only when the window
+        closes does the run fail (with the reason, in its own log)."""
+        reason = ""
+        started = False
+        with self._lock:
+            if rec.status != SCHEDULED_STATUS:
+                self._pending.pop(rec.run_id, None)  # cancelled meanwhile
+                return
+            busy = self._busy.get(rec.endpoint)
+            if busy:
+                reason = f"target {rec.endpoint} is still busy with run {busy}"
+            elif self._active_count() >= pending.max_concurrent:
+                reason = f"the deployment already runs {pending.max_concurrent} benchmark(s)"
+            else:
+                self._busy[rec.endpoint] = rec.run_id
+                rec.status = "running"
+                rec.started_utc = _now()
+                rec.deadline = time.monotonic() + pending.max_run_seconds
+                self._pending.pop(rec.run_id, None)
+                started = True
+        if started:
+            try:
+                self._write_meta(rec)
+                threading.Thread(
+                    target=self._supervise,
+                    args=(rec, pending.argv, pending.env_extra),
+                    daemon=True,
+                    name=f"bench-{rec.run_id}",
+                ).start()
+            except Exception as exc:  # PVC full / thread refused: free the slot
+                with self._lock:
+                    if self._busy.get(rec.endpoint) == rec.run_id:
+                        del self._busy[rec.endpoint]
+                    rec.status = "failed"
+                    rec.finished_utc = _now()
+                reason = f"start failed: {type(exc).__name__}: {exc}"
+                self._log_note(rec.run_id, reason)
+                try:
+                    self._write_meta(rec)
+                except OSError:  # nothing more we can persist
+                    pass
+                print(f"[schedule] {rec.run_id}: {reason}", file=sys.stderr, flush=True)
+            return
+        if (now - pending.due).total_seconds() >= pending.grace_seconds:
+            self._fail_scheduled(rec, f"{reason}; gave up {int(pending.grace_seconds)} s after the start time")
+
+    def _fail_scheduled(self, rec: RunRecord, reason: str) -> None:
+        """Terminal for a queued run that never reached a subprocess: the
+        reason goes into its log (the UI's log tail), so a "failed" row says
+        why instead of looking like a silent no-op."""
+        with self._lock:
+            if rec.status != SCHEDULED_STATUS:
+                self._pending.pop(rec.run_id, None)
+                return
+            rec.status = "failed"
+            rec.exit_code = None
+            rec.finished_utc = _now()
+            self._pending.pop(rec.run_id, None)
+        self._log_note(rec.run_id, f"did not start: {reason}")
+        self._write_meta(rec)
+        print(f"[schedule] {rec.run_id}: did not start ({reason})", file=sys.stderr, flush=True)
+
+    def _log_note(self, run_id: str, text: str) -> None:
+        """Append one scheduler line to a run's log (what the UI tails).
+
+        The bench CLI truncates run.log when the run really starts, so these
+        notes never pollute a completed run's log -- they exist for the
+        queued and never-started cases."""
+        try:
+            with open(self.runs_dir / run_id / "run.log", "a", encoding="utf-8") as logf:
+                logf.write(f"[scheduler {_now()}] {text}\n")
+        except OSError:
+            pass
 
     def _supervise(self, rec: RunRecord, argv: list[str], env_extra: dict[str, str]) -> None:
         run_dir = self.runs_dir / rec.run_id
@@ -1201,7 +1586,22 @@ class RunManager:
             return None
 
     def cancel(self, run_id: str) -> RunRecord:
+        """Cancel a run.
+
+        A SCHEDULED run is cancelled outright -- it has no subprocess yet, so
+        its pending start (and the argv waiting in memory) is dropped; a
+        RUNNING one takes the cancel flag its supervisor polls."""
         rec = self._require(run_id)
+        if rec.status == SCHEDULED_STATUS:
+            with self._lock:
+                if rec.status != SCHEDULED_STATUS:  # started or ended meanwhile
+                    raise BenchError(f"run {run_id} is no longer queued (status: {rec.status})")
+                rec.status = "cancelled"
+                rec.finished_utc = _now()
+                self._pending.pop(run_id, None)
+            self._log_note(run_id, f"cancelled before the scheduled start ({rec.scheduled_for})")
+            self._write_meta(rec)
+            return rec
         if rec.status != "running":
             raise BenchError(f"run {run_id} is not running (status: {rec.status})")
         rec.cancel = True
@@ -1269,7 +1669,9 @@ class RunManager:
         return out
 
     def list_runs(self, limit: int = 100) -> list[dict]:
-        recs = sorted(self._runs.values(), key=lambda r: r.started_utc, reverse=True)[:limit]
+        # newest ACCEPTED first: a scheduled run has no start time yet but must
+        # still be visible (it is how the next person sees the slot is taken)
+        recs = sorted(self._runs.values(), key=lambda r: r.created_utc or r.started_utc, reverse=True)[:limit]
         return [{k: getattr(r, k) for k in META_FIELDS} for r in recs]
 
     def log_tail(self, run_id: str, max_lines: int = 200) -> str:
@@ -1358,18 +1760,27 @@ class RunManager:
             model = rec.target_url.rstrip("/")
         return (rec.kind, model, sweep)
 
+    @staticmethod
+    def _standalone(rec: RunRecord) -> bool:
+        """A record that owns no measurement rows, so it must never be folded
+        into a fused/compare group: still running or queued, or one that NEVER
+        STARTED (a scheduled launch cancelled/failed before its time or
+        adopted after a restart -- it has no started_utc). Fusing such a run
+        into a completed one would hide it and inflate that row's count."""
+        return rec.status in UNFINISHED_STATUSES or not rec.started_utc
+
     def _fused_group(self, rec: RunRecord) -> list[RunRecord]:
         """Every run the results listing fuses into ONE entry with rec,
         OLDEST FIRST (latest-occurrence-wins needs chronological order).
 
-        Mirrors public_index's grouping exactly — live running runs stand
-        alone, endpoint runs never fuse — so the compare view reads the
+        Mirrors public_index's grouping exactly — live (running or scheduled)
+        runs stand alone, endpoint runs never fuse — so the compare view reads the
         same set the listing collapsed into that one row.
         """
         key = self._fuse_key(rec)
-        if key is None or rec.status == "running":
+        if key is None or self._standalone(rec):
             return []
-        group = [other for other in self._runs.values() if other.status != "running" and self._fuse_key(other) == key]
+        group = [other for other in self._runs.values() if not self._standalone(other) and self._fuse_key(other) == key]
         group.sort(key=lambda r: r.started_utc or "")
         return group
 
@@ -1385,19 +1796,20 @@ class RunManager:
         ``fused_from`` (the run ids absorbed) + ``fused_count`` so the UI can
         show "3 runs fused". Completed measurements are additive across the
         group; showing five rows for one experiment was noise. Runs still
-        ``running`` and full-success runs always stand alone.
+        ``running`` or still ``scheduled`` and full-success runs always stand
+        alone.
 
         Additivity is implemented by ``compare_data`` (which reads every
         member of the fused group) — this index carries ids only. Keep the two
         in step: a listing that hides a run the compare view never reads
         silently drops that run's levels.
         """
-        # newest first, then group
-        recs = sorted(self._runs.values(), key=lambda x: x.started_utc, reverse=True)[:limit]
+        # newest ACCEPTED first, then group
+        recs = sorted(self._runs.values(), key=lambda x: x.created_utc or x.started_utc, reverse=True)[:limit]
         groups: dict[tuple, list[RunRecord]] = {}
         singles: list[RunRecord] = []
         for r in recs:
-            if r.status == "running":
+            if self._standalone(r):
                 singles.append(r)
                 continue
             key = self._fuse_key(r) if fuse else None
@@ -1427,6 +1839,7 @@ class RunManager:
                 "target_aliases": aliases,
                 "status": r.status,
                 "started_utc": r.started_utc,
+                "scheduled_for": r.scheduled_for,
                 "finished_utc": r.finished_utc,
                 "artifacts": self.artifacts(r.run_id),
                 "n": len(self.artifacts(r.run_id)),
@@ -1556,6 +1969,7 @@ class RunManager:
             "target_url": rec.target_url,
             "status": rec.status,
             "started_utc": rec.started_utc,
+            "scheduled_for": rec.scheduled_for,
             "params_label": label,
             "model": model,
             "config": config,

@@ -54,6 +54,7 @@ from ..core import (
     model_fallbacks,
     model_routing,
     offpeak,
+    playbook_score,
     registry,
     response_cache,
     title_requests,
@@ -80,6 +81,7 @@ from ..core.cascade import (
     serves_chat,
 )
 from ..core.keys import KeyRecord
+from ..core.toolrelay import _playbook_score_client
 from ..db import db
 from ..routing.router import Endpoint, Pool
 from ..routing.router import router as model_router
@@ -6101,6 +6103,15 @@ async def chat_completions(
             async def relay_gen():
                 iteration_depth = 0  # observed in finally — see below
                 relay_iterations: list[int] = []  # C-8 out-param (see below)
+                # Playbook EVIDENCE-loop out-params (2026-12-12), beside the other
+                # out-params above: the memory ids of the playbooks RENDERED into
+                # this request's block (never the parsed candidates — the char cap
+                # may have cut records the model never saw), the stable thread
+                # fingerprint used as the dedupe key, and the handback marker
+                # (empty = this request terminated the turn normally).
+                injected_playbooks: list[str] = []
+                relay_thread: list[str] = []
+                handback_seen: list[bool] = []
                 try:
                     async for chunk in toolrelay.relay_stream(
                         relay_messages,
@@ -6194,6 +6205,13 @@ async def chat_completions(
                         # signal for a metric that means "how deep did the loop
                         # go". This is the loop's accounting, not a re-derivation.
                         iterations_out=relay_iterations,
+                        # Evidence loop (2026-12-12): which playbooks reached this
+                        # request's system prefix, the thread to dedupe by, and
+                        # whether the request ends in a CLIENT HANDBACK (then it is
+                        # not a terminal turn and is not scored — see below).
+                        playbook_ids_out=injected_playbooks,
+                        thread_id_out=relay_thread,
+                        handback_out=handback_seen,
                     ):
                         # C-8 (audit 2026-10-29): the depth now comes from the
                         # relay's own counter (iterations_out, above), so this
@@ -6211,15 +6229,87 @@ async def chat_completions(
                     # generator close would be unsafe, so that path is skipped by design.
                     # Best-effort: a scorer fault is a gap in the quality view, never a
                     # failed request (the same posture as the trace write itself).
-                    if settings.agent_eval_enabled:
+                    #
+                    # VERDICTS ARE COMPUTED ONCE (2026-12-12): the playbook evidence
+                    # loop below scores from the SAME verdict list, so one turn can
+                    # never be recorded clean for one consumer and failing for the
+                    # other. A turn with no injected playbooks and agent_eval off
+                    # reads nothing at all — the pre-change behaviour on this path.
+                    verdicts: list[Any] = []
+                    # The STEP COUNT the verdicts were derived from. score() answers
+                    # [clean] for an EMPTY row set - right for a reader, and fatal
+                    # for the evidence loop below, which would bank "clean" as a
+                    # SUCCESS for every injected procedure on a turn whose trace
+                    # rows never landed (a partial DB outage writes no rows while
+                    # the read still works). Zero rows is NO SIGNAL, not a win.
+                    traced_steps: list[int] = []
+                    if settings.agent_eval_enabled or (settings.playbook_score_enabled and injected_playbooks):
                         try:
-                            await agent_eval.evaluate_turn(request_id)
+                            verdicts = await agent_eval.evaluate_turn(request_id, rows_out=traced_steps)
                         except Exception:
                             log.warning(
                                 "agent eval failed (request_id=%s) — continuing",
                                 request_id,
                                 exc_info=True,
                             )
+                    # Playbook EVIDENCE loop (2026-12-12): score the procedures that
+                    # actually reached THIS request's rendered block against those
+                    # verdicts — the deterministic turn outcome, never the model
+                    # grading itself. WHY THIS POINT: the turn's trace rows are
+                    # written, so evaluating here can never score from a different
+                    # row set than the one stored.
+                    # SCHEDULED, NOT AWAITED: the write is a network hop to the memory
+                    # server (one MCP session per id) and it changes nothing about this
+                    # answer — it is evidence for a LATER turn. Awaiting it would put
+                    # that latency between the last chunk and the stream closing, so a
+                    # slow memory server would hold every relayed response open. Same
+                    # fail-open posture as the trace write, one step stricter.
+                    # NOT ON A HANDBACK (handback_seen non-empty): a client-handback
+                    # request is not the turn — the client executes and replays, and
+                    # the request that actually ENDS the turn does the scoring.
+                    # Scoring here would record an outcome for work that had not
+                    # happened yet, and the dedupe would then suppress the real,
+                    # terminal scoring — manufacturing success on every first tool
+                    # call. handback_seen is documented at toolrelay.relay_stream.
+                    # FAIL OPEN: score_injected never raises, and this catch is the
+                    # second wall (a binder/registry fault) — one log line, and the
+                    # turn is unaffected.
+                    if (
+                        settings.playbook_score_enabled
+                        and injected_playbooks
+                        and verdicts
+                        and not handback_seen
+                        and traced_steps
+                        and traced_steps[0] > 0
+                    ):
+                        try:
+                            playbook_score.schedule_injected(
+                                injected_playbooks,
+                                verdicts,
+                                # The SAME memory-server binding the recall used,
+                                # and bound INSIDE the task: resolving the registry
+                                # row and credentials is latency that must not ride
+                                # the response either.
+                                client_factory=lambda: _playbook_score_client(key.id if key else None),
+                                request_id=request_id,
+                                thread_id=relay_thread[0] if relay_thread else "",
+                            )
+                        except Exception:
+                            log.warning(
+                                "playbook scoring failed open (request_id=%s) — continuing",
+                                request_id,
+                                exc_info=True,
+                            )
+                    elif settings.playbook_score_enabled and injected_playbooks and not handback_seen:
+                        # Enabled, procedures were injected, the turn terminated -
+                        # but there is nothing to score from (no verdicts: an
+                        # agent_eval fault or a turn with no trace rows). Said out
+                        # loud once per request so "zero scores" is distinguishable
+                        # from "the loop is broken".
+                        log.warning(
+                            "playbook scoring skipped (request_id=%s): no verdicts / no traced steps",
+                            request_id,
+                        )
                 finally:
                     # Every exit path (done, guard, disconnect) observes the
                     # depth reached; histogram in [0..max_iterations]. The

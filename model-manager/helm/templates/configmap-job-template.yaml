@@ -611,7 +611,22 @@ data:
               value: "__S3_PREFIX__"
             - name: AWS_ENDPOINT_URL
               value: {{ .Values.s3.endpointUrl | quote }}
-            {{- if and .Values.s3.accessKeyId .Values.s3.secretAccessKey }}
+            # S3 credentials: the Secret named by s3.existingSecret when set
+            # (it must exist in the Job's namespace, not just the release
+            # namespace), else the plain-value seeds. Rendered either way: an
+            # s3 Job with neither source gets an explicit empty credential.
+            {{- if .Values.s3.existingSecret.name }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret.name | quote }}
+                  key: {{ .Values.s3.existingSecret.accessKeyIdKey | quote }}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret.name | quote }}
+                  key: {{ .Values.s3.existingSecret.secretAccessKeyKey | quote }}
+            {{- else }}
             - name: AWS_ACCESS_KEY_ID
               value: {{ .Values.s3.accessKeyId | quote }}
             - name: AWS_SECRET_ACCESS_KEY
@@ -729,7 +744,22 @@ data:
                 secretKeyRef:
                   name: __NGC_SECRET__
                   key: NGC_API_KEY
-            {{- if and .Values.s3.accessKeyId .Values.s3.secretAccessKey }}
+            # S3 credentials: the Secret named by s3.existingSecret when set
+            # (it must exist in the Job's namespace, not just the release
+            # namespace), else the plain-value seeds. Rendered either way: an
+            # s3 Job with neither source gets an explicit empty credential.
+            {{- if .Values.s3.existingSecret.name }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret.name | quote }}
+                  key: {{ .Values.s3.existingSecret.accessKeyIdKey | quote }}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret.name | quote }}
+                  key: {{ .Values.s3.existingSecret.secretAccessKeyKey | quote }}
+            {{- else }}
             - name: AWS_ACCESS_KEY_ID
               value: {{ .Values.s3.accessKeyId | quote }}
             - name: AWS_SECRET_ACCESS_KEY

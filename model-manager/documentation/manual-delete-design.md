@@ -119,27 +119,41 @@ manualDelete:
   image: ""
 
   auth:
-    # sso | secret. Default sso: this chart is PCAI-first (ezua.enabled), where
-    # oauth2-proxy injects the identity, and sso gives real per-person
-    # attribution. secret is an opt-in fallback for installs with no
-    # Istio/oauth2-proxy gate. Both fail closed — no configured admin, or an
-    # unreadable Secret, denies everyone. The mode only decides which
-    # credential is read.
-    mode: sso
+    # oidc | sso | secret. Default oidc: the verified OIDC bearer token
+    # oauth2-proxy injects is required, and with no IdP configured
+    # (oidc.enabled off, or oidc.issuer empty) the mode has no identity
+    # source and denies every request — it never falls back to a header.
+    # sso is the explicit opt-in that trusts the oauth2-proxy identity
+    # header; safe only when the Service is reachable solely through
+    # oauth2-proxy. secret is the fallback for installs with no
+    # Istio/oauth2-proxy gate: a shared X-Delete-Key, no per-person
+    # attribution. All three fail closed — no configured admin, an
+    # unverifiable token, a missing IdP under the default mode, or an
+    # unreadable Secret denies everyone. The mode only decides which
+    # credential is read; an IdP that IS configured forces a verified token
+    # in every non-secret mode.
+    mode: oidc
 
-    # mode=sso. Admin = membership in ANY of these Keycloak groups, OR an exact
-    # username match in `admins`. Union, not intersection. Both empty => nobody
-    # is an admin and the page is therefore unusable. Group names match
-    # case-sensitively after whitespace trimming, mirroring the gateway's
+    # mode: oidc | sso. Admin = membership in ANY of these Keycloak groups, or
+    # an exact username match in `admins`. Union, not intersection. Both empty
+    # => nobody is an admin and the page is therefore unusable. Group names
+    # match case-sensitively after whitespace trimming, mirroring the gateway's
     # sso_admin_groups semantics (PCAI_LLM routes_enroll.py).
     #
     # `admin` is PCAI's own admin group: the EzUA policy server grants admin
     # on "admin" in input.groups (ezuser-system/ez-policy-server-rego-cm), and
     # oauth2-proxy forwards the Keycloak `groups` claim as
     # X-Auth-Request-Groups — so shipping it as the default makes every AIE
-    # Admin an admin here without a per-person edit.
+    # Admin an admin here without a per-person edit. Membership is read from
+    # the VERIFIED token's claim (§6.5); the header is only an additional
+    # source when opted into (mode: sso implies it).
     adminGroups: [admin]
     admins: []
+    # Whether the group header may ALSO authorize under mode: oidc. False =
+    # only the verified token's groupsClaim counts; see §6.5.
+    allowHeaderGroups: false
+    # Claim the verified groups are read from (Keycloak: groups).
+    groupsClaim: groups
 
     # mode=secret ONLY, and not recommended: a shared key cannot distinguish
     # people, so every deletion is attributed to "shared-key:<fingerprint>".
@@ -227,6 +241,13 @@ irreversible-action gate should require a pod restart anyway).
 
 ### 6.4 SSO mode
 
+This is the explicit `mode: sso` opt-in, and it only applies while **no IdP
+is configured** — i.e. `oidc.enabled` is off, or `oidc.issuer` is empty. Once
+an IdP is configured the gate verifies the bearer token and refuses a bare
+header in every non-secret mode (`_actor_from_sso` in
+[main.py](../src/model_manager/app/main.py)); the header path is what the
+default `mode: oidc` deliberately never takes.
+
 **Verified on this cluster** (read-only `kubectl` against
 `oauth2-proxy/oauth2-proxy-alpha`, run 2026-11-09). The provider is OIDC and
 `injectResponseHeaders` is set, so identity headers do reach upstreams:
@@ -255,8 +276,10 @@ directly can spoof it. That is acceptable here (the shared key is equally
 obtainable by anyone with cluster access), but the Service must not be exposed
 directly.
 
-SSO mode is preferred where it works: real per-person attribution, per-person
-revocation, no shared secret to distribute or rotate.
+SSO identity is preferred where it works — and the verified-token path (the
+default `mode: oidc`, §6.5) is strictly stronger than the header: real
+per-person attribution, per-person revocation, no shared secret to distribute
+or rotate.
 
 ### 6.5 Where the groups come from
 
@@ -273,17 +296,23 @@ sources are available on this deployment, and they are **not** equivalent:
    another's groups. Its own comment is explicit that the token's claim
    "outranks the proxy-injected header".
 
-Prefer (2). The raw material is already present — oauth2-proxy injects
-`Authorization: Bearer <id_token>` (§6.4) — and the D21 verifier
-(`pcai_utils/oidc_identity.py`: RS256/JWKS, iss/aud/exp, fail-closed) is the
-fleet's ratified machinery for exactly this.
+**Implemented (wave 2): (2) is the authoritative source.**
+`_actor_from_sso` takes the username from the verified token when an IdP is
+configured, then reads `MANUAL_DELETE_GROUPS_CLAIM` (default `groups`) from the
+same verified claims (`_claim_groups`). The proxy header is only ADDED as an
+authorization source when header trust is itself opted into: `mode: sso` (the
+PCAI g2 posture), `manualDelete.auth.allowHeaderGroups: true`
+(`MANUAL_DELETE_ALLOW_HEADER_GROUPS`), or — with no IdP configured at all — the
+header-identity opt-in itself (`MANUAL_DELETE_ALLOW_HEADER_AUTH=true`), since the
+header is then the only identity source. A caller holding a valid NON-admin
+token therefore cannot stamp their own admin group: without the claim they are
+not an admin, and without the opt-in the header is not consulted at all.
 
-**Cost, stated plainly:** this app has no `pcai_utils` dependency today
-([docker/requirements.txt](../docker/requirements.txt) is eight packages). That
-module reaches consumers through the hardlink mesh with a drift gate, not
-`pip install`, so adopting it is a fleet-integration step. If that is too much
-for v1, ship with (1), require the Service to be ingress-only, and record the
-upgrade as a follow-up — but do not describe the two as equally strong.
+The raw material was already present — oauth2-proxy injects
+`Authorization: Bearer <id_token>` (§6.4) and the D21 verifier
+(`pcai_utils/oidc_identity.py`, vendored at `app/oidc_identity.py`:
+RS256/JWKS, iss/aud/exp, fail-closed) is the fleet's ratified machinery — so
+this needed no new dependency and no fleet-integration step.
 
 One governance note: fleet decision D21 says "a JWT is never an admin
 identity" — that is about *registry* identity. Conferring an admin *tier* from
@@ -298,9 +327,10 @@ solution-accelerator and Presto resources
 (`ezuser-system/ez-policy-server-rego-cm`, read 2026-11-10), and oauth2-proxy
 forwards the Keycloak `groups` claim as `X-Auth-Request-Groups`/`kubeflow-groups`.
 So the chart ships `adminGroups: [admin]`: "AIE Admin" and "may delete PVC
-directories" are the same predicate, with no per-person values edit. That is
-also the weaker path described above (the group is an unvalidated header) —
-which is why `admins` remains a union alongside it.
+directories" are the same predicate, with no per-person values edit. The group
+HEADER is the weaker path described above, which is why it is no longer an
+authorization source unless explicitly opted into (`mode: sso` /
+`allowHeaderGroups`) and why `admins` remains a union alongside the claim.
 
 ---
 
@@ -621,10 +651,11 @@ UI copy requirements: the page shows the Job name and a link to its logs; a
 | key header absent or blank | 401 |
 | key wrong | 403 (constant-time) |
 | `mode: sso`, header absent | 403 that *names* the misconfiguration — "no identity header; this deployment is not behind oauth2-proxy, set manualDelete.auth.mode=secret" — not a bare "forbidden" |
-| `mode: sso`, caller is not in `admins` and in no `adminGroups` entry | 403 "admin required" — no verdict work performed, nothing about the target disclosed |
+| `mode: oidc` or `mode: sso`, caller is not in `admins` and in no `adminGroups` entry | 403 "admin required" — no verdict work performed, nothing about the target disclosed |
 | no admin configured (`admins` and `adminGroups` both empty) | every request 403; the page says so rather than looking broken |
-| `oidc.enabled` and the bearer token is missing or unverifiable | 403 naming the fix — a bare identity header is NOT accepted when an IdP is configured |
-| `oidc.issuer` empty | verifier inert; the gate falls back to the proxy header (weaker — documented, not silent) |
+| `oidc.enabled` and the bearer token is missing or unverifiable | 403 naming the fix — a bare identity header is NOT accepted when an IdP is configured, in `mode: sso` too |
+| `mode: oidc` (the default) and no IdP configured (`oidc.issuer` empty) | verifier inert and the mode has no identity source: every request 403 naming the fix — it does **not** fall back to the header |
+| no IdP configured + explicit `mode: sso` | the gate trusts the proxy-injected header (weaker, opt-in — documented, not silent) |
 | AIOLI soft block, no override | target reported `soft_block` and excluded from the Job's set |
 | override requested for a hard block | 422 naming the condition; the target is never sent to the Job |
 | AIOLI read fails at preview | all targets blocked |
@@ -703,10 +734,15 @@ Helm render (`tests/test_helm_render.py` pattern):
 
 ## 15. Open questions for review
 
-1. ~~**`mode: secret` or `mode: sso`?**~~ **Resolved:** oauth2-proxy injects
-   `X-Auth-Request-Preferred-Username` / `kubeflow-userid` here (§6.4), so
-   `mode: sso` is the values default and `admins: [...]` is the only setup
-   step. `secret` remains the fallback for gate-less installs.
+1. ~~**`mode: secret` or `mode: sso`?**~~ **Resolved:** the chart default is
+   `mode: oidc` — a verified OIDC bearer token, fail-closed: with no IdP
+   configured it has no identity source and denies every request rather than
+   trusting a header. oauth2-proxy injects
+   `X-Auth-Request-Preferred-Username` / `kubeflow-userid` here (§6.4), so a
+   site behind the proxy that wants the header identity — and has no IdP —
+   sets `mode: sso` **explicitly**, and an install with an IdP configured
+   needs a verified token in that mode too. `admins: [...]` / `adminGroups` is
+   the only setup step. `secret` remains the fallback for gate-less installs.
 2. ~~**Is per-project isolation required?**~~ **Resolved: no.** The PVC is a
    shared resource by design and any admin may delete any model to reclaim
    space (§3). No ownership scoping, no per-project cache roots.
@@ -825,8 +861,9 @@ Each of these was found by deploying, not by the original review.
   killed a large `rmtree` mid-flight. It exists to catch a pod that never
   schedules.
 * **The admin gate verifies the OIDC token** rather than trusting a header any
-  pod in the cluster could forge. With `oidc.issuer` empty it falls back to the
-  header, documented as weaker.
+  pod in the cluster could forge. With `oidc.issuer` empty the verifier is
+  inert, so the default `mode: oidc` fails closed; only an explicit
+  `mode: sso` falls back to the header, documented as weaker.
 * A transient Secret-read failure is not cached; the delete-Job image has no
   scanner-image fallback.
 
@@ -855,6 +892,13 @@ helm upgrade <release> helm --set manualDelete.enabled=true \
 (§6.5) — so every AIE Admin can use the page with no per-person `--set`. Add
 `--set 'manualDelete.auth.admins={name}'` only for someone who is *not* in that
 group.
+
+`manualDelete.auth.mode` defaults to `oidc`: the verified-token path, which is
+what the two `--set oidc.*` above make usable (an install with no IdP at all
+fails closed). A PCAI site behind oauth2-proxy that wants the proxy-header
+identity, on an install with **no** IdP, sets `--set manualDelete.auth.mode=sso`
+explicitly — and an install with an IdP configured still needs a verified token
+in `sso` too.
 
 `manualDelete.auth.mode=secret` (+ a `model-delete-key` Secret) is the fallback
 for installs with no SSO gate. Then `/admin/delete` — there is no nav link to it

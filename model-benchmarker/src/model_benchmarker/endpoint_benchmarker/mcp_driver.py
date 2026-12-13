@@ -17,9 +17,11 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+
+import httpx2
 
 from .stats import BenchmarkStats, err_key
 from .targets import DATASET_ARG_NAMES, McpTarget, TargetError, _schema_properties, pick_query_arg, pick_tool
@@ -63,22 +65,70 @@ def _build_tool_args(tool, target: McpTarget, query_arg: str) -> dict:
     return args
 
 
+# Targets already warned about, keyed by URL.  A sweep opens one session per
+# simulated user plus the probe and warm-up sessions, so a plain per-session
+# warning would repeat the same line hundreds of times for one self-signed
+# endpoint; the first mention is the one an operator acts on.
+_INSECURE_WARNED: set[str] = set()
+
+
+def _warn_insecure_once(target: McpTarget) -> None:
+    """State once, at session time, that TLS verification is OFF for this target.
+
+    ``--insecure`` is a deliberate opt-in (self-signed benchmark targets, and
+    the webapp's per-launch checkbox); silently dropping the certificate check
+    is the vulnerability this warns about, so every insecure connection says so
+    in the log before it is used.
+    """
+    if target.url in _INSECURE_WARNED:
+        return
+    _INSECURE_WARNED.add(target.url)
+    log.warning(
+        "TLS certificate verification is DISABLED for MCP target %s (--insecure): "
+        "the connection is open to man-in-the-middle interception. Use it only for "
+        "a self-signed benchmark endpoint you control.",
+        target.url,
+    )
+
+
+def _sse_http_client_factory(insecure: bool = False) -> Callable[..., httpx2.AsyncClient]:
+    """Build the ``httpx_client_factory`` that mcp's SSE transport expects.
+
+    Verification is ON by default and OFF only when the operator opted into
+    ``--insecure``; ``verify=not insecure`` below is the single place the TLS
+    policy is derived (AEGIS-SAST-014 flagged the old hardcoded
+    ``verify=False``).  Kept module-level with the flag as an argument so the
+    policy can be inspected in a test without opening a socket.
+    """
+
+    def factory(  # signature mirrors mcp's McpHttpClientFactory protocol
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, verify=not insecure)
+
+    return factory
+
+
 @asynccontextmanager
 async def open_mcp_session(target: McpTarget) -> AsyncIterator:
     """Open one MCP client session against the target (streamable-http or sse).
 
-    Custom headers and/or ``verify=False`` require building the HTTP client
-    ourselves (the mcp 2.x SDK uses the ``httpx2`` package for HTTP
-    transports); otherwise we pass the plain transport.
+    Custom headers and/or ``--insecure`` (TLS verification OFF, warned about
+    once per target) require building the HTTP client ourselves (the mcp 2.x SDK
+    uses the ``httpx2`` package for HTTP transports); otherwise we pass the plain
+    transport.
     """
     from mcp import Client  # imported lazily: REST-only users need no mcp SDK
+
+    if target.insecure:
+        _warn_insecure_once(target)
 
     if target.transport == "streamable-http":
         from mcp.client.streamable_http import streamable_http_client
 
         if target.headers or target.insecure:
-            import httpx2
-
             http_client = httpx2.AsyncClient(
                 headers=target.headers or None,
                 verify=not target.insecure,
@@ -92,16 +142,11 @@ async def open_mcp_session(target: McpTarget) -> AsyncIterator:
         from mcp.client.sse import sse_client
 
         if target.insecure:
-            import httpx2
-
-            def factory(  # signature mirrors mcp's McpHttpClientFactory protocol
-                headers: dict[str, str] | None = None,
-                timeout: httpx2.Timeout | None = None,
-                auth: httpx2.Auth | None = None,
-            ) -> httpx2.AsyncClient:
-                return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, verify=False)
-
-            transport = sse_client(target.url, headers=target.headers or None, httpx_client_factory=factory)
+            transport = sse_client(
+                target.url,
+                headers=target.headers or None,
+                httpx_client_factory=_sse_http_client_factory(insecure=target.insecure),
+            )
         else:
             transport = sse_client(target.url, headers=target.headers or None)
     else:

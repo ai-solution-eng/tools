@@ -66,9 +66,12 @@ _MS_PER_SECOND = 1_000
 #    segment is ALSO capped at 63 characters -- so the ServiceAccount name
 #    budget is 63 - len("sa-") = 60, inside the ServiceAccount's own 63 limit.
 #  - EzPolicy/EzPolicyBinding are CRDs whose metadata.name is a DNS subdomain:
-#    253 characters.  The binding embeds the SA name twice, so a long
-#    ServiceAccount namespace only makes the binding longer; it has ample
-#    headroom and is NOT a reason to refuse a mint.
+#    253 characters.  The binding embeds the SA name twice plus the namespace,
+#    so a long ServiceAccount namespace only makes the BINDING longer.  It never
+#    changes the SA name; the mint is refused only when the resulting binding
+#    name would itself exceed 253 characters (_check_crd_name, pinned by
+#    test_only_a_crd_name_over_253_characters_is_refused -- ~125 chars of
+#    namespace, so unreachable for any real one).
 SA_NAME_MAX = 63
 LABEL_KEY_NAME_MAX = 63
 CRD_NAME_MAX = 253

@@ -13,7 +13,7 @@ around that idea:
 | **endpoint-benchmarker** — the universal, main tool | `PYTHONPATH=src python -m model_benchmarker.endpoint_benchmarker` (or `endpoint-benchmarker` once `pip install -e .`) | Load benchmarking of **any REST endpoint or any MCP server**: req/s, latency percentiles, error rates, GPU scaling curves via a Prometheus DCGM join | RAG search APIs, MCP tools, arbitrary customer endpoints — the hosted-trial "how does *your* app scale" run |
 | **benchmark_chat** | `PYTHONPATH=src python -m model_benchmarker.benchmark_chat` (or `benchmark-chat`) | **TTFT + tokens/s + ITL/TPOT + goodput** for OpenAI-compatible chat endpoints under closed- or open-loop load | Chat-model capacity studies: multiturn, context padding, thinking budgets, SLO capacity |
 | **memory-estimate** — deterministic memory math | `PYTHONPATH=src python -m model_benchmarker.memory_model` (or `memory-estimate`) | **Fit verdict + KV token capacity + concurrent requests** from the model's own `config.json` structure (GQA/MLA/sparse/linear-hybrid) and GPU/TP/mem-fraction inputs — no load, no endpoint | Sizing *before* deploying: which GPU count / TP level fits, how many N-ctx users the KV pool holds |
-| **web app** — the PCAI deployment | `PYTHONPATH=src python -m model_benchmarker.webapp` (or `model-benchmarker-web`); deployed via `helm/` | The memory estimator as the **default web page** plus **browser-fired benchmarks** (chat + universal), API-key gated, one benchmark per endpoint at a time | Fire benchmarks from an HTML page instead of a notebook; share the estimator with users who will never open a terminal |
+| **web app** — the PCAI deployment | `PYTHONPATH=src python -m model_benchmarker.webapp` (or `model-benchmarker-web`); deployed via `helm/` | The memory estimator as the **default web page** plus **browser-fired benchmarks** (chat + universal), API-key gated, one benchmark per endpoint at a time, optionally **scheduled** for a named date/time (land the load run in a quiet window) | Fire benchmarks from an HTML page instead of a notebook; share the estimator with users who will never open a terminal |
 
 What each one is *for*, and the philosophy behind the metrics, is
 [documentation/FEATURES.md](documentation/FEATURES.md).
@@ -159,7 +159,10 @@ Required Secrets and § Prerequisites.
   (second one → HTTP 409, the UI says which run holds it); deployment-wide
   caps via `extraEnv` — `BENCH_MAX_CONCURRENT_RUNS` (default 2, 429
   beyond), `BENCH_MAX_RUN_SECONDS` (default 7200) hard-stops runaway
-  runs. Keep `replicaCount: 1` — the in-flight lock is per-replica.
+  runs. A launch may also name a future start time (the pages' "schedule
+  for later"); the timer lives in the app pod, so a restart before the
+  start time marks the queued run interrupted.
+  Keep `replicaCount: 1` — the in-flight lock is per-replica.
 - **Long trials:** grow the PVC before runs out of room (10Gi default
   holds a substantial history; artifacts are per-run directories).
 - **Customer-cluster SSO:** enable `ezua.authorizationPolicy` when the
@@ -211,6 +214,45 @@ the index of committed runs and what to look for:
 | [results-and-report.md](documentation/results-and-report.md) | Result-file anatomy, filename grammar, report options, comparison caveats | Reading or publishing results |
 | [`results/README.md`](results/README.md) | Index of the committed runs and how they were produced | Chasing a specific number |
 | `helm/values-examples/README.md` | The two paste-ready values documents (G2 / hosted trial) and what to adjust | Pasting values |
+
+## Security posture
+
+The benchmark pages are gated by the deployment API key (`BENCH_API_KEYS`, or
+`MCP_API_KEYS`): the chart Secret renders one on first install (or takes yours
+via `security.existingSecret`), and the gate re-reads it per request, so
+rotation needs no restart. Reading run status and downloading artifacts stay
+public on purpose — reports are the point of the app.
+
+Knobs a security review may ask for:
+
+| variable | default | effect |
+|---|---|---|
+| `BENCH_REQUIRE_AUTH` | unset | `1` makes the webapp refuse to start when no key is configured instead of running open with a warning; unset keeps the open local-dev mode. |
+| `MB_TLS_STRICT` | unset | `1` removes the model-config fetch's unverified-TLS last resort, so a deployment whose CA bundle does not verify the chain fails loudly. That last resort never carries credentials, even when it is enabled. |
+
+Container posture: the image drops root (`USER 1000:1000`, matching the
+chart's `runAsUser`/`runAsGroup`/`fsGroup` of 1000) and writes only under the
+work dir (`/data`, the PVC). HTTPS to benchmark targets is verified unless a
+launch opts into `--insecure` (the launcher checkbox) — that opt-in logs a
+warning and is never the default.
+
+Accepted residuals from the AEGIS scan `scan_d4e013ee9c09` (2026-12-10), kept
+deliberate rather than "fixed":
+
+- Arbitrary http(s) benchmark targets are the app's function, not a bug. The
+  launch surface is key-gated and cloud-metadata/link-local targets are
+  refused — including their decimal/hex/octal/32-bit-integer rewrites and
+  IPv6 link-local forms; in-cluster, private and loopback targets stay allowed
+  by design. A NAME that merely resolves to a metadata address is not caught
+  (validation happens before DNS); treat target hosts as operator-chosen.
+- `src/model_benchmarker/utils/*.py` (auth middleware, OIDC, model adapters,
+  fleet reconcile) are shared fleet modules hardlinked across the PCAI repos;
+  a change there is propagated fleet-wide, so this repo does not alter them.
+- The OIDC PKCE verifier is derived as `HMAC(client_secret, state)` to stay
+  stateless across replicas; it is high-entropy and never appears in the
+  authorization URL.
+- `--from` / `--body-file` accept operator-supplied paths on the CLI; neither
+  is reachable from the web app.
 
 ## Development
 

@@ -30,7 +30,7 @@ import pytest
 # 64-hex literal (the `# secret-scan:allow` marker only applies to its
 # secret-named-assignment pass), so a bare digest here fails the mirror gate as
 # a credential. The prefix is the documented exemption, not obfuscation.
-VENDORED_SHA256 = "sha256:611d4b9030d5d4873a30cb6ff718b70610d6900302690652750b70d3a663ee1a"
+VENDORED_SHA256 = "sha256:188d4479f45c83a5236f758b922c4a6df4e40a1208f9a613f8510ae37f3211e2"
 PCAI_UTILS_ROOT = pathlib.Path(os.environ.get("PCAI_UTILS_ROOT", "/home/andrew/Code/HPE/pcai_utils"))
 VENDORED_PATH = pathlib.Path(__file__).resolve().parents[1] / "src" / "model_manager" / "app" / "oidc_identity.py"
 
@@ -68,4 +68,7 @@ def test_the_gate_uses_the_shared_verifier():
     assert match, "_actor_from_sso not found"
     body = match.group(0)
     assert "oidc_identity.oidc_enabled()" in body
-    assert "_verified_subject" in body
+    # The gate verifies the token (_verified_claims -> verify_and_decode) and
+    # takes the group claim from those verified claims, never from the header.
+    assert "_verified_claims" in body
+    assert "_claim_groups" in body

@@ -576,6 +576,36 @@ spec:
               value: {{ dig "memory" "playbookInject" "timeoutMs" 800 .Values.settings | int | quote }}
             - name: PCAI_LLM_PLAYBOOK_INJECT_MIN_SUCCESS_RATE
               value: {{ dig "memory" "playbookInject" "minSuccessRate" 0.0 .Values.settings | quote }}
+            # Require-match filter (2026-12-12): refuse to inject a procedure that did
+            # not lexically match the task signature — kills the store's whole-store
+            # fallback, which would otherwise manufacture FALSE success evidence for
+            # the scorer below. ROLLBACK: false. FAILURE: a useful but off-signature
+            # procedure is not injected — injection goes quieter, never wrong.
+            - name: PCAI_LLM_PLAYBOOK_INJECT_REQUIRE_MATCH
+              value: {{ dig "memory" "playbookInject" "requireMatch" false .Values.settings | quote }}
+            # --- procedural memory, WRITE half: outcome scoring (2026-12-12) ---
+            # record_playbook_outcome had ZERO call sites: every playbook stayed 0/0
+            # (unproven), ranking degenerated to newest-first, and the newest three
+            # were injected into unrelated turns (~2.6k blocks/day). Enabled = at
+            # turn completion, score the playbooks actually injected from the
+            # DETERMINISTIC agent_eval verdict (never the model grading itself).
+            # Expects playbookInject.requireMatch ON: scoring an unrelated procedure
+            # that happened to have a clean turn manufactures false success. FAILS
+            # OPEN: a scoring fault is one log line per request; the turn never fails
+            # or stalls. ROLLBACK: enabled false.
+            - name: PCAI_LLM_PLAYBOOK_SCORE_ENABLED
+              value: {{ dig "memory" "playbookScore" "enabled" false .Values.settings | quote }}
+            - name: PCAI_LLM_PLAYBOOK_SCORE_TOOL
+              # NOT `dig ... "record_playbook_outcome"`: tests/test_values_layout.py reads a
+              # quoted dig default as another PATH SEGMENT (settings...tool.record_playbook_outcome),
+              # so a string default goes through | default, exactly like relay.toolPinMode above.
+              value: {{ .Values.settings.memory.playbookScore.tool | default "record_playbook_outcome" | quote }}
+            - name: PCAI_LLM_PLAYBOOK_SCORE_TIMEOUT_MS
+              value: {{ dig "memory" "playbookScore" "timeoutMs" 3000 .Values.settings | int | quote }}
+            - name: PCAI_LLM_PLAYBOOK_SCORE_MAX_IDS
+              value: {{ dig "memory" "playbookScore" "maxIds" 3 .Values.settings | int | quote }}
+            - name: PCAI_LLM_PLAYBOOK_SCORE_DEDUPE_TTL_S
+              value: {{ dig "memory" "playbookScore" "dedupeTtlS" 3600 .Values.settings | int | quote }}
             # --- off-peak billing (optional; safe defaults, off by default) ---
             - name: PCAI_LLM_OFFPEAK_ENABLED
               value: {{ .Values.settings.offpeak.enabled | quote }}
