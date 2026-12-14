@@ -1,0 +1,176 @@
+# Paste this block at the end of your chart's values.yaml (top level).
+# ------------------------------------------------------------------ access gate
+# Restricts the app to users holding one of the allowed Keycloak realm roles
+# (PCAI admins, AIE project members via the sync below, named users).
+# Flow: Istio gateway (platform SSO, unchanged) -> access gate (oauth2-proxy) -> app.
+# Everyone else sees accessGate.deniedMessage.
+#
+# Keycloak setup (realm UA), once:
+#   1. Client "app-gate": Client authentication ON, Standard flow ON.
+#      Valid redirect URI: https://<ezua.virtualService.endpoint><proxyPrefix>/callback
+#        e.g. https://myapp.<domain>/app-gate/callback      Web origins: +
+#   2. app-gate -> Client scopes -> app-gate-dedicated -> Add mapper -> By configuration:
+#      - "User Realm Role": Token Claim Name "groups", prefix empty, Multivalued ON,
+#        add to ID token, access token and userinfo
+#      - "Audience": Included Client Audience "app-gate", add to ID and access token
+#   3. Project roles/groups: created by the sync (accessGate.sync), or by hand when sync is off:
+#      realm role sp-<project>-access, group sp-<project> granting it, members added manually.
+accessGate:
+  enabled: true
+
+  # ---- Chart wiring (only if your chart differs from the `helm create` layout) ----
+  helperPrefix: ""            # prefix of the _helpers.tpl defines; default: chart name
+  upstream:
+    service: ""               # app Service name; default: <helperPrefix>.fullname
+    port: null                # app Service port; default: .Values.service.port
+
+  # Air-gapped clusters: mirror to Harbor, e.g. "${AIRGAP_REGISTRY}/oauth2-proxy/oauth2-proxy"
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    tag: v7.7.1
+    pullPolicy: IfNotPresent
+
+  # Keycloak realm used by PCAI. Must equal the "iss" claim of a PCAI token exactly.
+  # If ${DOMAIN_NAME} is not substituted at import, or Keycloak uses another host, write it out.
+  issuerUrl: "https://keycloak.${DOMAIN_NAME}/realms/UA"
+  clientId: app-gate          # client ID is not a secret
+
+  # Client secrets (gate and sync). For each client the first source set wins:
+  #  1. existingSecret / sync.existingSecret: a Secret already in this namespace
+  #     (gate keys: client-secret, cookie-secret; sync key: client-secret)
+  #  2. credentialsFrom (recommended): ONE central Secret holding both client secrets, created
+  #     once and read at install, so no secret is written in values:
+  #       kubectl create namespace pcai-gate-config
+  #       kubectl create secret generic app-gate-credentials -n pcai-gate-config \
+  #         --from-literal=app-gate-client-secret='<app-gate secret>' \
+  #         --from-literal=app-gate-sync-client-secret='<app-gate-sync secret>'
+  #  3. clientSecret / sync.clientSecret: plain values (visible to anyone who can see the values)
+  # The cookie secret is generated automatically unless existingSecret is used.
+  existingSecret: ""
+  # One central Secret holding BOTH client secrets (gate and sync), read at install:
+  credentialsFrom:
+    namespace: ""                       # e.g. pcai-gate-config
+    name: ""                            # e.g. app-gate-credentials
+    clientSecretKey: app-gate-client-secret          # -> gate (app-gate)
+    syncClientSecretKey: app-gate-sync-client-secret # -> sync (app-gate-sync)
+  clientSecret: ""            # leave empty when credentialsFrom or existingSecret is used
+
+  # Who may open the app: realm roles matched against the token's "groups" claim
+  # (exact, case-sensitive). Each synced project's role is added automatically.
+  # "admin" = all PCAI admins; use [] to let in only project members and extraMembers.
+  # Add hand-made roles here when the sync is off, e.g. sp-<project>-access.
+  allowedGroups:
+    - admin
+  # - sp-myproject-access    # example: a hand-made project role (needed only when the sync is off)
+  # - my-custom-role         # example: any other realm role you assign to users in Keycloak
+
+  # Shown to signed-in users who are not allowed
+  deniedMessage: "You're not authorized to access this system."
+
+  # Paths/cookie kept distinct from the platform's oauth2-proxy so the two never collide
+  proxyPrefix: /app-gate
+  cookieName: _app_gate
+  cookieExpire: 8h
+  # Roles are re-read from Keycloak at least this often (how fast removals take effect)
+  cookieRefresh: 1h
+
+  # Keycloak tokens may carry email_verified=false; group check still applies.
+  allowUnverifiedEmail: true
+
+  # CA that signed Keycloak's certificate (PCAI root CA), used by the gate and the sync.
+  # The first source set wins:
+  #   1. pem:       paste the CA certificate (always works)
+  #   2. copyFrom:  copied at install from another namespace (default: ezapp-system/ezaf-root-ca).
+  #                 Needs the installer to be allowed to read it. Fails offline (helm template).
+  #   3. secretName / configMapName: an object already in this namespace
+  # With 1 or 2 the chart creates ConfigMap <release>-gate-ca in this namespace.
+  ca:
+    enabled: true             # PCAI's Keycloak certificate is signed by the PCAI root CA
+    key: ca.crt               # file name inside the mounted CA (keep ca.crt)
+    pem: ""
+    # pem: |
+    #   -----BEGIN CERTIFICATE-----
+    #   MIID...
+    #   -----END CERTIFICATE-----
+    copyFrom:
+      kind: ConfigMap        # ConfigMap or Secret
+      namespace: ezapp-system
+      name: ezaf-root-ca
+      key: ezaf-root-ca.crt  # key inside the source object
+    secretName: ""
+    configMapName: ""
+
+  # ---------------------------------------------------------------- project -> Keycloak sync
+  # CronJob that keeps Keycloak in step with AIE project membership, so nobody edits groups by hand.
+  # For each project it creates realm role <role> and group <group> (group grants the role) and
+  # sets the group's members to the users bound by RoleBindings in the project namespace.
+  # Each project's role is added to the gate's allowed list automatically.
+  #
+  # Keycloak (realm UA), once: client "app-gate-sync": Client authentication ON,
+  # Service accounts roles ON, Standard flow OFF. Service accounts roles tab -> Assign role ->
+  # Filter by clients -> realm-management: manage-users, view-users, query-users, query-groups,
+  # manage-realm (optionally unassign default-roles-ua). Its secret goes in credentialsFrom.
+  #
+  # First run with dryRun: true, then read the plan:
+  #   kubectl create job sync-now --from=cronjob/<release>-gate-sync -n <app-ns>
+  #   kubectl logs job/sync-now -n <app-ns>
+  # It lists every RoleBinding found and what would change. When correct, set dryRun: false.
+  sync:
+    enabled: false
+    dryRun: true
+    schedule: "*/5 * * * *"
+    # Air-gapped: mirror to Harbor. Needs only Python 3 (standard library).
+    image:
+      repository: docker.io/library/python
+      tag: "3.12-alpine"
+      pullPolicy: IfNotPresent
+    clientId: app-gate-sync
+    # Sync client secret: leave BOTH empty when accessGate.credentialsFrom is set; the value is then
+    # read from key credentialsFrom.syncClientSecretKey (default app-gate-sync-client-secret).
+    # Otherwise set one of:
+    existingSecret: ""          # a Secret in this namespace with key client-secret
+    clientSecret: ""            # plain value (visible in values)
+    projects: []
+    # - name: pcai                # AIE project name (used for default role/group names)
+    #   namespace: pcai           # the project's Kubernetes namespace (not this app's namespace)
+    #   role: sp-pcai-access      # optional, default sp-<name>-access
+    #   group: sp-pcai            # optional, default sp-<name>
+    #   extraMembers: []          # usernames always kept in the group (e.g. a few admins)
+    # Which RoleBindings count as membership: regex on the roleRef name ("" = all).
+    # AIE records project members as RoleBindings "user-<name>" -> ezproject-*.
+    # ServiceAccount subjects are always ignored.
+    roleRefFilter: "^ezproject-"
+    userPrefixStrip: ""           # strip a prefix from subject names, e.g. "oidc:"
+    userMatch: username           # match subject names to Keycloak users by: username | email
+    removeMissing: true           # remove group members no longer in the project (extraMembers kept)
+    # Safety: the sync only changes groups it created (marked with attribute managedBy).
+    # An existing group with the same name (e.g. one you made by hand) is left untouched
+    # unless adoptExisting is true. Reserved names (admin, ua-enabled, default-roles-*, ...) are refused.
+    adoptExisting: false
+    # Extra Keycloak role/group names the sync must never create, assign or manage
+    # (on top of the built-in list: admin, ua-enabled, offline_access, uma_authorization,
+    # member, user, default-roles-*).
+    protectedNames: []
+    # Each group records which tile owns it (<namespace>/<release>). Another tile's sync will not
+    # change it, so two tiles can't undo each other's changes. To move a group to this tile on
+    # purpose (e.g. after reinstalling the tile in a new namespace) put the old owner here.
+    takeOverFrom: ""
+    # hpe-ezua/app label on the sync job pods. Default "<release>-sync", deliberately NOT the
+    # tile's own value: AIE tile health counts every pod labelled with the tile's app, and
+    # finished job pods are never "ready" (the tile would show Critical).
+    ezuaAppLabel: ""
+
+  # Allow traffic to the app pod only from the gate, so the gate can't be bypassed in-cluster.
+  # Turn off if the app's health checks fail after install (some CNIs apply it to kubelet probes).
+  networkPolicy:
+    enabled: true
+    appPort: null             # app containerPort; default: upstream port
+    appSelector: {}           # app pod labels; default: <helperPrefix>.selectorLabels
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

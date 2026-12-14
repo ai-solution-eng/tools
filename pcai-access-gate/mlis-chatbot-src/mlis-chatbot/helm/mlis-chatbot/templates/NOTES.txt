@@ -1,0 +1,9 @@
+MLIS Chatbot is deployed.
+
+Open it from the AI Essentials tile, or browse to:
+  https://{{ .Values.ezua.virtualService.endpoint }}
+
+{{- if not .Values.mlis.endpoint }}
+
+NOTE: mlis.endpoint is empty — users must enter the MLIS endpoint and token in the app sidebar.
+{{- end }}

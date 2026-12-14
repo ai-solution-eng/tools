@@ -1,0 +1,15 @@
+# In your chart's VirtualService template (e.g. templates/ezua/virtualService.yaml),
+# replace the route destination with this block. Replace "myapp" with your helper prefix
+# and keep your own Service port expression in the else branch.
+      route:
+        - destination:
+            {{- if .Values.accessGate.enabled }}
+            # All traffic goes through the access gate, which proxies allowed users to the app
+            host: {{ printf "%s-gate" (include "myapp.fullname" .) | trunc 63 | trimSuffix "-" }}.{{ .Release.Namespace }}.svc.cluster.local
+            port:
+              number: 4180
+            {{- else }}
+            host: {{ include "myapp.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+            port:
+              number: {{ .Values.service.port }}
+            {{- end }}

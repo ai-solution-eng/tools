@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mlis-chatbot.fullname" . }}
+  labels:
+    {{- include "mlis-chatbot.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "mlis-chatbot.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mlis-chatbot.selectorLabels" . | nindent 8 }}
+        {{- include "hpe-ezua.labels" . | nindent 8 }}
+      annotations:
+        # Roll pods when the token changes
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8501
+              protocol: TCP
+          env:
+            - name: MLIS_ENDPOINT
+              value: {{ .Values.mlis.endpoint | quote }}
+            - name: MLIS_MODEL
+              value: {{ .Values.mlis.model | quote }}
+            - name: MLIS_VERIFY_SSL
+              value: {{ .Values.mlis.verifySSL | quote }}
+            - name: MLIS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mlis-chatbot.secretName" . }}
+                  key: MLIS_API_KEY
+                  optional: true
+            - name: SSO_SHOW_USER
+              value: {{ .Values.sso.showUser | quote }}
+            - name: SSO_DEBUG_HEADERS
+              value: {{ .Values.sso.debugHeaders | quote }}
+            - name: APP_TITLE
+              value: {{ .Values.chat.title | quote }}
+            - name: SYSTEM_PROMPT
+              value: {{ .Values.chat.systemPrompt | quote }}
+            - name: TEMPERATURE
+              value: {{ .Values.chat.temperature | quote }}
+            - name: MAX_TOKENS
+              value: {{ .Values.chat.maxTokens | quote }}
+            {{- if .Values.caBundle.enabled }}
+            - name: MLIS_CA_BUNDLE
+              value: /etc/ssl/mlis/{{ .Values.caBundle.key }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.caBundle.enabled }}
+          volumeMounts:
+            - name: ca-bundle
+              mountPath: /etc/ssl/mlis
+              readOnly: true
+          {{- end }}
+      {{- if .Values.caBundle.enabled }}
+      volumes:
+        - name: ca-bundle
+          configMap:
+            name: {{ .Values.caBundle.configMapName | required "caBundle.configMapName is required when caBundle.enabled" }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

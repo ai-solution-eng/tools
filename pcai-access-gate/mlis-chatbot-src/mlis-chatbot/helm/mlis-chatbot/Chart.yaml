@@ -1,0 +1,12 @@
+apiVersion: v2
+name: mlis-chatbot
+description: Streamlit chatbot for models served on HPE MLIS (OpenAI-compatible), packaged as a PCAI / AI Essentials framework tile
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+keywords:
+  - chatbot
+  - streamlit
+  - mlis
+  - kserve
+  - pcai
