@@ -43,9 +43,19 @@
     - id: account-launcher
       name: '@local/dsh-account-launcher'
       config:
-        # Where the Sign in entry goes. Defaults to the same value when
-        # omitted, so this row works without any config at all.
-        loginUrl: https://deepseekharness.{DOMAIN}
+        # Where the Sign in entry goes.
+        #
+        # This is the EFFECTIVE value: a bundle patch is applied before the
+        # profile layer, and `insert` appends, so a second row with this id in
+        # cordis.patch.yml lands BESIDE this one instead of overriding it and
+        # has no effect. Change the URL here.
+        #
+        # Write a real host. A templated value such as `{DOMAIN}` or
+        # `${DOMAIN_NAME}` is NOT substituted by the Loader, and `new URL()`
+        # accepts it verbatim, so it would become a dead link. The Client half
+        # rejects a host containing `$`, `{` or `}` and falls back to its
+        # built-in default, which is this same URL.
+        loginUrl: https://deepseekharness.pcai-se-ai-application.hst.rdlabs.hpecorp.net
         # The Feedback entry deliberately has NO value here. It is read from
         # `ui-settings-account.config.contactFormUrl`, which that plugin's Host
         # half publishes on a page global, so the feedback URL has exactly one

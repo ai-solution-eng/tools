@@ -14,7 +14,7 @@
  *                 the reference UI draws with clip-path — replaces the fish in
  *                 the sidebar brand row (expanded and collapsed rail) and
  *                 before the blank-session headline.
- *   wordmark      "DeepSeek Harness" with the product word in HPE green,
+ *   wordmark      "AI Agent Harness" with the product word in HPE green,
  *                 mirroring the reference header's `<b>Product</b>` treatment.
  *
  * Three mechanisms, all sanctioned extension points:
@@ -33,9 +33,9 @@
  *      so unmounting the occupant removes them; colours come from
  *      `--dsw-alias-*` tokens, so light/dark and theme changes follow.
  *
- * The two wordmark words are proper nouns and stay untranslated in every
- * locale, which is why this module registers no locale dictionary — the
- * Plugin Manager metadata in `locale/*.json` is separate from runtime text.
+ * The wordmark words are proper nouns and stay untranslated in every locale,
+ * which is why this module registers no locale dictionary — the Plugin Manager
+ * metadata in `locale/*.json` is separate from runtime text.
  *
  * Nothing here touches the DOM outside the component, the app root, or another
  * plugin's markup.
@@ -102,11 +102,19 @@ window.__ModuleLoader__.load({
     const CSS = [
       /* The wordmark sits inside the sidebar's 24px brand-name box, which
          already supplies 18px/600 type; only the two-tone colouring, the
-         inline rhythm and the overflow behaviour are ours. The accent word
-         owns the clipping, so a narrow sidebar ellipsises one word instead of
-         cutting "Harness" mid-glyph. */
+         inline rhythm and the overflow behaviour are ours.
+
+         "AI Agent Harness" is longer than the shipped wordmark, so BOTH words
+         carry `min-width:0` and ellipsise on their own. Without that, the
+         neutral span keeps `min-width:auto`, refuses to shrink, and the host's
+         own `overflow:hidden` cuts it mid-glyph once the accent word has
+         collapsed — the one ugly case. Now the two spans share the squeeze
+         proportionally and each end in an ellipsis, so a narrow sidebar
+         degrades instead of clipping. The seat is hidden entirely in the
+         collapsed rail, so this is only the 264px-and-narrower case. */
       '.dsh-hpe-brand{display:inline-flex;align-items:center;gap:.28em;min-width:0;white-space:nowrap}',
-      '.dsh-hpe-brand__product{color:var(--dsw-alias-label-primary)}',
+      '.dsh-hpe-brand__product{color:var(--dsw-alias-label-primary);min-width:0;',
+      'overflow:hidden;text-overflow:ellipsis}',
       '.dsh-hpe-brand__accent{color:var(--dsw-alias-brand-text);min-width:0;',
       'overflow:hidden;text-overflow:ellipsis}',
     ].join('')
@@ -149,16 +157,17 @@ window.__ModuleLoader__.load({
      * The product wordmark beside the sidebar mark.
      *
      * The sidebar declares the seat and supplies the type (18px/600, 24px
-     * line); this only splits the product name into a neutral first word and
-     * an HPE-green second word, the way the reference header sets its product
-     * line. It is not interactive — the surrounding brand row is the
-     * new-session button and keeps its own behaviour.
+     * line); this only splits the product name into a neutral lead — the
+     * "AI Agent" qualifier — and an HPE-green product word, the way the
+     * reference header sets its product line. It is not interactive — the
+     * surrounding brand row is the new-session button and keeps its own
+     * behaviour.
      */
     function HpeWordmark() {
       return h(React.Fragment, null,
         h('style', { key: 'css' }, CSS),
         h('span', { key: 'wordmark', className: 'dsh-hpe-brand' },
-          h('span', { className: 'dsh-hpe-brand__product' }, 'DeepSeek'),
+          h('span', { className: 'dsh-hpe-brand__product' }, 'AI Agent'),
           h('span', { className: 'dsh-hpe-brand__accent' }, 'Harness'),
         ),
       )

@@ -12,7 +12,7 @@ its brand element, and its two-tone product wordmark.
 | Switch, checkbox, spinner, slot caret, dock drop hint | neutral / DeepSeek blue | HPE green `#01a982` (light), `#02c99a` (dark) |
 | Focus rings, links, selection wash | DeepSeek blue | HPE green, and a pale green wash |
 | Sidebar brand mark | the fish | the HPE element |
-| Sidebar wordmark | DeepSeek Harness wordmark (vector) | **DeepSeek** + **Harness** in HPE green |
+| Sidebar wordmark | the shipped DeepSeek Harness wordmark | **AI Agent** + **Harness** in HPE green |
 | Blank-session mark | the fish | the HPE element |
 
 ## How it works
@@ -69,9 +69,33 @@ Three sanctioned extension points, no DOM patching, no root replacement:
    very token this plugin sets, so the artwork is HPE green in both schemes
    without pinning a literal colour.
 
-The two wordmark words are proper nouns and stay untranslated in every locale,
+The wordmark words are proper nouns and stay untranslated in every locale,
 so the browser half registers no locale dictionary; the Plugin Manager
 metadata lives in `locale/*.json`.
+
+The wordmark is the plugin's own text, not a copy of the shipped one: it spells
+the product **AI Agent Harness** (`AI Agent` in neutral ink, `Harness` in the
+green `--dsw-alias-brand-text`). Changing that name again is a two-string edit
+in `HpeWordmark` in `client.js`.
+
+## What the product name does *not* reach
+
+The sidebar row is the only seat for the name that the slot system exposes.
+Three other places still say "DeepSeek Harness", and this plugin leaves them
+alone:
+
+| Surface | Where it comes from | Why not here |
+|---|---|---|
+| Browser tab title (`<session> — DeepSeek Harness`) | `productTitle` hard-coded in `@deepseek-ai/dsh-client-ui-layout`'s `AppFrame`, plus `<title>` in `dsh-web-frontend/dist/index.html` | not a slot and not a config field; the Client exposes no title or brand service (`layout`, `locale`, `sessions`, `slots`, `theme`, `timer`, `uiWorkspace`, `workspaces` is the whole set) |
+| First-run onboarding headline | `onboardingBrand` locale string in `@deepseek-ai/dsh-client-ui-settings-account` | another plugin's locale namespace |
+| Settings → Models preview notice, Plugin Manager install warning | locale strings in those packages | same |
+
+Changing the tab title needs one of: a three-line `MutationObserver` on the
+`<title>` element that rewrites the product name (self-healing across session
+title changes, fully disposable — but it writes DOM outside this component,
+which `references/practices.md` tells plugins not to do), or a patch to the
+installed `dsh-client-ui-layout` bundle (correct, but lost on every DSH
+upgrade). Neither is wired in.
 
 ## Behaviour and limits
 
@@ -91,6 +115,11 @@ metadata lives in `locale/*.json`.
   Two low-traffic links still read `--dsw-alias-brand-primary` at 3:1.
 - The browser half loads `immediately`, so the accent is in place before the
   first conversation renders rather than after the first slot mount.
+- "AI Agent Harness" is a longer string than the shipped wordmark, so both
+  wordmark spans carry `min-width:0` and ellipsise independently. Below ~264px
+  of sidebar the two words share the squeeze and end in ellipses, rather than
+  the host's `overflow:hidden` cutting the unshrinkable neutral half mid-glyph.
+  The collapsed rail hides the wordmark entirely.
 
 ## Files
 

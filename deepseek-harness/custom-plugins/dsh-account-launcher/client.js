@@ -61,17 +61,27 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Accept only an absolute http(s) URL.
+     * Accept only a usable absolute http(s) URL.
+     *
+     * `new URL()` is far too permissive for a deployment whose values are
+     * templated: it accepts `https://deepseekharness.{domain}` and
+     * `https://deepseekharness.${DOMAIN_NAME}` verbatim, because the platform
+     * ships `${DOMAIN_NAME}` as a literal placeholder. A placeholder that
+     * survives into the menu is a dead link, so a host still carrying template
+     * syntax (`$`, `{`, `}`) is treated as unusable and the fallback wins.
      *
      * @param {unknown} value - candidate from the row config.
-     * @param {string} fallback - value to use when `candidate` is unusable.
+     * @param {string} fallback - value to use when `value` is unusable.
      * @returns {string} an absolute URL.
      */
     function httpUrl(value, fallback) {
       if (typeof value !== 'string' || value.trim() === '') return fallback
       try {
         const parsed = new URL(value.trim())
-        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return fallback
+        if (parsed.hostname === '') return fallback
+        if (/[$%{}]/.test(parsed.hostname)) return fallback
+        return parsed.href
       } catch (_error) {
         /* fall through to the fallback */
       }

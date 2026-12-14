@@ -180,10 +180,14 @@ check('every colour in the wordmark style comes from a theme token',
   colourValues.length === 2 && colourValues.every((value) => value.startsWith('var(--dsw-alias-')))
 check('the accent word ellipsises instead of clipping mid-glyph',
   /\.dsh-hpe-brand__accent\{[^}]*text-overflow:ellipsis/.test(cssText))
+// The longer "AI Agent Harness" makes the neutral half reachable for clipping:
+// without min-width:0 the host's overflow:hidden cuts it mid-glyph.
+check('the neutral words ellipsise too, so the host never hard-clips them',
+  /\.dsh-hpe-brand__product\{[^}]*min-width:0[^}]*text-overflow:ellipsis/.test(cssText))
 check('wordmark renders one inline group', !!wordSpan)
 check('wordmark has two words', wordSpan.children.length === 2)
 check('wordmark first word is the neutral product word',
-  wordSpan.children[0].props.className === 'dsh-hpe-brand__product' && wordSpan.children[0].children[0] === 'DeepSeek')
+  wordSpan.children[0].props.className === 'dsh-hpe-brand__product' && wordSpan.children[0].children[0] === 'AI Agent')
 check('wordmark second word carries the accent',
   wordSpan.children[1].props.className === 'dsh-hpe-brand__accent' && wordSpan.children[1].children[0] === 'Harness')
 check('wordmark adds no interactive element', !wordmark.children.some((c) => c?.type === 'button' || c?.type === 'a'))
