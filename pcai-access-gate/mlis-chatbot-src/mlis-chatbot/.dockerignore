@@ -1,0 +1,5 @@
+helm/
+*.md
+build-and-push.sh
+**/__pycache__
+.git

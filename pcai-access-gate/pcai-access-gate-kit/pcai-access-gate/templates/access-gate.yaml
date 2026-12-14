@@ -1,0 +1,499 @@
+{{- /*
+  PCAI access gate + Keycloak project sync. Drop-in template for any framework chart.
+  Chart-specific settings (all optional) live under accessGate:
+    helperPrefix        name prefix of the chart's _helpers.tpl (default: .Chart.Name)
+    upstream.service    app Service name (default: <prefix>.fullname)
+    upstream.port       app Service port (default: .Values.service.port)
+    networkPolicy.appPort      app containerPort (default: upstream.port)
+    networkPolicy.appSelector  app pod labels (default: <prefix>.selectorLabels)
+*/}}
+{{- if .Values.accessGate.enabled }}
+{{- $gate := .Values.accessGate }}
+{{- $hp := default .Chart.Name $gate.helperPrefix }}
+{{- $up := default (dict) $gate.upstream }}
+{{- $upSvc := default (include (printf "%s.fullname" $hp) .) $up.service }}
+{{- $svcVals := default (dict) .Values.service }}
+{{- $upPort := default $svcVals.port $up.port | required "accessGate.upstream.port is required (no .Values.service.port in this chart)" }}
+{{- $gateName := printf "%s-gate" (include (printf "%s.fullname" $hp) .) | trunc 63 | trimSuffix "-" }}
+{{- $secretName := default $gateName $gate.existingSecret }}
+{{- /* Client secrets: existingSecret > credentialsFrom (central Secret, read at install) > values */}}
+{{- $gateClientSecret := $gate.clientSecret }}
+{{- $syncClientSecret := $gate.sync.clientSecret }}
+{{- $cf := default (dict) $gate.credentialsFrom }}
+{{- if $cf.name }}
+{{- $central := lookup "v1" "Secret" (required "accessGate.credentialsFrom.namespace is required" $cf.namespace) $cf.name }}
+{{- if not $central }}
+{{- fail (printf "accessGate.credentialsFrom: cannot read Secret %s/%s (missing, no permission, or offline render)" $cf.namespace $cf.name) }}
+{{- end }}
+{{- $gk := default "app-gate-client-secret" $cf.clientSecretKey }}
+{{- $sk := default "app-gate-sync-client-secret" $cf.syncClientSecretKey }}
+{{- if and (not $gate.existingSecret) (not (index $central.data $gk)) }}
+{{- fail (printf "accessGate.credentialsFrom: key %q not found in Secret %s/%s" $gk $cf.namespace $cf.name) }}
+{{- end }}
+{{- with index $central.data $gk }}{{- $gateClientSecret = b64dec . }}{{- end }}
+{{- with index $central.data $sk }}{{- $syncClientSecret = b64dec . }}{{- end }}
+{{- end }}
+{{- /* Allowed roles = allowedGroups + one role per synced project. No blanks, at least one. */}}
+{{- $allowed := list }}
+{{- range $gate.allowedGroups }}
+{{- if not (trim (toString .)) }}
+{{- fail "accessGate.allowedGroups contains a blank entry" }}
+{{- end }}
+{{- $allowed = append $allowed (trim (toString .)) }}
+{{- end }}
+{{- $syncProjects := list }}
+{{- if $gate.sync.enabled }}
+{{- range $gate.sync.projects }}
+{{- if or (not .name) (not .namespace) }}
+{{- fail "accessGate.sync.projects: every entry needs name and namespace" }}
+{{- end }}
+{{- range list (default (printf "sp-%s-access" .name) .role) (default (printf "sp-%s" .name) .group) }}
+{{- $protected := concat (list "admin" "ua-enabled" "offline_access" "uma_authorization" "member" "user") (default (list) $gate.sync.protectedNames) }}
+{{- if has (lower .) $protected }}
+{{- fail (printf "accessGate.sync.projects: %q is a reserved Keycloak/PCAI name; pick another role/group name" .) }}
+{{- end }}
+{{- if hasPrefix "default-roles-" (lower .) }}
+{{- fail (printf "accessGate.sync.projects: %q is a reserved Keycloak name" .) }}
+{{- end }}
+{{- end }}
+{{- $p := dict "name" .name "namespace" .namespace "role" (default (printf "sp-%s-access" .name) .role) "group" (default (printf "sp-%s" .name) .group) "extraMembers" (default (list) .extraMembers) }}
+{{- $syncProjects = append $syncProjects $p }}
+{{- $allowed = append $allowed (get $p "role") }}
+{{- end }}
+{{- end }}
+{{- $allowed = uniq $allowed }}
+{{- if not $allowed }}
+{{- fail "accessGate.allowedGroups (or accessGate.sync.projects) must give at least one role" }}
+{{- end }}
+{{- if not $gate.existingSecret }}
+{{- $cookieSecret := randAlphaNum 32 }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $gateName }}
+{{- if and $existing (index $existing.data "cookie-secret") }}
+{{- $cookieSecret = index $existing.data "cookie-secret" | b64dec }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $gateName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) . | nindent 4 }}
+type: Opaque
+stringData:
+  client-secret: {{ $gateClientSecret | required "accessGate: set credentialsFrom, existingSecret or clientSecret" | quote }}
+  cookie-secret: {{ $cookieSecret | quote }}
+---
+{{- end }}
+{{- /* ---------- CA for Keycloak TLS, created in the app namespace ---------- */}}
+{{- $caFromChart := false }}
+{{- if $gate.ca.enabled }}
+{{- $caPem := $gate.ca.pem }}
+{{- if and (not $caPem) $gate.ca.copyFrom.name }}
+{{- $src := lookup "v1" $gate.ca.copyFrom.kind $gate.ca.copyFrom.namespace $gate.ca.copyFrom.name }}
+{{- if not $src }}
+{{- fail (printf "accessGate.ca.copyFrom: cannot read %s %s/%s (missing, no permission, or offline render). Use accessGate.ca.pem instead." $gate.ca.copyFrom.kind $gate.ca.copyFrom.namespace $gate.ca.copyFrom.name) }}
+{{- end }}
+{{- $raw := index $src.data $gate.ca.copyFrom.key }}
+{{- if not $raw }}
+{{- fail (printf "accessGate.ca.copyFrom: key %q not found in %s/%s" $gate.ca.copyFrom.key $gate.ca.copyFrom.namespace $gate.ca.copyFrom.name) }}
+{{- end }}
+{{- if eq $gate.ca.copyFrom.kind "Secret" }}
+{{- $caPem = $raw | b64dec }}
+{{- else }}
+{{- $caPem = $raw }}
+{{- end }}
+{{- end }}
+{{- if $caPem }}
+{{- $caFromChart = true }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $gateName }}-ca
+  labels:
+    {{- include (printf "%s.labels" $hp) . | nindent 4 }}
+data:
+  {{ $gate.ca.key }}: |
+    {{- $caPem | trim | nindent 4 }}
+---
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $gateName }}-templates
+  labels:
+    {{- include (printf "%s.labels" $hp) . | nindent 4 }}
+data:
+  error.html: |
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>{{`{{ if eq .StatusCode 403 }}`}}Access denied{{`{{ else }}{{ .Title }}{{ end }}`}}</title>
+      <style>
+        body { font-family: -apple-system, "Segoe UI", Arial, sans-serif; background: #f5f6f7; color: #222;
+               display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+        .card { background: #fff; padding: 40px 48px; border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.08);
+                max-width: 520px; text-align: center; }
+        h1 { font-size: 20px; margin: 0 0 12px; }
+        p { color: #555; margin: 0; }
+        .rid { margin-top: 20px; font-size: 12px; color: #999; }
+      </style>
+    </head>
+    <body>
+      <div class="card">
+        {{`{{ if eq .StatusCode 403 }}`}}
+        <h1>{{ $gate.deniedMessage }}</h1>
+        <p>Ask your administrator to add you to this application's project.</p>
+        {{`{{ else }}`}}
+        <h1>{{`{{ .Title }}`}}</h1>
+        <p>{{`{{ .Message }}`}}</p>
+        {{`{{ end }}`}}
+        {{`{{ if .RequestID }}<div class="rid">Request ID: {{ .RequestID }}</div>{{ end }}`}}
+      </div>
+    </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $gateName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include (printf "%s.name" $hp) . }}-gate
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include (printf "%s.name" $hp) . }}-gate
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        hpe-ezua/app: {{ .Release.Name }}
+        hpe-ezua/type: vendor-service
+        hpe-ezua/component: access-gate
+      annotations:
+        checksum/templates: {{ $gate.deniedMessage | sha256sum }}
+        checksum/args: {{ toJson $gate | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: oauth2-proxy
+          image: "{{ $gate.image.repository }}:{{ $gate.image.tag }}"
+          imagePullPolicy: {{ $gate.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - --provider=oidc
+            - --oidc-issuer-url={{ $gate.issuerUrl }}
+            - --client-id={{ $gate.clientId }}
+            - --redirect-url=https://{{ .Values.ezua.virtualService.endpoint }}{{ $gate.proxyPrefix }}/callback
+            - --upstream=http://{{ $upSvc }}.{{ .Release.Namespace }}.svc.cluster.local:{{ $upPort }}/
+            - --http-address=0.0.0.0:4180
+            - --proxy-prefix={{ $gate.proxyPrefix }}
+            - --email-domain=*
+            - --scope=openid email profile
+            - --oidc-groups-claim=groups
+            {{- range $allowed }}
+            - --allowed-group={{ . }}
+            {{- end }}
+            - --skip-provider-button=true
+            - --reverse-proxy=true
+            - --cookie-name={{ $gate.cookieName }}
+            - --cookie-secure=true
+            - --cookie-samesite=lax
+            - --cookie-expire={{ $gate.cookieExpire }}
+            - --cookie-refresh={{ $gate.cookieRefresh }}
+            - --custom-templates-dir=/templates
+            - --pass-user-headers=true
+            - --silence-ping-logging=true
+            {{- if $gate.allowUnverifiedEmail }}
+            - --insecure-oidc-allow-unverified-email=true
+            {{- end }}
+            {{- if $gate.ca.enabled }}
+            - --provider-ca-file=/etc/ssl/gate-ca/{{ $gate.ca.key }}
+            {{- end }}
+          env:
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: client-secret
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: cookie-secret
+          ports:
+            - name: http
+              containerPort: 4180
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml $gate.resources | nindent 12 }}
+          volumeMounts:
+            - name: templates
+              mountPath: /templates
+              readOnly: true
+            {{- if $gate.ca.enabled }}
+            - name: gate-ca
+              mountPath: /etc/ssl/gate-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: templates
+          configMap:
+            name: {{ $gateName }}-templates
+        {{- if $gate.ca.enabled }}
+        - name: gate-ca
+          {{- if $caFromChart }}
+          configMap:
+            name: {{ $gateName }}-ca
+          {{- else if $gate.ca.secretName }}
+          secret:
+            secretName: {{ $gate.ca.secretName }}
+          {{- else }}
+          configMap:
+            name: {{ $gate.ca.configMapName | required "accessGate.ca: set pem, copyFrom, secretName or configMapName when accessGate.ca.enabled" }}
+          {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $gateName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 4180
+      targetPort: http
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: {{ include (printf "%s.name" $hp) . }}-gate
+    app.kubernetes.io/instance: {{ .Release.Name }}
+{{- if $gate.networkPolicy.enabled }}
+---
+# Only the access gate may reach the app pod, so the check can't be bypassed via the Service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include (printf "%s.fullname" $hp) . }}-only-from-gate
+  labels:
+    {{- include (printf "%s.labels" $hp) . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- if $gate.networkPolicy.appSelector }}
+      {{- toYaml $gate.networkPolicy.appSelector | nindent 6 }}
+      {{- else }}
+      {{- include (printf "%s.selectorLabels" $hp) . | nindent 6 }}
+      {{- end }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include (printf "%s.name" $hp) . }}-gate
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: TCP
+          port: {{ default $upPort $gate.networkPolicy.appPort }}
+{{- end }}
+{{- /* ---------------------------------------------------------- project -> Keycloak sync */}}
+{{- if and $gate.sync.enabled $syncProjects }}
+{{- $syncName := printf "%s-sync" $gateName | trunc 63 | trimSuffix "-" }}
+{{- $syncSecret := default $syncName $gate.sync.existingSecret }}
+{{- if not $gate.sync.existingSecret }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $syncName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) $ | nindent 4 }}
+type: Opaque
+stringData:
+  client-secret: {{ $syncClientSecret | required "accessGate.sync: set credentialsFrom (with the sync key), sync.existingSecret or sync.clientSecret" | quote }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $syncName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) $ | nindent 4 }}
+data:
+  project-sync.py: |
+    {{- $.Files.Get "files/project-sync.py" | nindent 4 }}
+  sync.json: |
+    {{- dict "issuerUrl" $gate.issuerUrl "caFile" (ternary (printf "/etc/ssl/gate-ca/%s" $gate.ca.key) "" $gate.ca.enabled) "projects" $syncProjects "roleRefFilter" $gate.sync.roleRefFilter "userPrefixStrip" $gate.sync.userPrefixStrip "userMatch" $gate.sync.userMatch "removeMissing" $gate.sync.removeMissing "adoptExisting" $gate.sync.adoptExisting "protectedNames" (default (list) $gate.sync.protectedNames) "owner" (printf "%s/%s" $.Release.Namespace $.Release.Name) "takeOverFrom" (default "" $gate.sync.takeOverFrom) | toPrettyJson | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $syncName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) $ | nindent 4 }}
+{{- range $syncProjects }}
+---
+# Lets the sync read RoleBindings (membership) in project namespace {{ get . "namespace" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $syncName }}-read
+  namespace: {{ get . "namespace" }}
+  labels:
+    {{- include (printf "%s.labels" $hp) $ | nindent 4 }}
+rules:
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $syncName }}-read
+  namespace: {{ get . "namespace" }}
+  labels:
+    {{- include (printf "%s.labels" $hp) $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $syncName }}-read
+subjects:
+  - kind: ServiceAccount
+    name: {{ $syncName }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $syncName }}
+  labels:
+    {{- include (printf "%s.labels" $hp) $ | nindent 4 }}
+spec:
+  schedule: {{ $gate.sync.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ include (printf "%s.name" $hp) $ }}-sync
+            app.kubernetes.io/instance: {{ $.Release.Name }}
+            # Not the tile's own hpe-ezua/app value: AIE tile health counts every pod with that
+            # label, and finished job pods are never "ready", which would mark the tile Critical.
+            hpe-ezua/app: {{ default (printf "%s-sync" $.Release.Name) $gate.sync.ezuaAppLabel | trunc 63 | trimSuffix "-" }}
+            hpe-ezua/type: vendor-service
+            hpe-ezua/component: access-sync
+            sidecar.istio.io/inject: "false"
+          annotations:
+            checksum/config: {{ toJson $syncProjects | sha256sum }}
+        spec:
+          serviceAccountName: {{ $syncName }}
+          restartPolicy: Never
+          {{- with $.Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync
+              image: "{{ $gate.sync.image.repository }}:{{ $gate.sync.image.tag }}"
+              imagePullPolicy: {{ $gate.sync.image.pullPolicy }}
+              command: ["python3", "-I", "/config/project-sync.py"]
+              env:
+                - name: DRY_RUN
+                  value: {{ $gate.sync.dryRun | quote }}
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+                - name: SYNC_CLIENT_ID
+                  value: {{ $gate.sync.clientId | quote }}
+                - name: SYNC_CLIENT_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $syncSecret }}
+                      key: client-secret
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: { cpu: 20m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                {{- if $gate.ca.enabled }}
+                - name: gate-ca
+                  mountPath: /etc/ssl/gate-ca
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: config
+              configMap:
+                name: {{ $syncName }}
+            {{- if $gate.ca.enabled }}
+            - name: gate-ca
+              {{- if $caFromChart }}
+              configMap:
+                name: {{ $gateName }}-ca
+              {{- else if $gate.ca.secretName }}
+              secret:
+                secretName: {{ $gate.ca.secretName }}
+              {{- else }}
+              configMap:
+                name: {{ $gate.ca.configMapName }}
+              {{- end }}
+            {{- end }}
+{{- end }}
+
+{{- end }}

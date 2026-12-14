@@ -1,0 +1,89 @@
+replicaCount: 1
+
+image:
+  # Air-gapped clusters: mirror to Harbor and set e.g. "${AIRGAP_REGISTRY}/axc11/mlis-chatbot"
+  repository: docker.io/axc11/mlis-chatbot
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# ------------------------------------------------------------------ app config
+mlis:
+  # OpenAI-compatible base URL of the MLIS deployment (with or without /v1).
+  # External: https://<deployment>.<project>.<domain>/v1
+  endpoint: ""
+  # Served model name; leave blank to auto-select the first entry from /v1/models.
+  model: ""
+  # MLIS deployment token (the long eyJ... string) goes HERE.
+  apiKey: ""
+  # Optional: name of an existing Secret (key MLIS_API_KEY) to use instead of apiKey.
+  existingSecret: ""
+  verifySSL: true
+
+# Mount a CA bundle (e.g. the PCAI root CA) so TLS to the MLIS endpoint verifies.
+caBundle:
+  enabled: false
+  configMapName: ""       # ConfigMap holding the CA cert
+  key: ca.crt
+
+# Show who is signed in (read from the headers PCAI's oauth2-proxy adds after SSO login)
+sso:
+  showUser: true
+  # Show the request headers the app receives (tokens/cookies masked). Turn on once to see which
+  # identity headers your cluster sends, then turn off.
+  debugHeaders: false
+
+chat:
+  title: "MLIS Chatbot"
+  systemPrompt: "You are a helpful assistant."
+  temperature: "0.7"
+  maxTokens: "1024"
+
+# ------------------------------------------------------------------ k8s
+service:
+  type: ClusterIP
+  port: 8501
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# ------------------------------------------------------------------ platform (PCAI / AI Essentials)
+ezua:
+  # hpe-ezua/component label value (at least one component is required per framework)
+  component: chat-ui
+
+  # Application endpoint behind the Istio gateway (tile "Open" button)
+  virtualService:
+    endpoint: "mlis-chatbot.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+
+  # SSO via oauth2-proxy (Keycloak)
+  authorizationPolicy:
+    namespace: "istio-system"
+    providerName: "oauth2-proxy"
+    matchLabels:
+      istio: "ingressgateway"
