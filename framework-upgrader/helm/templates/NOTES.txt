@@ -1,0 +1,5 @@
+Framework Upgrader {{ .Chart.Version }}: https://{{ .Values.ezua.virtualService.endpoint }}
+Features: appInsight={{ .Values.features.appInsight }} stop={{ .Values.features.stop }} prePull={{ .Values.features.prePull }} dbBackup={{ .Values.features.dbBackup }} approvals={{ .Values.approvals.requiredFor }}
+{{- if not .Values.access.allowedUsers }}
+WARNING: access.allowedUsers is empty - every signed-in user can upgrade any framework.
+{{- end }}

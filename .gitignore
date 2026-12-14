@@ -1,0 +1,4 @@
+framework-upgrader/source/frontend/node_modules/
+framework-upgrader/source/frontend/dist/
+__pycache__/
+.pytest_cache/

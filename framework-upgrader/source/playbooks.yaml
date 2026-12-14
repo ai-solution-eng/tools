@@ -1,0 +1,56 @@
+# Built-in framework playbooks. Extra/overriding playbooks come from the chart value `playbooks`
+# (mounted at /config/playbooks.yaml). A playbook matches when `match` (regex) matches the chart name.
+#
+# Fields
+#   notes            : shown in the plan
+#   immutableValues  : dotted value paths that must never change between versions (blocks Apply)
+#   pinImages        : regexes of images that must be pinned by tag+digest (critical risk if not)
+#   backupRequired   : Apply needs the backup confirmation and offers a database dump
+#   applyCrdsFirst   : remind to apply new CRDs before the upgrade
+#   health           : {service, port, path}  checked after the upgrade (service name may use {release})
+#   dependsOn        : chart names this app needs on YOUR cluster (warned when they are not Ready).
+#                      Site-specific, so no built-in playbook sets it - add it in the chart value `playbooks`.
+#   timeout/attempts : suggested helm timeout and attempts for this framework
+playbooks:
+  - name: LiteLLM
+    match: "^litellm"
+    notes:
+      - "Runs Prisma migrations on start; a rollback does not revert the schema."
+      - "LITELLM_SALT_KEY encrypts stored provider credentials - never change it."
+      - "Pin the bundled PostgreSQL image by digest; never let the chart choose it."
+    immutableValues: ["envVars.LITELLM_SALT_KEY", "masterkey", "postgresql.auth.password", "postgresql.auth.postgres-password"]
+    pinImages: ["postgres"]
+    backupRequired: true
+    health: {service: "{release}", port: 4000, path: "/health/readiness"}
+    timeout: "15m"
+    attempts: 1
+  - name: Langfuse
+    match: "^langfuse"
+    notes:
+      - "Four stateful stores (PostgreSQL, ClickHouse, Redis/Valkey, S3). Upgrade them separately from Langfuse."
+      - "ClickHouse and PostgreSQL migrations run on start."
+    immutableValues: ["langfuse.salt.value", "langfuse.encryptionKey.value", "langfuse.nextauth.secret.value"]
+    pinImages: ["postgres", "clickhouse", "valkey", "redis"]
+    backupRequired: true
+    health: {service: "{release}-web", port: 3000, path: "/api/public/health"}
+    timeout: "20m"
+    attempts: 1
+  - name: Open WebUI
+    match: "^open-webui"
+    notes:
+      - "Keeps users, chats and settings in its own database or PVC - back it up before upgrading."
+    backupRequired: true
+  - name: Dify
+    match: "^dify"
+    pinImages: ["postgres", "redis", "weaviate"]
+    backupRequired: true
+  - name: Operators with CRDs
+    match: "^(argo-cd|keda|external-secrets|openbao|leaderworkerset|pulsar|milvus|nemo)"
+    notes: ["Helm does not upgrade CRDs: apply the new chart's CRDs before upgrading."]
+    applyCrdsFirst: true
+  - name: Databases
+    match: "^(postgresql|pgvector|mysql|mariadb|mongodb|redis|clickhouse|qdrant|weaviate|milvus|minio|seaweedfs)$"
+    notes: ["A major version change needs dump/restore or an in-place upgrade tool - never a plain chart upgrade."]
+    pinImages: [".*"]
+    backupRequired: true
+    attempts: 1

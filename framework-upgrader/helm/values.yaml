@@ -1,0 +1,116 @@
+## ---------------------------------------------------------------------------
+## Framework Upgrader
+## Upgrades any imported framework in ONE step (chart version + values together),
+## analyses the rendered manifests for risks, shows live progress, verifies the
+## result and restores backups in one click.
+## ---------------------------------------------------------------------------
+
+image:
+  repository: axc11/framework-upgrader
+  tag: ""                 # "" -> chart appVersion
+  pullPolicy: Always
+
+imagePullSecrets: []
+
+replicaCount: 1
+
+service:
+  port: 8501
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"              # every pod needs a CPU limit
+    memory: 1Gi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+## Chart repository used by the platform's helm Jobs
+chartmuseum:
+  url: "http://chartmuseum.ez-chartmuseum-ns:8080"
+
+## Application operator
+operator:
+  namespace: ezapp-system
+  ezAppConfigGroup: ezconfig.hpe.ezaf.com
+  ezAppConfigVersion: v1alpha1
+
+## Who may APPLY changes. Everyone who can open the tile can look.
+access:
+  # e-mails / usernames / user ids allowed to apply upgrades and restores. Empty = every signed-in user.
+  allowedUsers: []
+  readOnly: false
+
+## Backups of spec (chartVersion + values) taken before every change, kept per framework
+backups:
+  keep: 10
+
+## ---------------------------------------------------------------------------
+## Features. Anything that widens permissions is a switch here.
+## ---------------------------------------------------------------------------
+features:
+  # Read pods, events, logs, workloads, PVCs in app namespaces and node capacity (read-only).
+  # Powers: live namespace view, pre-flight health/capacity, drift, "pin what's running", verification.
+  appInsight: true
+  # Stop button: may delete the running helm Job in the operator namespace.
+  stop: true
+  # Pre-pull new images on the app's nodes before applying (creates short-lived pods in app namespaces).
+  prePull: false
+  # Database dump before applying (exec into PostgreSQL / MySQL / MariaDB / MongoDB pods). Needs persistence.
+  dbBackup: false
+
+## Storage for database dumps (only used when features.dbBackup is true)
+persistence:
+  size: 20Gi
+  storageClass: ""
+
+## Approvals and scheduling
+approvals:
+  # none | risky (database / major / critical risks) | all
+  requiredFor: none
+  # users allowed to approve (empty = any user who can apply; never the requester)
+  approvers: []
+
+## Post-upgrade verification: pods must be ready this long before the run is marked verified
+verification:
+  stableSeconds: 120
+
+## Notifications: JSON POST {"text": ...} to a webhook (Teams / Slack / generic)
+notifications:
+  webhookUrl: ""
+  # or read the URL from a secret
+  webhookSecret:
+    name: ""
+    key: url
+
+## AI explanations through an OpenAI-compatible endpoint (e.g. your LLM gateway)
+ai:
+  baseUrl: ""             # e.g. http://litellm.litellm.svc.cluster.local:4000/v1
+  model: ""
+  apiKeySecret:
+    name: ""
+    key: api-key
+
+## Extra framework playbooks (merged before the built-in ones). See the README.
+playbooks: []
+
+## ---------------------------------------------------------------------------
+## Platform integration
+## ---------------------------------------------------------------------------
+ezua:
+  domainName: "${DOMAIN_NAME}"
+  virtualService:
+    enabled: true
+    endpoint: "framework-upgrader.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+  authorizationPolicy:
+    enabled: true          # single sign-on in front of the tile (it can change every framework)
+    namespace: "istio-system"
+    providerName: "oauth2-proxy"
+    matchLabels:
+      istio: "ingressgateway"

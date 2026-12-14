@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fu.fullname" . }}-playbooks
+  labels:
+    {{- include "fu.labels" . | nindent 4 }}
+data:
+  playbooks.yaml: |
+    playbooks:
+    {{- with .Values.playbooks }}
+      {{- toYaml . | nindent 6 }}
+    {{- else }} []
+    {{- end }}
