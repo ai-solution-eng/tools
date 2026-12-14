@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fu.fullname" . }}
+  labels:
+    {{- include "fu.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "fu.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fu.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        checksum/playbooks: {{ toYaml .Values.playbooks | sha256sum }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "fu.fullname" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: app
+          image: {{ include "fu.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8501
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: CHARTMUSEUM_URL
+              value: {{ .Values.chartmuseum.url | quote }}
+            - name: OPERATOR_NAMESPACE
+              value: {{ .Values.operator.namespace | quote }}
+            - name: EZAPP_GROUP
+              value: {{ .Values.operator.ezAppConfigGroup | quote }}
+            - name: EZAPP_VERSION
+              value: {{ .Values.operator.ezAppConfigVersion | quote }}
+            - name: ALLOWED_USERS
+              value: {{ join "," .Values.access.allowedUsers | quote }}
+            - name: READ_ONLY
+              value: {{ .Values.access.readOnly | quote }}
+            - name: KEEP_BACKUPS
+              value: {{ .Values.backups.keep | quote }}
+            - name: FEATURE_APP_INSIGHT
+              value: {{ .Values.features.appInsight | quote }}
+            - name: FEATURE_STOP
+              value: {{ .Values.features.stop | quote }}
+            - name: FEATURE_PREPULL
+              value: {{ .Values.features.prePull | quote }}
+            - name: FEATURE_DB_BACKUP
+              value: {{ .Values.features.dbBackup | quote }}
+            - name: DUMP_DIR
+              value: /data/dumps
+            - name: APPROVALS_REQUIRED_FOR
+              value: {{ .Values.approvals.requiredFor | quote }}
+            - name: APPROVERS
+              value: {{ join "," .Values.approvals.approvers | quote }}
+            - name: VERIFY_STABLE_SECONDS
+              value: {{ .Values.verification.stableSeconds | quote }}
+            - name: PLAYBOOKS_FILE
+              value: /config/playbooks.yaml
+            {{- if .Values.notifications.webhookSecret.name }}
+            - name: WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.notifications.webhookSecret.name }}
+                  key: {{ .Values.notifications.webhookSecret.key }}
+            {{- else }}
+            - name: WEBHOOK_URL
+              value: {{ .Values.notifications.webhookUrl | quote }}
+            {{- end }}
+            - name: AI_BASE_URL
+              value: {{ .Values.ai.baseUrl | quote }}
+            - name: AI_MODEL
+              value: {{ .Values.ai.model | quote }}
+            {{- if .Values.ai.apiKeySecret.name }}
+            - name: AI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.ai.apiKeySecret.name }}
+                  key: {{ .Values.ai.apiKeySecret.key }}
+            {{- end }}
+          readinessProbe:
+            httpGet: {path: /_stcore/health, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /_stcore/health, port: http}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: playbooks
+              mountPath: /config
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: playbooks
+          configMap:
+            name: {{ include "fu.fullname" . }}-playbooks
+        - name: data
+          {{- if .Values.features.dbBackup }}
+          persistentVolumeClaim:
+            claimName: {{ include "fu.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
