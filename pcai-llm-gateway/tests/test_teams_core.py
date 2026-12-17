@@ -366,8 +366,9 @@ class OwnBudgetFakeDB:
     async def fetchval(self, sql: str, *a: Any) -> Any:
         self.queries.append("probe")
         if "SELECT EXISTS" in sql:
-            rows = self.token_rows if "FROM budgets" in sql else self.usd_rows
-            return bool(rows)
+            # BUD-2: the probe is ONE EXISTS-OR statement over BOTH families;
+            # these fake rows are all model='*', so any row in either matches.
+            return bool(self.token_rows or self.usd_rows)
         return None
 
     async def fetchrow(self, sql: str, *a: Any) -> Any:
@@ -919,7 +920,7 @@ def test_gate_non_team_key_without_budget_rows_fires_only_the_probes(gate) -> No
     own, team = gate()
     res = asyncio.run(budgets_mod.check_budgets(uuid.uuid4(), "m1", 100_000))
     assert res.ok is True and res.warn == 0
-    assert own.queries == ["probe", "probe"]
+    assert own.queries == ["probe"], "one merged EXISTS-OR probe (BUD-2)"
     assert team.spend_calls == []
 
 
@@ -1012,7 +1013,7 @@ def test_gate_team_key_with_no_own_rows_is_still_gated_by_the_envelope(gate) -> 
     kid = _join(team, enrollment, uuid.uuid4())
     res = asyncio.run(budgets_mod.check_budgets(kid, "m1", 0))
     assert res.ok is False and "team month budget" in res.reason
-    assert own.queries == ["probe", "probe"], "the own path still short-circuits"
+    assert own.queries == ["probe"], "the own path still short-circuits on one merged probe"
     # and the same key is admitted while the envelope has headroom
     team.spend_override = (999, 0.0)
     res = asyncio.run(budgets_mod.check_budgets(kid, "m1", 0))

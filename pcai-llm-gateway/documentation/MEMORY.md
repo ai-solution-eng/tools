@@ -316,6 +316,41 @@ failure *after* the gates passed:
   lost because `canonical_conversations` still holds the conversation, and the
   memory store only ever receives distilled summaries.
 
+### Playbook emission and the shared-store quality floor (2026-12-17)
+
+When a distil trace qualifies (tool data + >= 4 tool calls + clean terminal
+state), the model may append an optional `## Playbook` section; the gateway strips it
+from the summary and writes it as a second memory of kind `playbook`. RAG may route
+that write to a team-shared playbook dataset (the gateway does no dataset
+routing and needs no shared-store config).
+
+Because a playbook can now reach teammates, the write path applies a
+deterministic quality floor (`core.playbook.playbook_quality_errors`) after
+the structural gate: >= 3 substantive steps (>= 16 chars, not a placeholder),
+a specific reusable signature (>= 24 chars, >= 5 words, >= 2 domain tokens; no
+date/session/first-person reference), a substantive precondition (>= 12 chars),
+>= 1 named failure mode (>= 8 chars), no personal home path anywhere
+(`~/` stays portable) and no credential-shaped value. A playbook that fails
+is omitted - the summary is still written with the section stripped - and the
+reasons are logged without echoing the matched value. Shape validation
+(`validate_playbook` / `PLAYBOOK_KEYS`) is unchanged, so already-stored
+records still parse. Distiller `PROMPT_VERSION` is `dsh-2026-12-17` for the
+matching prompt guidance (reusable task class, observable preconditions,
+concrete commands, named traps, omit one-off/personal sessions, no secrets).
+Shared-playbook recall fields (`playbook_dataset`, `scopes`, per-record
+`scope`/`dataset`) are ignored by the gateway parser; the evidence loop still
+scores the bare `memory_id`.
+
+**Inherited-evidence marker (2026-12-17, P1-2).** A superseding playbook (same
+`playbook_key` + steps fingerprint) inherits the prior record's counters; RAG
+records that as `evidence_inherited` and (when the prose was rewritten)
+`inherited_text_changed`. The gateway carries both as bounded booleans and
+renders `[inherited evidence]` / `[inherited evidence; text changed]` on the
+TASK line between the evidence counters and the `| id:` handle - normal
+records are byte-identical, so an operator can spot inherited evidence in the
+preamble while the scoring handle stays the last field on a fresh line (stale
+withheld records show the marker and remain unscored).
+
 ### Verify end to end
 
 ```bash

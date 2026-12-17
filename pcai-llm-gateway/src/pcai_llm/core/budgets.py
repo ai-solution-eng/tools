@@ -189,6 +189,17 @@ def split_preset_budgets(
     return token_rows, usd_rows
 
 
+def _minute_window_start(now: datetime | None = None) -> datetime:
+    """The fixed-window key for the CURRENT one-minute TPM window.
+
+    One helper for every site that reads or writes rate_windows (check_rate_limit,
+    _reconcile_predicted_charge, release_admission_charge) so the minute math
+    cannot drift between admission, settle and a rejected-charge release.
+    """
+    moment = now or datetime.now(UTC)
+    return _window_start(moment, "day").replace(hour=moment.hour, minute=moment.minute)
+
+
 def _window_start(now: datetime, period: str) -> datetime:
     if period == "day":
         return now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -229,11 +240,15 @@ async def _budget_rows_exist(key_id: uuid.UUID, model: str | None) -> bool:
     """Cheap catalog probe: does THIS key have ANY budget row that the gate
     would consider? (REMEDIATION P4 — the short-circuit's predicate.)
 
-    Two tiny EXISTS queries (one per budget family) against the indexed
-    key_id columns — the usage_ledger is never touched, unlike _budget_sums'
-    windowed aggregate. Model semantics match the gate exactly:
-    ``model = '*' OR model = $2`` when a model is pinned; any row at all
-    when the gate is unpinned (model=None, budget_status-style scans).
+    ONE EXISTS-OR statement over BOTH families (audit 2026-12-15 BUD-2; the
+    old form was two serial fetchval round-trips — each acquiring its own pool
+    connection — re-run per gate interaction: per cascade candidate, per relay
+    iteration, per /v1/models). Both subqueries hit the indexed key_id columns;
+    the usage_ledger is never touched, unlike _budget_sums' windowed aggregate.
+    Model semantics match the gate exactly: `model = '*' OR model = $2` when a
+    model is pinned; any row at all when the gate is unpinned (model=None,
+    budget_status-style scans). Placeholder numbering is shared by both
+    subqueries ($1 key_id, optional $2 model), so the args tuple is unchanged.
 
     Raises on DB trouble; returns False only when the DB itself asserted
     the absence of matching rows. Callers must treat every OTHER outcome
@@ -244,18 +259,18 @@ async def _budget_rows_exist(key_id: uuid.UUID, model: str | None) -> bool:
     args: list[Any] = [key_id]
     if model is not None:
         args.append(model)
-    for table in ("budgets", "cost_budgets"):
-        found = await db.fetchval(
-            f"SELECT EXISTS (SELECT 1 FROM {table} WHERE key_id = $1 {model_cond})",
-            *args,
-        )
-        if found is True:
-            return True
-        if found is not False:
-            # Not a boolean: the seam under us does not implement this probe
-            # (e.g. a test fake) — signal the caller to run the full path.
-            raise ValueError(f"budget EXISTS probe unsupported by the db seam ({table})")
-    return False
+    found = await db.fetchval(
+        f"SELECT EXISTS (SELECT 1 FROM budgets WHERE key_id = $1 {model_cond}) "
+        f"OR EXISTS (SELECT 1 FROM cost_budgets WHERE key_id = $1 {model_cond})",
+        *args,
+    )
+    if found is True:
+        return True
+    if found is False:
+        return False
+    # Not a boolean: the seam under us does not implement this probe
+    # (e.g. a test fake) — signal the caller to run the full path.
+    raise ValueError("budget EXISTS probe unsupported by the db seam")
 
 
 async def _spend_ancestors(key_id: uuid.UUID) -> list[uuid.UUID]:
@@ -1050,7 +1065,7 @@ async def check_rate_limit(
     skipped rather than guessed from a stale ratio).
     """
     now = datetime.now(UTC)
-    start = _window_start(now, "day").replace(hour=now.hour, minute=now.minute)  # 1-minute windows
+    start = _minute_window_start(now)  # 1-minute windows
     # ADMISSION CHARGE (rate_limit_predict_cached): discount the estimate by
     # THIS KEY's measured cache ratio FOR THIS MODEL, so a cache-heavy
     # conversation is not refused for tokens the upstream will serve from
@@ -1268,6 +1283,22 @@ class _AdmissionCharge:
     predicted: bool = False
 
 
+# How long one admission-charge record lives (audit 2026-12-15 P1-9).
+# It must outlive the request's WHOLE settle lifetime — a stream or relay can
+# run up to the upstream timeout (default 600 s, and a relay's wall clock is
+# clamped below it), and every later per-iteration settle still needs the
+# cumulative-refund bound (audit 2026-11-10 P1-4). 1800 s is comfortably above
+# that maximum request lifetime while bounding a LOST settle to 30 minutes
+# instead of the old hour.
+_ADMISSION_CHARGE_TTL_S = 1800.0
+# Hard ceiling on the in-flight accounting table. Eviction is by INSERTION
+# ORDER — dicts preserve insertion order and every entry shares the same
+# constant TTL, so insertion order IS expiry order. That turns the old O(N)
+# full-dict scan (triggered on every insert past 8192) into O(1) amortized front
+# pops and bounds memory even under sustained high admission rate.
+_ADMISSION_CHARGES_MAX = 8192
+
+
 # The charge ACTUALLY applied to the window per in-flight request, recorded for
 # EVERY admitted call (prediction on or off). It exists so the settle-time cache
 # refund can be clamped by the request's OWN admission charge (audit P1-4): the
@@ -1276,21 +1307,68 @@ class _AdmissionCharge:
 # stopped enforcing for the rest of the minute. Deliberately SEPARATE from
 # _predict_charges, which answers a different question — "did prediction
 # discount this request?" — see _AdmissionCharge.predicted.
+#
+# Entries are deliberately NOT popped at settle: the relay settles once per
+# iteration under one request_id and the cumulative-bound semantics require the
+# record to survive every settle. Boundedness comes from the TTL + hard cap
+# below (audit 2026-12-15 P1-9), never from settle.
 _admission_charges: dict[str, _AdmissionCharge] = {}
+
+# Displaced LIVE records (cross-validation follow-up to P1-9). When the hard cap
+# forces out an insertion whose request may still settle, its refund allowance
+# is NOT forgotten: a zero-charge tombstone moves here so _claim_refund clamps
+# that request to 0 (conservative, never an over-refund) instead of falling
+# into the legacy unclamped path. Same front-expiry + hard-cap discipline as the
+# live table (memory stays bounded); a request that NEVER had an admission
+# record is in neither table and keeps the legacy refund contract.
+_displaced_charges: dict[str, _AdmissionCharge] = {}
+_DISPLACED_CHARGES_MAX = _ADMISSION_CHARGES_MAX
 
 
 def _remember_admission_charge(request_id: str, charge: int, *, predicted: bool = False) -> None:
     if not request_id:
         return
     now = time.monotonic()
+    # Re-insert on reuse so this entry's insertion position matches its (new)
+    # expiry position — the eviction loops below rely on both orders agreeing.
+    _admission_charges.pop(request_id, None)
     _admission_charges[request_id] = _AdmissionCharge(
         charge=int(charge),
-        expires_at=now + 3600.0,
+        expires_at=now + _ADMISSION_CHARGE_TTL_S,
         predicted=predicted,
     )
-    if len(_admission_charges) > 8192:
-        for k in [k for k, v in _admission_charges.items() if v.expires_at <= now]:
-            _admission_charges.pop(k, None)
+    # Expire from the FRONT only, stopping at the first live entry: O(1)
+    # amortized instead of the old full-dict scan on every insert past 8192.
+    while _admission_charges:
+        _oldest_key, _oldest = next(iter(_admission_charges.items()))
+        if _oldest.expires_at > now:
+            break
+        _admission_charges.pop(_oldest_key, None)
+    # Expire displaced tombstones from the front as well (same constant TTL).
+    while _displaced_charges:
+        _d_key, _d_val = next(iter(_displaced_charges.items()))
+        if _d_val.expires_at > now:
+            break
+        _displaced_charges.pop(_d_key, None)
+    # Hard cap: if a burst admits faster than entries can age out, drop the
+    # oldest insertions so memory can never grow without bound. A LIVE record
+    # being displaced moves to _displaced_charges as a zero-allowance tombstone,
+    # so its later settle is clamped to 0 (conservative, never an over-refund)
+    # instead of falling into the legacy unclamped path (cross-validation: the
+    # old comment's "cannot over-refund" claim was false). Tombstones have their
+    # own cap and expiry, so total memory stays bounded either way.
+    while len(_admission_charges) > _ADMISSION_CHARGES_MAX:
+        _evicted_key = next(iter(_admission_charges))
+        _evicted = _admission_charges.pop(_evicted_key)
+        if _evicted.expires_at > now:
+            _displaced_charges[_evicted_key] = _AdmissionCharge(
+                charge=0,
+                refunded=0,
+                expires_at=_evicted.expires_at,
+                predicted=_evicted.predicted,
+            )
+    while len(_displaced_charges) > _DISPLACED_CHARGES_MAX:
+        _displaced_charges.pop(next(iter(_displaced_charges)))
 
 
 def _claim_refund(request_id: str, wanted: int) -> int:
@@ -1311,6 +1389,13 @@ def _claim_refund(request_id: str, wanted: int) -> int:
         return 0
     record = _admission_charges.get(request_id) if request_id else None
     if record is None:
+        # Displaced-LIVE tombstone: this request DID charge the window and its
+        # record was forced out by the hard cap -> refund 0 (conservative,
+        # never an over-refund; cross-validation follow-up to P1-9).
+        if request_id and request_id in _displaced_charges:
+            return 0
+        # No record at all: no request_id, or a path that never ran
+        # check_rate_limit — keeps the legacy unclamped refund contract.
         return int(wanted)
     allowed = min(int(wanted), max(0, record.charge - record.refunded))
     record.refunded += allowed
@@ -1369,7 +1454,7 @@ async def _reconcile_predicted_charge(
     if delta == 0:
         return
     now = datetime.now(UTC)
-    start = _window_start(now, "day").replace(hour=now.hour, minute=now.minute)
+    start = _minute_window_start(now)
     try:
         if delta > 0:
             await db.execute(
@@ -1385,6 +1470,29 @@ async def _reconcile_predicted_charge(
             await _refund_window_tokens(key_id, -delta)
     except Exception:
         log.warning("settle: predicted-charge reconciliation failed (non-fatal)", exc_info=True)
+
+
+async def release_admission_charge(key_id: uuid.UUID, model: str, est_tokens: int, request_id: str = "") -> None:
+    """Give back the TPM charge of a request refused AFTER check_rate_limit.
+
+    Audit 2026-12-15 BUD-10: routes_proxy._run_gates runs check_rate_limit
+    (which increments the minute window) and THEN the concurrency-limit gate.
+    Its refusal branch settled a rate_limited row but left the token charge in
+    rate_windows, so a looping client inflated its own TPM counter and got
+    TPM-429s after the slot freed. The RPM/TPM refusal branches inside
+    check_rate_limit already release their charge via _release_rejected_charge;
+    this helper applies the SAME release for the post-rate-gate concurrency
+    refusal, recomputing the same minute start and predicted charge
+    check_rate_limit applied. The request counter is deliberately NOT released
+    (anti-hammer axis), and a release fault is best-effort and non-fatal.
+    """
+    start = _minute_window_start()
+    # Cross-validation follow-up: use the charge check_rate_limit ACTUALLY
+    # recorded for this request when available; recomputing predicted_charge
+    # could disagree under rate_limit_predict_cached (TTL expiry / DB fault).
+    _recorded = _admission_charges.get(request_id) if request_id else None
+    charge = _recorded.charge if _recorded is not None else await predicted_charge(key_id, model, est_tokens)
+    await _release_rejected_charge(key_id, start, charge)
 
 
 async def _release_rejected_charge(key_id: uuid.UUID, start: datetime, est_tokens: int) -> None:

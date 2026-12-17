@@ -1,6 +1,6 @@
 ---
 name: undeletable-pods
-description: Use when pods are stuck Terminating, or a pod/object cannot be deleted (persistent NotFound, force-delete failing, "patched (no change)", deletionTimestamp set but never reaped). Covers the diagnosis ladder (finalizer to webhook to subresource) and the working fix order for the PCAI G2 cluster. Do NOT use for pods that are merely CrashLoopBackOff or OOMKilled (that is cluster-triage) or for general alert investigation.
+description: Use when pods are stuck Terminating, or a pod/object cannot be deleted (persistent NotFound, force-delete failing, "patched (no change)", deletionTimestamp set but never reaped). Covers the diagnosis ladder (finalizer → webhook → subresource) and the fix order for PCAI G2. NOT for CrashLoopBackOff/OOMKilled pods (cluster-triage) or general alert investigation.
 ---
 
 # Undeletable pods (stuck Terminating / un-removable objects)
@@ -20,7 +20,7 @@ A pod that refuses to die is blocked by EXACTLY ONE of three things, always chec
    purpose-built finalizer-removal endpoint does not exist.
 
 On G2, stuck Job pods hit ALL THREE (real incident 2026-10-14: nine pods, six hours;
-recurrence 2026-10-29: four pods).
+recurrence 2026-10-29: four pods; recurrence 2026-12-15: three Job-tracking zombies —`007381bd`).
 
 **Layer 2's cure is a LABEL, not a policy edit.** The webhook is gated by a label selector, so
 you can switch it off for one object by giving that object the exclusion label — and you can
@@ -73,28 +73,29 @@ done
 unset https_proxy
 ```
 
-Two patches (label first, then finalizers) is NOT equivalent and is the mistake to avoid: the
-first one fails for the same immutable-schedulerName reason, so the second never sees the label.
+Two patches (label first, then finalizers) is NOT equivalent and is the mistake to avoid: the first one fails for the same immutable-schedulerName reason, so the second never sees the label.
 
-**Verify — kubectl "deleted" is not evidence.** A DELETE is accepted whenever the object is
-already marked for deletion, and kubectl prints `pod "x" deleted` regardless. Always re-list:
+**Recurrence 2026-12-15 (`007381bd`):** three Job-tracking zombies (`aegis-tool-pin-verify-6sjrp`, `aegis-pin-pod-fixup4-8c54d`,
+`aegis-pin-pod-fixup6-kg5c8`; parent Jobs gone, layer 1 + layer 2) were all closed by the same atomic merge patch per pod
+(`pcai-llm/diag: cleanup` + `finalizers: null`). The diagnostic Job template now carries the label plus `sidecar.istio.io/inject: "false"`.
+
+**Verify — kubectl "deleted" is not evidence.** A DELETE is accepted whenever the object is already marked for deletion, and kubectl prints `pod "x" deleted` regardless. Always re-list:
 
 ```sh
 $K -n <ns> get pods -o custom-columns='NAME:.metadata.name,FIN:.metadata.finalizers,DEL:.metadata.deletionTimestamp'
 ```
 
-`--force --grace-period=0` does NOT bypass finalizers either — it only skips the grace period.
-If the object survives both, it is layer 1 + layer 2 and you need the atomic patch.
+`--force --grace-period=0` does NOT bypass finalizers either — it only skips the grace period. If the object survives both, it is layer 1 + layer 2 and you need the atomic patch.
 
 ## Fix order (older route — only if the atomic patch is unavailable)
 
-1. **Check the ClusterPolicy BEFORE patching it.** The pcai-llm/diag exclude has been present
-   on G2 since 2026-10-14; re-adding it returns `patched (no change)` and fixes nothing:
+1. **Check the ClusterPolicy BEFORE patching it.** The pcai-llm/diag exclude has been present on G2
+   since 2026-10-14; re-adding it returns `patched (no change)` and fixes nothing:
 
    kubectl get clusterpolicy assign-custom-scheduler-for-ezua-user-vendor-pods -o yaml
 
-   Only if the exclude is genuinely absent, add it (use `.../exclude/any/-` to APPEND — a
-   plain `add` on `/exclude` replaces the existing exclusion):
+   Only if the exclude is genuinely absent, add it (use `.../exclude/any/-` to APPEND — a plain
+   `add` on `/exclude` replaces the existing exclusion):
 
    kubectl patch clusterpolicy assign-custom-scheduler-for-ezua-user-vendor-pods --type=json \
      -p='[{"op":"add","path":"/spec/rules/0/exclude/any/-","value":{"resources":{"selector":{"matchExpressions":[{"key":"pcai-llm/diag","operator":"Exists"}]}}}}]'
@@ -105,20 +106,20 @@ If the object survives both, it is layer 1 + layer 2 and you need the atomic pat
 3. **Then delete the not-yet-terminating orphans** (finalizers gone but no deletionTimestamp):
    plain kubectl delete pod - no --force needed once finalizers are clear.
 
-   Gotcha: the env-prefix form (https_proxy=... kubectl ...) applies ONLY to the first command
-   in a pipeline - xargs children run WITHOUT the proxy and time out. export first.
-   Also: pipes must END a line, not start one (bash cannot parse a leading pipe character).
+   Gotcha: the env-prefix form (https_proxy=... kubectl ...) applies ONLY to the first command in a
+   pipeline - xargs children run WITHOUT the proxy and time out. export first. Pipes must END a line,
+   not start one (bash cannot parse a leading pipe character).
 
 ## Prevention (the part that stops recurrence)
 
-- **One-shot Jobs on G2 become zombies by design**: ttlSecondsAfterFinished deletes the Job,
-  which orphans the pod job-tracking finalizer (whose removal needs the webhook-blocked pod
-  update). There is NO fully safe way to run Jobs in a namespace where the pod-update webhook
-  is active and the finalizers subresource is missing. Prefer: pod exec, Prometheus queries,
-  or asking the user to run SQL/kubectl.
-- If a Job is unavoidable: put `pcai-llm/diag: <anything>` in the Job's POD TEMPLATE labels
-  (not just the Job's) so the exclusion covers the pod from creation, and NEVER delete the
-  parent Job manually - leave ttlSecondsAfterFinished to do it AFTER the pod has fully reaped.
+- **One-shot Jobs on G2 become zombies by design**: ttlSecondsAfterFinished deletes the Job, which
+  orphans the pod job-tracking finalizer (whose removal needs the webhook-blocked pod update).
+  There is NO fully safe way to run Jobs in a namespace where the pod-update webhook is active and
+  the finalizers subresource is missing. Prefer: pod exec, Prometheus queries, or asking the user
+  to run SQL/kubectl.
+- If a Job is unavoidable: put `pcai-llm/diag: <anything>` in the Job's POD TEMPLATE labels (not just
+  the Job's) so the exclusion covers the pod from creation, and NEVER delete the parent Job
+  manually - leave ttlSecondsAfterFinished to do it AFTER the pod has fully reaped.
 - The Istio sidecar trap is a DIFFERENT Job failure mode (the Job never completes because the
   sidecar never exits, so ttlSecondsAfterFinished never fires): set annotation
   sidecar.istio.io/inject: "false" on every one-shot Job. Both traps coexist on G2.
@@ -126,9 +127,13 @@ If the object survives both, it is layer 1 + layer 2 and you need the atomic pat
 ## G2 facts worth remembering
 
 - kubeconfig: your G2 kubeconfig; host kubectl needs https_proxy=socks5://127.0.0.1:1080
+- Agent sessions have no G2 kubeconfig/socks proxy (`$HOME=$DSH_HOME`, `62bb21f1`, `340a58f6`), and
+  relay applygate/k8s-ops cannot patch pods — hand "The atomic patch" to the user, then verify with
+  `k8s-ops list_pods` / `get_resource`.
 - MCP tools (applygate/k8s-ops) run under a DIFFERENT identity: they CAN delete Jobs, CANNOT
-  delete Pods (applygate kind allowlist), CANNOT read ClusterPolicies or webhook configs (RBAC).
-- Operator namespaces (e.g. applygate-mcp) get `hpe-ezua/type: vendor-service` auto-stamped on
-  every pod, so ANY diagnostic Job run there matches the scheduler-stamping policy.
-- The zombies are harmless while they last (Succeeded/Error, zero resources) - if policy
-  access is unavailable, "leave them and report to the platform owner" is a legitimate outcome.
+  delete Pods (applygate kind allowlist), CANNOT read ClusterPolicies or webhook configs, and are
+  Forbidden on `validatingadmissionpolicies`; cluster-wide (`-A`) listing is blocked by
+  `K8S_MCP_BLOCKED_NAMESPACES` (`007381bd`).
+- Operator namespaces (e.g. applygate-mcp) get `hpe-ezua/type: vendor-service` auto-stamped on every pod, so ANY diagnostic Job run there matches the scheduler-stamping policy.
+- The zombies are harmless while they last (Succeeded/Error, zero resources); if policy access is
+  unavailable, "leave them and report to the platform owner" is a legitimate outcome.

@@ -2,8 +2,10 @@
 # engine and reviewer (aegis core/ignore.py) from the root of the tree being scanned.
 #
 # Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
-# nested archives, .scratch/ and .env before the archive is built, so nothing here
-# repeats those: a rule for a path that never reaches the scan is dead weight.
+# nested archives, .scratch/ and .env before the archive is built (helm*/local/ was
+# added 2026-12-17, after scan_651dd504f399 read the site secrets anyway), so
+# nothing here repeats those: a rule for a path that never reaches the scan is dead
+# weight - except helm*/local/, deliberately, per its comment below.
 # The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
 # not restated except where the comment says why.
 #
@@ -28,6 +30,11 @@
 # Deliberate restatement, per the fleet convention: the boundary then travels with the
 # repo instead of depending on how the scan was created. All 7 files here are also
 # .gitignore'd, so on today's spec this rule is belt-and-braces, not new coverage.
+# 2026-12-16 update: scan_651dd504f399 read the file anyway and opengrep's gitleaks
+# rules recorded the values UNMASKED (ignored_findings: 0 - the scan-side rules did
+# not take effect; see documentation/Audits/AEGIS-SCAN-2026-12-16.md). The packager
+# now drops helm*/local/ at archive time too, so the boundary no longer rests on
+# the scan honouring this file; keep the rule regardless.
 helm*/local/
 
 # Not source: a stale untracked 2026-12-02 backup copy of shipped code

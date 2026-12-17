@@ -18,9 +18,9 @@
 # ### OPTIONAL ###
 # The SSO self-mint rollout is ONE COUPLED FLIP: settings.auth.trustProxyIdentity +
 # settings.auth.ssoKeyCreate.enabled + ezua.authorizationPolicy. Turning the trust
-# flags on while authorizationPolicy.rules/principals are EMPTY lets the whole
-# ingress namespace spoof identity headers (the render warns — NOTES.txt carries the
-# block). Runbook: DEPLOYMENT.md § SSO self-mint rollout.
+# flags on while the policy is DISABLED (or its principals are EMPTY) lets callers
+# spoof identity headers — the render warns in BOTH cases (NOTES.txt carries the
+# blocks). Runbook: DEPLOYMENT.md § SSO self-mint rollout.
 # Other tuning: DEPLOYMENT.md § Sizing | § Postgres | § Network isolation | § Metrics.
 
 # ============================================================================
@@ -33,13 +33,13 @@ deployment:
   replicaCount: 1
   rolloutOnUpgrade: false                 # re-roll pods on every upgrade
   holdApplicationUntilProxyStarts: true   # meshed namespaces only
-  terminationGracePeriodSeconds: 120      # must outlast in-flight SSE streams settling ledger rows
+  terminationGracePeriodSeconds: 960      # covers the long-stream deadline: VS timeout 960s >= upstream.timeoutS 900 / relay.wallClockS 900 (preStop sleep 5 counts against the grace)
 
 image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.7.2
+  tag: v4.9.0
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -104,6 +104,15 @@ database:
     resources:
       requests: {cpu: 250m, memory: 512Mi}
       limits: {cpu: 4, memory: 4Gi}
+
+# Extra environment variables appended to the gateway container AFTER every
+# chart-rendered entry (a later duplicate name wins) — the escape hatch for
+# knobs the chart does not model (e.g. PCAI_LLM_CSP_FRAME_ANCESTORS). Same
+# list-of-maps shape as a Kubernetes env list:
+#   extraEnv:
+#     - name: PCAI_LLM_CSP_FRAME_ANCESTORS
+#       value: "'self' https://console.example.com"
+extraEnv: []
 
 # Upstream model-endpoint API keys — BY REFERENCE, registered as api_key_secret via /admin/models:
 #   upstreamKeySecrets: [{suffix: vllm-upstream-key, secretName: vllm-upstream-key, secretKey: api-key}]
@@ -204,6 +213,12 @@ settings:
       budgetExemptFraction: 0.9
       predictCached: false
       predictReconcile: true
+    # Admin console read cache (Usage + Traces tabs): the main window levels
+    # (last 24h / last 7d / max 366d) are cached in Postgres and refreshed in
+    # the background every refreshS seconds; the console's refresh button
+    # requests a live read and updates the entry. 0 = every load live.
+    console:
+      refreshS: 300
 
   # --- Relay: the model tool-calling loop -----------------------------------
   # surface decides how the granted catalogue reaches the model:
@@ -223,10 +238,11 @@ settings:
     # while the model's own history still showed the server's tools answering —
     # the model then emitted calls it was no longer offered (2026-12-01 live
     # loop: seven no-op run_code steps, then a relay call wrapped inside the
-    # program). 900s = discovery is paid once per conversation. 0 = the old
-    # per-request behaviour, byte for byte. Grants are re-read per request, so
-    # a remembered server that was de-granted contributes no tools.
-    promoteTtlS: 900
+    # program). 3600s (1 hour) = discovery is paid once per conversation and
+    # stays paid across high-latency harness turns. 0 = the old per-request
+    # behaviour, byte for byte. Grants are re-read per request, so a remembered
+    # server that was de-granted contributes no tools.
+    promoteTtlS: 3600
     # Append one line to the gateway system prefix naming the relayed tools that
     # are directly callable in this request. The harness prompt teaches its own
     # run_code SDK in hundreds of lines and says nothing about them; without this
@@ -361,7 +377,7 @@ settings:
     loadAwareCascade:
       enabled: false        # off by default: pick the conversation-start HEAD by live per-model load
     demandAwareExcludedModels: []          # heads never to pick; they stay on the auto ladder
-    #   - Qwen3.8-27B
+    #   - Qwen4-35B-A3B
     # X-PCAI-Session pins a conversation to the ENDPOINT that served it (not just the
     # cascade head) so its prefix keeps hitting the same server's KV cache. Routing
     # STATE, never policy: a pin that no longer qualifies is dropped on read.
@@ -380,7 +396,7 @@ settings:
   models:
     # Silently LOWERS a client's larger max_tokens for that virtual model (never
     # raises). 0/negative = ignored; empty = no cap.
-    #   maxTokensCeiling: {Qwen3.8-27B: 32768}
+    #   maxTokensCeiling: {Qwen4-35B-A3B: 32768}
     maxTokensCeiling: {}
     # --- Default prices for un-priced models (opt-in) ----------------------
     # A model with no model_costs row ledgers NO cost, so no USD budget can see
@@ -529,6 +545,9 @@ settings:
     fraction: 0.5
     mcpServer: prometheus
     tool: prom_query
+    # Range-query tool for the console's on-demand 24h/7d utilization chart
+    # (GET /admin/offpeak/history); must accept {query, start, end, step}.
+    rangeTool: prom_query_range
     # Per-model queries: model name -> PromQL returning a 0-100 load % for the GPUs
     # that model serves on. DCGM series carry NO pod label — scope by Hostname + device:
     #   GLM-5.3-Flash: 'avg(avg_over_time(DCGM_FI_DEV_GPU_UTIL{Hostname="pcai-se-scs04.hst.lab",device=~"nvidia[4-7]"}[5m]))'
@@ -628,6 +647,7 @@ metrics:
   # A non-empty rules: replaces the shipped default ruleset wholesale.
   prometheusRule:
     enabled: false
+    labels: {}           # extra labels on the PrometheusRule (e.g. release: kube-prometheus-stack) — consumed by prometheusrule.yaml
     rules: []
 
 # ============================================================================
@@ -666,7 +686,9 @@ topologySpreadConstraints: []
 # the template refuses enabled+single-replica).
 podDisruptionBudget:
   enabled: false
-  minAvailable: 0
+  # minAvailable wins when SET (hasKey, not truthiness — an explicit 0 is honored,
+  # not silently rewritten to maxUnavailable). Absent = maxUnavailable is used.
+  # minAvailable: 1
   maxUnavailable: 1
 
 # HorizontalPodAutoscaler — ADDITIVE, OFF by default (needs a Metrics API provider).
@@ -778,7 +800,7 @@ ezua:
     enabled: false
     ingressNamespace: istio-system
     ingressGatewayPrincipals: []          # SPIFFE IDs for rule (i); empty = namespace-wide
-    excludeInboundPorts: []               # NEVER a traffic port — it bypasses ALL rules
+    excludeInboundPorts: []               # NEVER the traffic port — the render FAILS if it lists service.targetPort (it bypasses ALL rules)
     # REQUIRED whenever metrics.enabled AND this policy are on: unlisted means denied
     # and the /metrics scrapes die. Renders an ANY-SOURCE rule scoped to /metrics.
     allowMetricsScrape: false

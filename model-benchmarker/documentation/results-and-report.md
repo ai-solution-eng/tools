@@ -35,11 +35,23 @@ Each `<SETUP>.md` is written by `write_results_file()` in `benchmark_chat.py`:
    is built once and embedded in every rewrite, so even a crashed run's
    file records what produced it.
 3. Two fixed explanation lines (percentile semantics; turn1 vs TTFT-post).
-4. A **`Status:` line** — `complete — all N levels completed`, or
-   `in progress — k/n levels completed` (rewritten after every level), or
-   `INTERRUPTED`/`CRASHED` when the run died mid-sweep. The file is written
-   atomically (`.partial` temp + `os.replace`), so an aborted benchmark
-   always leaves its completed levels on disk, and never a truncated file.
+4. A **`Status:` line** — derived from the *(ctx, users, task)* atoms the table
+   actually holds, never from control flow:
+   - `complete — all N requested tests completed` only when every test these
+     flags asked for is in the table. `N` counts the *requested* tests, not the
+     rows: a resume-union artifact also carries the source's rows, which can
+     include tests outside the current roster;
+   - `incomplete — k/n requested tests completed; missing: ctx=0 users=128 coding,
+     creative; …` when levels errored out or the roster grew since a resume
+     source was written. The missing tests are named, so the file says exactly
+     what it does and does not hold and a plain `--resume` can fill them in;
+   - `in progress — k/n requested tests completed` between levels, or
+     `INTERRUPTED`/`CRASHED` when the run died mid-sweep.
+   A level where **every** request failed appends no row, so it stays missing
+   and can never be counted as completed — that is the difference between a
+   level that ran and a level that only started. The file is written
+   atomically (`.partial` temp + `os.replace`), so an aborted benchmark always
+   leaves its completed levels on disk, and never a truncated file.
 5. The results table as a **GitHub-flavored Markdown table**, one row per
    (ctx, users, task), which `results_to_html.py` parses back:
 

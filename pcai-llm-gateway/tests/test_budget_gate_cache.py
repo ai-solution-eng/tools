@@ -2,9 +2,10 @@
 
 check_budgets used to pay for BOTH windowed ledger-SUM aggregates on every
 admission and every relay iteration even when the key carries no budget rows
-at all. It now probes the tiny catalog tables first (two EXISTS lookups on
-the indexed key_id columns — the ledger is never touched) and only then runs
-the aggregate path.
+at all. It now probes the tiny catalog tables first with ONE merged
+EXISTS-OR statement on the indexed key_id columns (audit 2026-12-15 BUD-2
+merged the original two serial round-trips; the ledger is never touched) and
+only then runs the aggregate path.
 
 Semantics pinned here:
 * no matching row in EITHER family -> admissible, with ZERO ledger-SUM
@@ -46,6 +47,8 @@ class BudgetGateDB:
         self.probe_count = 0
         self.sum_count = 0
         self.queries: list[str] = []  # shapes in call order
+        self.probe_sql: list[str] = []  # SQL text of each EXISTS probe
+        self.probe_args: list[tuple[Any, ...]] = []
         self.probe_unsupported = False  # simulate a legacy fake seam
 
     # -- query shape classification (the SAME markers the repo's fakes use) --
@@ -62,16 +65,21 @@ class BudgetGateDB:
         if not self._is_probe(sql):
             return None  # non-probe fetchval: not our concern (repo fake norm)
         self.probe_count += 1
+        self.probe_sql.append(sql)
+        self.probe_args.append(a)
         if self.probe_unsupported:
             return None  # what WeightedLedgerDB-style fakes answer
-        table = "budgets" if "FROM budgets" in sql else "cost_budgets"
-        rows = self.token_budgets if table == "budgets" else self.usd_budgets
-        # Re-implement the probe's filter on the fake rows: key matches
-        # trivially (single-key fake); model filter is '*' OR the pinned model.
+        # BUD-2: the probe is ONE statement with an EXISTS subquery per family
+        # joined by OR. Answer it by evaluating the SAME filter on both fake
+        # row lists: key matches trivially (single-key fake); model filter is
+        # '*' OR the pinned model.
         _key_id, *rest = a
         model = rest[0] if rest and rest[0] is not None else None
-        matches = [r for r in rows if model is None or r["model"] == "*" or r["model"] == model]
-        return bool(matches)
+
+        def _matches(rows: list[dict[str, Any]]) -> bool:
+            return any(model is None or r["model"] == "*" or r["model"] == model for r in rows)
+
+        return _matches(self.token_budgets) or _matches(self.usd_budgets)
 
     async def fetch(self, sql: str, *a: Any):
         self.queries.append("sum" if self._is_sum(sql) else "other-fetch")
@@ -101,7 +109,7 @@ def fake_db(monkeypatch: pytest.MonkeyPatch) -> BudgetGateDB:
 
 
 # ---------------------------------------------------------------------------
-# (1) key with NO budget rows: 2 probes, ZERO SUMs, still admissible
+# (1) key with NO budget rows: 1 merged probe, ZERO SUMs, still admissible
 # ---------------------------------------------------------------------------
 
 
@@ -112,18 +120,19 @@ def test_no_budget_rows_fires_only_probes_and_stays_admissible(fake_db: BudgetGa
     assert res.ok, "a key with no budget rows must remain ADMISSIBLE"
     assert res.warn == 0
     assert res.remaining_requests is None and res.remaining_tokens is None
-    assert fake_db.probe_count == 2, "one EXISTS probe per budget family"
+    assert fake_db.probe_count == 1, "BUD-2: ONE merged EXISTS-OR probe covers BOTH budget families"
     assert fake_db.sum_count == 0, "ZERO ledger-SUM queries when no budget rows exist"
-    assert fake_db.queries == ["probe", "probe"], (
-        f"probe-then-clear path must fire ONLY the probes, saw {fake_db.queries}"
-    )
+    assert fake_db.queries == ["probe"], f"probe-then-clear path must fire ONLY the single probe, saw {fake_db.queries}"
+    probe_sql = fake_db.probe_sql[0]
+    assert "FROM budgets" in probe_sql and "FROM cost_budgets" in probe_sql and " OR " in probe_sql
+    assert fake_db.probe_args == [(kid, "any-model")], "placeholder indexing stays $1 key, $2 model"
 
 
 def test_est_tokens_does_not_trigger_the_sum_path(fake_db: BudgetGateDB) -> None:
     """A nonzero est_tokens must not conjure a budget out of nowhere — the
     all-clear is an all-clear regardless of the estimated request size."""
     res = asyncio.run(budgets_mod.check_budgets(uuid.uuid4(), "m", 100_000))
-    assert res.ok and fake_db.sum_count == 0 and fake_db.probe_count == 2
+    assert res.ok and fake_db.sum_count == 0 and fake_db.probe_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +150,7 @@ def test_matching_row_runs_full_path(fake_db: BudgetGateDB) -> None:
 
     assert res.ok, "weighted spend (600) fits the 1000 limit"
     assert res.warn == 0  # 60% — under the 80% band
-    assert fake_db.probe_count == 1, "the probe short-circuits on the FIRST matching family"
+    assert fake_db.probe_count == 1, "the ONE merged probe returns True when either family matches"
     assert fake_db.sum_count == 2, "a matching row must run BOTH aggregate SUMs"
     assert fake_db.queries == ["probe", "sum", "sum"]
 
@@ -175,8 +184,8 @@ def test_matching_row_refusal_identical_shape(fake_db: BudgetGateDB) -> None:
         "refusal string must stay byte-identical to the pre-short-circuit path"
     )
     # Sequential gate semantics preserved: the token-family refusal returns
-    # BEFORE the cost-family aggregate runs (probe saw tokens=True and
-    # stopped; the SUM loop refused inside the token family).
+    # BEFORE the cost-family aggregate runs (the single merged probe saw the
+    # token row; the SUM loop refused inside the token family).
     assert fake_db.sum_count == 1 and fake_db.probe_count == 1
 
 
@@ -189,7 +198,7 @@ def test_usd_budget_rows_also_trigger_full_path(fake_db: BudgetGateDB) -> None:
     ]
     res = asyncio.run(budgets_mod.check_budgets(uuid.uuid4(), "m1", 0))
     assert not res.ok and "cost budget" in res.reason
-    assert fake_db.probe_count == 2 and fake_db.sum_count == 2
+    assert fake_db.probe_count == 1 and fake_db.sum_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +213,7 @@ def test_model_row_for_other_model_never_reaches_sums(fake_db: BudgetGateDB) -> 
 
     assert res.ok, "a budget scoped to another model must not gate this key's request"
     assert fake_db.sum_count == 0, "the model filter applies at the PROBE — no SUM may run"
-    assert fake_db.probe_count == 2
+    assert fake_db.probe_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +278,7 @@ def test_probe_filter_star_matches_any_model(fake_db: BudgetGateDB) -> None:
     fake_db.token_budgets = [{"model": "*", "period": "week", "limit_tokens": 10}]
     res = asyncio.run(budgets_mod.check_budgets(uuid.uuid4(), "whatever", 0))
     assert fake_db.sum_count == 2 and fake_db.probe_count == 1, (
-        "probe stops at the first matching family; both SUMs run"
+        "the merged probe returns True on the star row; both SUMs run"
     )
     assert res.ok  # weighted spend 0 < 10
 

@@ -74,7 +74,7 @@ def test_span_over_the_cap_is_a_400_even_with_until() -> None:
 
 def test_span_of_exactly_366_days_is_allowed() -> None:
     # 2026 is not a leap year: Jan 1 2026 -> Jan 2 2027 = 366 days — ON the
-    # cap, so it must pass (the check is strictly greater-than).
+    # cap, so it must pass (the check is against the nominal cap + 2 min slack).
     s, u = ra._bounded_window(
         datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
         default_days=30,
@@ -82,6 +82,37 @@ def test_span_of_exactly_366_days_is_allowed() -> None:
     )
     assert s == datetime(2026, 1, 1, tzinfo=UTC)
     assert u == datetime(2027, 1, 2, tzinfo=UTC)
+
+
+def test_span_past_the_cap_is_a_400_not_a_silent_level_truncation() -> None:
+    """A 366d12h range is over the cap, not a "max" request to narrow.
+
+    The old integer-.days check admitted anything under 367 days; the console
+    level canonicalizer then mapped such a since-only window to 'max' and
+    replaced the caller's bounds with exactly 366 days — up to ~24h of
+    requested data silently dropped. It is now a 400 instead.
+    """
+    since = datetime(2026, 1, 1, tzinfo=UTC)
+    with pytest.raises(HTTPException) as exc:
+        ra._bounded_window(
+            since.isoformat(),
+            default_days=30,
+            until=(since + timedelta(days=366, hours=12)).isoformat(),
+        )
+    assert exc.value.status_code == 400
+    assert "window too large" in str(exc.value.detail)
+
+
+def test_a_legacy_max_request_gets_two_minutes_of_client_latency_slack() -> None:
+    """A browser-computed since=now-366d lands a moment past 366d; that must
+    still be accepted (and canonicalized to the max level), not 400'd."""
+    since = datetime(2026, 1, 1, tzinfo=UTC)
+    s, u = ra._bounded_window(
+        since.isoformat(),
+        default_days=30,
+        until=(since + timedelta(days=366, seconds=60)).isoformat(),
+    )
+    assert s == since and u == since + timedelta(days=366, seconds=60)
 
 
 def test_until_with_default_since_uses_the_default_window_start() -> None:

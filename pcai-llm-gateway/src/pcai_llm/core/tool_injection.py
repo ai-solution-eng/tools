@@ -22,10 +22,10 @@ THE CONTRACT (non-negotiable):
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
-import secrets
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
@@ -228,8 +228,9 @@ _PROMPT_TAG_RE = re.compile(r"(?im)^[ \t]*#{2,4}[ \t]*(?:instruction|response|sy
 # pattern is a hand-written forgery: the model would otherwise see two
 # identical-format headers and could not tell which one the gateway wrote
 # (2026-11-10, cross-validation P1). ANY occurrence inside the BODY is a
-# finding, whatever values it claims. The REAL header carries a per-result
-# random token (annotation_header) that the body cannot predict.
+# finding, whatever values it claims. The REAL header carries a content-bound
+# token (annotation_header) derived from the screened body, so a forged header
+# cannot carry the real value for the body it sits in.
 _PROVENANCE_RE = re.compile(r"\[pcai:tool-result-screen\b[^\]\n]{0,400}\]")
 
 # --- exfiltration -----------------------------------------------------------
@@ -469,16 +470,45 @@ def scan(text: Any) -> ScanResult:
     return ScanResult(hits=tuple(hits), severity=severity)
 
 
-def annotation_header(server: str, tool: str, result: ScanResult, token: str = "") -> str:
-    """The one-line machine-readable provenance header for ANNOTATE. PURE.
+def _content_bound_token(server: str, tool: str, result: ScanResult, body: str) -> str:
+    """Deterministic, content-bound token for the ANNOTATE header. PURE.
 
-    token is a PER-RESULT nonce: the tool text cannot predict it, so a
-    hand-written copy of this header (the cross-validation P1 forgery) can
-    never carry the real value. render() supplies a fresh one; an explicit
-    token keeps the function deterministic for tests and audit replay.
+    WHY DETERMINISTIC (2026-12-17, prefix-cache regression): the header used to
+    carry a fresh secrets.token_hex nonce per render. The P1-6 input-boundary
+    screen re-renders the full client history on every request, so a flagged
+    historical tool result received a DIFFERENT header on every turn and the
+    shared prompt prefix truncated at the first flagged result: the gateway-side
+    prompt-cache collapse (SGLang cached/prompt fell from ~95% to ~25%).
+    Deriving the token from the screened body keeps the same result
+    byte-identical across those re-renders (prefix-cache stable) while still
+    varying with content.
+
+    ANTI-FORGERY IS PRESERVED IN SUBSTANCE: the token hashes the body, so a
+    forged header embedded IN a tool result cannot carry the real token for it
+    (adding the header changes the body the token is derived from, an infeasible
+    fixed point), and the provenance scan flags ANY header-shaped text anyway.
     """
     families = ",".join(_unique_families(result)) or "-"
-    nonce = token or secrets.token_hex(8)
+    # chr(31) is the ASCII unit separator: it cannot appear in the structured
+    # attribution fields, so the hashed payload is unambiguous.
+    payload = chr(31).join((server, tool, result.severity, str(len(result.hits)), families, body))
+    return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def annotation_header(server: str, tool: str, result: ScanResult, *, body: str = "", token: str = "") -> str:
+    """The one-line machine-readable provenance header for ANNOTATE. PURE.
+
+    The token is a DETERMINISTIC, content-bound identifier (2026-12-17): derived
+    from the attribution and the screened body so the SAME result renders the
+    SAME header on every re-screen (prefix-cache stable). It used to be a fresh
+    random nonce per render, but the P1-6 input-boundary screen re-renders the
+    full client history on every request, so a per-render nonce rewrote each
+    flagged historical tool result differently and truncated the shared prompt
+    prefix (the gateway prompt-cache collapse). An explicit token still wins
+    (tests / audit replay); otherwise the token is derived from the body.
+    """
+    families = ",".join(_unique_families(result)) or "-"
+    nonce = token or _content_bound_token(server, tool, result, body)
     return (
         f"[pcai:tool-result-screen server={server} tool={tool}"
         f" severity={result.severity} hits={len(result.hits)} families={families}"
@@ -510,14 +540,16 @@ def render(text: Any, result: ScanResult, *, server: str, tool: str, mode: Any) 
     A clean result (severity "none") is never annotated or blocked: there is
     nothing to report, and the modes exist to describe FINDINGS.
 
-    NOT byte-deterministic in ANNOTATE by design: the header carries a fresh
-    random token per result (the provenance-forgery fix). Every other branch
-    is pure.
+    BYTE-DETERMINISTIC in every branch (2026-12-17): the ANNOTATE header token
+    is content-bound, so the same result renders identically on every re-screen
+    - required for prompt-prefix caching across the handback turns that re-send
+    the client history. (The earlier per-render random nonce broke the shared
+    prefix; see _content_bound_token.)
     """
     body = text if isinstance(text, str) else ("" if text is None else str(text))
     resolved = resolve_mode(mode)
     if resolved in (MODE_OFF, MODE_WARN) or result.severity == SEVERITY_NONE:
         return body
     if resolved == MODE_ANNOTATE:
-        return annotation_header(server, tool, result, token=secrets.token_hex(8)) + "\n" + body
+        return annotation_header(server, tool, result, body=body) + "\n" + body
     return blocked_text(server, tool, result)

@@ -378,7 +378,7 @@
 
     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
       <h2 style="margin:0">Team usage <span class="muted">— scoped to this enrollment's keys</span></h2>
-      <button class="ghost mini" id="u-reload" title="Reload rollup and ledger">↻ refresh</button>
+      <button class="ghost mini" id="u-reload" title="Reload rollup and ledger (live — refreshes the cached main levels)">↻ refresh</button>
     </div>
     <h3>Totals <span class="muted">— this enrollment's ledger; cache_hit rows are visible but cost no budget</span></h3>
     <table id="usage-summary"><thead>
@@ -425,7 +425,15 @@
         <label>Key
           <select id="t-key" style="min-width:150px"><option value="">all keys</option></select>
         </label>
-        <label>Since
+        <label>Window
+          <select id="t-window">
+            <option value="24h" selected>Last 24 hours</option>
+            <option value="7d">Last 7 days</option>
+            <option value="max">Max (366d)</option>
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+        <label id="t-since-label" class="hidden">Since
           <input id="t-since" type="datetime-local">
         </label>
         <label>Limit <input id="t-limit" type="number" value="50" min="1" max="200" style="width:80px"></label>
@@ -1189,8 +1197,8 @@ window.tlUsage = (btn, id) => withBtn(btn, async () => {
   catch (e) { banner(e.message, 'error', 7000); return; }
   const rows = (u.recent || []).map(r2 =>
     `<tr><td>${new Date(r2.ts).toLocaleString()}</td><td>${esc(r2.model)}</td><td class="mono">${esc(r2.endpoint)}</td>
-     <td>${r2.prompt_tokens}</td><td>${r2.completion_tokens}</td><td>${r2.total_tokens}</td>
-     <td>${esc(r2.status)}</td><td>${r2.latency_ms}</td></tr>`).join('');
+     <td>${fmtInt(r2.prompt_tokens)}</td><td>${fmtInt(r2.completion_tokens)}</td><td>${fmtInt(r2.total_tokens)}</td>
+     <td>${esc(r2.status)}</td><td>${fmtInt(r2.latency_ms)}</td></tr>`).join('');
   dlg(`<h2>Usage — ${esc(k.name || 'key')}</h2>
     <table><thead><tr><th>Time</th><th>Model</th><th>Endpoint</th><th>P</th><th>C</th><th>Total</th><th>Status</th><th>ms</th></tr></thead>
     <tbody>${rows || '<tr><td colspan="8" class="muted">no requests yet</td></tr>'}</tbody></table>
@@ -1399,6 +1407,12 @@ function wireUsageSort(tableId, which) {
 }
 // ---- end usage rollup sorting --------------------------------------------
 
+// ONE-SHOT live refresh for the Usage summary: #u-reload sets it, loadUsage()
+// turns it into refresh=1 on the next summary request and clears it again, so
+// every OTHER load (window change, tab activation, ledger filter) keeps using
+// the cached main levels. The live read updates the shared cache entry.
+let usageForceLive = false;
+
 // The two rollups render from the CACHED payload, so a sort click re-renders
 // without a round trip (and without disturbing the window or the ledger below).
 // A NULL rate is "no cached input", not zero: it renders as an em dash.
@@ -1437,8 +1451,20 @@ async function loadUsage() {
   }
   const winDays = winSel ? winSel.value : '366';
   const winSince = new Date(Date.now() - Number(winDays) * 86400000).toISOString();
+  // The MAIN levels (24 hours / 7 days / Max) ride the server's Postgres
+  // console cache and are keyed by level name; any other window keeps the
+  // live `since=` path. `max` is keyed off the option's CURRENT value because
+  // the server rewrites it from real retention (max_days) on every load.
+  const maxOpt = $('usage-window-max');
+  const maxVal = maxOpt ? maxOpt.value : '366';
+  const level = winDays === '1' ? '24h' : winDays === '7' ? '7d' : (winDays === maxVal ? 'max' : '');
+  const force = usageForceLive;
+  usageForceLive = false;    // one-shot: the live read itself refreshes the cache
+  let sumUrl = '/usage/summary?since=' + encodeURIComponent(winSince);
+  if (level) sumUrl = '/usage/summary?level=' + encodeURIComponent(level);
+  if (force) sumUrl += '&refresh=1';
   let sum = null;
-  try { sum = await api('/usage/summary?since=' + encodeURIComponent(winSince)); }
+  try { sum = await api(sumUrl); }
   catch (e) { sum = null; }
   const rate = v => (v == null ? '—' : v + '%');
   const t = (sum && sum.totals) || {};
@@ -1458,7 +1484,6 @@ async function loadUsage() {
   // total looks like it is DROPPING as old rows roll out.
   const w = (sum && sum.window) || {};
   const maxDays = w.max_days;
-  const maxOpt = $('usage-window-max');
   if (maxOpt && maxDays) {
     maxOpt.value = String(maxDays);
     let label = 'Max (' + maxDays + 'd)';
@@ -1469,6 +1494,16 @@ async function loadUsage() {
     maxOpt.textContent = label;
     if (winSel && winSel.value === '366') winSel.value = String(maxDays);
   }
+  // Cache provenance (server data only via textContent): a cached main level
+  // says WHEN it was computed, a live read says so plainly and is the value
+  // now stored for the next load. A non-cached window (30d / custom) carries
+  // no `cache` block and simply keeps the window wording.
+  const cache = sum && sum.cache;
+  const cacheNote = cache && cache.enabled
+    ? (cache.hit && cache.cached_at
+        ? ' · cached ' + new Date(cache.cached_at).toLocaleTimeString()
+        : ' · live')
+    : '';
   const note = $('usage-window-note');
   if (note) {
     if (w.since) {
@@ -1476,9 +1511,9 @@ async function loadUsage() {
       const tail = !atMax
         ? ' — totals RESET at the window edge, they are not lifetime figures'
         : (w.oldest_ts ? ' — this team has rows back to ' + new Date(w.oldest_ts).toLocaleDateString() : ' — no rows yet');
-      note.textContent = 'showing ' + new Date(w.since).toLocaleString() + ' → now' + tail;
+      note.textContent = 'showing ' + new Date(w.since).toLocaleString() + ' → now' + tail + cacheNote;
     } else {
-      note.textContent = '';
+      note.textContent = cacheNote;
     }
   }
   // Ledger: last 100 rows under the current key/since filters.
@@ -1512,7 +1547,7 @@ async function loadUsage() {
       <td class="muted">${r2.subject ? esc(r2.subject) + (r2.subject_idp === 'self-asserted' ? ' <span title="self-asserted">~</span>' : '') : '—'}</td>
       <td>${esc(r2.model)}</td><td class="mono">${esc(r2.endpoint)}</td>
       <td>${fmtInt(r2.prompt_tokens)}</td><td>${fmtInt(r2.completion_tokens)}</td><td>${fmtInt(r2.cached_tokens)}</td>
-      <td>${fmtInt(r2.total_tokens)}</td><td>${fmtUSD(r2.cost_usd)}</td><td>${esc(r2.status)}</td><td>${r2.latency_ms}</td></tr>`).join('')
+      <td>${fmtInt(r2.total_tokens)}</td><td>${fmtUSD(r2.cost_usd)}</td><td>${esc(r2.status)}</td><td>${esc(String(r2.latency_ms ?? '—'))}</td></tr>`).join('')
     || '<tr><td colspan="13" class="muted">no requests recorded yet</td></tr>';
   fillKeyFilters();
 }
@@ -1536,8 +1571,12 @@ $('u-csv').addEventListener('click', async ev => {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   } catch (e) { banner(e.message, 'error', 6000); }
 });
-$('u-reload').addEventListener('click', () =>
-  loadUsage().catch(e => banner(e.message, 'error', 5000)));
+// Refresh = LIVE: the summary re-reads the ledger (refresh=1) and updates the
+// shared cache entry; the flag is one-shot (loadUsage clears it).
+$('u-reload').addEventListener('click', () => {
+  usageForceLive = true;
+  loadUsage().catch(e => { usageForceLive = false; banner(e.message, 'error', 5000); });
+});
 // (the rollup-by selector is gone: the tab now renders the admin's three
 // tables — totals, by model, by key — and the window selector binds inside
 // loadUsage() on first call.)
@@ -1610,17 +1649,34 @@ function traceCard(tr) {
   return `<table class="trace-steps"><thead>${TRACE_HEAD}</thead>
     <tbody>${traceTableBody(tr, false)}</tbody></table>`;
 }
-async function loadTraces() {
+async function loadTraces(force = false) {
   const list = $('traces-list');
   if (!list) return;
   list.innerHTML = '<p class="muted">loading…</p>';
   const params = new URLSearchParams();
   if ($('t-key').value) params.set('key_id', $('t-key').value);
-  const sinceRaw = $('t-since') ? $('t-since').value : '';
-  if (sinceRaw) {
-    const d = new Date(sinceRaw);
-    if (!isNaN(d)) params.set('since', d.toISOString());
+  // Window: the three MAIN levels (24h / 7d / max) ride the server's Postgres
+  // console cache keyed by level name; Custom keeps the live since= path and
+  // reveals the datetime input (hidden for the presets).
+  const winSel = $('t-window');
+  const win = winSel ? winSel.value : '24h';
+  const sinceLabel = $('t-since-label');
+  if (sinceLabel) {
+    sinceLabel.classList.toggle('hidden', win !== 'custom');
+    layoutFormRows();   // the field joined/left the flex line: re-measure the plane
   }
+  if (win === 'custom') {
+    const sinceRaw = $('t-since') ? $('t-since').value : '';
+    if (sinceRaw) {
+      const d = new Date(sinceRaw);
+      if (!isNaN(d)) params.set('since', d.toISOString());
+    }
+  } else {
+    params.set('level', win);
+  }
+  // force=true (the Reload button) is a LIVE read: refresh=1 bypasses the
+  // cache and updates the shared entry for the next ordinary load.
+  if (force) params.set('refresh', '1');
   const lim = Math.min(Math.max(+($('t-limit') ? $('t-limit').value : 50) || 50, 1), 200);
   params.set('limit', String(lim));
   let rows;
@@ -1649,7 +1705,17 @@ async function loadTraces() {
     || '<p class="muted">no traces yet</p>';
 }
 $('t-key').addEventListener('change', () => loadTraces().catch(e => banner(e.message, 'error', 5000)));
-$('t-reload').addEventListener('click', () => loadTraces().catch(e => banner(e.message, 'error', 5000)));
+// A window preset is a cache level; switching to Custom reveals the datetime
+// input (loadTraces toggles it too, so a failed request still shows the field).
+$('t-window').addEventListener('change', () => {
+  const winSel = $('t-window');
+  const sinceLabel = $('t-since-label');
+  if (sinceLabel) sinceLabel.classList.toggle('hidden', !winSel || winSel.value !== 'custom');
+  loadTraces().catch(e => banner(e.message, 'error', 5000));
+});
+$('t-since').addEventListener('change', () => loadTraces().catch(e => banner(e.message, 'error', 5000)));
+// Reload = LIVE: bypass the cache, re-read and update the shared entry.
+$('t-reload').addEventListener('click', () => loadTraces(true).catch(e => banner(e.message, 'error', 5000)));
 
 // ---------- form plane: structure + measurement (admin.html's contract) ----
 // Kept BYTE-FOR-BYTE equivalent to admin.html so the two consoles cannot drift.

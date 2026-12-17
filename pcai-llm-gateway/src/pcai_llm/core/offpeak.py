@@ -30,9 +30,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..config import settings
@@ -51,6 +52,15 @@ _EVAL_TIMEOUT_S = 15.0
 # default 30 s cadence — enough shape to see a workday's demand curve without
 # growing unbounded.
 _HISTORY_MAX = 240
+
+# On-demand utilization history (GET /admin/offpeak/history): the 24h/7d chart
+# is generated ONLY when an operator clicks — no background polling, no DB
+# writes. Windows and range-query steps are fixed server-side so a client
+# cannot turn the endpoint into an arbitrary long-range Prometheus scan.
+RANGE_WINDOWS = {"24h": timedelta(hours=24), "7d": timedelta(days=7)}
+RANGE_STEPS = {"24h": "5m", "7d": "1h"}
+# Range-query bound: same metadata-call ceiling as the instant evaluator.
+_RANGE_TIMEOUT_S = 15.0
 
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _ERROR_TEXT_RE = re.compile(r'parse error|"status":\s*"error"|errorType|Traceback|HTTP [45]\d\d|invalid parameter')
@@ -391,6 +401,225 @@ def first_float(result: Any) -> float | None:
 
 
 # ---------------------------------------------------------------------------
+# on-demand range parsing — Prometheus matrix -> chart series
+# ---------------------------------------------------------------------------
+
+# One sample token in the prometheus MCP RENDERED range format: value@epoch
+# (value may be scientific notation; NaN/Inf never match and are skipped).
+_RANGE_SAMPLE_RE = re.compile(
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)@([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+)
+# A series line starts with the metric name (optional in the renderer when a
+# selector has no labels, and PRESENT for raw selectors like
+# DCGM_FI_DEV_GPU_UTIL{Hostname=...}) followed by the {...} label block or, for
+# a bare metric name, nothing: `[metric]{labels}: value@epoch ...`. The metric
+# name is stripped from `labels` so both `{...}` and `metric{...}` normalise to
+# the same `{...}` label text.
+_RANGE_LABEL_PREFIX_RE = re.compile(
+    r"^(?:(?:[a-zA-Z_:][a-zA-Z0-9_:]*)?(\{.*\})|([a-zA-Z_:][a-zA-Z0-9_:]*))\s*:\s*(.*)$"
+)
+# Truncation notices in the rendered answer: the header's total-vs-shown counts
+# and the trailing "... N more series truncated" line. A truncated answer is
+# NOT complete data, so history_snapshot surfaces it as the series' error
+# instead of silently averaging only the first 20 series.
+_RANGE_SERIES_HEADER_RE = re.compile(r"(\d+)\s+series\s+\(showing up to\s+(\d+)\)", re.IGNORECASE)
+_RANGE_MORE_TRUNCATED_RE = re.compile(r"(\d+)\s+more series truncated", re.IGNORECASE)
+
+
+def _finite_float(value: Any) -> float | None:
+    """Best-effort FINITE float from a scalar (a bool is never a sample)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        out = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _iso_utc(epoch: float) -> str | None:
+    """UTC ISO-8601 with second precision/Z suffix; None if unrepresentable."""
+    try:
+        return datetime.fromtimestamp(float(epoch), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def _labels_text(metric: dict[str, Any] | None) -> str:
+    """Render a Prometheus metric label dict in the text format's {...} form."""
+    if not metric:
+        return "{}"
+    parts: list[str] = []
+    for key in sorted(metric):
+        val = str(metric[key]).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        parts.append(f'{key}="{val}"')
+    return "{" + ", ".join(parts) + "}"
+
+
+def _parse_range_text(text: str) -> list[dict[str, Any]]:
+    """Parse the prometheus MCP's RENDERED range answer. PURE, total.
+
+    The tool renders one series per block, samples as ``value@epoch``; a raw
+    selector keeps its metric name before the label block::
+
+        1 series (showing up to 20):
+          {}: 8.7656@1797420751 18.1792@1797422551 21.0@1797424351
+          {pod="x"}: 1e-05@1797420751 ...
+          DCGM_FI_DEV_GPU_UTIL{Hostname="h",device="4"}: 12.5@1797420751 ...
+          up: 1@1797420751
+
+    Header/hint lines are ignored; NaN/Inf and malformed samples are skipped.
+    A continuation line made only of ``value@epoch`` tokens appends to the
+    series above it (a tool may wrap a long series across lines).
+    """
+    series: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        prefix = _RANGE_LABEL_PREFIX_RE.match(line)
+        if prefix:
+            labels = (prefix.group(1) or "{}").strip()
+            current = {"labels": labels, "points": []}
+            series.append(current)
+            for value_s, epoch_s in _RANGE_SAMPLE_RE.findall(prefix.group(3)):
+                value = _finite_float(value_s)
+                epoch = _finite_float(epoch_s)
+                if value is not None and epoch is not None:
+                    current["points"].append((epoch, value))
+            continue
+        tokens = line.split()
+        if current is not None and tokens and all("@" in token for token in tokens):
+            for token in tokens:
+                value_s, _, epoch_s = token.partition("@")
+                value = _finite_float(value_s)
+                epoch = _finite_float(epoch_s)
+                if value is not None and epoch is not None:
+                    current["points"].append((epoch, value))
+    for item in series:
+        item["points"].sort(key=lambda pair: pair[0])
+    return [item for item in series if item["points"]]
+
+
+def _parse_range_json(obj: Any) -> list[dict[str, Any]]:
+    """Parse the raw Prometheus JSON matrix envelope (``data.result``). PURE, total."""
+    if not isinstance(obj, dict) or obj.get("status") not in (None, "success"):
+        return []
+    data = obj.get("data")
+    rows = data.get("result") if isinstance(data, dict) else None
+    if rows is None:
+        rows = obj.get("result")
+    if not isinstance(rows, list):
+        return []
+    series: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_values = row.get("values")
+        if raw_values is None:
+            raw_values = row.get("value")  # tolerate a single-sample row
+        if not isinstance(raw_values, (list, tuple)):
+            continue
+        pairs = (
+            [raw_values] if len(raw_values) == 2 and not isinstance(raw_values[0], (list, tuple, dict)) else raw_values
+        )
+        points: list[tuple[float, float]] = []
+        for pair in pairs:
+            epoch: float | None = None
+            value: float | None = None
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                epoch = _finite_float(pair[0])
+                value = _finite_float(pair[1])
+            elif isinstance(pair, dict):
+                epoch = _finite_float(pair.get("timestamp", pair.get("ts", pair.get("t"))))
+                value = _finite_float(pair.get("value", pair.get("v")))
+            if epoch is not None and value is not None:
+                points.append((epoch, value))
+        if not points:
+            continue
+        points.sort(key=lambda pair: pair[0])
+        metric = row.get("metric")
+        labels = _labels_text(metric if isinstance(metric, dict) else None)
+        series.append({"labels": labels, "points": points})
+    return series
+
+
+def parse_range_result(result: Any) -> list[dict[str, Any]]:
+    """PURE, TOTAL parser for a prometheus MCP range-query result.
+
+    Handles BOTH shapes the tool can return:
+
+    * the rendered text format (``{}: value@epoch ...`` lines, see
+      :func:`_parse_range_text`), and
+    * the raw Prometheus JSON matrix envelope (``data.result`` rows carrying
+      ``values: [[epoch, value], ...]``; numeric or string values).
+
+    Returns ``[{'labels': str, 'points': [(epoch_float, value_float), ...]},
+    ...]`` with each series' points ascending by timestamp. Returns ``[]`` on
+    no data / unparseable payloads and never raises.
+    """
+    try:
+        out: list[dict[str, Any]] = []
+        for text in _collect_texts(result):
+            stripped = text.strip()
+            if not stripped:
+                continue
+            parsed: Any = None
+            if stripped[0] in "{[":
+                try:
+                    parsed = json.loads(stripped)
+                except (TypeError, ValueError):
+                    parsed = None
+            if isinstance(parsed, dict):
+                out.extend(_parse_range_json(parsed))
+                continue
+            if isinstance(parsed, (list, tuple)):
+                continue  # a bare JSON array is not a Prometheus envelope
+            out.extend(_parse_range_text(text))
+        return out
+    except Exception:  # pragma: no cover - defensive: parsing is best-effort
+        return []
+
+
+# Public alias: the history endpoint's parser is known by either name.
+parse_range_points = parse_range_result
+
+
+def combine_range_series(series: list[dict[str, Any]]) -> tuple[list[list[Any]], int]:
+    """Collapse ONE evaluator's parsed range series into chart points.
+
+    0 series -> ``([], 0)``; 1 series -> its points; >1 -> the per-timestamp
+    AVERAGE across all series (a query like ``avg by (gpu)`` returns one
+    series per GPU, while the chart is one line per evaluator); ``series_count``
+    is always the number of input series. Epochs become UTC ISO-8601 strings:
+    ``[[iso_ts, value_float], ...]`` ascending by timestamp.
+    """
+    if not series:
+        return [], 0
+    count = len(series)
+    if count == 1:
+        points: list[list[Any]] = []
+        for ts, value in sorted(series[0].get("points", []), key=lambda pair: pair[0]):
+            iso = _iso_utc(ts)
+            if iso is not None:
+                points.append([iso, float(value)])
+        return points, 1
+    buckets: dict[float, list[float]] = {}
+    for item in series:
+        for ts, value in item.get("points", []):
+            buckets.setdefault(float(ts), []).append(float(value))
+    points = []
+    for ts in sorted(buckets):
+        iso = _iso_utc(ts)
+        if iso is None:
+            continue
+        values = buckets[ts]
+        points.append([iso, sum(values) / len(values)])
+    return points, count
+
+
+# ---------------------------------------------------------------------------
 # the MCP call (one seam tests can fake) + one evaluation tick
 # ---------------------------------------------------------------------------
 
@@ -590,6 +819,175 @@ async def evaluate_once() -> None:
     for (_name, _promql, st), slot_result in zip(targets, results, strict=True):
         if isinstance(slot_result, BaseException):
             _fail_state(st, str(slot_result) or type(slot_result).__name__)
+
+
+# ---------------------------------------------------------------------------
+# on-demand utilization history (GET /admin/offpeak/history)
+# ---------------------------------------------------------------------------
+
+
+def _state_view(st: Any | None) -> dict[str, Any]:
+    """State fields for one history entry; an absent evaluator state reads as
+    never-sampled (None / idle / full price)."""
+    if st is None:
+        return {"last_value_pct": None, "active": False, "fraction": 1.0}
+    return {"last_value_pct": st.last_value_pct, "active": st.active, "fraction": st.fraction}
+
+
+def _range_truncation_note(result: Any) -> str | None:
+    """A named warning when the rendered range answer was truncated.
+
+    The MCP range renderer caps output at 20 series and says so in the header
+    (``76 series (showing up to 20):``) and/or a trailing
+    ``... 56 more series truncated`` line. Plotting/averaging only the first 20
+    without saying so is a biased chart, so the caller turns this into the
+    series' error (the points still render)."""
+    for text in _collect_texts(result):
+        header = _RANGE_SERIES_HEADER_RE.search(text)
+        if header and int(header.group(1)) > int(header.group(2)):
+            return (
+                f"prometheus returned {header.group(1)} series; only the first "
+                f"{header.group(2)} were plotted (narrow the query)"
+            )
+        more = _RANGE_MORE_TRUNCATED_RE.search(text)
+        if more:
+            return f"prometheus range output truncated: {more.group(1)} more series not plotted (narrow the query)"
+    return None
+
+
+async def _range_one(
+    promql: str,
+    url: str,
+    headers: dict[str, str],
+    start: str,
+    end: str,
+    step: str,
+) -> tuple[list[list[Any]], int, str | None]:
+    """One evaluator's range fetch + parse -> (points, series_count, error)."""
+    try:
+        result = await _call_tool(
+            url,
+            headers,
+            settings.offpeak_range_tool,
+            {"query": promql, "start": start, "end": end, "step": step},
+            _RANGE_TIMEOUT_S,
+        )
+    except Exception as exc:
+        return [], 0, str(exc) or type(exc).__name__
+    if getattr(result, "isError", False):
+        return [], 0, "; ".join(_collect_texts(result))[:300] or "tool reported isError"
+    try:
+        parsed = parse_range_result(result)
+        points, count = combine_range_series(parsed)
+        note = _range_truncation_note(result)
+        if note is not None:
+            return points, count, note
+        if not points:
+            # An error-shaped payload returned WITHOUT isError=True (e.g. a raw
+            # Prometheus {"status":"error"} JSON block) must be named as an
+            # error, not silently read as "no samples in this window".
+            for text in _collect_texts(result):
+                if _ERROR_TEXT_RE.search(text):
+                    return [], 0, text.strip()[:300] or "prometheus range query error"
+        return points, count, None
+    except Exception as exc:  # pragma: no cover - parser is total; belt-and-braces
+        return [], 0, f"range result parse failed: {exc}"
+
+
+async def history_snapshot(window: str) -> dict[str, Any]:
+    """On-demand utilization history for the console's 24h/7d chart.
+
+    Generated ONLY when called (the route is operator-clicked): resolves the
+    configured prometheus MCP server, range-queries the global evaluator query
+    and every per-model evaluator query CONCURRENTLY, and returns chart-ready
+    ``[[iso_ts, value], ...]`` points per evaluator plus the live hysteresis
+    snapshot fields. No background polling, no DB writes.
+
+    NEVER raises for Prometheus/parse/network failures: an unresolvable
+    server or unset range tool returns ``available=False`` with a top-level
+    error and a per-entry error; a single failing query only fails its own
+    entry. Raises ``ValueError`` for an unknown window (the route maps 400).
+    """
+    if window not in RANGE_WINDOWS:
+        raise ValueError(f"unknown window {window!r}; expected one of {', '.join(sorted(RANGE_WINDOWS))}")
+    now = datetime.now(UTC)
+    since = now - RANGE_WINDOWS[window]
+    until = now
+    step = RANGE_STEPS[window]
+    since_iso = since.isoformat()
+    until_iso = until.isoformat()
+    tool = settings.offpeak_range_tool
+
+    # Targets: the global evaluator, then per-model evaluators sorted by name
+    # (matching models_snapshot). Before start() the per-model states may not
+    # be built yet: derive the entry from settings and use never-sampled state.
+    raw_models = settings.offpeak_model_promql or {}
+    model_targets: dict[str, tuple[str, _State | None]] = {}
+    for name in sorted(set(raw_models) | set(_model_evals)):
+        ev = _model_evals.get(name)
+        if ev is not None:
+            model_targets[name] = (ev[0], ev[1])
+            continue
+        promql = raw_models.get(name)
+        if isinstance(promql, str) and promql.strip():
+            model_targets[name] = (promql, None)
+    targets: list[tuple[str, str, _State | None]] = [("global", settings.offpeak_promql, state)]
+    targets.extend((name, promql, mst) for name, (promql, mst) in model_targets.items())
+
+    url = ""
+    headers: dict[str, str] = {}
+    error: str | None = None
+    if not tool or not str(tool).strip():
+        error = "offpeak_range_tool is not configured"
+    else:
+        try:
+            url, headers = await prometheus_target()
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+
+    results: list[tuple[list[list[Any]], int, str | None]] = []
+    if error is not None:
+        results = [([], 0, error) for _ in targets]
+    else:
+        try:
+            slots = await asyncio.gather(
+                *(_range_one(promql, url, headers, since_iso, until_iso, step) for _name, promql, _st in targets),
+                return_exceptions=True,
+            )
+        except Exception as exc:  # pragma: no cover - each slot catches its own failure
+            slots = [exc] * len(targets)
+        for slot in slots:
+            if isinstance(slot, BaseException):
+                results.append(([], 0, str(slot) or type(slot).__name__))
+            else:
+                results.append(slot)
+
+    entries: dict[str, dict[str, Any]] = {}
+    for (name, promql, st), (points, count, entry_error) in zip(targets, results, strict=True):
+        entry: dict[str, Any] = {"label": name, "promql": promql, "points": points, "series_count": count}
+        entry.update(_state_view(st))
+        if name != "global":
+            entry["fraction_override"] = _overrides.get(name)
+        entry["error"] = entry_error
+        entries[name] = entry
+    global_entry = entries.pop("global")
+
+    return {
+        "window": window,
+        "since": since_iso,
+        "until": until_iso,
+        "step": step,
+        "enabled": bool(settings.offpeak_enabled),
+        "available": error is None,
+        "error": error,
+        "source": {"mcp_server": settings.offpeak_mcp_server, "tool": tool},
+        "enter_pct": settings.offpeak_enter_pct,
+        "exit_pct": settings.offpeak_exit_pct,
+        "fraction": fraction(),
+        "default_fraction": settings.offpeak_fraction,
+        "global": global_entry,
+        "models": entries,
+    }
 
 
 # ---------------------------------------------------------------------------

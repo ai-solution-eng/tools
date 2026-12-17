@@ -123,6 +123,23 @@ async def _sweep_once() -> None:
     except Exception:
         log.debug("housekeeping: tool_promote_store prune skipped", exc_info=True)
 
+    # 1d-3) console read cache (2026-12-16): the Postgres-backed cache behind
+    #       the admin Usage/Traces main-window reads (core/console_cache.py).
+    #       The prefetch loop keeps the registered main-level rows fresh, so
+    #       those never age out while the cache is enabled; rows for filtered
+    #       views (other limits/filters, nothing refreshes them) age out here.
+    #       A fixed 7-day cutoff, NOT an operator retention knob: the rows are
+    #       pure cache state (a dropped row costs the next reader one live
+    #       compute, never data), and a mis-set knob must not be able to keep
+    #       unbounded cache rows or race the TTL. Error-swallowed like every
+    #       other sweep step.
+    try:
+        tag = await db.execute("DELETE FROM console_cache WHERE computed_at < now() - interval '7 days'")
+        if tag and not tag.endswith(" 0"):
+            log.info("housekeeping: pruned %s console cache rows (>7d)", tag.split()[-1])
+    except Exception:
+        log.debug("housekeeping: console_cache prune skipped", exc_info=True)
+
     # 1e) agent trace payloads (2026-11-23): tool arguments and results, the
     #     highest-sensitivity rows the gateway stores — everything the fleet
     #     actually touched. Retention is operator-opted like the rest

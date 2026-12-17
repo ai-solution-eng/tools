@@ -273,3 +273,47 @@
 {{- end -}}
 {{- fail (printf "settings: %d key(s) use the OLD FLAT layout (%s%s). The settings block is grouped by subsystem (server, upstream, dbPool, retention, cache, relay, mcp, routing, models, healthProbe, auth, memory, offpeak, audio, tracing), so Helm IGNORES these keys and the pod would boot on chart defaults. Rename them per documentation/DEPLOYMENT.md section Values migration (old -> new table)." (len $found) (join ", " $shown) $suffix) -}}
 {{- end -}}
+
+{{- /* HELM-12 (audit 2026-12-15): FOUR knobs decide the port wiring —
+     settings.server.port (the app listener), service.port (the Service),
+     service.targetPort (the pod port the Service routes to) and the
+     Dockerfile EXPOSE. A mismatch between server.port and targetPort renders
+     a clean-but-dead Service (no endpoints answer). Fail the render. */ -}}
+{{- $srvPort := int .Values.settings.server.port -}}
+{{- $tgtPort := int .Values.service.targetPort -}}
+{{- if ne $srvPort $tgtPort }}
+{{- fail (printf "settings.server.port (%d) != service.targetPort (%d): the Service routes to a port the pod never listens on — the render is clean but the app is dead. Align them (the Dockerfile EXPOSEs the targetPort)." $srvPort $tgtPort) }}
+{{- end }}
+
+{{- /* HELM-6 (audit 2026-12-15): an excludeInboundPorts entry naming the
+     traffic port pushes that port OUT of the Istio inbound mesh — the sidecar
+     stops applying ANY AuthorizationPolicy rule to it, so the edge deny rules
+     vanish silently (in-cluster callers reach the port unauthenticated).
+     Fail the render when the exclusion really bypasses something: ezua
+     enabled AND the AuthorizationPolicy enabled (the same condition the
+     pod-template annotation keys off). */ -}}
+{{- $exclWhenLive := and .Values.ezua.enabled .Values.ezua.authorizationPolicy.enabled -}}
+{{- $tgtStr := printf "%v" $tgtPort -}}
+{{- if $exclWhenLive }}
+{{- range $p := (.Values.ezua.authorizationPolicy.excludeInboundPorts | default list) }}
+{{- if eq (printf "%v" $p) $tgtStr }}
+{{- fail (printf "ezua.authorizationPolicy.excludeInboundPorts contains the traffic port %s — an excluded port bypasses ALL AuthorizationPolicy rules (the mesh never sees it); remove it from the exclusion list." (printf "%v" $p)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /* HELM-9 (audit 2026-12-15): embedded Postgres ships an image-default
+     max_connections of 100 (unless database.embedded.maxConnections raises it).
+     Autoscaling scales to maxReplicas, each pooling settings.dbPool.max
+     connections — worst-case aggregate demand maxReplicas x max. When that
+     demand exceeds the embedded budget, pods fail to ACQUIRE at the scale-up
+     spike. External mode keeps the WARNING in NOTES.txt (the budget is
+     unknowable to the chart); embedded mode is a deterministic oversubscription
+     — fail the render instead. */ -}}
+{{- if and .Values.database.embedded.enabled .Values.autoscaling.enabled }}
+{{- $hpaDemand := mul (int .Values.autoscaling.maxReplicas) (int .Values.settings.dbPool.max) }}
+{{- $hpaBudget := or (int .Values.database.embedded.maxConnections) 100 }}
+{{- if gt $hpaDemand $hpaBudget }}
+{{- fail (printf "autoscaling.maxReplicas (%d) x settings.dbPool.max (%d) = %d exceeds database.embedded.maxConnections budget (%d): pods would fail to acquire Postgres connections at the scale-up spike. Raise database.embedded.maxConnections and/or lower maxReplicas or settings.dbPool.max so the product fits the budget." (int .Values.autoscaling.maxReplicas) (int .Values.settings.dbPool.max) $hpaDemand $hpaBudget) }}
+{{- end }}
+{{- end }}

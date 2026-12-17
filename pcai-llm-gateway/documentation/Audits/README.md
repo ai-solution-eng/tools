@@ -13,6 +13,8 @@ the evidence. They are historical records: the current behaviour is
 | 2026-11-02 | [AUDIT-2026-11-02.md](AUDIT-2026-11-02.md) — wave 2 | — |
 | 2026-11-10 | [AUDIT-2026-11-10.md](AUDIT-2026-11-10.md) — 8 P1 / 36 P2 / 47 P3 wave | [REMEDIATION-2026-11-10.md](REMEDIATION-2026-11-10.md) |
 | 2026-12-10 | [AEGIS-SCAN-2026-12-10.md](AEGIS-SCAN-2026-12-10.md) — external AEGIS scan `scan_9f4545c5f621` triage: 21 findings → 3 code fixes + 1 dependency bump, 17 no-change | same file |
+| 2026-12-15 | [AUDIT-2026-12-15.md](AUDIT-2026-12-15.md) — security/perf/features wave: 9 P1 (dominated by the new `/v1/responses` relay's missing ACL/billing/guardrail/pin/agent governance), ~55 P2, ~45 P3 | [REMEDIATION-2026-12-15.md](REMEDIATION-2026-12-15.md) |
+| 2026-12-16 | [AEGIS-SCAN-2026-12-16.md](AEGIS-SCAN-2026-12-16.md) — external AEGIS scan `scan_651dd504f399` triage: 874 findings → no src change; 1 real item (live alaris creds in the intake archive — keys dead, packager fixed), rest recurring FP classes + ruleset noise | same file |
 
 The original v1.5.1-era consolidated pair (`AUDIT.md` + `REMEDIATION.md`,
 2026-09-28 / 2026-10-03) is archived at

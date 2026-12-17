@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - overlay module removed: stock behaviou
 # Prompt version stamped into every memory metadata payload - rebuild and
 # audit attribution ("which prompt produced this memory"). Bump on ANY
 # prompt change.
-PROMPT_VERSION = "dsh-2026-11-10"  # playbook overlay bump
+PROMPT_VERSION = "dsh-2026-12-17"  # playbook overlay bump
 
 # Ported constants (dsh session-memory-distiller). The transcript cap is
 # far above anything the conversations store can hold (MAX_MSGS x
@@ -109,11 +109,29 @@ def _section_headers(doc: str) -> list[str]:
     Markdown's own rule for an ATX heading: at most THREE leading spaces.
     Four or more is an indented code block, so a header QUOTED inside a
     fenced/indented example is not a section of this document.
+
+    FENCE STATE IS TRACKED (audit 2026-12-15 CORE-14): the indent rule only
+    covers INDENTED examples — a '## ' line inside an unindented ``` / ~~~
+    fence is quoted example text too, and a truncated final document whose
+    missing sections happened to appear inside a fence passed this net (the
+    truncation-guard bypass). A fence opens on a line whose first
+    non-space run starts with ``` or ~~~ (an info string is fine); it
+    closes on a line of the SAME marker char only (>=3 repeats, nothing
+    else on it). While a fence is open, no line is a header.
     """
     headers: list[str] = []
+    fence = ""  # the open fence's marker ("```" or "~~~"); "" = not fenced
     for line in doc.splitlines():
         stripped = line.lstrip(" ")
         indent = len(line) - len(stripped)
+        if fence:
+            close = stripped.rstrip()
+            if close[:3] == fence and len(close) >= 3 and set(close) == {fence[0]}:
+                fence = ""
+            continue
+        if indent <= 3 and stripped[:3] in ("```", "~~~"):
+            fence = stripped[:3]
+            continue
         if indent <= 3 and stripped.startswith("## "):
             headers.append(stripped.strip())
     return headers
@@ -132,12 +150,21 @@ def _header_matches(header: str, section: str) -> bool:
     raised DistillTruncatedError on a COMPLETE document — which re-ran the
     whole map-reduce on every sweep. Only these shapes are forgiven: the
     header must still be the line's opening text.
+
+    BOLD WRAPPING IS NORMALISED BEFORE THE TESTS (audit 2026-12-15 CORE-11):
+    the '*' decorations are stripped and whitespace collapsed over the
+    WHOLE header line first, so "## **What we did**" and
+    "## **What we did**:" reach the same prefix tests as the plain form.
+    The old code stripped '*' only from the TAIL — after both startswith
+    tests had already failed — so a bold-WRAPPED header was rejected and a
+    COMPLETE document raised DistillTruncatedError.
     """
-    if header == section or header.startswith(section + " "):
+    cleaned = " ".join(header.replace("*", "").split())
+    if cleaned == section or cleaned.startswith(section + " "):
         return True
-    if not header.startswith(section):
+    if not cleaned.startswith(section):
         return False
-    tail = header[len(section) :].replace("*", "").strip()
+    tail = cleaned[len(section) :].strip()
     return tail == "" or tail.startswith(":")
 
 
@@ -271,6 +298,32 @@ def build_transcript(messages: list[dict[str, Any]], title: str = "") -> str:
     # comparison).
     total = len("\n\n".join(lines))
 
+    def _append_block(block: str) -> bool:
+        """Append ONE rendered block under the MAX_HISTORY_CHARS cap.
+
+        Returns False when the cap fired — the caller then stops. THE
+        SINGLE APPEND PATH (audit 2026-12-15 CORE-15): the cap used to be
+        enforced only on the dict-message path — the string-element branch
+        appended its "### User" block directly and `continue`d, skipping
+        the cap check AND the total update, so N oversized string rows
+        rendered an unbounded transcript against the cap (9 x 1 MB strings
+        -> ~9 MB against an 8 MB bound) and later dict blocks were measured
+        against the undercounted total. Both shapes now go through here:
+        CAP CHECKED BEFORE THE APPEND (audit D-9) — a block that does not
+        fit is cut to the space left, the truncation marker lands, and the
+        loop stops after it.
+        """
+        nonlocal total
+        if total + 2 + len(block) > MAX_HISTORY_CHARS:
+            room = max(0, MAX_HISTORY_CHARS - total - 2)
+            if room > 0:
+                lines.append(block[:room] + "  …[truncated]")
+            lines.append("\n_[history truncated]_")
+            return False
+        lines.append(block)
+        total += 2 + len(block)
+        return True
+
     def _text_of(content: Any) -> str:
         if isinstance(content, str):
             return content
@@ -350,9 +403,13 @@ def build_transcript(messages: list[dict[str, Any]], title: str = "") -> str:
             if parsed is not None:
                 msg = parsed
             else:
+                # THE CAP APPLIES TO STRING ROWS TOO (audit 2026-12-15
+                # CORE-15): one append path for both message shapes — see
+                # _append_block. A string row that does not fit is cut to
+                # the space left and the loop stops.
                 text = msg.strip()
-                if text:
-                    lines.append("### User\n\n" + _neutralize(text))
+                if text and not _append_block("### User\n\n" + _neutralize(text)):
+                    break
                 continue
         if not isinstance(msg, dict):
             continue
@@ -381,20 +438,12 @@ def build_transcript(messages: list[dict[str, Any]], title: str = "") -> str:
                 )
         if not block:
             continue
-        # CAP CHECKED BEFORE THE APPEND (audit D-9): the old order appended the
-        # block and THEN compared, so one oversized block (a 2 MB tool result)
-        # pushed the render past MAX_HISTORY_CHARS by its full length and the
-        # rest of the transcript was dropped without the bound ever holding.
-        # The remaining room is the bound now: a block that does not fit is cut
-        # to the space left, and the loop stops after it.
-        if total + 2 + len(block) > MAX_HISTORY_CHARS:
-            room = max(0, MAX_HISTORY_CHARS - total - 2)
-            if room > 0:
-                lines.append(block[:room] + "  …[truncated]")
-            lines.append("\n_[history truncated]_")
+        # CAP CHECKED BEFORE THE APPEND (audit D-9; the single append path
+        # since audit 2026-12-15 CORE-15 — see _append_block): the remaining
+        # room is the bound: a block that does not fit is cut to the space
+        # left, and the loop stops after it.
+        if not _append_block(block):
             break
-        lines.append(block)
-        total += 2 + len(block)
     return "\n\n".join(lines)
 
 

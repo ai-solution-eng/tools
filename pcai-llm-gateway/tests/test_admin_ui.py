@@ -203,6 +203,11 @@ def test_delete_profile_guard_and_force(tc) -> None:
         async def fetchval(self, sql: str, *a: Any):
             if "FROM users" in sql and "count" in sql.lower():
                 return 3
+            if "FROM enrollments" in sql and "count" in sql.lower():
+                # CORE-9: the delete now refuses when an ENROLLMENT references
+                # the profile (the derived team cap would silently disarm);
+                # this test exercises the USERS guard, so report no enrollments.
+                return 0
             return 1
 
     import pcai_llm.api.routes_admin as ra
@@ -1628,18 +1633,20 @@ def test_console_offpeak_per_model_panel_is_its_own_card() -> None:
     It is a different object (one row per model, its own PromQL, its own
     hysteresis state) and it made the billing card scroll; it now has its own
     heading and its own hint. The ALL-MODELS cache summary (2026-11-09) is a
-    third card between them: one aggregate, no per-model ratio editor.
+    third card between them: one aggregate, no per-model ratio editor. The
+    on-demand utilization history card (2026-12-16) sits between the cache
+    summary and the per-model cards, so the count is now four.
     """
     s = open("src/pcai_llm/ui/admin.html", encoding="utf-8").read()
     i = s.index('<section id="tab-offpeak"')
     j = s.index("</section>", i)
     panel = s[i:j]
-    assert panel.count('<div class="card">') == 3, "off-peak must be three cards"
+    assert panel.count('<div class="card">') == 4, "off-peak must be four cards"
     assert "Per-model utilization" in panel
     # the all-models summary sits between the global status and the cards
     assert panel.index('id="op-cache"') > panel.index('id="op-table"')
     assert panel.index('id="op-cache"') < panel.index("Per-model utilization")
-    # the util block is inside the THIRD card, after the global table
+    # the util block is inside the FOURTH card, after the global table
     assert panel.index("Per-model utilization") > panel.index('id="op-table"')
     assert 'id="op-models"' in panel
 
@@ -2385,15 +2392,19 @@ def test_model_groups_tab() -> None:
     # fetch paths (api() prefixes /admin)
     assert "api('/model-groups')" in s
     assert "api('/model-groups/' + encodeURIComponent(name), { method: 'PUT'" in s
-    mgd = re.search(r"window\.mgDelete = \(btn, name\) => withBtn\(btn, async \(\) => \{.*?\n\}\);", s, re.DOTALL)
+    # UI-5 (audit 2026-12-15): the group name rides data-name, not an inline
+    # JS argument — esc() is HTML escaping, not JS escaping.
+    mgd = re.search(r"window\.mgDelete = \(btn\) => \{.*?\n  \}\);\n\};", s, re.DOTALL)
     assert mgd, "mgDelete handler not extractable"
+    assert "btn.dataset.name" in mgd.group(0)
     assert "method: 'DELETE'" in mgd.group(0) and "encodeURIComponent(name)" in mgd.group(0)
     assert "'/preview', { method: 'POST' }" in s
     # every server string is escaped (group names, members, descriptions, the pick)
     assert "esc(g.name)" in s and "esc(g.description || '')" in s and "esc(d.member)" in s
     assert 'class="pill mono" title="member' in s and ">${esc(m)}</span>" in s
-    # the group name is escaped even inside the inline onclick attribute
-    assert "onclick=\"mgEdit(this,'${esc(g.name)}')\"" in s
+    # the group name rides data-name (esc()ed, attribute-safe); the inline
+    # onclick passes only `this` — no JS-string interpolation at all
+    assert 'data-name="${esc(g.name)}" onclick="mgEdit(this)"' in s
     # inline onclick handlers stay in the window registry
     reg = re.search(r"Object\.assign\(window, \{.*?\}\);", s, re.DOTALL)
     assert reg and "mgEdit, mgDelete," in reg.group(0)

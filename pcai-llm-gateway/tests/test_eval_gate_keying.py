@@ -116,7 +116,7 @@ def test_a_new_or_renamed_version_key_is_drift_not_a_pass(
 ) -> None:
     """A renamed module must not silently drop out of the keying."""
     versions = dict(gate.prompt_versions())
-    versions["playbook"] = "dsh-2026-11-10"
+    versions["playbook"] = "dsh-2026-12-17"
     path = _baseline(tmp_path, versions)
     assert gate.main(["--baseline", str(path)]) == 1
     err = capsys.readouterr().err

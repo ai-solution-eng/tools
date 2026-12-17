@@ -32,11 +32,14 @@ Wire contract this loop implements (OpenAI Responses API):
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from . import toolrelay
+
+log = logging.getLogger(__name__)
 
 __all__ = ["RelayExhausted", "run_tool_loop"]
 
@@ -142,6 +145,23 @@ async def _run_one(
     except Exception as exc:  # a tool failure is DATA for the model, not a 500
         return _ERROR_PREFIX + f"{server}{toolrelay.TOOLSEP}{tool} raised {type(exc).__name__}: {exc}"
     wire = _serialize(content)
+    if ok:
+        # Tool-result injection screen, Responses parity (audit P1-7,
+        # cross-validation follow-up): the chat relay screens every
+        # model-facing tool result in _prepare_tool_content; this loop had NO
+        # screen, so a prompt-injected MCP result reached the model verbatim.
+        # Screen the wire text with the unwrapped candidate, same modes
+        # (block / annotate / warn / off) and same worst-wins combine.
+        try:
+            _, candidate = toolrelay._compressible_text(content)
+            wire = toolrelay._screen_tool_text(
+                wire,
+                server=server,
+                tool=tool,
+                unwrapped=candidate if candidate != wire else "",
+            )
+        except Exception:
+            log.exception("responses relay: tool-result screen failed (%s/%s) - passing through", server, tool)
     return wire if ok else _ERROR_PREFIX + wire
 
 

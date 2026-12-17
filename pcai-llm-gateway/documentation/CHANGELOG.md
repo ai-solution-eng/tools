@@ -5,6 +5,236 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-17 — playbook emission: reusable-procedure prompt + deterministic quality gate
+
+Playbook writes were ungated on quality: the shape contract accepts a two-step
+note with the signature "fix a bug", and every emitted playbook can now land in
+a team-shared playbook store instead of only the author's personal memory. The
+distiller prompt (`PROMPT_VERSION` `dsh-2026-11-10` -> `dsh-2026-12-17`) now
+asks for a canonical, reusable task class (no names, first-person pronouns,
+dates, session references or personal home paths), observable preconditions,
+3-15 concrete executable steps, named failure modes, omission for one-off or
+non-reusable sessions, and no credentials/private data in a shared playbook.
+On the server side a pure deterministic floor
+(`core.playbook.playbook_quality_errors`) is applied by the emission path
+(`core.memory_write._overlay_emit_playbook`) AFTER the structural session
+gate: fewer than 3 substantive steps (>=16 chars, non-placeholder), a
+generic/thin signature (<24 chars, <5 words, <2 domain tokens), a
+missing/placeholder precondition (<12 chars) or failure mode (<8 chars), a
+date / session / first-person marker in the signature or preconditions, a
+personal home path (`/home/<name>/`; `~/` stays portable) anywhere, or a
+credential-shaped value (PEM key, AWS key id, GitHub/provider token, JWT,
+Bearer token, credential assignment) makes the playbook OMITTED - the summary
+is still written with the Playbook section stripped, and a quality omission is
+NOT a write failure. `validate_playbook` / `PLAYBOOK_KEYS` are UNCHANGED, so
+every stored record still parses and recall is untouched. Thresholds are
+calibrated under the observed minimum of the 348-playbook team corpus
+(2026-12-17 export); gate reasons are logged without echoing the matched value.
+
+- **Shared-playbook compatibility (gateway side).** RAG's shared store adds
+  `playbook_dataset` / `scopes` to the recall envelope and `scope` / `dataset`
+  / `author_identity` to each record. The gateway parser ignores the extras:
+  the parsed record, rendered `## Recalled playbooks` block, scoring handles
+  and the evidence-loop call (`record_playbook_outcome` receives the bare
+  `memory_id`) are byte-identical to a pre-shared store, including when only
+  the shared playbook dataset resolves (`dataset: null`). No gateway dataset
+  configuration: RAG owns routing/scopes.
+- **Overlay contract resynced.** `integrations/pcai_llm_playbook/playbook.py`
+  in MultimodalRAG had drifted behind the live gateway (missing require-match
+  parsing, handle defusing and id extraction); it is now byte-identical to
+  `src/pcai_llm/core/playbook.py`. `apply_playbook_patch.py` refreshes the
+  copy, upgrades a previous overlay bump (`dsh-2026-11-10`) to the new one,
+  and its embedded `_overlay_emit_playbook` block carries the quality gate.
+- **Inherited-evidence provenance is visible in injected playbooks (P1-2, review
+  2026-12-17).** A superseding playbook (same `playbook_key` + steps
+  fingerprint) inherits the prior record's counters; RAG stamps
+  `evidence_inherited` on that record and `inherited_text_changed` when the
+  prose was rewritten in the same move. The recall parser now carries both as
+  bounded booleans (absent/null/junk read False and are never echoed), and the
+  rendered `## Recalled playbooks` TASK line shows `[inherited evidence]`
+  or `[inherited evidence; text changed]` immediately after the evidence
+  counters and BEFORE the `| id:` scoring handle - so a reader can tell a
+  procedure's OWN evidence from counters transferred onto rewritten prose.
+  Normal records are byte-identical (the marker appears only when
+  `evidence_inherited` is truthy); the marker is a renderer-owned literal
+  (defused like other rendered values) and the handle extraction is unchanged
+  (the id stays the last field on a fresh TASK line; stale withheld records
+  still render their marker and are still not scored). The overlay copy in
+  `MultimodalRAG/integrations/pcai_llm_playbook/playbook.py` stays
+  byte-identical.
+
+## 2026-12-16 — console read cache, on-demand off-peak history, 1 h promotion TTL
+
+Two console reads and one discovery memory changed shape. The admin and
+team-leader consoles' Usage and Traces tabs re-ran full-ledger aggregates and
+full-timeline trace reads on every load — a 366-day rollup or trace timeline
+is not a free page render; the main windows are now cached in Postgres for 5
+minutes (configurable, 0 = off) with an explicit live-refresh escape hatch.
+The Off-peak tab only had the evaluator's 30 s sparklines and the live state —
+it could not show whether today's discount window was a blip or a trend; a new
+on-demand 24 h / 7 d history endpoint queries Prometheus through the same
+registered MCP server and renders an inline SVG chart (no polling, no DB
+writes). And a `pcai_tools describe` promotion expired after 15 minutes, so
+long harness turns re-paid discovery mid-conversation; the default is now
+1 hour, with 0 still meaning per-request.
+
+- **Console read cache (Usage + Traces).** Three window levels are cached:
+  `24h` (last 24 hours), `7d` (last 7 days), and `max` (the 366-day query
+  cap). The query param is explicit — `level=24h|7d|max` — and cannot be
+  combined with `since`/`until` (400). Existing `since`/`until` windows
+  remain LIVE; a `since`-only request (no explicit `until`) within ~2 minutes
+  of now-24h / now-7d, or in the 366-day `max` bucket, is canonicalized to
+  the level and served from the cache.
+  Entries live in a new Postgres table `console_cache(cache_key PK, payload
+  JSONB, computed_at timestamptz)`, so replicas share one cached snapshot
+  rather than each warming its own process memory. TTL/refresh interval:
+  `settings.console_cache_refresh_s` (`PCAI_LLM_CONSOLE_CACHE_REFRESH_S`,
+  chart `settings.cache.console.refreshS`), default 300 s (5 minutes); `0`
+  disables caching entirely (every load live, the pre-2026-12-16 behaviour).
+  A background prefetch loop refreshes the main admin views (usage summary,
+  usage timeseries default view, usage ledger default view, traces default
+  view) once per TTL, skipping an entry another replica refreshed within the
+  last half-TTL; team-leader views cache lazily per enrollment. Payloads are
+  stored with FastAPI's own annotated-route serializer (pydantic JSON mode),
+  so a hit returns the same JSON values and types as the live query — `Decimal`
+  NUMERIC fields stay strings and UTC timestamps stay `Z` — and an empty
+  `model=` / `status=` query value is normalised to "no filter" before the
+  key is built (never a literal `l.model = ''` sharing the default key).
+- **Live refresh.** `refresh=1` bypasses the cached entry, computes live and
+  updates the shared cache entry; the consoles' refresh/reload buttons send
+  it. Summary and timeseries responses (`/admin/usage/summary`,
+  `/admin/usage/timeseries`, `/team_leader/usage/summary`) add a top-level
+  `cache = {enabled, level, hit, refreshed, cached_at, age_s, ttl_s}` when a
+  level is used. Endpoints returning JSON ARRAYS (`/admin/usage`,
+  `/admin/traces`) keep their shape and carry the metadata as headers:
+  `X-PCAI-Cache` (`hit|miss|refresh|disabled|bypass` — a cold/stale compute
+  is `miss`, an explicit `refresh=1` is `refresh`), `X-PCAI-Cache-Age-S`,
+  `X-PCAI-Cache-TTL-S`, `X-PCAI-Cache-Level`, `X-PCAI-Cache-At`.
+  `/team_leader/traces` and `/team_leader/usage/summary` accept `level` +
+  `refresh` (the traces array keeps its shape and carries the same headers);
+  `/team_leader/usage` remains live.
+- **Console selectors.** The team leader Usage and Traces window selectors
+  send `level=` for 24h/7d/max and `refresh=1` on reload. The admin Usage
+  window selector sends `level` for 24h/7d/max while 30/90/365/custom remain
+  live; admin Traces gains a Window selector (24h/7d/max/custom) and its
+  reload is live. The Usage over-time chart follows the same level and its
+  render button forces `refresh=1`.
+- **On-demand off-peak history chart.**
+  `GET /admin/offpeak/history?window=24h|7d` (`24h` step 5m, `7d` step 1h)
+  runs the configured range tool (`settings.offpeak_range_tool` /
+  `PCAI_LLM_OFFPEAK_RANGE_TOOL` / chart `settings.offpeak.rangeTool`,
+  default `prom_query_range`; must accept `{query, start, end, step}`)
+  through the existing registered Prometheus MCP server, CONCURRENTLY for the
+  global query (`settings.offpeak.promql`) and every per-model query
+  (`settings.offpeak.modelPromql`). Prometheus/query failures never 500: an
+  empty/unavailable range tool or an unresolvable Prometheus MCP server
+  answers **200** with `available:false` and a named top-level `error`
+  (copied per series), while an individual query's failure lands in that
+  series' `error` and the rest still render (an unknown window is a 400), so
+  the chart shows a named error rather than a 500. The range parser accepts
+  both the `{}:` form and raw-selector lines rendered as `METRIC{...}:` /
+  `METRIC:`, and an answer cut off at the MCP renderer's 20-series cap is
+  named in that series' `error` instead of silently averaging only the first
+  20. The chart keeps a 0–100% axis whenever any sample is in range: a single
+  pathological out-of-range sample (observed live: one 7.272e6 DCGM sample)
+  is clamped to the edge and named in the meta line (`1 sample above 100%
+  clamped (max 7.27M%)`) instead of blowing the axis out to 1000%; only an
+  all-out-of-range query falls back to a scaled axis. Last values round to one
+  decimal. Response: `{window, since,
+  until, step, enabled, available, error, source: {mcp_server, tool},
+  enter_pct, exit_pct, fraction, default_fraction, global: {label, promql,
+  points: [[ISO, float], ...], series_count, last_value_pct, active,
+  fraction, error}, models: {name: {label, promql, points, series_count,
+  last_value_pct, active, fraction, fraction_override, error}}}`. There is NO background polling and NO DB
+  write — the history is fetched when the admin presses 24h/7d on the
+  Off-peak tab, which draws an inline SVG chart (thresholds + global/per-model
+  lines); the existing 30 s sparklines remain.
+- **Promotion TTL 900 s → 3600 s (1 hour).** `settings.relay.promoteTtlS`
+  default moves from 900 to 3600 seconds in code and chart, and the active G2
+  local values set 3600. A `describe` promotion is remembered per (key,
+  conversation) and grants are still re-read on every request, so a remembered
+  server that was de-granted contributes no tools. `0` still means
+  per-request (the pre-2026-12-01 behaviour) and is the rollback. The chart
+  now renders `promoteTtlS: 0` as `"0"` (`dig` instead of `| default`,
+  which treated 0 as empty and silently substituted the default).
+- Tests: `tests/test_console_cache.py` pins the cache contract (level math,
+  TTL/stale/refresh/disabled semantics, DB-fault fallback, prefetch skip and
+  key-shape parity, housekeeping prune, and the four admin route integrations
+  with headers/cache blocks). `tests/test_admin_ui_cache.py` pins the admin
+  console half under node (level mapping, one-shot refresh flags, the on-demand
+  history wiring and SVG escaping/modulo edge cases); `tests/test_admin_ui.py`
+  updates the Off-peak card count and `tests/test_admin_ui_inspector.py` the
+  `uChartLoad(force)` signature. `tests/test_team_leader_cache.py` pins the
+  team-leader cached summary/traces contract, `tests/test_offpeak_history.py`
+  pins the range-result parser and history snapshot (window/step/tool, ISO
+  points, per-evaluator state fields, named unavailable/error answers), and
+  `tests/test_feature_20261216_config.py` pins the settings defaults (300 s
+  console cache, `prom_query_range`, 3600 s promotion TTL), the rendered Helm
+  env for chart defaults and `--set` overrides (including the `0`
+  kill-switches and a custom range tool), the tracked/G2 values, and the
+  documentation claims. Full gateway suite: **5404 passed, 11 skipped** (139
+  new tests; 2026-12-16).
+
+## 2026-12-15 — the relay refuses no-op run_code placeholders in-loop (G2)
+
+A model can reason "call aegis__get_scan at the top level" and then emit a PTC
+`run_code` program whose whole body is `inspect("...")` instead. Measured live:
+17 consecutive no-op `run_code` steps on an AEGIS submission flow (15
+inspect-only placeholders; two more that still invoked no tool). The gateway's
+`effective_prompts` rows prove the relay tools were offered on every call
+(29 tools: 18 aegis + 8 seaweedfs + pcai_tools + pcai__retrieve + run_code), so
+the offer was not the problem; the call was. Each placeholder was handed back
+like a real local tool call, the harness executed it and answered "ok" —
+indistinguishable from progress — and no existing guard fired: the client
+handback path is not charged to the relay unit budget, the cross-request loop
+guard only fingerprints identical arguments, and the 17 placeholders differed
+only in prose.
+
+- **In-loop refusal (never handed back).** Before the handback partition, a
+  client `run_code` call is screened by `run_code_noop_reason`. Comments and
+  literal text are removed first (template expressions stay code, so a print
+  that interpolates a tool call or a retained identifier still reads as work);
+  what remains must be nothing but literal `inspect(...)` / `console.*(...)`
+  print calls — identifiers limited to the print entry points and literal
+  keywords. Such a call is answered with a corrective `role=tool` result
+  (never executed, never handed to the harness), a `guard` event + reasoning
+  line, and a denied trace row. The model gets one step to spell the relay call
+  it had reasoned about.
+- **Bounded.** `_NOOP_RUN_CODE_MAX = 2`: the third no-op in one relay request aborts
+  the turn through the existing guard path (guard event, role=tool halt for
+  every id in the batch, tools=None wrap-up telling the model to say what was
+  stopped and what remains). A pure-client batch spends no relay units, so this
+  count is the only bound.
+- **Narrow by construction.** Any program that can reach a tool (mentions
+  `tools`), use retained REPL state or a helper (`inspect(myHelper())`,
+  `inspect(state.count)`, `const text = fs.readFileSync(...); inspect(text)`),
+  await, assign, define anything, or do any other work is left to the harness
+  that executes it. Only the literal print-only placeholder shape is refused;
+  a template-literal placeholder is caught too, and a `//` inside a template
+  literal no longer hides a real call after it. `_surface_hint` also tells the
+  model this in its prompt line.
+- **Mixed-batch handback hygiene.** A call answered in-loop (a refused no-op,
+  or an existing client-loop-guard refusal) is excluded from the mixed-batch
+  handback and its role hygiene, so the client never executes a call the
+  gateway already answered and no id gets a second `role=tool` result. This
+  also closes the pre-existing mixed-batch shape for the client loop guard.
+- Tests: `tests/test_toolrelay.py` — screen precision (prose mentioning
+  tools/return/new, comments, backtick and quoted literals, template
+  expressions, retained state/helpers, destructured tools), in-loop refusal +
+  recovery to a relay call, bounded abort on the third placeholder, repeated
+  identical placeholders, mixed-batch handback exclusion, no-op + budget abort
+  in one batch (one role=tool per id), and a tool-using `run_code` still
+  handing back. 111 relay tests pass; the full gateway suite is 5055 passed,
+  11 skipped.
+
+NOT in this change: a harness-side no-op guard (`run_code` reporting zero subcalls
+and blocking/stopping in the agent loop). The gateway relay path is fixed for
+every client; a client that reaches a loop without the relay (or a placeholder
+with a real tool call, e.g. `inspect(await tools.bash({command: "true"}))`)
+still relies on its own guards. The refusal count is per relay request: a
+placeholder paired with a real client call in every batch keeps handing the
+real call back (work continues) and starts the next request's count at zero.
+
 ## 2026-12-12 — the playbook evidence loop closes (G2)
 
 Playbooks were being written (130 in the store) and injected heavily (~2.6k

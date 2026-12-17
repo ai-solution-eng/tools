@@ -31,6 +31,7 @@ Suite convention: no live Postgres — db seams are monkeypatched fakes.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import uuid
 from typing import Any
@@ -471,7 +472,9 @@ def test_put_writes_audit_event(admin_env) -> None:
     assert args[3] == "key.self_mint_eligibility"
     assert args[4] == "user"
     assert args[5] == uid
-    assert '"allowed": false' in args[6] or '"allowed": false' in str(args[6]).lower()
+    # details is canonical JSONB text (CORE-4, audit 2026-12-15: sorted keys,
+    # compact separators) — assert on the parsed payload, not its formatting.
+    assert json.loads(args[6])["allowed"] is False
     assert args[2] == "admin-key"  # the bearer-key actor source
 
 
@@ -481,8 +484,7 @@ def test_put_audit_blocked_subject_carries_by_subject(admin_env) -> None:
     fake.subject_user["alice@corp"] = uid
     tc.put("/admin/keys/self-mint-eligibility", json={"subject": "alice@corp", "allowed": False}, headers=ADMIN_H)
     assert len(audit.rows) == 1
-    details = str(audit.rows[0]["args"][6])
-    assert '"by_subject": true' in details.replace("True", "true")
+    assert json.loads(str(audit.rows[0]["args"][6]))["by_subject"] is True
 
 
 # ---------------------------------------------------------------------------

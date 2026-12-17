@@ -322,9 +322,18 @@ def _token_config() -> tuple[str, str, str]:
 def token_validation_configured() -> bool:
     """True when all three token-validation knobs are set. With any of
     them empty the token rung is INERT — bearer JWTs are just unknown
-    keys (today's Phase A behavior, byte-for-byte)."""
-    _, jwks_url, audience = _token_config()
-    return bool(jwks_url) and bool(audience)
+    keys (today's Phase A behavior, byte-for-byte).
+
+    ISSUER IS LOAD-BEARING (audit 2026-12-15 CORE-2): the check used to
+    require only jwks_url + audience, so a PARTIAL config (issuer empty)
+    still armed the rung — and PyJWT SKIPS the issuer check entirely when
+    it is handed ``issuer=None`` (which is exactly what
+    _validate_token_authorized passes for an empty issuer), silently
+    accepting tokens from ANY issuer sharing the JWKS endpoint. The
+    module docstring and the config contract ("ALL THREE must be set",
+    config.py) always said three; this makes the code say it too."""
+    issuer, jwks_url, audience = _token_config()
+    return bool(issuer) and bool(jwks_url) and bool(audience)
 
 
 def _reset_token_cache() -> None:
@@ -580,8 +589,13 @@ async def groups_from_validated_token(token: str, subject: str | None = None) ->
     because the header subject is preferred_username on the platform proxy
     while sub is a UUID; a token matching none of them is not the header
     caller. A mismatch returns None (header groups stay authoritative, the
-    pre-tier behavior)."""
-    if not token or not token_validation_configured():
+    pre-tier behavior."""
+    # THE CONFIGURED GATE LIVES IN validate_token ALONE (one gate, no
+    # drift): an unconfigured or PARTIALLY configured rung answers None
+    # there, before any shape or network work (audit 2026-12-15 CORE-2:
+    # issuer-less config is inert). This function does not re-check it — a
+    # second copy of the contract is how the two sides drift.
+    if not token:
         return None
     if not _JWT_SHAPE_RE.match(token):
         return None

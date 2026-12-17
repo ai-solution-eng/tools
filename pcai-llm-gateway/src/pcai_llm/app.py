@@ -36,7 +36,7 @@ from .api.routes_identity import router as identity_router
 from .api.routes_mcp import mount as mount_mcp
 from .api.routes_team_leader import router as team_leader_router
 from .config import settings
-from .core import costs, health_probe, housekeeping, offpeak, registry, tracing
+from .core import console_cache, costs, health_probe, housekeeping, offpeak, registry, tracing
 from .db import PoolUnavailable, db
 from .routing.router import router as model_router
 
@@ -296,6 +296,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # seeding one at boot would be WORSE: a write landing between the boot
     # refresh and the seed would be recorded as already-seen.
     await registry.start_watcher()
+    # Console read cache (2026-12-16): the admin Usage/Traces main-window
+    # aggregates are cached in Postgres (core/console_cache.py) and kept fresh
+    # by a background prefetch loop. start() is a no-op when the cache is
+    # disabled (console_cache_refresh_s <= 0) or already running, and it only
+    # schedules the task — it never blocks boot on a DB query.
+    await console_cache.start()
     try:
         yield
     finally:
@@ -316,6 +322,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await housekeeping.stop()
         if settings.offpeak_enabled:
             await offpeak.stop()
+        # Stop the console-cache prefetcher before the pool closes: its
+        # in-flight prefetch reads/writes use db, and a cancel mid-query must
+        # not outlive db.close(). Idempotent when it never started.
+        await console_cache.stop()
         if hasattr(model_router, "close"):
             await model_router.close()
         # F6 (cross-review 2026-10-16): flush detached sticky writes before

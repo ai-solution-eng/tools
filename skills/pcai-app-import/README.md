@@ -10,13 +10,13 @@ Packages an already-ported HPE Private Cloud AI (PCAI) Helm chart into an `EzApp
 ### Required
 
 - **A PCAI-ported Helm chart.** The chart must already carry the PCAI integration: an `ezua:` block in `values.yaml` and/or a `kind: VirtualService` template. If it is not ported yet, install and run the companion skill **`pcai-helm-port`** first — this skill chains to it automatically.
-- **The `ezapp-deploy` MCP server**, configured in `opencode.json` with these environment variables:
-  - `EZAPP_DEPLOY_KEY` — bearer token for the server's authenticated endpoints
+- **The `ezapp-deploy` MCP server**, reached through the PCAI gateway: relay tools `ezapp-deploy__upload_chart`, `ezapp-deploy__apply_ezappconfig`, `ezapp-deploy__get_ezappconfig`, etc. (run `pcai_tools({action:"describe", server:"ezapp-deploy"})` if they are not yet offered; from a `run_code` program use `mcp__pcai-llm-gateway__mcp_call`). The server's authenticated HTTP endpoints (`/upload`, `/manifest`) use:
+  - `EZAPP_DEPLOY_KEY` — bearer token for those endpoints
   - `EZAPP_DEPLOY_URL` — the server's base URL (also used to derive the cluster domain for the final app URL)
 
-  Without it the skill stops at the deploy step by design — cluster access is mediated, validated, and ledger-tracked by the server, never hand-rolled.
+  These are the server's credentials and are not preset in agent shells — prefer the MCP tools, and ask the user for the URL/key before a curl path. Without the server the skill stops at the deploy step by design — cluster access is mediated, validated, and ledger-tracked, never hand-rolled.
 - **python3** — used by the bundled scripts (`scripts/svg_to_png.py`, `scripts/verify_ezappconfig.py`). Both are standard-library only; no pip packages required.
-- **helm** — to package the chart (`helm package`) when the chart is a directory rather than an existing `.tgz`.
+- **A packaged chart archive** — produced on the host by `helm-p` (host-only wrapper; writes `<chart>-<version>.tar.gz`, mode 775) or by the repo's `./automation.sh <version>`. PCAI's Linux import path wants `.tar.gz`; plain `helm package` writes `.tgz`. The agent never hand-builds, renames or deletes chart archives.
 - **curl** — used for payloads over the tool-call size cap (large chart uploads to `/upload`, large CRs staged to `/manifest`).
 
 ### Optional
@@ -25,6 +25,7 @@ Packages an already-ported HPE Private Cloud AI (PCAI) Helm chart into an `EzApp
 
 ## Notes
 
-- The skill works whether installed at the project level (`<project>/.opencode/skills/pcai-app-import/`) or globally (`~/.config/opencode/skills/pcai-app-import/`); bundled files are resolved relative to the skill's own directory.
-- The workflow has one interactive stop: the user reviews `values-override.yaml` before anything is packaged or deployed.
+- The skill is installed in the DSH user skill root (`~/.dsh/skills/pcai-app-import/`); bundled files are resolved relative to the skill's own directory, wherever it is installed.
+- The workflow stops twice for the user: the one-shot questions (category/namespace/label/description) and the review of `values-override.yaml` before anything is packaged or deployed.
+- Fleet repos that already ship an EzAppConfig generator (`deploy/ezapp/make_ezappconfig.py` in Aegis, `ezapp/make_ezappconfig.py` in MooncakePCAI) build the CR from the chart + logo; `automation.sh` regenerates it at release and `--force` refreshes `values-override.yaml`.
 - Rollbacks (`delete_ezappconfig`, `delete_chart`) only affect objects the `ezapp-deploy` server itself created — its ledger gates both operations.

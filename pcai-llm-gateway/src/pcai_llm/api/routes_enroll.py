@@ -367,16 +367,32 @@ async def _create_enroll_user(
     target = conn if conn is not None else db
     for attempt in range(3):
         candidate = name if attempt == 0 else f"{name}-{secrets.token_hex(2)}"
+        # ENR-1: ON CONFLICT DO NOTHING (not catch-and-retry) — inside the
+        # redeem transaction a UniqueViolationError ABORTS the whole
+        # transaction, so the suffix retry used to die as
+        # InFailedSQLTransactionError (an uncaught 500) instead of landing on
+        # the next candidate. With DO NOTHING the no-row answer IS the
+        # signal to try the next suffix, in-tx and out.
         try:
             row = await target.fetchrow(
-                "INSERT INTO users (tenant_id, name, profile_id) VALUES ($1, $2, $3) RETURNING id, name",
+                "INSERT INTO users (tenant_id, name, profile_id) VALUES ($1, $2, $3) "
+                "ON CONFLICT (tenant_id, name) DO NOTHING "
+                "RETURNING id, name",
                 tenant_id,
                 candidate,
                 profile_id,
             )
         except asyncpg.UniqueViolationError:
+            # Defensive only: ON CONFLICT DO NOTHING never raises for the
+            # (tenant_id, name) pair on a real driver — a raw violation can
+            # only come from a different unique index (or an out-of-scope
+            # test double). In a live transaction the tx is already aborted
+            # at this point and the next statement would fail anyway; the
+            # DO NOTHING/row-None path above is the one that works in-tx.
+            log.warning("enroll: unexpected UniqueViolationError despite ON CONFLICT — retrying with a suffix")
             continue
-        assert row is not None
+        if row is None:
+            continue
         return dict(row)
     raise HTTPException(503, "could not allocate a user name; retry the enrollment")
 
@@ -547,19 +563,33 @@ async def enroll(body: EnrollRequest, request: Request) -> dict[str, Any]:
         elif acl_mode == "explicit":
             explicit = [str(m) for m in (redeemed.get("allowed_models") or [])]
             allowed_models = [m for m in explicit if m in registered]
-            if not allowed_models and explicit:
-                # Every explicitly-listed model was decommissioned between mint
-                # and redeem. Falling through to allow-all would be a SILENT
-                # widening of an explicit ACL, so fall back to the profile's
-                # signed-off order instead, and say so.
-                allowed_models = [m for m in profile_order if m in registered] if profile_order else []
-                log.warning(
-                    "enroll redeem: explicit model ACL %s has no registered member left "
-                    "(enrollment %s) — fell back to the profile order (%d model(s))",
-                    explicit,
-                    redeemed["id"],
-                    len(allowed_models),
-                )
+            if not allowed_models:
+                if explicit:
+                    # Every explicitly-listed model was decommissioned between mint
+                    # and redeem. Falling through to allow-all would be a SILENT
+                    # widening of an explicit ACL, so fall back to the profile's
+                    # signed-off order instead, and say so.
+                    allowed_models = [m for m in profile_order if m in registered] if profile_order else []
+                    log.warning(
+                        "enroll redeem: explicit model ACL %s has no registered member left "
+                        "(enrollment %s) — fell back to the profile order (%d model(s))",
+                        explicit,
+                        redeemed["id"],
+                        len(allowed_models),
+                    )
+                # ENR-2: fail CLOSED. Whether the list was explicitly empty or
+                # every entry (and the profile fallback) was decommissioned,
+                # `allowed_models or None` downstream would stamp allow-all —
+                # a silent widening of an explicit ACL. The raise rolls the
+                # transaction back (the code is NOT consumed); an admin must
+                # update the enrollment's ACL or the registry.
+                if not allowed_models:
+                    raise HTTPException(
+                        409,
+                        "enrollment cannot be redeemed: every explicitly allowed model was "
+                        "decommissioned and the profile fallback is empty — ask an admin "
+                        "to update the enrollment's model ACL",
+                    )
         else:
             # 'profile' and any unknown value: the historical behaviour.
             allowed_models = [m for m in profile_order if m in registered] if profile_order else []

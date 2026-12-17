@@ -4,8 +4,11 @@ PURE, STDLIB-ONLY, importable WITHOUT pcai_llm: this module is the single
 source of truth for the overlay that teaches the gateway distiller to emit an
 OPTIONAL, structured, independently retrievable "## Playbook" section.
 apply_playbook_patch.py copies it VERBATIM into the gateway tree as
-src/pcai_llm/core/playbook.py, so edit HERE and re-run the patcher - never
-edit the copied file.
+src/pcai_llm/core/playbook.py. The overlay copy in
+MultimodalRAG/integrations/pcai_llm_playbook/playbook.py and the live gateway
+copy MUST stay byte-identical: edit one and sync the other the same day.
+(2026-12-17: the live gateway had drifted ahead of the overlay copy; the
+overlay was resynced verbatim and the patcher now refreshes a stale copy.)
 
 Design provenance: PLAYBOOK-MEMORY-DESIGN.md (2026-11-10) and the feature
 wave contract, section "Feature A". A playbook is a fenced-JSON object under
@@ -20,6 +23,13 @@ judge, so it stays eligible and the prompt-side gate governs. The outcome
 label is INFERRED from trace signals only - "inferred" is never stamped on
 a model-supplied outcome; where nothing was inferable the model's claim may
 be stored but carries outcome_source "unverified".
+
+QUALITY GATE (2026-12-17): validate_playbook keeps the contract shape; a
+separate deterministic floor (playbook_quality_errors) rejects trivial or
+non-reusable playbooks on the emission path - fewer than 3 concrete steps, a
+generic/short/session-specific signature, placeholder preconditions or missing
+failure modes, personal home paths, or credential-shaped values - while
+leaving validation, PLAYBOOK_KEYS and already-stored records untouched.
 
 READ HALF (2026-11-23): the same module also carries the PRE-TASK injection
 helpers - task-signature derivation, recall-response parsing, success-rate
@@ -43,6 +53,16 @@ metadata; the read half surfaces it on the parsed record and WITHHOLDS a
 procedure whose timestamp is older than the operator's staleness limit - the
 steps are not injected, but the block says [stale] and why, so an operator can
 see what was withheld instead of wondering why a known playbook never appears.
+
+INHERITED-EVIDENCE PROVENANCE (P1-2, 2026-12-17): a superseding playbook (same
+playbook_key + steps fingerprint, e.g. a re-emission with rewritten prose)
+inherits the prior record's counters; RAG stamps that on the record as
+evidence_inherited (plus inherited_text_changed when the text was rewritten).
+The read half carries both as bounded bools and renders a compact marker on
+the TASK line - [inherited evidence] or [inherited evidence; text changed] -
+so a reader can tell a procedure's OWN evidence from evidence transferred onto
+rewritten text. Normal records render byte-identically (the marker appears
+only when evidence_inherited is truthy).
 """
 
 from __future__ import annotations
@@ -58,8 +78,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 # The prompt version the patched distiller stamps. The overlay bumps the
-# gateway's dsh-2026-10-09 to this value (apply_playbook_patch.py, edit 2).
-PROMPT_VERSION_BUMP = "dsh-2026-11-10"
+# gateway's dsh-2026-10-09 (and any earlier overlay bump) to this value
+# (apply_playbook_patch.py, edit 2). 2026-12-17: dsh-2026-11-10 ->
+# dsh-2026-12-17 (reusable-procedure prompt guidance + deterministic quality
+# gate on the emission path).
+PROMPT_VERSION_BUMP = "dsh-2026-12-17"
 
 # The optional section header the patched prompt may add below the four
 # required ones. document_is_complete() checks REQUIRED_SECTIONS only, so a
@@ -147,18 +170,45 @@ PLAYBOOK_PROMPT: str = (
     "  budget_exceeded, no denied-tool storm, no repeated identical failing call.\n"
     "- Otherwise OMIT the section entirely; a missing playbook is always correct,\n"
     "  a forced or invented one is worse than none.\n"
+    "- OMIT it too when the session was a ONE-OFF or not reusable: a question answered\n"
+    "  from memory, a status update, a personal errand (preparing someone's meeting,\n"
+    "  messaging a person), or a procedure whose steps only make sense on this one host\n"
+    "  or in this one checkout. A playbook is written for OTHER sessions and OTHER\n"
+    "  users of the team store.\n"
     "- When it qualifies, append AFTER '## How to proceed' as the LAST section,\n"
     "  exactly this fenced shape and no other keys:\n"
     "## Playbook\n"
     + _FENCE
     + "json\n"
-    + '{"task_signature": "<one line, 8-200 chars: the class of task this is for>",\n'
+    + '{"task_signature": "<one line, 8-200 chars: the reusable class of task>",\n'
     + ' "applies_when": ["<observable precondition>", ...],\n'
     + ' "steps": ["<imperative, concrete step>", ...],\n'
     + ' "failure_modes": ["<named trap>", ...],\n'
     + ' "outcome": "success" or "abandoned"}\n'
     + _FENCE
     + "\n"
+    "- task_signature names the CLASS of task, imperatively, with enough domain\n"
+    "  detail to be found and reused by a teammate: at least 5 words / 24 chars and\n"
+    "  at least two domain-bearing words (a generic verb + generic noun is not a\n"
+    "  task class). Good: 'Recover a Kubernetes pod stuck in Terminating after a\n"
+    "  finalizer fails'. Bad: 'fix a bug', 'debug the issue', 'update the docs',\n"
+    "  'my stuck pod', 'cleanup from this session'. No names, first-person pronouns,\n"
+    "  dates, session references, or personal home paths like /home/<user>/.\n"
+    "- applies_when: 1-8 concrete, observable preconditions - environment/platform,\n"
+    "  versions, required access or starting state (e.g. 'kubectl admin access to the\n"
+    "  cluster', 'repository checkout with the chart under helm/'). Each entry >= 12\n"
+    "  chars; never 'always'/'any'/'when needed', never a personal or session path.\n"
+    "- steps: 3-15 ordered, imperative, executable actions - exact commands, file\n"
+    "  paths, flags and the observation that confirms each step when the transcript\n"
+    "  shows them. Each step >= 16 chars; no placeholders (TODO, TBD, ...), no vague\n"
+    "  'check things', no 'repeat as needed'. Fewer than 3 concrete steps is not a\n"
+    "  playbook: omit the section.\n"
+    "- failure_modes: 1-8 named traps - the specific error, wrong assumption, or\n"
+    "  symptom that misleads (e.g. 'CPU-only image silently ignores -ngl'). At least\n"
+    "  one is required.\n"
+    "- Never include credentials, tokens, API keys, passwords, or private personal\n"
+    "  data: playbooks can be shared with the whole team. Name the secret or where it\n"
+    "  lives, never its value.\n"
     "- outcome MUST be inferred from trace signals in the transcript (budget_exceeded,\n"
     '  denied tool calls, repeated identical calls, failed commands => "abandoned"),\n'
     "  NEVER from your self-assessment of the work.\n"
@@ -336,6 +386,587 @@ def format_playbook_section(playbook: dict) -> str:
     """
     fence = chr(96) * 3
     return "## Playbook\n" + fence + "json\n" + json.dumps(playbook, sort_keys=True) + "\n" + fence
+
+
+# ---------------------------------------------------------------------------
+# Emission QUALITY gate (2026-12-17)
+# ---------------------------------------------------------------------------
+# The structural gate (emission_eligible) asks "did this session go well enough
+# to learn from?"; validate_playbook asks "is this the contract shape?". Neither
+# asks whether the object is a reusable PROCEDURE worth a place in a team-shared
+# store: a 2-step "check the logs" note or a "fix my bug" signature validates
+# cleanly and would otherwise be written into every teammate's recall.
+#
+# This gate is the deterministic floor the emission path
+# (core.memory_write._overlay_emit_playbook) applies AFTER parse+validate and
+# BEFORE anything is written. A playbook that fails it is OMITTED - the summary
+# is still written and the Playbook section is still stripped - so a weak
+# playbook costs nothing and never reaches the shared store.
+#
+# VALIDATION IS UNCHANGED: validate_playbook / PLAYBOOK_KEYS keep their exact
+# contract (a shape-valid weak playbook still parses, so already-stored records
+# and recall are untouched). The quality floor is deliberately STRICTER than
+# the shape bounds and lives only on the write path: it is a MINIMUM BAR, not a
+# quality score - passing means "at least a concrete, reusable, portable
+# procedure", and the prompt + evidence loop do the rest.
+#
+# CALIBRATION (2026-12-17, all 348 playbooks exported from six team memory
+# stores, produced by prompt dsh-2026-11-10): signatures were 47-196 chars and
+# 6+ words with >=2 domain tokens; step counts 3-12 with a 17-char shortest
+# step; applies_when entries >=13 chars; >=2 failure modes each; no
+# credential-shaped value. Every floor below sits just under that observed
+# minimum, so the gate rejects the weak shapes the prompt forbids without
+# discarding the corpus's shape.
+
+# Step floors. STEPS_MIN (validation) stays 1 so an existing 1-2 step record
+# still parses; the write path requires a real multi-step procedure.
+QUALITY_MIN_STEPS = 3
+QUALITY_MIN_SUBSTANTIVE_STEPS = 3
+# A step shorter than this is a label ("verify", "done"), not an action; the
+# corpus's shortest concrete step is 17 chars. Short but concrete commands
+# ("Present final PDF", "helm lint the chart", 17-19 chars) clear it.
+QUALITY_MIN_STEP_CHARS = 16
+# Signature floors: validation only needs 8 chars; a reusable task CLASS needs
+# enough words to name a task and at least two domain-bearing tokens (below).
+QUALITY_MIN_SIGNATURE_CHARS = 24
+QUALITY_MIN_SIGNATURE_WORDS = 5
+QUALITY_MIN_SPECIFIC_TOKENS = 2
+# applies_when / failure_modes floors. The shape contract leaves failure_modes
+# optional (0..8); a shared playbook with no named trap is a bare how-to, and
+# the prompt requires at least one.
+QUALITY_MIN_PRECONDITIONS = 1
+QUALITY_MIN_PRECONDITION_CHARS = 12
+QUALITY_MIN_FAILURE_MODES = 1
+QUALITY_MIN_FAILURE_MODE_CHARS = 8
+
+# Tokens that do NOT make a signature specific: generic verbs and fillers, and
+# bare objects that could describe almost any task. A signature needs at least
+# QUALITY_MIN_SPECIFIC_TOKENS tokens outside this set; tokens shorter than 3
+# chars never count as specific, so "a"/"to"/"ci" cannot pad it. Built from the
+# words a vague signature ("fix a bug", "debug the issue", "update the docs",
+# "deploy the app") consists of; calibrated so all 348 corpus signatures keep
+# >=2 domain tokens.
+GENERIC_SIGNATURE_TOKENS: frozenset[str] = frozenset(
+    [
+        "a",
+        "about",
+        "above",
+        "across",
+        "add",
+        "adding",
+        "address",
+        "addressing",
+        "after",
+        "again",
+        "against",
+        "all",
+        "also",
+        "analyse",
+        "analyze",
+        "analyzing",
+        "and",
+        "answer",
+        "answering",
+        "any",
+        "anything",
+        "app",
+        "application",
+        "applications",
+        "apply",
+        "applying",
+        "around",
+        "as",
+        "at",
+        "bad",
+        "be",
+        "before",
+        "best",
+        "better",
+        "between",
+        "build",
+        "building",
+        "bug",
+        "bugs",
+        "by",
+        "can",
+        "change",
+        "changing",
+        "check",
+        "checking",
+        "code",
+        "codebase",
+        "coding",
+        "component",
+        "components",
+        "configure",
+        "configuring",
+        "confirm",
+        "correct",
+        "correctly",
+        "create",
+        "creating",
+        "current",
+        "debug",
+        "debugging",
+        "delete",
+        "deleting",
+        "deploy",
+        "deploying",
+        "deployment",
+        "describe",
+        "describing",
+        "determine",
+        "different",
+        "do",
+        "docs",
+        "document",
+        "documenting",
+        "documentation",
+        "done",
+        "during",
+        "each",
+        "ensure",
+        "error",
+        "errors",
+        "etc",
+        "every",
+        "examine",
+        "examining",
+        "execute",
+        "executing",
+        "existing",
+        "explain",
+        "explaining",
+        "feature",
+        "features",
+        "file",
+        "files",
+        "find",
+        "finding",
+        "first",
+        "fix",
+        "fixing",
+        "for",
+        "from",
+        "general",
+        "generic",
+        "get",
+        "getting",
+        "good",
+        "handle",
+        "handling",
+        "have",
+        "how",
+        "identify",
+        "identifying",
+        "implement",
+        "implementing",
+        "improve",
+        "improving",
+        "in",
+        "inspect",
+        "inspecting",
+        "install",
+        "installing",
+        "into",
+        "investigate",
+        "investigating",
+        "issue",
+        "issues",
+        "it",
+        "just",
+        "keep",
+        "working",
+        "list",
+        "looking",
+        "look",
+        "make",
+        "making",
+        "manage",
+        "managing",
+        "many",
+        "more",
+        "most",
+        "much",
+        "my",
+        "new",
+        "next",
+        "no",
+        "not",
+        "of",
+        "on",
+        "one",
+        "only",
+        "or",
+        "other",
+        "our",
+        "out",
+        "over",
+        "perform",
+        "performing",
+        "possible",
+        "problem",
+        "problems",
+        "properly",
+        "project",
+        "projects",
+        "quick",
+        "quickly",
+        "remove",
+        "removing",
+        "repair",
+        "repairing",
+        "repo",
+        "repository",
+        "request",
+        "requests",
+        "resolve",
+        "resolving",
+        "respond",
+        "responding",
+        "review",
+        "reviewing",
+        "right",
+        "run",
+        "running",
+        "script",
+        "scripts",
+        "service",
+        "services",
+        "set",
+        "setting",
+        "setup",
+        "show",
+        "simple",
+        "simply",
+        "software",
+        "solve",
+        "solving",
+        "some",
+        "something",
+        "specific",
+        "step",
+        "steps",
+        "stuff",
+        "successfully",
+        "support",
+        "system",
+        "systems",
+        "task",
+        "tasks",
+        "test",
+        "testing",
+        "tests",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "thing",
+        "things",
+        "this",
+        "those",
+        "through",
+        "to",
+        "troubleshoot",
+        "troubleshooting",
+        "try",
+        "two",
+        "under",
+        "update",
+        "updating",
+        "upgrade",
+        "upgrading",
+        "use",
+        "used",
+        "user",
+        "users",
+        "using",
+        "validate",
+        "validating",
+        "verify",
+        "verifying",
+        "very",
+        "via",
+        "want",
+        "we",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "why",
+        "with",
+        "within",
+        "without",
+        "work",
+        "write",
+        "writing",
+        "wrong",
+        "you",
+        "your",
+    ]
+)
+
+# Values that look like content but carry none. Compared after whitespace
+# collapse, casefold and trailing-punctuation strip. The applicability words
+# ("always", "any", ...) are placeholders for applies_when; a step or failure
+# mode equal to one of them is empty content there too.
+PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "all",
+        "always",
+        "any",
+        "anything",
+        "anytime",
+        "as above",
+        "continue",
+        "done",
+        "etc",
+        "general",
+        "if needed",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "pending",
+        "repeat",
+        "repeat as needed",
+        "same as above",
+        "see above",
+        "tba",
+        "tbd",
+        "the usual",
+        "todo",
+        "unknown",
+        "various",
+        "when applicable",
+        "when needed",
+        "whenever",
+    }
+)
+
+# Personal / host / session identifiers: a SHARED signature or precondition
+# carrying one of these can only match the submitter, never a teammate.
+# NOTE: "~/..." is NOT flagged (portable on every DSH host); only a concrete
+# user home directory (/home/<name>/, /Users/<name>/, C:\Users\<name>).
+# "US" (country) and "Mine" (verb, as in "Mine a document") are deliberately
+# NOT first-person matches: the regex matches sentence-start capital forms
+# I/My/Our/Me/We/Us and lowercase my/our/me/we/us only.
+_PERSONAL_PATH_RE = re.compile(
+    r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\)",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
+_SESSION_MARKER_RE = re.compile(
+    r"\b(?:this\s+(?:session|conversation|chat|thread|turn|task|request|run)|today|yesterday|tomorrow"
+    r"|just\s+now|right\s+now|earlier\s+today|the\s+current\s+(?:session|conversation|task))\b",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_RE = re.compile(r"(?:^|[\s(])(?:I|My|Our|Me|We|Us|my|our|me|we|us)(?=$|[\s),.;:!?])")
+_SIGNATURE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.+-]*")
+_STEP_PLACEHOLDER_RE = re.compile(r"(?:step|item|phase)\s*\d+|<[^>]*>")
+
+# Credential-shaped material must never enter a shared playbook. Deliberately
+# HIGH-CONFIDENCE shapes only (a false positive omits one playbook; a false
+# negative writes a secret into the team store): PEM private keys, AWS access
+# key ids, GitHub tokens, provider sk- keys, JWTs, Bearer tokens, and
+# password/secret/token assignments of 8+ token characters. Calibrated: zero
+# matches across the 348-record corpus. Emails are deliberately NOT matched -
+# "git@github.com:org/repo.git" is an ordinary clone target.
+_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("PEM private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("provider key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    (
+        "credential assignment",
+        re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|secret|token)\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}"),
+    ),
+)
+
+
+def _is_substantive(text: Any, min_chars: int) -> bool:
+    """True when one list entry carries at least min_chars of real content.
+
+    Whitespace is collapsed first (a stored step may carry newlines), then
+    placeholders are rejected: exact PLACEHOLDER_VALUES (casefolded, trailing
+    punctuation stripped), bare "step 1"/"item 2" labels, and an entry that is
+    nothing but a <placeholder> token. Never raises.
+    """
+    collapsed = " ".join(str(text if text is not None else "").split())
+    if len(collapsed) < min_chars:
+        return False
+    norm = collapsed.casefold().strip(" .;:!?…")
+    if not norm or norm in PLACEHOLDER_VALUES:
+        return False
+    return _STEP_PLACEHOLDER_RE.fullmatch(norm) is None
+
+
+def _nonportable_markers(text: str) -> list[str]:
+    """Personal/session markers in a signature or precondition, as names.
+
+    A date, a session reference or a first-person reference ties the text to
+    one submitter's moment; a personal home path is checked over every field
+    by _playbook_quality_errors because a step may also hardcode one.
+    """
+    markers: list[str] = []
+    if _ISO_DATE_RE.search(text):
+        markers.append("date")
+    if _SESSION_MARKER_RE.search(text):
+        markers.append("session reference")
+    if _FIRST_PERSON_RE.search(text):
+        markers.append("first-person reference")
+    return markers
+
+
+def _specific_signature_tokens(signature: str) -> list[str]:
+    """The domain-bearing tokens of a signature (see GENERIC_SIGNATURE_TOKENS)."""
+    tokens = _SIGNATURE_TOKEN_RE.findall(signature.casefold())
+    return [token for token in tokens if len(token) > 2 and token not in GENERIC_SIGNATURE_TOKENS]
+
+
+def playbook_quality_errors(obj: dict) -> list[str]:
+    """Every QUALITY-gate violation of one playbook object; [] == passes.
+
+    PURE and never raises (a non-dict reads as one error). This is the
+    write-path floor that sits AFTER validate_playbook, whose contract shape it
+    neither changes nor duplicates. Rules, all calibrated against the 348-record
+    team corpus (see the section comment):
+
+    - steps: at least QUALITY_MIN_STEPS entries, of which at least
+      QUALITY_MIN_SUBSTANTIVE_STEPS are concrete (>= 16 chars and not a
+      placeholder / step label) - a 1-2 step note is not a procedure;
+    - task_signature: >= 24 chars, >= 5 words, and >= 2 domain-bearing tokens
+      outside GENERIC_SIGNATURE_TOKENS - "fix a bug" / "update the docs" name no
+      reusable task class;
+    - applies_when: >= 1 substantive precondition (>= 12 chars, not a
+      placeholder such as "always") - preconditions must be observable;
+    - failure_modes: >= 1 substantive named trap (>= 8 chars, not a
+      placeholder) - a shared playbook with no trap is a bare how-to;
+    - portability: no date / session reference / first-person reference in the
+      signature or preconditions, and no personal home path (/home/<name>/,
+      /Users/<name>/, C:/Users/<name>) in any field; "~/..." stays allowed;
+    - secrets: no credential-shaped value (PEM key, AWS key id, GitHub token,
+      sk- provider key, JWT, Bearer token, credential assignment) in any field -
+      playbooks are written to a team-shared store.
+
+    The returned strings are stable, human-readable reasons (never the matched
+    credential); callers log or drop on a non-empty list. Shape errors (missing
+    keys, wrong types, bounds) are validate_playbook's job, not this gate's.
+    """
+    try:
+        return _playbook_quality_errors(obj)
+    except Exception as exc:  # pragma: no cover - defensive: never raise
+        return ["quality check fault: " + type(exc).__name__]
+
+
+def _playbook_quality_errors(obj: dict) -> list[str]:
+    if not isinstance(obj, dict):
+        return ["playbook must be a JSON object"]
+    errors: list[str] = []
+    signature = " ".join(str(obj.get("task_signature") or "").split())
+    applies = _text_list(obj.get("applies_when"))
+    steps = _text_list(obj.get("steps"))
+    failure_modes = _text_list(obj.get("failure_modes"))
+
+    # --- steps: count and concrete content
+    if len(steps) < QUALITY_MIN_STEPS:
+        errors.append("steps: " + str(len(steps)) + " < " + str(QUALITY_MIN_STEPS) + " required")
+    substantive_steps = sum(1 for step in steps if _is_substantive(step, QUALITY_MIN_STEP_CHARS))
+    if substantive_steps < QUALITY_MIN_SUBSTANTIVE_STEPS:
+        errors.append(
+            "steps: "
+            + str(substantive_steps)
+            + " substantive < "
+            + str(QUALITY_MIN_SUBSTANTIVE_STEPS)
+            + " required (each needs >= "
+            + str(QUALITY_MIN_STEP_CHARS)
+            + " chars and must not be a placeholder)"
+        )
+
+    # --- task_signature: a reusable, specific, portable task class
+    words = signature.split()
+    if len(signature) < QUALITY_MIN_SIGNATURE_CHARS:
+        errors.append(
+            "task_signature: " + str(len(signature)) + " chars < " + str(QUALITY_MIN_SIGNATURE_CHARS) + " required"
+        )
+    if len(words) < QUALITY_MIN_SIGNATURE_WORDS:
+        errors.append(
+            "task_signature: " + str(len(words)) + " words < " + str(QUALITY_MIN_SIGNATURE_WORDS) + " required"
+        )
+    specific = _specific_signature_tokens(signature)
+    if len(specific) < QUALITY_MIN_SPECIFIC_TOKENS:
+        errors.append(
+            "task_signature: generic ("
+            + str(len(specific))
+            + " domain token(s) < "
+            + str(QUALITY_MIN_SPECIFIC_TOKENS)
+            + " required; name the task class and its object)"
+        )
+    for marker in _nonportable_markers(signature):
+        errors.append("task_signature: " + marker + " (not portable/reusable)")
+
+    # --- applies_when: observable preconditions, not "always"/"when needed"
+    substantive_applies = sum(1 for entry in applies if _is_substantive(entry, QUALITY_MIN_PRECONDITION_CHARS))
+    if substantive_applies < QUALITY_MIN_PRECONDITIONS:
+        errors.append(
+            "applies_when: "
+            + str(substantive_applies)
+            + " substantive precondition(s) < "
+            + str(QUALITY_MIN_PRECONDITIONS)
+            + " required (each needs >= "
+            + str(QUALITY_MIN_PRECONDITION_CHARS)
+            + " chars and must not be a placeholder)"
+        )
+    apply_markers: list[str] = []
+    for entry in applies:
+        for marker in _nonportable_markers(entry):
+            if marker not in apply_markers:
+                apply_markers.append(marker)
+    for marker in apply_markers:
+        errors.append("applies_when: " + marker + " (not portable/reusable)")
+
+    # --- failure_modes: at least one named trap
+    substantive_traps = sum(1 for trap in failure_modes if _is_substantive(trap, QUALITY_MIN_FAILURE_MODE_CHARS))
+    if substantive_traps < QUALITY_MIN_FAILURE_MODES:
+        errors.append(
+            "failure_modes: "
+            + str(substantive_traps)
+            + " substantive < "
+            + str(QUALITY_MIN_FAILURE_MODES)
+            + " required (each needs >= "
+            + str(QUALITY_MIN_FAILURE_MODE_CHARS)
+            + " chars and must not be a placeholder)"
+        )
+
+    # --- portability + secrets over EVERY field (a step may hardcode a host
+    # path or a token even when the signature is clean)
+    fields: tuple[tuple[str, str], ...] = (
+        ("task_signature", signature),
+        ("applies_when", "\n".join(applies)),
+        ("steps", "\n".join(steps)),
+        ("failure_modes", "\n".join(failure_modes)),
+    )
+    for field_name, text in fields:
+        if _PERSONAL_PATH_RE.search(text):
+            errors.append(field_name + ": personal home path (host-specific; use a repo-relative path or ~/)")
+        for label, pattern in _CREDENTIAL_PATTERNS:
+            if pattern.search(text):
+                errors.append(
+                    field_name
+                    + ": credential-like material ("
+                    + label
+                    + ") - a shared playbook must never carry secrets"
+                )
+                break
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +1280,20 @@ EVIDENCE_REF_MAX_CHARS = 200
 #: arrives from the store, so it is bounded like every other echoed value.
 MEMORY_ID_MAX_CHARS = 64
 
+# --- inherited-evidence provenance (P1-2, 2026-12-17) ----------------------
+# A superseding playbook (same playbook_key + steps fingerprint) INHERITS the
+# prior record's score counters; RAG stamps evidence_inherited=true on that
+# record, plus inherited_text_changed=true when the body/preconditions/traps
+# were rewritten in the same move. The markers make that visible on the
+# rendered TASK line so a reader can tell a procedure's OWN evidence from
+# evidence transferred onto rewritten prose. They are RENDERER-OWNED literals:
+# no store text enters them, so they cannot carry a forged "| id:" handle; they
+# still pass through _defuse_handle_marker, and _inherited_label puts them
+# BEFORE the id label so the scoring handle remains the LAST field on a fresh
+# TASK line (extract_playbook_ids' terminator rule).
+INHERITED_EVIDENCE_MARKER = "[inherited evidence]"
+INHERITED_EVIDENCE_TEXT_CHANGED_MARKER = "[inherited evidence; text changed]"
+
 # --- staleness (B6, 2026-11-23) --------------------------------------------
 # The timestamp fields consulted for staleness, in PREFERENCE order. These are
 # the fields the store actually echoes back (record_from_payload) and stamps
@@ -798,6 +1443,25 @@ def _evidence_count(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     return max(0, int(value))
+
+
+def _evidence_bool(value: Any) -> bool:
+    """A bounded bool from one store provenance field; never raises.
+
+    RAG stamps evidence_inherited / inherited_text_changed as JSON booleans on
+    inherited patches; older records and the normal (non-inherited) path carry
+    neither field. Only explicit truthy shapes read True - True, a non-zero
+    number, or one of the strings true/1/yes/y/on (casefolded, stripped) - so
+    an absent/null/junk value reads False and can never mint a marker, and no
+    raw value is echoed or retained (the parsed record carries a real bool).
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().casefold() in ("true", "1", "yes", "y", "on")
+    return False
 
 
 def _text_list(value: Any) -> list[str]:
@@ -960,6 +1624,11 @@ def parse_recall_records(
     or <= 0 disables the rule; an undated record is FRESH (fail open). The
     clock is injectable as `now` (epoch seconds) so the rule is testable.
 
+    INHERITED-EVIDENCE PROVENANCE (P1-2, 2026-12-17): evidence_inherited and
+    inherited_text_changed are carried as bounded booleans (_evidence_bool:
+    absent / null / junk -> False) so the renderer can mark counters that were
+    inherited onto rewritten prose without changing any normal record's block.
+
     At most k INJECTABLE records survive, in store order; the withheld ones
     follow them and are capped at STALE_MARKER_MAX, so a store full of stale
     procedures can neither crowd out fresh ones nor fill the preamble.
@@ -1013,6 +1682,12 @@ def parse_recall_records(
             "score": rate,
             "evidence_ref": _one_line(row.get("evidence_ref"), EVIDENCE_REF_MAX_CHARS),
             "evidence_thread": _one_line(row.get("evidence_thread"), EVIDENCE_REF_MAX_CHARS),
+            # Inherited-evidence provenance (P1-2, 2026-12-17): bounded bools;
+            # absent/False for every normal record. Carried so the renderer can
+            # mark inherited counters without echoing raw store values (see
+            # _evidence_bool / _inherited_label).
+            "evidence_inherited": _evidence_bool(row.get("evidence_inherited")),
+            "inherited_text_changed": _evidence_bool(row.get("inherited_text_changed")),
         }
         staleness = _staleness(row, limit_days, current)
         record["stale"] = bool(staleness)
@@ -1037,11 +1712,16 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
 
     One header line, one untrusted-data line, then per playbook: its task
     signature with the evidence counters and the scoring handle (`| id:
-    <memory_id>`), its ORDERED steps and the failure modes to avoid. No prose. The whole block is hard-capped at max_chars: an
-    over-long block is cut on a line boundary and TRUNCATION_MARKER appended,
-    so a pathological store can never grow the preamble without limit. A cap
-    with no room for even the marker yields "" (no block beats a mutilated
-    one).
+    <memory_id>`), its ORDERED steps and the failure modes to avoid. No prose.
+    A record whose counters were INHERITED onto rewritten prose carries a
+    compact marker right after its evidence label - [inherited evidence] or
+    [inherited evidence; text changed] - and BEFORE the scoring handle; a normal
+    record renders byte-identically to the pre-2026-12-17 block (the marker
+    only appears when evidence_inherited is truthy). The whole block is
+    hard-capped at max_chars: an over-long block is cut on a line boundary and
+    TRUNCATION_MARKER appended, so a pathological store can never grow the
+    preamble without limit. A cap with no room for even the marker yields ""
+    (no block beats a mutilated one).
     """
     cap = max(0, int(max_chars))
     if not records or cap <= 0:
@@ -1057,8 +1737,12 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
     for record in records:
         if not isinstance(record, dict):
             continue
-        signature = " ".join(str(record.get("task_signature") or "").split())
-        steps = _text_list(record.get("steps"))
+        # UNTRUSTED TEXT (audit 2026-12-15 CORE-5): signature / steps /
+        # failure modes are store-supplied and rendered raw — the handle
+        # marker is defused out of all three so the block text can never
+        # present a forged "| id:" handle (see _defuse_handle_marker).
+        signature = _defuse_handle_marker(" ".join(str(record.get("task_signature") or "").split()))
+        steps = [_defuse_handle_marker(s) for s in _text_list(record.get("steps"))]
         if not signature or not steps:
             continue
         if record.get("stale"):
@@ -1066,13 +1750,20 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
             # procedure are exactly what must not reach the preamble, but the
             # block has to say that something was withheld and why, or an
             # operator sees a known playbook simply never appear.
-            lines.append("- TASK: " + signature + _evidence_label(record) + _id_label(record) + _stale_label(record))
+            lines.append(
+                "- TASK: "
+                + signature
+                + _evidence_label(record)
+                + _inherited_label(record)
+                + _id_label(record)
+                + _stale_label(record)
+            )
             rendered += 1
             continue
-        lines.append("- TASK: " + signature + _evidence_label(record) + _id_label(record))
+        lines.append("- TASK: " + signature + _evidence_label(record) + _inherited_label(record) + _id_label(record))
         for index, step in enumerate(steps, 1):
             lines.append("  " + str(index) + ". " + step)
-        failure_modes = _text_list(record.get("failure_modes"))
+        failure_modes = [_defuse_handle_marker(f) for f in _text_list(record.get("failure_modes"))]
         if failure_modes:
             lines.append("  AVOID: " + "; ".join(failure_modes))
         rendered += 1
@@ -1099,6 +1790,36 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
 # terminator as well, so a fragment cut by max_chars is recognisable.
 _PLAYBOOK_ID_RE = re.compile(r"\| id: ([A-Za-z0-9][A-Za-z0-9._:-]*)")
 
+# The SAME positive charset as _PLAYBOOK_ID_RE's capture group, as a
+# whole-string gate for _id_label (audit 2026-12-15 CORE-5): a store-supplied
+# id that does not fit the charset could never be extracted end-to-end anyway,
+# so gating the render costs nothing legitimate and closes the "id carrying a
+# second forged handle" shape.
+_PLAYBOOK_ID_CHARSET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+
+# The renderer's TASK-line opener (render_playbook_block emits
+# "- TASK: " + signature ...). extract_playbook_ids honours id handles ONLY
+# on lines the renderer opens with this prefix (audit 2026-12-15 CORE-5):
+# steps / AVOID lines / signatures are untrusted store text and must not be
+# able to present a scoring handle.
+_PLAYBOOK_TASK_LINE_PREFIX = "- TASK: "
+
+# Audit 2026-12-15 CORE-5 — the scoring-handle literal, neutralised out of
+# UNTRUSTED rendered text (steps / signatures / failure modes). A stored step
+# ending "| id: <victim>" must not present a second handle to the block's
+# consumers. extract_playbook_ids anchors to renderer-owned TASK lines and
+# _id_label gates the id charset — this keeps the rendered TEXT itself from
+# carrying the literal at all. A zero-width space is inserted after the pipe:
+# every literal/regex match breaks and the text stays visually unchanged.
+_HANDLE_MARKER_RE = re.compile(r"\|\s*id\s*:", re.IGNORECASE)
+_HANDLE_ZWSP = "\u200b"
+
+
+def _defuse_handle_marker(text: str) -> str:
+    """Break every "| id:" literal in untrusted text (see _HANDLE_MARKER_RE)."""
+    return _HANDLE_MARKER_RE.sub("|" + _HANDLE_ZWSP + " id:", text)
+
+
 def _id_label(record: dict) -> str:
     """The scoring handle on a rendered TASK line: " | id: <memory_id>".
 
@@ -1107,9 +1828,19 @@ def _id_label(record: dict) -> str:
     procedure must spend a second recall call just to learn what to score.
     An absent or blank id renders as "" - a dangling " | id: " would be
     worse than no id at all.
+
+    CHARSET GATE (audit 2026-12-15 CORE-5): the id arrives from the store
+    and the block is untrusted text, so the handle is rendered ONLY when the
+    id fits the positive charset _PLAYBOOK_ID_RE matches — an id carrying a
+    "| id:" segment of its own ("m1 | id: victim") would otherwise render a
+    SECOND, forged handle on the same line. An id outside the charset could
+    never be extracted end-to-end anyway, so the gate costs nothing
+    legitimate: the record simply renders without a scoring handle.
     """
     memory_id = _one_line(record.get("memory_id"), MEMORY_ID_MAX_CHARS)
-    return " | id: " + memory_id if memory_id else ""
+    if not memory_id or not _PLAYBOOK_ID_CHARSET_RE.fullmatch(memory_id):
+        return ""
+    return " | id: " + memory_id
 
 
 def extract_playbook_ids(block: str) -> list[str]:
@@ -1129,6 +1860,12 @@ def extract_playbook_ids(block: str) -> list[str]:
     An earlier draft implied only whole records survive a cut, which is not what
     the code does.
 
+    ANCHORED TO RENDERER-OWNED TASK LINES (audit 2026-12-15 CORE-5): a handle
+    is honoured only on a line the renderer opens with "- TASK: " — steps,
+    AVOID lines and signatures are untrusted store text and must not be able
+    to present a scoring handle (the renderer ALSO defuses the literal out of
+    those fields, and _id_label gates the id charset; this anchor is the
+    structural fix).
     Every id must be COMPLETE: truncation can stop mid-handle, so a match whose
     next character is not the line's newline is a cut id and is skipped rather
     than handed to record_playbook_outcome (a fragmented id cannot address a
@@ -1147,6 +1884,15 @@ def extract_playbook_ids(block: str) -> list[str]:
             # truncation marker, another character) is a cut id.
             if match.end() >= len(block) or block[match.end()] != "\n":
                 continue
+            # RENDERER-OWNED LINES ONLY (audit 2026-12-15 CORE-5): a handle
+            # is honoured only on a line the renderer opens with "- TASK: ".
+            # Steps, AVOID lines and signatures are untrusted store text — a
+            # stored step ending "| id: <victim>" used to yield a forged
+            # handle from this whole-block scan, pass the terminator check,
+            # and move ANOTHER procedure's counters at record_playbook_outcome.
+            line_start = block.rfind("\n", 0, match.start()) + 1
+            if not block.startswith(_PLAYBOOK_TASK_LINE_PREFIX, line_start):
+                continue
             memory_id = match.group(1)[:MEMORY_ID_MAX_CHARS]
             if memory_id and memory_id not in seen:
                 seen.add(memory_id)
@@ -1162,6 +1908,29 @@ def _evidence_label(record: dict) -> str:
     if success + fail <= 0:
         return " [unproven]"
     return " [" + str(success) + " ok / " + str(fail) + " failed]"
+
+
+def _inherited_label(record: dict) -> str:
+    """The inherited-evidence marker on a rendered TASK line; "" when normal.
+
+    P1-2 (2026-12-17): counters inherited onto a superseding record are not
+    the procedure's own evidence. " [inherited evidence]" is shown when the
+    store flags evidence_inherited, and " [inherited evidence; text changed]"
+    when inherited_text_changed is also truthy (the prose was rewritten in the
+    same move). A record without evidence_inherited renders "" - the block
+    stays byte-identical to the pre-marker output. The marker is a
+    renderer-owned literal (no store text can enter it) and still goes through
+    _defuse_handle_marker; it sits BEFORE the id label so the scoring handle
+    remains the last field on a fresh TASK line (extract_playbook_ids).
+    """
+    if not _evidence_bool(record.get("evidence_inherited")):
+        return ""
+    marker = (
+        INHERITED_EVIDENCE_TEXT_CHANGED_MARKER
+        if _evidence_bool(record.get("inherited_text_changed"))
+        else INHERITED_EVIDENCE_MARKER
+    )
+    return " " + _defuse_handle_marker(marker)
 
 
 def _stale_label(record: dict) -> str:

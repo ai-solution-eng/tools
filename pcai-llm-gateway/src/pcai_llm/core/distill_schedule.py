@@ -22,8 +22,11 @@ failure must never fail a conversation write or the sweep.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import uuid
+from collections.abc import Coroutine
 from typing import Any
 
 from ..db import db
@@ -79,6 +82,32 @@ def row_budget_seconds() -> float:
     return max(budget, ROW_BUDGET_S)
 
 
+# Cross-replica lease TTL (audit 2026-12-15 CORE-10): the lease a claimed row
+# carries MUST outlive the row's work, or a second pod re-claims it mid-distill
+# — the duplicate-summary/double-spend shape the lease exists to prevent. The
+# old hard-coded 300 s covered NONE of the row allowances: rows #2+ get
+# max(sweep_budget, ROW_BUDGET_S) = 900 s from their own start, and row #1 runs
+# UNBOUNDED (the forward-progress rule; ~25 map calls x the LLM timeout ~ 50
+# minutes). Bounded rows: the row allowance + margin. Unbounded sweeps
+# (budget <= 0): a large BOUNDED lease — the heartbeat (_lease_heartbeat)
+# renews it while the holder actually works, and the bound keeps a crashed
+# holder's row re-claimable instead of leased forever.
+LEASE_MARGIN_S = 300.0
+LEASE_UNBOUNDED_S = 7200.0
+
+
+def lease_seconds() -> float:
+    """The cross-replica lease TTL for one claimed row (block comment above).
+
+    The claim SQL stamps lease_until = now() + this, and the heartbeat
+    renews it at half the TTL while the holder processes the row.
+    """
+    allowance = row_budget_seconds()  # 0.0 = unbounded
+    if allowance > 0:
+        return allowance + LEASE_MARGIN_S
+    return LEASE_UNBOUNDED_S
+
+
 def gate_backoff_seconds() -> float:
     """The gate-skip suppression window (settings-tunable; 0 = retry next
     pass, which lets a broken gate pin the oldest-first window — not
@@ -100,9 +129,23 @@ async def mark_stale(conversation_id: uuid.UUID, key_id: uuid.UUID) -> None:
     FOREVER with no operator-visible trace. The delete itself must stay
     best-effort (it runs inside the conversation-write path and must never
     fail a user's write) -- but its failure must be visible.
+
+    ACTIVE-LEASE GUARD (audit 2026-12-15 CORE-10): the DELETE is conditional
+    on the row NOT carrying a live sweep lease. A pod distilling this very
+    conversation holds its marker row as the lease carrier; an unconditional
+    DELETE wiped the lease together with the marker, so a second pod
+    re-claimed the row mid-distill and produced the duplicate summary the
+    lease exists to prevent. With a live lease the marker stays: the lease
+    holder's own mark_distilled re-stamps the state when its write lands,
+    and a conversation that grew mid-distill is due again by the state
+    comparison (message count > distilled_seq) regardless.
     """
     try:
-        await db.execute("DELETE FROM conversation_distills WHERE conversation_id = $1", conversation_id)
+        await db.execute(
+            "DELETE FROM conversation_distills WHERE conversation_id = $1 "
+            "AND (sweep_lease IS NULL OR lease_until IS NULL OR lease_until < now())",
+            conversation_id,
+        )
     except Exception:
         log.warning(
             "distill marker delete skipped (conv=%s) -- if this repeats, the conversation "
@@ -355,6 +398,16 @@ async def sweep() -> int:
     # THIS pod won so a conversation distills at most once cluster-wide per
     # lease window. The canonical path was fixed first and the conversations
     # path was missed -- the surviving duplicate-summary source.
+    #
+    # The up-front claim is a PRE-EMPTION (it reserves the due window from the
+    # other pods early); the real CORE-10 guard (audit 2026-12-15) is the
+    # TURN-TIME RE-CLAIM in each row loop below: a row's lease can LAPSE while
+    # it WAITS — row #1 runs unbounded (the forward-progress rule) while rows
+    # #2+ hold a lease stamped at claim time — and a lapsed row is re-claimable
+    # by a second pod even while this pod still intends to process it. Each row
+    # therefore re-proves its lease at processing time: a row another replica
+    # took in the interim is skipped; a free or lapsed row is re-stamped under
+    # THIS pod (the claim accepts a lease this pod itself holds).
     rows = await _claim_conversations(rows)
     canonical_rows = await _claim_canonical_rows(canonical_rows)
     for row in dropped_titles:
@@ -421,11 +474,22 @@ async def sweep() -> int:
                 len(rows),
             )
             break
+        # TURN-TIME RE-CLAIM (audit 2026-12-15 CORE-10): re-prove the lease at
+        # the moment the row is processed — a row whose lease lapsed while it
+        # waited and that another replica took is skipped; a free/lapsed row is
+        # re-stamped under this pod (its own live lease simply renews).
+        won = await _claim_conversations([row])
+        if not won:
+            continue
         attempted += 1
         try:
             # row #1 is exempt from the sweep budget (see the forward-progress
             # rule above); attempted == 1 means this IS the first row.
-            wrote = await distill_due_conversation(dict(row), deadline=_row_deadline(attempted - 1))
+            wrote = await _under_lease_heartbeat(
+                "conversations",
+                row,
+                distill_due_conversation(dict(row), deadline=_row_deadline(attempted - 1)),
+            )
         except Exception:
             metrics.observe_distill_write("conversations", "failed")
             log.warning(
@@ -447,9 +511,18 @@ async def sweep() -> int:
                 budget,
             )
             break
+        # TURN-TIME RE-CLAIM (audit 2026-12-15 CORE-10): as the conversations
+        # loop above — re-prove the lease at processing time.
+        won = await _claim_canonical_rows([row])
+        if not won:
+            continue
         attempted += 1
         try:
-            wrote = await distill_due_canonical(dict(row), deadline=_row_deadline(attempted - 1))
+            wrote = await _under_lease_heartbeat(
+                "canonical",
+                row,
+                distill_due_canonical(dict(row), deadline=_row_deadline(attempted - 1)),
+            )
         except Exception:
             metrics.observe_distill_write("canonical", "failed")
             log.warning(
@@ -569,6 +642,75 @@ async def drop_canonical_marker(key_id: uuid.UUID, thread_id: str) -> None:
         log.warning("canonical distill marker delete skipped", exc_info=True)
 
 
+async def _renew_lease(kind: str, row: dict[str, Any]) -> str:
+    """Extend THIS pod's lease on one row by lease_seconds() (heartbeat).
+
+    Returns the db status tag. The WHERE renews ONLY a lease this pod still
+    holds (sweep_lease = this pod): if the lease already lapsed and another
+    replica took it, the renewal is a no-op ("UPDATE 0") and that replica
+    governs the row — the caller logs the loss loudly (same visibility
+    discipline as the claim-path swallows).
+    """
+    import os
+
+    pod = os.environ.get("HOSTNAME", "pod-unknown")
+    ttl = lease_seconds()
+    if kind == "conversations":
+        return await db.execute(
+            "UPDATE conversation_distills SET lease_until = now() + make_interval(secs => $1) "
+            "WHERE conversation_id = $2 AND sweep_lease = $3",
+            ttl,
+            row["conversation_id"],
+            pod,
+        )
+    return await db.execute(
+        "UPDATE canonical_distills SET lease_until = now() + make_interval(secs => $1) "
+        "WHERE key_id = $2 AND thread_id = $3 AND sweep_lease = $4",
+        ttl,
+        row["key_id"],
+        row["thread_id"],
+        pod,
+    )
+
+
+async def _under_lease_heartbeat(kind: str, row: dict[str, Any], work: Coroutine[Any, Any, bool]) -> bool:
+    """Run one claimed row's distillation while a heartbeat renews its lease.
+
+    Audit 2026-12-15 CORE-10: the lease TTL covers the row allowance, but row
+    #1 runs UNBOUNDED (and an unbounded sweep leaves every row unbounded) —
+    longer than any sane TTL. The heartbeat renews at half the TTL for as
+    long as the holder works, so a live row can never lapse out from under
+    it; a crashed holder stops renewing and its row self-heals at the TTL.
+    Best-effort by contract: a renewal fault is logged, never raised — a DB
+    blip must not fail the distill that is already in flight.
+    """
+
+    async def _beat() -> None:
+        interval = max(30.0, lease_seconds() / 2.0)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                tag = await _renew_lease(kind, row)
+                if tag and tag.endswith(" 0"):
+                    # The lease is gone (lapsed and re-claimed, or wiped):
+                    # another replica may now govern this row.
+                    log.warning(
+                        "distill lease LOST mid-row (%s=%s) - another replica may re-claim it",
+                        kind,
+                        row.get("conversation_id") or row.get("thread_id"),
+                    )
+            except Exception:
+                log.warning("distill lease renewal failed (%s) - the lease lapses at its TTL", kind, exc_info=True)
+
+    heartbeat = asyncio.create_task(_beat())
+    try:
+        return await work
+    finally:
+        heartbeat.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await heartbeat
+
+
 async def _claim_canonical_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Atomically lease the selected rows for THIS pod (cross-replica sweep
     fix, 2026-10-11): the SELECT above is racy across N pods - both replicas
@@ -577,7 +719,13 @@ async def _claim_canonical_rows(rows: list[dict[str, Any]]) -> list[dict[str, An
     lease stamped with this pod's identity; a second sweeper skips live
     leases, and a crashed holder's lease lapses (self-healing). Rows that
     lose the race are dropped from the returned list - they stay due and the
-    winner's marker (or lease lapse) governs the retry."""
+    winner's marker (or lease lapse) governs the retry.
+
+    LEASE DURATION (audit 2026-12-15 CORE-10): the TTL is lease_seconds() —
+    the row allowance + margin (bounded) or a large bounded lease (unbounded
+    sweeps) — NOT the old hard-coded 300 s that lapsed mid-row on rows
+    allowed up to 900 s (and row #1 unbounded), letting a second pod
+    re-claim a live row. The heartbeat renews it while the holder works."""
     import os
 
     if not rows:
@@ -589,17 +737,20 @@ async def _claim_canonical_rows(rows: list[dict[str, Any]]) -> list[dict[str, An
         claimed = await db.fetch(
             """
             INSERT INTO canonical_distills (key_id, thread_id, sweep_lease, lease_until, distilled_row_state)
-            SELECT u.key_id, u.thread_id, $3, now() + make_interval(secs => 300), '-infinity'::timestamptz
+            SELECT u.key_id, u.thread_id, $3, now() + make_interval(secs => $4), '-infinity'::timestamptz
             FROM unnest($1::uuid[], $2::text[]) AS u(key_id, thread_id)
             JOIN canonical_conversations c ON c.key_id = u.key_id AND c.thread_id = u.thread_id
             ON CONFLICT (key_id, thread_id) DO UPDATE
-              SET sweep_lease = $3, lease_until = now() + make_interval(secs => 300)
-              WHERE (canonical_distills.sweep_lease IS NULL OR canonical_distills.lease_until IS NULL OR canonical_distills.lease_until < now())
+              SET sweep_lease = $3, lease_until = now() + make_interval(secs => $4)
+              WHERE (canonical_distills.sweep_lease IS NULL OR canonical_distills.lease_until IS NULL OR canonical_distills.lease_until < now()
+                     -- CORE-10: a lease THIS pod holds renews at turn time
+                     OR canonical_distills.sweep_lease = $3)
             RETURNING key_id, thread_id
             """,
             key_ids,
             thread_ids,
             pod,
+            lease_seconds(),
         )
         claimed_set = {(r["key_id"], r["thread_id"]) for r in claimed}
     except Exception:
@@ -631,12 +782,15 @@ async def _claim_conversations(rows: list[dict[str, Any]]) -> list[dict[str, Any
     apart (text-similarity dedupe cannot catch that: they are independent LLM
     generations).
 
-    Same contract as _claim_canonical_rows: a short lease stamped with this
-    pod's identity; a second sweeper skips live leases; a crashed holder's
-    lease lapses and self-heals. distilled_seq is seeded with 0 (NOT a
-    distilled marker -- the due predicate is "message count > distilled_seq",
-    so the row stays due and a recovered gate/lease still drains the backlog).
-    Rows that lose the race are dropped from the returned list.
+    Same contract as _claim_canonical_rows: a lease stamped with this pod's
+    identity; a second sweeper skips live leases; a crashed holder's lease
+    lapses and self-heals. The TTL is lease_seconds() (audit 2026-12-15
+    CORE-10 — it must cover the row's work, not the old hard-coded 300 s),
+    and the heartbeat renews it while the holder works. distilled_seq is
+    seeded with 0 (NOT a distilled marker -- the due predicate is "message
+    count > distilled_seq", so the row stays due and a recovered
+    gate/lease still drains the backlog). Rows that lose the race are
+    dropped from the returned list.
     """
     import os
 
@@ -650,19 +804,24 @@ async def _claim_conversations(rows: list[dict[str, Any]]) -> list[dict[str, Any
             """
             INSERT INTO conversation_distills
               (conversation_id, key_id, distilled_seq, sweep_lease, lease_until)
-            SELECT u.conversation_id, u.key_id, 0, $3, now() + make_interval(secs => 300)
+            SELECT u.conversation_id, u.key_id, 0, $3, now() + make_interval(secs => $4)
             FROM unnest($1::uuid[], $2::uuid[]) AS u(conversation_id, key_id)
             JOIN conversations c ON c.id = u.conversation_id
             ON CONFLICT (conversation_id) DO UPDATE
-              SET sweep_lease = $3, lease_until = now() + make_interval(secs => 300)
+              SET sweep_lease = $3, lease_until = now() + make_interval(secs => $4)
               WHERE (conversation_distills.sweep_lease IS NULL
                      OR conversation_distills.lease_until IS NULL
-                     OR conversation_distills.lease_until < now())
+                     OR conversation_distills.lease_until < now()
+                     -- CORE-10: a lease THIS pod holds renews at turn time
+                     -- (the up-front pre-claim stays un-stealable: another
+                     -- pod's live lease still blocks the update)
+                     OR conversation_distills.sweep_lease = $3)
             RETURNING conversation_id
             """,
             conv_ids,
             key_ids,
             pod,
+            lease_seconds(),
         )
         claimed_set = {r["conversation_id"] for r in claimed}
     except Exception:

@@ -54,6 +54,12 @@ log = logging.getLogger(__name__)
 _CACHE_TTL_S = 60.0
 _cache: dict[str, Any] = {}
 _cache_at = 0.0
+# Generation counter, bumped on every invalidate() (audit 2026-12-15
+# CORE-6; the model_groups.py rule): _config() captures the generation
+# before its fetch and publishes _cache/_cache_at only under the SAME
+# generation, so a reader whose fetch was in flight while an admin write
+# invalidated cannot re-pin PRE-commit rows for a full TTL.
+_GEN: int = 0
 
 
 DEFAULTS: dict[str, Any] = {
@@ -341,6 +347,10 @@ async def _config() -> dict[str, Any]:
         merged["route_default_model"] = bool(settings.route_default_model)
     except Exception:  # pragma: no cover - settings are static per process
         log.warning("routing config: env defaults unreadable - using module DEFAULTS")
+    # GENERATION CAPTURE (audit 2026-12-15 CORE-6): an invalidate() landing
+    # while the fetch below is in flight bumps _GEN — the rows read here are
+    # then PRE-commit and must not be published with a fresh timestamp.
+    gen = _GEN
     try:
         rows = await db.fetch("SELECT key, value FROM routing_config")
         for row in rows:
@@ -358,6 +368,13 @@ async def _config() -> dict[str, Any]:
         # BOOT: no last known policy exists. Return the defaults+env merge
         # WITHOUT caching it — pinning it for a TTL is the defect this fixes.
         return merged
+    if _GEN != gen:
+        # An invalidate() ran while this fetch was in flight: these rows are
+        # PRE-commit. Do NOT publish them — the cache stays cleared and the
+        # next read re-fetches the committed state (model_groups's rule).
+        # This caller still gets its merge for THIS request: it was already
+        # in flight before the admin write landed.
+        return merged
     _cache = merged
     _cache_at = now
     return merged
@@ -369,8 +386,16 @@ async def invalidate() -> None:
     Clears BOTH the timestamp and the cached dict (the distiller_config
     reasoning, verbatim): an in-flight reader that assigned _cache after its
     DB read but before this invalidation would otherwise restore the stale
-    dict WITH a fresh timestamp, pinning stale admin config for a full TTL."""
-    global _cache, _cache_at
+    dict WITH a fresh timestamp, pinning stale admin config for a full TTL.
+
+    GENERATION BUMP (audit 2026-12-15 CORE-6 — the model_groups.py rule):
+    _config() captures _GEN before its fetch and publishes only under the
+    SAME generation, so the in-flight reader above now leaves the cache
+    cleared instead of re-pinning pre-commit rows — this docstring's
+    promise is the code's behavior, not an aspiration.
+    """
+    global _cache, _cache_at, _GEN
+    _GEN += 1
     _cache = {}
     _cache_at = 0.0
 

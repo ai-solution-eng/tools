@@ -104,6 +104,14 @@ async def _overlay_emit_playbook(
     originating turn, else "thread:<session_id>" - so a reader can trace a
     procedure back to the trace it came from. evidence_thread keeps the
     bare session id (the store record vocabulary already echoes it).
+
+    QUALITY GATE (2026-12-17): a parsed, structurally eligible playbook must
+    ALSO pass playbook_quality_errors - at least 3 concrete steps, a specific
+    reusable signature, a substantive precondition, at least one named failure
+    mode, no personal home path and no credential-shaped value. A playbook
+    that fails is OMITTED exactly like an ineligible session: the section is
+    still stripped from the summary and no kind="playbook" write happens. The
+    shape contract (validate_playbook / PLAYBOOK_KEYS) is unchanged.
     """
     from datetime import UTC, datetime
 
@@ -117,6 +125,7 @@ async def _overlay_emit_playbook(
             parse_playbook,
             playbook_evidence_ref,
             playbook_key,
+            playbook_quality_errors,
             strip_playbook_section,
         )
     except ImportError:  # pragma: no cover - overlay module removed
@@ -135,6 +144,16 @@ async def _overlay_emit_playbook(
                 " - section stripped from the summary, no playbook written",
                 key_id,
                 session_id[:16],
+            )
+            return body
+        quality_errors = playbook_quality_errors(playbook)
+        if quality_errors:
+            log.info(
+                "playbook quality gate: omitted weak playbook (key=%s, session=%s): %s"
+                " - section stripped from the summary, no playbook written",
+                key_id,
+                session_id[:16],
+                "; ".join(quality_errors)[:300],
             )
             return body
         if trace_messages is not None:

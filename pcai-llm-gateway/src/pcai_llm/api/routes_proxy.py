@@ -70,7 +70,7 @@ from ..core import agents as agents_mod
 # core.budgets so metric and ledger agree by construction). No-op shims when
 # prometheus_client is absent.
 from ..core import metrics as _metrics
-from ..core.budgets import budget_status, check_budgets, check_rate_limit, settle
+from ..core.budgets import budget_status, check_budgets, check_rate_limit, release_admission_charge, settle
 from ..core.cascade import (
     DEMAND_AWARE_ALIAS,
     classify_request,
@@ -538,6 +538,44 @@ def _estimate_rerank_tokens(body: dict[str, Any]) -> int:
     elif isinstance(documents, str):
         total += context_window.text_tokens(documents)
     return max(0, total)
+
+
+def _degraded_routing_allowed(
+    key_allowed: list[str] | None,
+    routable_models: list[str] | None,
+    registered: Any,
+) -> list[str] | None:
+    """Cascade ACL for a routing pseudo-model request that DEGRADED to the
+    legacy alias walk (CORE-7 route-level closure, audit 2026-12-15).
+
+    resolve_routed_model establishes the ceiling; when it picks NOTHING it
+    returns the requested pseudo-name so admission can degrade gracefully
+    (XV-2: never 503 over transient unavailability). The route then resolves
+    that pseudo-name through resolve_cascade - whose alias walk only knows the
+    key ACL and the profile ladder, so it could serve a model the operator
+    UNTICKED in the routing panel, defeating the allowlist the ceiling just
+    honoured. This returns the cascade allowlist to use when the routing
+    allowlist is present: the ticked models, intersected with the key's own
+    ACL.
+
+    Returns None when no narrowing applies (no routing allowlist, or every
+    ticked name is STALE - unregistered - which per routing_allowed_models'
+    documented contract must not silently disable the router). Returns [] when
+    the allowlist applies but the key may use none of the ticked models: the
+    caller fails closed (503) rather than fall through to allow-all.
+    """
+    if not routable_models:
+        return None
+    ticked = {str(m) for m in routable_models}
+    registered_set = set(registered or ())
+    live = {m for m in ticked if m in registered_set}
+    if not live:
+        return None
+    if key_allowed:
+        narrowed = [m for m in key_allowed if m in live]
+    else:
+        narrowed = [m for m in routable_models if m in live]
+    return list(dict.fromkeys(narrowed))
 
 
 def _routing_available(
@@ -1083,7 +1121,40 @@ def _is_model_attributable_4xx(status: int, body: bytes, model: str) -> bool:
     if not model:
         return False
     name = model.lower()
-    return name in text[:_MODEL_NAME_WINDOW] or f"'{name}'" in text
+    # A JSON payload echo ("model": "<name>") is NOT attribution: any
+    # shape error can echo the request body, so strip that key's value before
+    # the name test (cross-validation follow-up: a 400 like
+    # {"error":"invalid tool schema","model":"test-model"} used to count as an
+    # endpoint failure and could trip the shared breaker).
+    stripped = re.sub(rf"""["']model["']\s*:\s*["']{re.escape(name)}["']""", "", text)
+    return name in stripped[:_MODEL_NAME_WINDOW] or f"'{name}'" in stripped
+
+
+def _is_breaker_failure(status: int, body: bytes, model: str) -> bool:
+    """Should this non-2xx upstream answer feed the shared endpoint breaker?
+
+    Audit 2026-12-15 RESP-11: every non-2xx except the /responses 404 used to be
+    reported as an endpoint failure, so a caller-shape 400/422 (a malformed
+    field, a bad tool schema) counted toward the 5-failure threshold that
+    cools the shared model for every tenant. Report ONLY failures the endpoint
+    itself owns:
+      * 5xx — upstream fault;
+      * 408 / 429 — transient timeout / rate limit;
+      * a 4xx the MODEL is responsible for (_is_model_attributable_4xx: model
+        not found, context length, unsupported role — another model/endpoint
+        may serve it).
+    401/403 and ordinary caller-shape 4xx say nothing about endpoint health:
+    the caller still gets the real error body and the error ledger row, but
+    the shared breaker is not poisoned. 404 is included by
+    _is_model_attributable_4xx; callers with a dedicated 404 self-heal branch
+    (/v1/responses) keep that branch and never reach this helper for a 404.
+    Pure by contract.
+    """
+    if status >= 500:
+        return True
+    if status in (408, 429):
+        return True
+    return _is_model_attributable_4xx(status, body, model)
 
 
 def _context_limit_for(ep: Endpoint | None) -> int | None:
@@ -1257,6 +1328,13 @@ async def _run_gates(
             # settle() below stamps the rate_limited LEDGER row; the scope
             # label distinguishes the concurrency axis from rpm/tpm.
             _metrics.RATE_LIMITED.labels(scope="concurrency").inc()
+            # BUD-10 (audit 2026-12-15): check_rate_limit already added this
+            # request's token estimate to the minute window. The RPM/TPM
+            # refusal branches release that charge; this post-rate-gate
+            # concurrency refusal must too, or a looping client inflates its
+            # own TPM counter and then gets TPM-429s after the slot frees.
+            # Same minute start + predicted charge check_rate_limit used.
+            await release_admission_charge(key.id, model, est_tokens, request_id)
             await settle(
                 key.id,
                 model,
@@ -1456,7 +1534,11 @@ async def _proxy_json(
             # helper attributes to the MODEL itself (a different model can
             # legitimately serve it — _is_model_attributable_4xx). Every
             # other 4xx is the caller's/request's fault — never re-rolled.
-            await cur_pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
+            # Breaker report only for failures the ENDPOINT owns (audit
+            # RESP-11): a caller-shape 400/422 still settles its error row and
+            # relays untouched, but must not cool the shared model.
+            if _is_breaker_failure(resp.status_code, resp.content, cur_model):
+                await cur_pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
             await settle(key.id, cur_model, endpoint, 0, 0, "error", latency, request_id)
             _log_request(key.key_prefix, cur_model, cur_ep, "error", latency, request_id)
             err_resp = Response(
@@ -2731,6 +2813,7 @@ async def _relay_executor(
     *,
     grants: set[tuple[str, str]] | None = None,
     served_model: str = "",
+    pin_verdicts: dict[tuple[str, str], Any] | None = None,
 ):
     """Build the relay's MCP executor: ledger-settled, ACL-rechecked,
     in-cluster call to the upstream MCP server.
@@ -2751,9 +2834,20 @@ async def _relay_executor(
     model as a tool error — and never opens an upstream session.
 
     grants: the key's effective (server, tool) grant set, already computed by
-    the caller (relay_grants). Only the read+egress separation needs it; the
-    relay route already enforced the key ACL before calling us. None skips
-    that one item (a direct caller that has no grant set in hand).
+    the caller (relay_grants). Enforced HERE for EVERY dispatch (audit P1-1):
+    the chat relay also checks the offered grant set before calling us, but
+    the /v1/responses relay calls this executor directly, so without the pair
+    check here a prompt-injected `<server>__<tool>` name could bypass the key
+    ACL. None skips the pair check (a direct caller with no grant set in
+    hand), and the same set still feeds the read+egress separation item.
+
+    pin_verdicts: per-tool definition verdicts from
+    toolrelay.pin_catalog_with_verdicts for THIS turn. When supplied, the
+    dispatch-time pin refusal runs before any registry/approval/MCP work: a
+    replayed or vanished tool definition is refused in block mode even when
+    the model named it from conversation history instead of the offered list
+    (audit P1-4). None keeps the chat relay's behaviour unchanged — it runs
+    its own dispatch pin gate inside toolrelay.relay_stream.
     """
     from mcp import ClientSession
 
@@ -2764,7 +2858,7 @@ async def _relay_executor(
 
     _ctor_model = served_model
 
-    async def record(server: str, tool: str, arguments: dict, status: str, model: str = "") -> None:
+    async def record(server: str, tool: str, arguments: dict, status: str, model: str = "", detail: str = "") -> None:
         served_model = model or _ctor_model
         # ONE terminal outcome for a relay tool call: ledger row + P2-1 metric
         # + P2-2 chained audit row.
@@ -2787,12 +2881,22 @@ async def _relay_executor(
         #
         # policy_blocked is counted by mcpf.arg_policy._count_block, so the
         # metric is ticked here only for ok/error (no double count).
+        # Bounded identifiers (cross-validation follow-up): ACL/pin refusals
+        # run BEFORE the registry lookup on names the MODEL chose, so an
+        # arbitrary <random>__tool name must not become an unbounded ledger
+        # endpoint or a Prometheus label. write_mcp_call already caps to 200;
+        # the endpoint and metric label are capped/registry-bounded here.
+        _ep_server = str(server)[:200]
+        _ep_tool = str(tool)[:200]
         try:
-            await settle(key.id, served_model or "*", f"mcp:{server}:{tool}", 0, 0, status, 0, request_id)
+            await settle(key.id, served_model or "*", f"mcp:{_ep_server}:{_ep_tool}"[:400], 0, 0, status, 0, request_id)
         except Exception:
             log.exception("relay: settle failed (%s %s/%s)", status, server, tool)
         if status in ("ok", "error", "denied"):
-            _metrics.observe_mcp_call(server, status, served_model)
+            _label_server = str(server)
+            if grants is not None and (server, tool) not in grants:
+                _label_server = toolrelay.UNKNOWN_SERVER_LABEL
+            _metrics.observe_mcp_call(_label_server, status, served_model)
         await write_mcp_call(
             key_id=key.id,
             server=server,
@@ -2801,12 +2905,41 @@ async def _relay_executor(
             outcome=status,
             model=served_model,
             request_id=request_id,
+            detail=detail,
         )
 
     async def execute(server: str, tool: str, arguments: dict) -> tuple[bool, Any]:
+        # Per-call KEY ACL (audit 2026-12-15 P1-1): the chat relay checked the
+        # offered grant set before dispatching, but /v1/responses calls this
+        # executor directly. Every loop sharing this executor therefore
+        # inherits the pair check HERE: an ungranted <server>__<tool> name
+        # (e.g. one injected into the model's context) is recorded and refused
+        # before the registry lookup, the approval gate or any upstream
+        # session. Same refusal text the chat relay hands the model.
+        if grants is not None and (server, tool) not in grants:
+            await record(server, tool, arguments, "denied")
+            granted = ", ".join(sorted(f"{s}{toolrelay.TOOLSEP}{t}" for s, t in grants))
+            suffix = f" — granted tools: {granted}" if granted else ""
+            return False, f"denied: {server}/{tool} is not granted{suffix}"
+
+        # Dispatch-time tool-pin gate (audit 2026-12-15 P1-4): the offer half
+        # is pin_catalog_with_verdicts (called by the caller before building
+        # the tool list); a model that names a changed/vanished tool from
+        # conversation history must be refused here, BEFORE registry/approval/
+        # MCP work. None = caller runs its own pin gate (the chat relay's
+        # toolrelay.relay_stream does), so its behaviour is unchanged.
+        if pin_verdicts is not None:
+            pin_refusal = toolrelay.pin_dispatch_refusal(server, tool, pin_verdicts)
+            if pin_refusal is not None:
+                await record(server, tool, arguments, "denied", detail="tool_pin")
+                return False, pin_refusal
+
         servers = {sv["name"]: sv for sv in await registry.mcp_servers()}
         target = servers.get(server)
         if target is None:
+            # RELAY-8 residual: a granted pair whose server left the registry
+            # is a refusal like any other and must leave its ledger/audit row.
+            await record(server, tool, arguments, "denied", detail="unknown_server")
             return False, f"unknown server {server!r}"
 
         # cross-request loop guard BEFORE anything touches an upstream
@@ -3917,7 +4050,12 @@ async def _stream_chat(
         payload = await resp.aread()
         await resp.aclose()
         latency = _latency_ms(started)
-        await cur_pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
+        # Breaker report only for failures the ENDPOINT owns (audit RESP-11):
+        # a caller-shape 400/422 still settles its error row (and keeps the
+        # unchanged failover-eligibility test below), but must not cool the
+        # shared model for every tenant.
+        if _is_breaker_failure(resp.status_code, payload, cur_model):
+            await cur_pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
         await settle(key.id, cur_model, "chat", 0, 0, "error", latency, request_id)
         _log_request(key.key_prefix, cur_model, cur_ep, "error", latency, request_id)
         if (
@@ -5091,6 +5229,19 @@ async def chat_completions(
     # group never widens the ACL: _eligible_members intersects the same
     # allowed_models (or the group-name grant), never more.
     _resolve_allowed = key.allowed_models
+    if _routable_models and model_routing.detect_pseudo_model(model) is not None:
+        # CORE-7 route-level closure (audit 2026-12-15, cross-validation): a
+        # routing pseudo-model that DEGRADED to this alias walk must still be
+        # bounded by the operator's routing allowlist, or the walk serves the
+        # unticked ladder head the router just refused to pick.
+        _routing_cascade_allowed = _degraded_routing_allowed(key.allowed_models, _routable_models, registered)
+        if _routing_cascade_allowed is not None:
+            if not _routing_cascade_allowed:
+                raise fastapi.HTTPException(
+                    503,
+                    detail={"error": "no allowlisted model is available for routing"},
+                )
+            _resolve_allowed = _routing_cascade_allowed
     if (
         model in group_names
         and key.allowed_models
@@ -7422,6 +7573,11 @@ async def _responses_relay_turn(
     gate: _GateOutcome,
     off_base: float,
     ep_session: str | None,
+    agent: Any = None,
+    guardrail_post: list[Any] | None = None,
+    route: model_routing.RouteDecision | None = None,
+    est_prompt: int = 0,
+    relay_pre: tuple[set[tuple[str, str]], list[dict[str, Any]], set[tuple[str, str]]] | None = None,
 ) -> Response:
     """One RELAYED Responses turn: the gateway executes the MCP tools (Slice D).
 
@@ -7429,8 +7585,15 @@ async def _responses_relay_turn(
     callables). This function supplies the two I/O sides - one upstream
     /v1/responses POST per iteration, and the SAME MCP executor the chat relay
     uses (so ACL, arg policy, approvals and ledgering are shared, not a second
-    implementation) - and settles the ledger ONCE, from the final response's
-    own usage.
+    implementation).
+
+    GOVERNANCE PARITY (audit 2026-12-15): every iteration's usage is accumulated
+    and settled ONCE on return (P1-2; RelayExhausted / mid-loop failures settle
+    the usage already completed as an error row), post-call guardrails run over
+    the final answer before settle/return (P1-3), the agent narrows the offered
+    catalog/grants (P1-5), the tool-pin offer + dispatch gates run (P1-4), and
+    store:true persists the output items before returning (RESP-9). The
+    executor itself enforces the per-call key ACL (P1-1).
 
     Non-streaming only: the loop needs whole turns, and synthesizing the
     upstream's event stream from a finished body would be a second wire format
@@ -7439,12 +7602,36 @@ async def _responses_relay_turn(
     from ..core.responses_relay import RelayExhausted, run_tool_loop
     from ..mcpf.federation import load_denies, load_grants
 
-    relay_grants = await load_grants(key.id) - await load_denies(key.id)
-    if not relay_grants:
-        raise fastapi.HTTPException(400, "tool execution requested but this key has no MCP grants")
-    catalog, effective = await _relay_catalog(key, relay_grants, None)
-    if not catalog:
-        raise fastapi.HTTPException(400, "tool execution requested but no MCP tools are available for this key")
+    if relay_pre is not None:
+        # Preflighted BEFORE admission (cross-validation follow-up): the
+        # deterministic "no grants / no catalog" 400s must not leave a TPM
+        # charge and concurrency slot behind, and the catalog fetch is reused
+        # here rather than paid twice.
+        relay_grants, catalog, effective = relay_pre
+    else:
+        relay_grants = await load_grants(key.id) - await load_denies(key.id)
+        if not relay_grants:
+            raise fastapi.HTTPException(400, "tool execution requested but this key has no MCP grants")
+        catalog, effective = await _relay_catalog(key, relay_grants, None)
+        if not catalog:
+            raise fastapi.HTTPException(400, "tool execution requested but no MCP tools are available for this key")
+
+    # --- AGENT SCOPE (audit P1-5): mirror the chat relay's narrowing. The
+    # offered catalog AND the grant set enforced at dispatch both narrow to the
+    # agent's servers/tools. Unlike chat there is no earlier dispatch gate on
+    # this path, so the executor receives this narrowed set and its per-call
+    # ACL check is what enforces it. An agent can only HIDE tools the key
+    # already holds, so the read+egress stage still sees a sound subset.
+    offered_grants = agents_mod.narrow_grants(
+        effective, agent.servers if agent else None, agent.tools if agent else None
+    )
+    catalog = agents_mod.narrow_catalog(catalog, agent.servers if agent else None, agent.tools if agent else None)
+
+    # --- TOOL-DEFINITION PINNING, offer half (audit P1-4): observe the catalog
+    # the model will be offered and keep the per-tool verdicts for the
+    # dispatch-time re-check inside the executor. block mode withholds a
+    # changed tool from the offer AND refuses a replay that names it.
+    catalog, pin_verdicts = toolrelay.pin_catalog_with_verdicts(catalog, offered_grants)
 
     # Offer the granted catalog as FLAT Responses function tools (the shape this
     # API uses), alongside whatever the client sent.
@@ -7459,7 +7646,53 @@ async def _responses_relay_turn(
             }
         )
     first_body = {**body, "tools": tools, "stream": False}
-    execute = await _relay_executor(key, request_id, grants=effective, served_model=model)
+    if not tools:
+        # Same posture as the chat approval-passthrough path: strict upstreams
+        # (SGLang) 400 an empty tools array, and an agent narrowed to nothing
+        # must not turn into a malformed request.
+        first_body.pop("tools", None)
+    # The pin verdicts ride to the executor on EVERY mode: pin_dispatch_refusal
+    # is a no-op outside block mode, and keeping the wiring unconditional means
+    # the dispatch gate can never silently go unwired when an operator flips
+    # tool_pin_mode. The chat relay constructs its executor without it (default
+    # None) because toolrelay.relay_stream runs its own dispatch pin gate.
+    execute = await _relay_executor(
+        key, request_id, grants=offered_grants, served_model=model, pin_verdicts=pin_verdicts
+    )
+
+    # Usage accumulator (audit P1-2): run_tool_loop returns only the FINAL
+    # response, so every iteration's usage is added HERE as call_model returns.
+    # The final response is counted once in call_model and never added again.
+    usage = [0, 0, 0]
+    usage_seen = [False]
+    usage_missing = [False]
+    counted: list[dict[str, Any]] = []
+
+    def _count(payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        if isinstance(payload.get("usage"), dict):
+            usage_seen[0] = True
+            prompt_tokens, completion_tokens, cached_tokens = _responses_usage(payload)
+            usage[0] += prompt_tokens
+            usage[1] += completion_tokens
+            usage[2] += cached_tokens
+        else:
+            # Cross-validation follow-up: an upstream that omits usage must
+            # not turn the iteration into a FREE ledger row. Charge the prompt
+            # ESTIMATE for this call and tag the settled row token_estimate.
+            usage[0] += est_prompt
+            usage_missing[0] = True
+        counted.append(payload)
+
+    def _settle_usage() -> tuple[int, int, int, bool]:
+        """(prompt, completion, cached, estimated) for ONE settle."""
+        estimated = (not usage_seen[0]) or usage_missing[0] or usage[0] == 0
+        if usage[0] == 0 and est_prompt > 0:
+            # No response carried usage at all (e.g. a mocked loop): the
+            # prompt estimate is the floor, exactly like the plain forwarder.
+            return est_prompt, 0, 0, True
+        return usage[0], usage[1], usage[2], estimated
 
     async def call_model(send: dict[str, Any]) -> dict[str, Any]:
         url = f"{ep.base_url.rstrip('/')}/responses"
@@ -7468,10 +7701,26 @@ async def _responses_relay_turn(
         resp = await model_router.client.post(url, json=payload, headers=headers)
         if not _is_2xx(resp.status_code):
             if resp.status_code == 404:
+                # Preserve the served-id self-heal: a 404 is a model-name
+                # mismatch, never an endpoint fault.
                 _responses_self_heal_served_id(ep, headers)
-            await pool.report(ep, False, error=f"upstream status {resp.status_code}")
+            elif _is_breaker_failure(resp.status_code, resp.content, model):
+                # Audit RESP-11: caller-shape 4xx must not feed the shared
+                # breaker; the error row still settles below.
+                await pool.report(ep, False, error=f"upstream status {resp.status_code}")
             raise fastapi.HTTPException(resp.status_code, "upstream rejected a relay turn")
-        return resp.json()
+        parsed = resp.json()
+        _count(parsed)
+        return parsed
+
+    def _settle_kwargs(estimated: bool, cached: int) -> dict[str, Any]:
+        return {
+            "cached_tokens": cached,
+            "billing_fraction": offpeak.effective_for(model, off_base),
+            "billable_units": float(usage[0] + usage[1]) if estimated else None,
+            "unit_kind": "token_estimate" if estimated else None,
+            **model_routing.ledger_stamp(route, model),
+        }
 
     try:
         final, calls = await run_tool_loop(
@@ -7482,32 +7731,135 @@ async def _responses_relay_turn(
             wall_clock_s=max(1.0, toolrelay.wall_clock_deadline(started) - started),
         )
     except RelayExhausted as exc:
+        # Settle what the loop already spent (audit P1-2), including the last
+        # response the exception carries. call_model has already counted every
+        # response it returned; the identity check avoids double-counting and
+        # still covers a mocked loop whose last response skipped call_model.
+        if isinstance(exc.response, dict) and not any(exc.response is seen for seen in counted):
+            _count(exc.response)
         _lat = _latency_ms(started)
-        await settle(key.id, model, "responses", 0, 0, "error", _lat, request_id)
+        _p, _c, _ch, _est = _settle_usage()
+        await settle(
+            key.id,
+            model,
+            "responses",
+            _p,
+            _c,
+            "error",
+            _lat,
+            request_id,
+            **_settle_kwargs(_est, _ch),
+        )
         _log_request(key.key_prefix, model, ep, "error", _lat, request_id)
         raise fastapi.HTTPException(502, f"tool relay stopped: {exc.reason}") from None
+    except Exception:
+        # A non-2xx / transport failure mid-loop (audit P1-2): settle the
+        # iterations that already completed as an error row before re-raising.
+        # With zero completed iterations this still writes the zero-token error
+        # row the plain forwarders write for a failed first attempt.
+        _lat = _latency_ms(started)
+        _p, _c, _ch, _est = _settle_usage()
+        await settle(
+            key.id,
+            model,
+            "responses",
+            _p,
+            _c,
+            "error",
+            _lat,
+            request_id,
+            **_settle_kwargs(_est, _ch),
+        )
+        _log_request(key.key_prefix, model, ep, "error", _lat, request_id)
+        raise
 
+    # --- post-call guardrails (audit P1-3) ---------------------------------
+    # The loop ended on a whole answer (a response with no function_call), so
+    # the SAME _responses_post_guard the plain non-streaming forwarder runs
+    # applies here before settle/return: a block settles REAL accumulated usage
+    # as guardrail_blocked, a mask rewrites the answer and announces
+    # X-PCAI-Guardrail-Modified.
+    post_events: list[dict[str, Any]] = []
+    blocked_reason = ""
+    if guardrail_post:
+        # Fail-open like the chat path's post-call wrapper (cross-validation
+        # follow-up): an unexpected guard fault must not skip the settle row
+        # for the already-completed upstream spend.
+        try:
+            final, post_events, blocked_reason = await _responses_post_guard(final, guardrail_post)
+        except Exception:
+            log.exception("responses relay: post-call guardrail failed (fail-open) - returning unfiltered answer")
     latency = _latency_ms(started)
-    prompt_tokens, completion_tokens, cached_tokens = _responses_usage(final)
+    out_headers = _responses_out_headers(
+        _upstream_headers(ep, request_id),
+        request_id,
+        gate,
+        model,
+        ep.id,
+        off_base,
+        route=route,
+    )
+    # The chat relay announces itself with X-PCAI-Relay; here the count is the
+    # useful part (a turn that took 6 model calls is not a cheap turn).
+    out_headers["X-PCAI-Relay"] = f"iterations={calls}"
+    if blocked_reason:
+        if isinstance(final, dict):
+            await pool.report(ep, True)
+        _p, _c, _ch, _est = _settle_usage()
+        await settle(
+            key.id,
+            model,
+            "responses",
+            _p,
+            _c,
+            "guardrail_blocked",
+            latency,
+            request_id,
+            guardrail_events=post_events or None,
+            **_settle_kwargs(_est, _ch),
+        )
+        _log_request(key.key_prefix, model, ep, "guardrail_blocked", latency, request_id)
+        return Response(
+            content=json.dumps(
+                {
+                    "error": {
+                        "message": blocked_reason,
+                        "type": "guardrail_blocked",
+                        "param": "",
+                        "code": "guardrail_blocked",
+                    }
+                }
+            ).encode(),
+            status_code=400,
+            media_type="application/json",
+            headers=out_headers,
+        )
+    masked_by = sorted({e["guardrail"] for e in post_events if e.get("action") == "masked"})
+    if masked_by:
+        out_headers["X-PCAI-Guardrail-Modified"] = ",".join(masked_by)
     await pool.report(ep, True)
     await _responses_pin_after_serve(key, ep_session, ep.id, True)
+    _p, _c, _ch, _est = _settle_usage()
     await settle(
         key.id,
         model,
         "responses",
-        prompt_tokens,
-        completion_tokens,
+        _p,
+        _c,
         "ok",
         latency,
         request_id,
-        cached_tokens=cached_tokens,
-        billing_fraction=offpeak.effective_for(model, off_base),
+        **_settle_kwargs(_est, _ch),
     )
+    # Gateway-side store (audit RESP-9): store:true must persist a relayed
+    # turn's output items, or a later previous_response_id would 404. Mirror
+    # the plain/stream forwarders (best-effort; responses_store.save never
+    # raises).
+    if body.get("store") and isinstance(final, dict) and final.get("id"):
+        from ..core import responses_store as _rstore
+
+        await _rstore.save(key.id, str(final["id"]), model, list(final.get("output") or []))
     _log_request(key.key_prefix, model, ep, "ok", latency, request_id)
-    out_headers = _responses_out_headers(_upstream_headers(ep, request_id), request_id, gate, model, ep.id, off_base)
-    # The chat relay announces itself with X-PCAI-Relay; here the count is the
-    # useful part (a turn that took 6 model calls is not a cheap turn).
-    out_headers["X-PCAI-Relay"] = f"iterations={calls}"
     return Response(content=json.dumps(final).encode(), media_type="application/json", headers=out_headers)
 
 
@@ -7518,6 +7870,7 @@ def _responses_out_headers(
     model: str,
     endpoint_id: str,
     off_base: float,
+    route: model_routing.RouteDecision | None = None,
 ) -> dict[str, str]:
     """Response headers: relay metadata plus the gate's rate/budget visibility.
 
@@ -7525,11 +7878,16 @@ def _responses_out_headers(
     exactly like the chat path: the ledger settles with its own fresh read, and
     a mid-request flip is allowed to differ — the header describes the moment
     the response was assembled.
+
+    route (audit RESP-10): the complexity-routing decision for THIS request,
+    announced as X-PCAI-Route exactly like the chat path (core.model_routing's
+    route_header returns None when routing is not in effect, adding no header).
     """
     out = _relay_headers(
         upstream_headers,
         request_id,
         offpeak.effective_for(model, off_base),
+        model_routing.route_header(route, model),
         served_model=model,
         endpoint_id=endpoint_id,
     )
@@ -7553,6 +7911,7 @@ async def _forward_responses_json(
     cache_hash: str | None = None,
     ep_session: str | None = None,
     guardrail_post: list[Any] | None = None,
+    route: model_routing.RouteDecision | None = None,
 ) -> Response:
     """One non-streaming Responses call: relay, settle once, report the breaker.
 
@@ -7560,6 +7919,12 @@ async def _forward_responses_json(
     healthy endpoint of the same pool: no byte has been produced, so the retry
     cannot duplicate a stream. A non-2xx answer is relayed untouched — the
     caller's SDK sees the upstream's real error.
+
+    Breaker reporting (audit RESP-11): only failures the ENDPOINT owns reach
+    pool.report (5xx / 408 / 429 / model-attributable 4xx). A caller-shape
+    400/422 still settles its error row and relays untouched, but never cools
+    the shared model. The /responses 404 self-heal branch stays first and never
+    touches the breaker or the pin.
     """
     attempt = 0
     cur_ep = ep
@@ -7576,7 +7941,17 @@ async def _forward_responses_json(
             # A transport failure proves the pin cannot serve: drop it so the
             # next turn re-picks instead of retrying a dead endpoint first.
             await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
-            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            await settle(
+                key.id,
+                model,
+                "responses",
+                0,
+                0,
+                "error",
+                latency,
+                request_id,
+                **model_routing.ledger_stamp(route, model),
+            )
             _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
             nxt = next((e for e in pool.healthy() if e.id != cur_ep.id), None) if attempt < 2 else None
             if nxt is None:
@@ -7585,14 +7960,24 @@ async def _forward_responses_json(
             continue
 
         latency = _latency_ms(started)
-        out_headers = _responses_out_headers(headers, request_id, gate, model, cur_ep.id, off_base)
+        out_headers = _responses_out_headers(headers, request_id, gate, model, cur_ep.id, off_base, route=route)
         if not _is_2xx(resp.status_code):
             if resp.status_code == 404:
                 _responses_self_heal_served_id(cur_ep, headers)
-            else:
+            elif _is_breaker_failure(resp.status_code, resp.content, model):
                 await pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
                 await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
-            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            await settle(
+                key.id,
+                model,
+                "responses",
+                0,
+                0,
+                "error",
+                latency,
+                request_id,
+                **model_routing.ledger_stamp(route, model),
+            )
             _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
             return Response(
                 content=resp.content,
@@ -7605,6 +7990,12 @@ async def _forward_responses_json(
             payload = resp.json()
         except Exception:
             payload = None
+        # Usage is parsed BEFORE the post-call guardrail branch (audit RESP-7):
+        # a blocked answer spent the same upstream tokens as an allowed one, so
+        # its guardrail_blocked row must carry the REAL usage, not (0, 0).
+        usage_present = isinstance(payload, dict) and isinstance(payload.get("usage"), dict)
+        prompt_tokens, completion_tokens, cached_tokens = _responses_usage(payload)
+        estimated = not usage_present or prompt_tokens == 0
         # --- post_call guardrails (Slice B) -------------------------------
         # The answer is only inspectable once it is whole, which is exactly why
         # the streaming path refuses a model that carries a post_call guard.
@@ -7613,16 +8004,24 @@ async def _forward_responses_json(
             payload, _post_events, _post_blocked = await _responses_post_guard(payload, guardrail_post)
             if _post_blocked:
                 await pool.report(cur_ep, True)
+                # A blocked answer spent the same upstream tokens; when the
+                # upstream omitted usage the prompt ESTIMATE is settled instead
+                # of 0/0 (cross-validation: an unblocked twin would estimate).
                 await settle(
                     key.id,
                     model,
                     "responses",
-                    0,
-                    0,
+                    est_prompt if estimated else prompt_tokens,
+                    0 if estimated else completion_tokens,
                     "guardrail_blocked",
                     latency,
                     request_id,
+                    cached_tokens=0 if estimated else cached_tokens,
+                    billing_fraction=offpeak.effective_for(model, off_base),
                     guardrail_events=_post_events,
+                    billable_units=float(est_prompt) if estimated else None,
+                    unit_kind="token_estimate" if estimated else None,
+                    **model_routing.ledger_stamp(route, model),
                 )
                 _log_request(key.key_prefix, model, cur_ep, "guardrail_blocked", latency, request_id)
                 return Response(
@@ -7644,9 +8043,6 @@ async def _forward_responses_json(
             if _masked_by:
                 out_headers["X-PCAI-Guardrail-Modified"] = ",".join(_masked_by)
             out_content = json.dumps(payload).encode()
-        usage_present = isinstance(payload, dict) and isinstance(payload.get("usage"), dict)
-        prompt_tokens, completion_tokens, cached_tokens = _responses_usage(payload)
-        estimated = not usage_present or prompt_tokens == 0
         if estimated:
             # A 2xx with no usable usage must not be a FREE ledger row (the
             # stream twin already bills the prompt estimate). Tag it as an
@@ -7672,6 +8068,7 @@ async def _forward_responses_json(
             billing_fraction=offpeak.effective_for(model, off_base),
             billable_units=float(prompt_tokens + completion_tokens) if estimated else None,
             unit_kind="token_estimate" if estimated else None,
+            **model_routing.ledger_stamp(route, model),
         )
         # Gateway-side store: `store: true` means THIS gateway holds the output
         # items (the upstream store is disabled), which is what makes a later
@@ -7702,6 +8099,7 @@ async def _forward_responses_stream(
     off_base: float,
     release: Callable[[], None],
     ep_session: str | None = None,
+    route: model_routing.RouteDecision | None = None,
 ) -> Response:
     """One streaming Responses call: relay SSE bytes, settle once, breaker.
 
@@ -7709,6 +8107,11 @@ async def _forward_responses_stream(
     that fires on completion, upstream failure AND client disconnect. Usage
     comes from the terminal response.completed event; an incomplete stream
     settles on the pre-call estimate so the row is never silently free.
+
+    Breaker reporting (audit RESP-11): only endpoint-owned failures (5xx / 408
+    / 429 / model-attributable 4xx) reach pool.report; caller-shape 4xx still
+    relays untouched and settles its error row. The /responses 404 self-heal
+    branch stays first.
     """
     attempt = 0
     cur_ep = ep
@@ -7727,7 +8130,17 @@ async def _forward_responses_stream(
             # A transport failure proves the pin cannot serve: drop it so the
             # next turn re-picks instead of retrying a dead endpoint first.
             await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
-            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            await settle(
+                key.id,
+                model,
+                "responses",
+                0,
+                0,
+                "error",
+                latency,
+                request_id,
+                **model_routing.ledger_stamp(route, model),
+            )
             _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
             nxt = next((e for e in pool.healthy() if e.id != cur_ep.id), None) if attempt < 2 else None
             if nxt is None:
@@ -7741,10 +8154,20 @@ async def _forward_responses_stream(
             latency = _latency_ms(started)
             if resp.status_code == 404:
                 _responses_self_heal_served_id(cur_ep, headers)
-            else:
+            elif _is_breaker_failure(resp.status_code, raw, model):
                 await pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
                 await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
-            await settle(key.id, model, "responses", 0, 0, "error", latency, request_id)
+            await settle(
+                key.id,
+                model,
+                "responses",
+                0,
+                0,
+                "error",
+                latency,
+                request_id,
+                **model_routing.ledger_stamp(route, model),
+            )
             _log_request(key.key_prefix, model, cur_ep, "error", latency, request_id)
             # No generator will ever run for an error body: the slot is ours.
             release()
@@ -7752,13 +8175,13 @@ async def _forward_responses_stream(
                 content=raw,
                 status_code=resp.status_code,
                 media_type=resp.headers.get("content-type", "application/json"),
-                headers=_responses_out_headers(headers, request_id, gate, model, cur_ep.id, off_base),
+                headers=_responses_out_headers(headers, request_id, gate, model, cur_ep.id, off_base, route=route),
             )
         break
 
     parser = _ResponsesSseUsage()
     served_ep = cur_ep
-    out_headers = _responses_out_headers(headers, request_id, gate, model, served_ep.id, off_base)
+    out_headers = _responses_out_headers(headers, request_id, gate, model, served_ep.id, off_base, route=route)
     out_headers.setdefault("Cache-Control", "no-cache")
     breaker_ok: bool | None = None
     body_started = False
@@ -7815,6 +8238,7 @@ async def _forward_responses_stream(
                 request_id,
                 cached_tokens=cached_tokens,
                 billing_fraction=offpeak.effective_for(model, off_base),
+                **model_routing.ledger_stamp(route, model),
             )
             _log_request(key.key_prefix, model, served_ep, status, latency, request_id)
 
@@ -7924,18 +8348,36 @@ async def responses_passthrough(
     registered = registered_models | group_names
 
     # --- complexity routing: the `routing` / `routing__X` pseudo-models -----
-    # (Slice C, 2026-12-04.) The names most clients reach for: the router picks
-    # the cheapest ladder model the request actually fits, capped by the
-    # ceiling. resolve_routed_model is the SAME resolver the chat path uses, so
-    # the ladder, the ACL, the availability walk, the sticky floor and the cost
-    # preference behave identically on both routes.
+    # (Slice C, 2026-12-04; governance parity RESP-10, 2026-12-15.) The names
+    # most clients reach for: the router picks the cheapest ladder model the
+    # request actually fits, capped by the ceiling. resolve_routed_model is the
+    # SAME resolver the chat path uses, AND it gets the same inputs the chat
+    # route feeds it: operator allowlist (routable_models), budget capacity +
+    # context gating in the availability predicate, the key's offered agents as
+    # extra candidates, and the route_default_model promotion of `auto`.
     #
     # The scorer (and the decision model, when one is configured) reads a chat
     # `messages` list, so the item array is scored through its role-bearing view
-    # - the same view the pins and the canonical capture use. The decision-model
-    # seam is not wired here: the heuristics are the shipped behaviour
-    # (decision_mode defaults to off) and the seam is a separate, testable step.
-    if model_routing.detect_pseudo_model(model) is not None:
+    # - the same view the pins and the canonical capture use.
+    _route_ctx: model_routing.RouteDecision | None = None
+    _pseudo = model_routing.detect_pseudo_model(model)
+    _rdef = False
+    _routable_models: list[str] | None = None
+    # The policy/config read is only needed when this name COULD be routed:
+    # an explicit pseudo-model always, and `auto` only when the operator armed
+    # route_default_model. A direct model name pays nothing.
+    if _pseudo is not None or model == model_routing.DEFAULT_ALIAS:
+        try:
+            from ..core import routing_config as _rc_early
+
+            _routing_cfg = await _rc_early.get_config()
+            _rdef = bool(_routing_cfg.get("route_default_model"))
+            _allow = _routing_cfg.get("allowed_models")
+            _routable_models = [str(m) for m in _allow] if isinstance(_allow, list) and _allow else None
+        except Exception:
+            _rdef = False
+            _routable_models = None
+    if model_routing.is_routable_name(model, _rdef):
         from ..core import routing_config as _rc
 
         _rw_policy = await _rc.decision_settings()
@@ -7943,12 +8385,28 @@ async def responses_passthrough(
         _rw_cost = (
             _rw_header if _rw_header in model_routing.COST_WEIGHTS else str(_rw_policy.get("cost_weight") or "none")
         )
+        _route_msgs = _responses_messages(body)
         _route_body: dict[str, Any] = {
             "model": model,
-            "messages": _responses_messages(body),
+            "messages": _route_msgs,
             "max_tokens": body.get("max_output_tokens"),
         }
+        # A chat-shaped body for the context gate: context_window's estimator
+        # reads `messages` + `tools`, and the Responses body carries its text
+        # as `input` — passing the raw body would gate on tool schemas alone.
+        _route_gate_body: dict[str, Any] = {**body, "messages": _route_msgs}
         _pseudo_name = model
+        # AGENT CANDIDATES (chat parity, 2026-11-08): per-key offered agents
+        # join the routing window as hard targets. Only fetched when routing is
+        # armed, and a registry fault degrades to no agent candidates (fail-open).
+        _routing_agents: list[Any] = []
+        if settings.routing_agents_enabled:
+            try:
+                _routing_agents = [a for a in await agents_mod.for_key(key.id) if a.offered]
+            except Exception:
+                log.warning("responses: routing agent candidates unavailable (fail-open)", exc_info=True)
+                _routing_agents = []
+        _agent_map = {a.name: a for a in _routing_agents}
         # --- the decision-model seam (2026-12-04) -------------------------
         # The SAME seam the chat path uses: when decision_mode is shadow or
         # active and a decision model is configured, the model chooses the
@@ -7969,7 +8427,7 @@ async def responses_passthrough(
             _caller = _decision_caller(
                 _rw_policy["model"],
                 _rw_policy,
-                agents=None,
+                agents=_routing_agents,
                 key_id=key.id,
                 request_id=request_id,
             )
@@ -8009,22 +8467,42 @@ async def responses_passthrough(
                 _decide_fn = _decide
         try:
             _route_order = await profile_order_for_key(key.id)
+            if _route_order:
+                # CHAT-ONLY ladder, same filter as the chat route: the profile
+                # ordering is an ACL as well as a ladder and may carry
+                # embedding/reranker pools the router must never pick.
+                _route_order = [m for m in _route_order if serves_chat(m) or _group_by_name(m) is not None]
             if not _route_order:
                 _route_order = await model_routing.global_ladder()
+            # Budget capacity for THIS key, fetched once per routing request
+            # (fail-open, same contract as chat): a model this key cannot afford
+            # right now must never be offered to the router.
+            _capacity: dict[str, dict] = {}
+            try:
+                from ..core import budgets as _budgets
+
+                _capacity = await _budgets.model_capacity(key.id, sorted(registered_models), est_tokens)
+            except Exception as exc:
+                log.warning("responses: routing capacity lookup failed (fail-open): %s", exc)
+                _capacity = {}
+            _available = _routing_available(key, _capacity, agents=_agent_map)
+            _available = _context_gated(_available, _route_gate_body, agents=_agent_map)
             model, _route_ctx = await model_routing.resolve_routed_model(
                 key,
                 _route_body,
                 model,
-                registered,
+                registered_models | group_names | set(_agent_map),
                 key.allowed_models,
                 _route_order,
-                available=_routing_available(key),
+                available=_available,
                 decide=_decide_fn,
                 sticky_floor=_sticky_floor,
                 sticky_write=_sticky_write,
-                route_default=False,
+                route_default=_rdef,
+                routable_models=_routable_models,
                 incumbent=_incumbent,
                 switch_margin=float(_rw_policy.get("switch_margin") or 0.0),
+                extra_candidates=[a.name for a in _routing_agents] or None,
                 cost_weight=_rw_cost,
             )
         except model_routing.RoutingRefused as refused:
@@ -8032,10 +8510,14 @@ async def responses_passthrough(
         except Exception as exc:
             # The router's contract: a routing fault must never fail a request
             # it can serve another way. A NAMED ceiling degrades to that model;
-            # a bare `routing` has nothing to fall back to and answers 503.
+            # `auto` (route_default) degrades to its legacy cascade; a bare
+            # `routing` has nothing to fall back to and answers 503.
             log.warning("responses: routing engagement failed (%s)", exc)
+            _route_ctx = None
             if _pseudo_name.startswith(model_routing.PSEUDO_PREFIX):
                 model = _pseudo_name[len(model_routing.PSEUDO_PREFIX) :]
+            elif _pseudo_name == model_routing.DEFAULT_ALIAS:
+                model = requested_model
             else:
                 raise fastapi.HTTPException(503, "model routing is unavailable for this request") from None
         # The routed model is what will serve, so the "was the name rewritten"
@@ -8121,6 +8603,19 @@ async def responses_passthrough(
     # an agent's target model or a group's members (the group bridge below
     # grants the GROUP name when the key's ACL names a member).
     _resolve_allowed = key.allowed_models
+    if _routable_models and model_routing.detect_pseudo_model(model) is not None:
+        # CORE-7 route-level closure (audit 2026-12-15, cross-validation): a
+        # routing pseudo-model that DEGRADED to this alias walk must still be
+        # bounded by the operator's routing allowlist, or the walk serves the
+        # unticked ladder head the router just refused to pick.
+        _routing_cascade_allowed = _degraded_routing_allowed(key.allowed_models, _routable_models, registered)
+        if _routing_cascade_allowed is not None:
+            if not _routing_cascade_allowed:
+                raise fastapi.HTTPException(
+                    503,
+                    detail={"error": "no allowlisted model is available for routing"},
+                )
+            _resolve_allowed = _routing_cascade_allowed
     if (
         model in group_names
         and key.allowed_models
@@ -8140,6 +8635,14 @@ async def responses_passthrough(
             _detail,
         )
     model = resolution.model
+    # Deferred stickiness commit (chat parity): the router picks before
+    # admission, so the floor is written only now with the model the gates
+    # actually settled on. Fail-open - a sticky fault must never fail a request.
+    if _route_ctx is not None and _route_ctx.sticky_finish is not None:
+        try:
+            _route_ctx.sticky_finish(model)
+        except Exception:
+            log.warning("responses: routing deferred sticky commit failed - floor not persisted", exc_info=True)
 
     # (4) GROUP -> serving member: the conversation's pin when it still
     # qualifies, else a load-weighted pick over the members this key may use.
@@ -8277,6 +8780,26 @@ async def responses_passthrough(
             },
         )
 
+    # --- relay preflight, BEFORE admission (cross-validation follow-up) -----
+    # Chat parity: the deterministic "no MCP grants" / "no tools available"
+    # 400s are decidable from the key alone, so they must fire BEFORE the
+    # gates. They used to run inside _responses_relay_turn AFTER _run_gates,
+    # leaving a TPM charge and concurrency slot behind for a request that
+    # never reached a model. The resolved grants + catalog ride into the relay
+    # turn so the catalog is not fetched twice.
+    _relay_pre: tuple[set[tuple[str, str]], list[dict[str, Any]], set[tuple[str, str]]] | None = None
+    if relay_requested:
+        from ..mcpf.federation import load_denies as _pre_load_denies
+        from ..mcpf.federation import load_grants as _pre_load_grants
+
+        _pre_grants = await _pre_load_grants(key.id) - await _pre_load_denies(key.id)
+        if not _pre_grants:
+            raise fastapi.HTTPException(400, "tool execution requested but this key has no MCP grants")
+        _pre_catalog, _pre_effective = await _relay_catalog(key, _pre_grants, None)
+        if not _pre_catalog:
+            raise fastapi.HTTPException(400, "tool execution requested but no MCP tools are available for this key")
+        _relay_pre = (_pre_grants, _pre_catalog, _pre_effective)
+
     # --- exact-match response cache (Slice A) ------------------------------
     # BEFORE admission, so a hit costs no budget and no rate-window token: the
     # point is that a repeated deterministic request skips the model entirely.
@@ -8298,6 +8821,67 @@ async def responses_passthrough(
         _metrics.RESPONSE_CACHE.labels(mode=_cache_mode, result="hit" if _cached is not None else "miss").inc()
         if _cache_mode == "active" and _cached is not None:
             _hit_latency = _latency_ms(started)
+            _hit_body: bytes = _cached
+            _hit_headers: dict[str, str] = {
+                "X-Request-ID": request_id,
+                "X-Cache": "HIT",
+                "X-PCAI-Served-Model": model,
+            }
+            # POST-CALL GUARDRAILS ON A HIT (audit RESP-8, mirroring the chat
+            # hit path): the cached bytes were judged by whatever post_call set
+            # was attached when they were STORED, so a guardrail added since
+            # then never saw the answer and a masked answer could replay
+            # unmasked. Re-running the CURRENT set costs one policy evaluation
+            # and makes a hit behave exactly like a fresh serve on the policy
+            # axis - no cache invalidation to get wrong.
+            _hit_blocked = ""
+            if guardrail_post:
+                _hit_json: Any = None
+                try:
+                    _hit_json = json.loads(_cached)
+                except (TypeError, ValueError):
+                    _hit_json = None
+                if isinstance(_hit_json, dict):
+                    _hit_events: list[dict[str, Any]] = []
+                    try:
+                        _hit_json, _hit_events, _hit_blocked = await _responses_post_guard(_hit_json, guardrail_post)
+                    except Exception as exc:
+                        # fail-open with visibility (the forward path's posture)
+                        log.warning("guardrails: post_call evaluation on responses cache hit failed: %s", exc)
+                        _hit_events, _hit_blocked = [], ""
+                    if not _hit_blocked:
+                        _masked_by = sorted({e["guardrail"] for e in _hit_events if e.get("action") == "masked"})
+                        if _masked_by:
+                            _hit_headers["X-PCAI-Guardrail-Modified"] = ",".join(_masked_by)
+                            _hit_body = json.dumps(_hit_json).encode()
+            if _hit_blocked:
+                await settle(
+                    key.id,
+                    model,
+                    "responses",
+                    est_tokens,
+                    0,
+                    "guardrail_blocked",
+                    _hit_latency,
+                    request_id,
+                    cached_tokens=est_tokens,
+                )
+                _log_request(key.key_prefix, model, None, "guardrail_blocked", _hit_latency, request_id)
+                return Response(
+                    content=json.dumps(
+                        {
+                            "error": {
+                                "message": _hit_blocked,
+                                "type": "guardrail_blocked",
+                                "param": "",
+                                "code": "guardrail_blocked",
+                            }
+                        }
+                    ).encode(),
+                    status_code=400,
+                    media_type="application/json",
+                    headers={"X-Request-ID": request_id},
+                )
             # `cache_hit` rows are served from OUR store (no upstream spend), so
             # they bill zero - the same posture the chat path's hits take.
             await settle(
@@ -8313,36 +8897,10 @@ async def responses_passthrough(
             )
             _log_request(key.key_prefix, model, None, "cache_hit", _hit_latency, request_id)
             return Response(
-                content=_cached,
+                content=_hit_body,
                 media_type="application/json",
-                headers={
-                    "X-Request-ID": request_id,
-                    "X-Cache": "HIT",
-                    "X-PCAI-Served-Model": model,
-                },
+                headers=_hit_headers,
             )
-
-    # --- canonical conversation capture (Slice C) --------------------------
-    # INPUT-only, exactly like the chat path's plain-path capture: the stored
-    # row converges on the client's next full-history turn, so there is no
-    # response-side coupling and no streaming/guardrail interference. The
-    # Responses item array is captured through its chat view (role items only),
-    # which is what the distiller already reads back (it renders input_text /
-    # output_text parts). Fire-and-forget: the store is bookkeeping, never a
-    # rewrite, and a capture fault must never affect the request.
-    if settings.canonical_conversations and _msgs:
-        try:
-            _cap_task = asyncio.create_task(
-                _capture_chat_canonical(
-                    key,
-                    {"messages": _msgs},
-                    request.headers.get("x-pcai-conversation", ""),
-                    request.headers,
-                )
-            )
-            _cap_task.add_done_callback(lambda t: t.cancelled() or t.exception())
-        except Exception:
-            log.warning("canonical: responses capture could not be scheduled", exc_info=True)
 
     gate = await _run_gates(key, model, est_tokens, "responses", request_id, started)
     # The concurrency slot is released ONCE. Non-streaming: after the call.
@@ -8352,6 +8910,47 @@ async def responses_passthrough(
     # release_slot contract). A failure BEFORE the StreamingResponse exists
     # releases here.
     release = _once(lambda: _release_in_flight(key.id))
+    # --- canonical conversation capture (Slice C, audit RESP-6) -------------
+    # INPUT-only, exactly like the chat path's plain-path capture: the stored
+    # row converges on the client's next full-history turn, so there is no
+    # response-side coupling and no streaming/guardrail interference. The
+    # Responses item array is captured through its chat view (role items only),
+    # which is what the distiller already reads back.
+    #
+    # SCHEDULED HERE, AFTER ADMISSION (audit RESP-6, mirroring the chat path's
+    # P2-30 fix): pre-fix this ran BEFORE _run_gates and without the shared
+    # task bound, so every refused request (429/503) still paid a canonical
+    # SELECT+UPSERT and spawned unbounded detached writers. Relay requests own
+    # their persistence and skip it. Strong ref via the module set; the done
+    # callback discards it.
+    try:
+        if (
+            not relay_requested
+            and settings.canonical_conversations
+            and _msgs
+            and len(_capture_tasks) < _CAPTURE_TASKS_MAX
+        ):
+            _hdr = request.headers.get("x-pcai-conversation", "")
+            _cap_task = asyncio.create_task(_capture_chat_canonical(key, {"messages": _msgs}, _hdr, request.headers))
+            _capture_tasks.add(_cap_task)
+            _cap_task.add_done_callback(_capture_tasks.discard)
+    except Exception:
+        log.warning("canonical: responses capture could not be scheduled", exc_info=True)
+    # --- agent system prompt (audit P1-5) -----------------------------------
+    # Both the relay and plain paths must apply the resolved agent's system
+    # prompt. Responses carries system instructions in `instructions`; the
+    # client's framing stays first and the agent's role text follows (chat's
+    # with_system_prefix ordering) on a COPY of the body — after the canonical
+    # capture above, so gateway-authored prose never enters the conversation of
+    # record. The relay loop and both forwarders read this body.
+    if agent is not None and agent.system_prompt:
+        _existing_instructions = body.get("instructions")
+        _agent_prompt = (
+            f"{_existing_instructions}\n\n{agent.system_prompt}"
+            if isinstance(_existing_instructions, str) and _existing_instructions
+            else agent.system_prompt
+        )
+        body = {**body, "instructions": _agent_prompt}
     # --- session affinity (Slice A) ---------------------------------------
     # Prefer the conversation's pinned ENDPOINT so its prefix keeps hitting the
     # same server's KV cache. Routing STATE, never policy: pick() validates the
@@ -8397,6 +8996,11 @@ async def responses_passthrough(
                 gate=gate,
                 off_base=off_base,
                 ep_session=ep_session,
+                agent=agent,
+                guardrail_post=guardrail_post,
+                route=_route_ctx,
+                est_prompt=est_prompt,
+                relay_pre=_relay_pre,
             )
         finally:
             release()
@@ -8415,6 +9019,7 @@ async def responses_passthrough(
                 off_base,
                 release,
                 ep_session=ep_session,
+                route=_route_ctx,
             )
         except BaseException:
             release()
@@ -8434,6 +9039,7 @@ async def responses_passthrough(
             cache_hash=_cache_hash,
             ep_session=ep_session,
             guardrail_post=guardrail_post,
+            route=_route_ctx,
         )
     finally:
         release()

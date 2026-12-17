@@ -54,6 +54,12 @@ DEFAULT_POLL_WAIT_S = 25.0
 # Result payload bound (bytes) — mirrors the conversation message cap
 # philosophy: a tool result bigger than this is abuse, not data.
 MAX_RESULT_BYTES = 1024 * 1024
+# Slack over the payload cap for the JSON envelope (dispatch_id, ok, keys,
+# escaping) so a payload at the cap still fits the bounded read. Audit
+# 2026-12-15 RESP-13: /v1/dispatch/result used to buffer+parse up to the 32 MiB
+# global body cap and only then enforce the 1 MiB payload limit.
+RESULT_ENVELOPE_SLACK_BYTES = 64 * 1024
+MAX_RESULT_BODY_BYTES = MAX_RESULT_BYTES + RESULT_ENVELOPE_SLACK_BYTES
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -72,6 +78,42 @@ async def _json_body(request: Request) -> dict[str, Any] | JSONResponse:
         return _error(exc.status_code, exc.detail)
     except Exception:
         return _error(400, "request body must be valid JSON")
+    if not isinstance(body, dict):
+        return _error(400, "body must be a JSON object")
+    return body
+
+
+async def _result_body(request: Request) -> dict[str, Any] | JSONResponse:
+    """Bounded body read + parse for /v1/dispatch/result (audit RESP-13).
+
+    The 1 MiB result cap used to be checked ONLY after _json_body had buffered
+    and parsed up to the 32 MiB global cap, then re-serialised the payload to
+    measure it. This route has a much smaller budget, so read the stream into a
+    hard MAX_RESULT_BODY_BYTES accumulator instead:
+      * a declared Content-Length above the cap 413s before ANY byte is read;
+      * a chunked body stops being consumed the moment the accumulator passes
+        the cap (never up to 32 MiB);
+      * the error shapes match the shared _json_body wrapper (400 invalid JSON,
+        400 body must be a JSON object, 413 too large) so existing clients and
+        tests keep the same contract.
+    """
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            declared = int(raw_len)
+        except ValueError:
+            return _error(400, "invalid content-length")
+        if declared < 0 or declared > MAX_RESULT_BODY_BYTES:
+            return _error(413, f"result body exceeds {MAX_RESULT_BYTES} bytes")
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > MAX_RESULT_BODY_BYTES:
+            return _error(413, f"result body exceeds {MAX_RESULT_BYTES} bytes")
+    try:
+        body = json.loads(bytes(buf))
+    except (ValueError, UnicodeDecodeError):
+        return _error(400, "request body is not valid JSON")
     if not isinstance(body, dict):
         return _error(400, "body must be a JSON object")
     return body
@@ -179,15 +221,9 @@ async def result(request: Request, key: Any = fastapi.Depends(require_scope("pro
     error content so it can self-correct."""
     if (resp := _flag_guard()) is not None:
         return resp
-    body = await _json_body(request)  # type: ignore[arg-type]
+    body = await _result_body(request)  # type: ignore[arg-type]
     if isinstance(body, JSONResponse):
         return body
-    raw_len = request.headers.get("content-length")
-    try:
-        if raw_len and int(raw_len) > MAX_RESULT_BYTES:
-            return _error(413, f"result body exceeds {MAX_RESULT_BYTES} bytes")
-    except ValueError:
-        return _error(400, "invalid content-length")
     dispatch_id = body.get("dispatch_id")
     if not isinstance(dispatch_id, str) or not dispatch_id:
         return _error(400, "dispatch_id is required")
@@ -200,7 +236,12 @@ async def result(request: Request, key: Any = fastapi.Depends(require_scope("pro
     if payload is not None and not isinstance(payload, (str, int, float, bool, list, dict)):
         return _error(400, "content must be JSON")
     try:
-        size = len(json.dumps(payload, default=str).encode())
+        # json.dumps defaults to ensure_ascii=True, so the encoded form is pure
+        # ASCII and len(str) IS its byte length: no second full .encode() copy
+        # of a payload that was just parsed from the bounded body (audit
+        # RESP-13). The check itself is kept for the escaping-expansion cases
+        # (e.g. raw UTF-8 input that re-serialises larger than its wire size).
+        size = len(json.dumps(payload, default=str))
     except (TypeError, ValueError):
         return _error(400, "content is not JSON-serializable")
     if size > MAX_RESULT_BYTES:

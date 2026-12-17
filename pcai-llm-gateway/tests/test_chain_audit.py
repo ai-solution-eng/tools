@@ -309,7 +309,10 @@ async def test_admin_audit_insert_carries_the_chain(monkeypatch):
     assert len(args) == 11
     # args[6] is the redacted JSON; args[9] its digest; args[10] the chain tail
     assert "should-be-redacted" not in str(args[6])
-    assert args[9] == hashlib.sha256(str(args[6]).encode()).hexdigest()
+    # CORE-4 (audit 2026-12-15): the digest is the v2 canonical form
+    # (sorted keys, compact JSON) over the redacted payload, so the verifier
+    # can recompute it from the JSONB column.
+    assert args[9] == "v2:" + hashlib.sha256(str(args[6]).encode()).hexdigest()
     assert str(args[10]).startswith("|")
     expected_fields = canonical([7, "svc", "admin-key", "key.create", "key", "abc", args[9], "req-9", "10.0.0.1"])
     assert args[10] == "|" + expected_fields

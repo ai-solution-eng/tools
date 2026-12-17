@@ -5,12 +5,14 @@ description: Use when changing GPU serving config (mem-fraction, KV cache dtype,
 
 # GPU serving change
 
-Applies to **any** model on any GPU fleet; the reference deployment's values (H200 fleet) are fenced at the end.
+Applies to **any** model on any GPU fleet. Current-fleet values (live 2026-12-17) are under "Current fleet";
+the GLM-5.3-Flash/DFLASH worked example, boot ledger, node runbooks and GLM-era roadmap are in `reference.md`
+— **historical** (pre-Inkling, pre-1214): policy and arithmetic carry, literals do not.
 
 ## THE KERNEL RULE — read before touching any backend/dtype flag
 
-**dtype/backend constraints follow the KERNEL, not the GPU.** A recipe validated on one accelerator
-family is not evidence for another.
+**dtype/backend constraints follow the KERNEL, not the GPU.** A recipe validated on one accelerator family is not
+evidence for another.
 
 | Backend | Kernel family / silicon | On Hopper (SM90, e.g. H200) |
 |---|---|---|
@@ -18,124 +20,73 @@ family is not evidence for another.
 | `fa3` | Hopper | **use this** (SGLang does end-to-end FP8 attention on SM90 with fa3) |
 | `triton` | fallback | if `fa3` rejects the draft pattern; `flashinfer` after that |
 
-A model card that said **`fa4`** was a Blackwell recipe (same trap as the GB300-only `deep_gemm`
-recipe); on Hopper the value is `--speculative-draft-attention-backend fa3`. Before pasting any
-backend/dtype value from a card, ask which kernel family validated it.
+A model card that said **`fa4`** was a Blackwell recipe (same trap as the GB300-only `deep_gemm` recipe); on Hopper
+the value is `--speculative-draft-attention-backend fa3`. Before pasting any backend/dtype value from a card, ask
+which kernel family validated it.
 
 ## Serving is arithmetic, not vibes
 
 - Every image is **digest-pinned**; every boot has a recorded **memory ledger**; **every OOM is root-caused** — "it
-  OOM'd" is not a finding, and a retry without a cause is a coin flip.
+  OOM'd" is not a finding; a retry without a cause is a coin flip.
 - **A negative mem-usage line VOIDS the datapoint.** `Load weight end. mem usage=-8.91` means the planner sized pools
-  against a transient drain window from a dying predecessor — the boot is poisoned and its KV-pool numbers are
-  meaningless. Never cite them, or treat that boot as evidence for or against the config under test. Clean-boot tells
-  (reference model, 4×H200): `Load weight begin. avail mem=137.96` **and** `Load weight end. mem usage=+72.61`.
+  against a transient drain window from a dying predecessor — the boot is poisoned; never cite its KV-pool numbers.
+  Clean-boot tells (historical reference model, GLM-5.3-Flash/DFLASH, 4×H200): `Load weight begin. avail mem=137.96`
+  **and** `Load weight end. mem usage=+72.61`.
 - **"Ready-state free is a snapshot, not a floor — keep ≥5 GB."** The allocator reserves for every new shape
-  production throws (batch sizes, spec widths, prefill chunks); DeepGEMM workspaces are per-shape and fragmentation
-  accumulates. A boot reporting "13.51 GB available at ready" can sit at ~2 GiB/rank under load — headroom you saw
-  once is not headroom you have.
-- **Graph memory scales super-linearly.** Verify/draft graphs for the sparse bs tail (e.g. 49→128) are large forwards:
-  treat growth as ~linear in the **SUM of captured batch sizes**, not the count of sizes — an estimate built from "how
-  many sizes" is optimistic by construction.
-- **Measure before deciding.** Benchmarks drive the calls (5.2-vs-5.3 tallies, TTFT recalibration, the SPEC=OFF rule)
-  — and a measurement tool was wrong once: its KV model was corrected only after the operator challenged it. If a
-  measurement contradicts your model, suspect the model. Reference derivation: mamba-slot concurrency 94 → 96 slots
-  via mem-fraction 0.865.
+  production throws; DeepGEMM workspaces are per-shape and fragmentation accumulates. "13.51 GB available at ready"
+  can sit at ~2 GiB/rank under load.
+- **Graph memory scales super-linearly.** Treat growth as ~linear in the **SUM of captured batch sizes**, not the
+  count of sizes. **Measure before deciding** — a measurement tool was wrong once: its KV model was corrected only
+  after the operator challenged it. If a measurement contradicts your model, suspect the model.
 
 ## mem-fraction is a RESERVE, not a usage target
 
 On a hybrid-pool planner: `leftover_after_pools ≈ (1 − mem_fraction) × 139.81 GB`
-(`available_bytes = fraction×TOTAL − static_usage`). The intuition is inverted — **lowering**
-mem-fraction *frees* boot headroom for graphs and autotune transients.
+(`available_bytes = fraction×TOTAL − static_usage`). The intuition is inverted — **lowering** mem-fraction *frees*
+boot headroom for graphs and autotune transients. Historical reference ladder (GLM-5.3-Flash/DFLASH, 4×H200):
+`0.85 / 256` died in warmup autotune; `0.80` and `0.75` died in decode capture (18.34 GiB in graph pools); `0.70` was
+**Ready**, 17.5 GB/GPU headroom, KV full pool 8.74M tokens. Boot ledger to budget against: weights+engram+draft
+74.7 GB/rank; eager warmup+tuners ≈11.2; verify graph pools 18.34 GiB (deterministic); decode graph pools ≈6–12;
+boot runtime ≈36–42 GB.
 
-| mem-fraction / cap (reference model, 4×H200) | Outcome |
-|---|---|
-| 0.85 / 256 | died in warmup autotune (transient gathers 3–6 GiB) |
-| 0.80 / 128 | died in decode capture (wanted 2.81, 0.68 free; 18.34 GiB in graph pools) |
-| 0.75 / 128 | died in decode capture (5.63 wanted / 4.64 free) |
-| 0.70 / 128 | **Ready**, 17.5 GB/GPU headroom, KV full pool 8.74M tokens |
+## Current fleet — what the live serves actually run (verified 2026-12-17)
 
-Boot ledger to budget against: weights+engram+draft 74.7 GB/rank; eager warmup+tuners ≈11.2; verify
-graph pools 18.34 GiB (deterministic); decode graph pools ≈6–12; boot runtime ≈36–42 GB.
-
-## Worked example — a model-specific config (any model; evidence, not a default)
-
-- **BF16 KV is forced, not a compromise.** SGLang's `--kv-cache-dtype` is **global across the target's hybrid
-  layers**, and the **11 TileLang-DSA layers** force the whole pool to bf16. Cheap anyway: 34/45 text layers are KDA
-  linear-attention (no full KV), and the 11 DSA layers are MLA-compressed (`kv_lora_rank 512`) + topk-2048 sparse.
-  `(tilelang-DSA, fp8-KV)` is **invalid on H200**; `(fa3, fp8-KV)` is valid, and the TRT-LLM DSA FP8-KV path (~1.8×
-  KV) is Blackwell-only.
-- **Draft KV fp8 is optional sugar.** The draft has no DSA layers, so `--speculative-draft-kv-cache-dtype fp8_e4m3` is
-  only a ~10 KiB/token pool-halving nicety — **drop it at first friction**. Flags: `--speculative-algorithm DFLASH`,
-  `--speculative-draft-model-path <repo-id>`, `--speculative-dflash-block-size 8` (alias of
-  `--speculative-num-draft-tokens`).
-- **The draft path must be the REPO-ID form** — with a hub cache + `HF_HUB_OFFLINE=1` the hub-cache layout resolves it
-  offline; a literal path under the cache root does **not** exist in that layout.
-- **mem-fraction 0.83 for the first draft boot** (draft ~2–3 GB + 8-token verify graphs); the base H200 recipe in the
-  serve script ships `--mem-fraction-static 0.82` — step, don't leap.
-- **The draft architecture may need a CUSTOM SGLang build.** The pinned image carried model support (PR
-  #36507) but **not** the hidden-state capture the draft needs (PR #36708); until you build from the
-  support branch, use the stock image's built-in **EAGLE MTP 5/1/6**.
-- **MoE runner must stay `triton`** on H100/H200 (keep `--speculative-moe-runner-backend triton` explicit).
-  `deep_gemm` is a dead end: num_groups=289 needs ~28 GiB scratch, and the JIT activation path asserts
-  `D // 8 >= num_experts` (512/8 = 64 < 289) at CUDA-graph capture. **Hard shape incompatibility — pre-compiling
-  and mem-fraction tuning cannot fix it.** Do not pass `--disable-shared-experts-fusion` (breaks model loading).
-- **MoE kernel config warning:** the boot log says `Using default MoE kernel config. Performance might be
-  sub-optimal!` for exactly the E=288/289, N=512 H200 shapes — bake tuned Triton MoE configs (the tuned-config dir is
-  an empty `.gitkeep` today; not baked yet).
-- **Never add `--speculative-adaptive` at 4×H200 / mem-fraction 0.85.** The controller re-captures per-step draft
-  graphs for `candidate_steps=[1,3,5,7]` and OOMs the ~14 GB dynamic arena at boot (`build_adaptive_runtime_state` →
-  `dsa_backend.py:1878` `torch.zeros()`, 1.49 GiB wanted with ~600 MiB free on every rank). Fixed graphs capture fine;
-  adaptive dies at "Built adaptive runtime state steps=1". The arena is ~9.3 GB across tiers {0,1,3,7}.
+- **DeepSeek-V4.1-Flash-1214** — `deepseek-v41-flash-offload-predictor-…`, `project-user-andrew-bydlon`, 4×H200,
+  request 800Gi / limit 950Gi, `lmsysorg/sglang@sha256:02dea624…`: `--model-path deepseek-ai/DeepSeek-V4.1-Flash-1214`,
+  `--served-model-name deepseek-v4.1-flash`, `--tp-size 4 --ep-size 4`, `--mem-fraction-static 0.8`, `--hicache-ratio 3`
+  (mooncake), **DSPARK** spec decode, `--engram-config {"placement":"cpu"}`,
+  `--preferred-sampling-params {"temperature":1.0,"top_p":1.0}`; ~75% memory plateau. Swapped in place 2026-12-14
+  (same architecture; `4530360b`).
+- **Qwen4-35B-A3B** — `qwen4-35b-a3b-fp8-predictor-…`, `project-user-andrew-bydlon`, 1 GPU, request 192Gi / limit
+  256Gi, `lmsysorg/sglang@sha256:a574b8c4…`: `Qwen/Qwen4-35B-A3B-FP8`, `--tp 1`, `--mem-fraction-static 0.85`,
+  `--hicache-ratio 3`, NEXTN spec (3 steps / 4 draft tokens). **Near its memory limit: flat 93.6–94.4% over 7 days
+  (94.10% at 2026-12-17 16:13Z)** — a legitimate plateau that permanently trips the 90% warning rung; see
+  **alert-sweep**.
+- **Inkling-2-Small** — `inkling-2-small-predictor-…`, `project-user-jeff-oxenberg`, 4 GPU, limit 835Gi,
+  `jeffoxenberg/sglang@sha256:18b17e6a…` (personal dev image): `thinkingmachines/inkling-2-small`, `--tp 4 --ep 4`,
+  DSPARK, `--hicache-ratio 4`, `--max-running-requests 32`, `--grammar-backend xgrammar`, `--tool-call-parser inkling2`
+  — **no `--enable-auto-tool-choice`** (`30638825`). ~38% memory.
+- **No longer served:** `GLM-5.3-Flash` (retired 2026-11-23, replaced by Inkling-2-Small), `DeepSeek-V4.1-Flash-1017`
+  (→ `-1214`, `4530360b`), `Qwen3.8-27B` (→ `Qwen4-35B-A3B` 2026-12-10, `82438505`, `363ae6b6`). Do not copy retired
+  literals to the new models.
 
 ## Change procedure
 
 1. **State the ledger first** — expected weights / pools / graphs / runtime, and the boot lines that confirm each. If
    you cannot, you are guessing.
-2. **One variable per boot.** Pin the image digest; change mem-fraction OR a kernel flag OR a pool ratio — not
-   several. **Drain-check before the new boot** (below).
-3. **Read the boot ledger, not the "Ready"** — a negative mem-usage line voids the run; drain, re-boot. **Load-test
-   the edge** at target concurrency, watch for `CUDACachingAllocator` warnings, record it.
+2. **One variable per boot.** Pin the image digest; change mem-fraction OR a kernel flag OR a pool ratio — not several.
+   **Drain-check before the new boot** (below).
+3. **Read the boot ledger, not the "Ready"** — a negative mem-usage line voids the run; drain, re-boot. **Load-test the
+   edge** at target concurrency, watch for `CUDACachingAllocator` warnings, record it.
 
-## Hardware ops
+## Hardware ops — drain-check mandate
 
-- **Drain-check mandate (3 incidents).** After ANY pod OOM/crash on shared GPUs, do a DCGM/`nvidia-smi` drain check
-  before the replacement boots — residue corrupts **both** scheduling and pool accounting. Teardown of a large pod can
-  take 4–14 min while the serving controller (KServe) restarts it ~1 min after death → collision crashloops.
-  Deterministic path: **scale to 0, confirm drain (~500 MB/GPU), then scale up.** Target only **your own** GPUs —
-  nodes are shared; other tenants occupy the rest. A boot whose "avail mem" is far below clean (e.g. 74 GB vs 138 GB)
-  is the teardown race: void the run; it is not a verdict on the config. The clean fix is a **drain-gate
-  initContainer** looping `nvidia-smi --query-gpu=memory.used` until max < 5000 MiB (60 iterations, then exit 1 to
-  fail loud) — no 503 window, unlike the `maxSurge: 0 / maxUnavailable: 1` KServe annotation (structural, costs a 503
-  per redeploy, **unverified** whether the platform's serving path preserves it).
-- **Stuck-PID escalation ladder** (node, root): (1) `kubectl delete pod` (no `--force`) → wait 30 s → `nvidia-smi`,
-  expect ~200–400 MiB baseline; (2) stuck Terminating → `crictl ps -a | grep <pod>` → `crictl rm -f <id>`; only
-  `--force --grace-period=0` past 2 min, and **always** follow with the nvidia-smi → kill → dmesg sequence; (3) orphan
-  PID (PPID=1 or dead containerd-shim) → `kill -9`; (4) **used MiB with NO process listed = context stuck in the
-  driver** → `dmesg -T | grep -iE 'nvrm|nvidia|xid'` — Xid 31 (context leaked) / 43 (GPU stopped, needs reset) / 79
-  (fell off bus) / 119 (GSP RPC timeout); for 31/43 `sudo systemctl restart containerd` then re-check; (5) still
-  pinned → stop kubelet+containerd → `sudo nvidia-smi -i <N> -c 3` per stuck GPU (reset needs zero processes) →
-  restart both; last resort reboot. **`nvidia-smi` may not be in the k8s exec allowlist** — run it on the node or in a
-  privileged debug pod.
-- **XID ladder.** `DCGM_FI_DEV_XID_ERRORS` is a **"last error" GAUGE — a latch, not an active fault.** (1) Read the
-  XID + `err_msg`; (2) check node uptime — a latch with no driver reset since is stale; (3) correlate the latch
-  timestamp against pod-restart series to find the triggering generation; (4) **four GPUs of a TP4 group latching
-  together is one process's fault propagating through the collective, not four silicon failures** — check row-remap
-  and ECC uncorrectables (zero = hardware healthy); (5) `dcgmi diag -r 3` to certify the node; (6) clear the latch at
-  a maintenance window (`nvidia-smi -r` needs those GPUs drained, or let the node reboot). **After the latch clears,
-  any fresh XID is a live fault** — correlate with serving logs at once.
-
-## K8s optimization roadmap (agreed order)
-
-1. **Pin a clean NVLink quad** via `NVIDIA_VISIBLE_DEVICES` UUIDs + **pod anti-affinity vs other tenants** (the 3+1
-   PCIe split came from co-scheduling two models on one 8-GPU node).
-2. **Tuned Triton MoE configs** (kills the default-config warning; the tuned-config dir is still an empty `.gitkeep` —
-   a live to-do, not baked).
-3. **Pre-warm KDA prefill kernels before Ready** — postStart curl with a ~2–4k-token request; serving-time Triton
-   compile stalls the first request ~5 s/rank.
-4. **`minReplicas=1`** — the 9.5-min cold boot on scale-to-zero is a user-visible outage.
-5. **Experiments** (one at a time): mem-fraction 0.87 text-only but 0.85 with video; chunked-prefill 16384;
-   `--enable-mixed-chunk`; NVLS/multimem allreduce (log tell `multimem all-gather disabled`).
+**After ANY pod OOM/crash on shared GPUs, do a DCGM/`nvidia-smi` drain check before the replacement boots** —
+residue corrupts **both** scheduling and pool accounting. Teardown can take 4–14 min while KServe restarts the pod
+~1 min after death → collision crashloops. Deterministic path: **scale to 0, confirm drain (~500 MB/GPU), then scale
+up**; target only **your own** GPUs (nodes are shared). A boot whose "avail mem" is far below clean (74 GB vs 138 GB)
+is the teardown race: void the run, it is not a verdict on the config. Drain-gate initContainer, stuck-PID and XID
+escalation ladders, and the `maxSurge: 0 / maxUnavailable: 1` caveat: `reference.md`.
 
 ## Gotchas
 
@@ -143,68 +94,60 @@ graph pools 18.34 GiB (deterministic); decode graph pools ≈6–12; boot runtim
   pod at ratio 4. Read `Allocating hierarchical KV cache host pool: <n> tokens, <G> GB` and tune from that line. A
   pool running 99.97% full with only 2/450 requests restoring from host means the ratio buys insurance you are not yet
   collecting — check before paying.
+- **SGLang 1.0 replaced the engram env var with an argv flag.** `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE` is deprecated;
+  the live 1214 serve passes `--engram-config {"placement":"cpu"}`. Still referenced in 20+ files (estimator, seed
+  catalogs, tests, `ModelDeploymentApproaches/sproket/`, `mooncake-g2/README.md`) — sweep it (`0ecd8874`). In a hand-run
+  shell single-quote the JSON (`--engram-config '{"placement":"cpu"}'`) or the shell strips the quotes into
+  `{placement:cpu}`; the seed-catalog argv list is already correct (`4530360b`).
+- **Inkling emits tool calls as plain text.** With no `--enable-auto-tool-choice` on its serve, Inkling-2-Small produces
+  tool-call-as-text in **0.29%** of messages (~50× fleet baseline; 17% of its answer-turns are silently dropped calls,
+  22% of sessions lose ≥1 turn; `30638825`, `2bb8af13`). For exec-heavy structured loops pin DeepSeek, not Inkling.
+- **V4.1-Flash-1214 ships no `generation_config.json`** (404 for both 1017 and 1214) **and `tokenizer_config.json` has
+  no `chat_template`** — point the engine at `chat_template.jinja` explicitly and verify on first boot what
+  `/get_server_info` resolved. There is no checkpoint sampling default; `--preferred-sampling-params` is the only place
+  temperature/top_p live (`4530360b`).
+- **Cold caches under a new model root.** `SGLANG_DG_CACHE_DIR` / `TRITON_CACHE_DIR` / `PYTORCH_KERNEL_CACHE_PATH` hang
+  off the model path, so a new checkpoint's first boot pays DeepGEMM/Triton JIT warmup. If 0.8 cannot boot cold, take
+  the 0.70 rung once (`4530360b`).
 - Deploying a serving change is a manifest change → `plan_apply` dry-run first, then apply bound to the plan sha (see
   **cluster-triage**); a stale image means **release-verify**.
 
 ## Launch-argument hygiene (PCAI / KServe)
 
-**Never quote JSON-valued args.** PCAI's serving path passes `--preferred-sampling-params` (and any other
-JSON-valued flag) through **unquoted** and **errors out if shell quotes are added**:
-
-```bash
-# CORRECT on PCAI
---preferred-sampling-params {"temperature":1.0,"top_p":0.95}
-
-# WRONG on PCAI - the quotes reach the arg and it is rejected
---preferred-sampling-params '{"temperature":1.0,"top_p":0.95}'
-```
-
-This is the opposite of a bare shell invocation, where quoting is required. If you are writing a **shell
-script** that is not PCAI-mediated, quote it there; if you are writing the **command pasted into the PCAI
-values editor**, leave it bare. Do not "fix" an unquoted JSON arg in a PCAI command - it is already correct.
-(Recurring operator correction: this has been flagged wrongly more than once.)
+**Never quote JSON-valued args in the PCAI values editor.** PCAI passes `--preferred-sampling-params` (and other
+JSON-valued flags) through **unquoted** and errors out if shell quotes are added — `--preferred-sampling-params
+{"temperature":1.0,"top_p":0.95}` is CORRECT; `'{"temperature":1.0,"top_p":0.95}'` is rejected. Opposite of a bare
+shell invocation: quote in a shell script, leave bare in the **command pasted into the PCAI values editor**; do not
+"fix" an unquoted JSON arg there (recurring operator correction). Same split for `--engram-config {"placement":"cpu"}`:
+bare in catalog/values argv, single-quoted when hand-run in a shell (`4530360b`).
 
 ## Verify the resolved config, never the intended one
 
-`/get_server_info` is the authority for what the engine actually runs (auto-resolved backends, pool sizes,
-parsed sampling params). Two habits:
+`/get_server_info` is the authority for what the engine actually runs. **Backends auto-resolve; do not pass them** —
+`attention_backend` / `moe_runner_backend` are selected from model + hardware + shape; SGLang and vLLM docs warn
+overriding them is the most common cause of a disappointing measurement. **`preferred_sampling_params` is only a
+DEFAULT**: any request that sends `top_p`/`temperature` wins; verify with the pod's `request.received` log line, which
+records the sampling params actually applied.
 
-- **Backends auto-resolve; do not pass them.** `attention_backend` and `moe_runner_backend` are selected from
-  model + hardware + shape. Both SGLang and vLLM docs warn that overriding them is the most common cause of a
-  disappointing measurement. Confirm them in `/get_server_info` / the boot log instead of pinning them.
-- **`preferred_sampling_params` is only a DEFAULT.** It fills in what the client omits; any request that sends
-  `top_p`/`temperature` explicitly wins. Verify with the pod's `request.received` log line, which records the
-  sampling params actually applied.
+## Sampling, effort and vendor docs
 
-## Sampling / effort: match the source you are comparing against
-
-Published benchmark numbers and "recommended serving" values are **not the same thing**, and the two can differ
-between a base checkpoint and its delta update. Check the specific card you are serving:
-
-- DeepSeek publishes `temperature=1.0, top_p=0.95` as the **evaluation** setting for V4.1-Flash; the
-  **-1017** delta card lists `top_p: 1.0` as its **serving** recommendation but does not restate an eval setting.
-  Reproducing scores needs 0.95; following the serving rec needs 1.0. State which you are doing.
-- **Thinking mode defaults differ by engine.** SGLang V4.1 leaves thinking OFF unless asked; vLLM V4.1 turns
-  thinking ON at effort 50 when both keys are unset. A small `max_tokens` then returns empty `content` with
-  `finish_reason=length` - that is the budget spent on the trace, **not** a broken model.
-- **Effort alias values are engine-specific.** SGLang/DeepSeek's encoder maps `low/high/max` -> 50/75/100; vLLM
-  maps `low/high/xhigh/max` -> 25/50/75/100. A request tuned at `high` on one runs at a different budget on the
-  other - pass an integer when parity matters. The numeric 1-100 budget is reachable only via
-  `chat_template_kwargs`, not the top-level field.
-
-## Cross-check against the native engine docs
-
-Before finalizing any serve command, diff it against the vendor's own page for that engine and checkpoint -
-SGLang cookbook (`docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx` at the **matching release tag**, not
-`main`) and vLLM recipes (`recipes.vllm.ai/deepseek-ai/DeepSeek-V4.1-Flash`). Recipes are hardware-specific:
-the cookbook's H200 cell is 8xH200 TP8/EP8, so its `--cuda-graph-max-bs-decode 64` and TP/EP values do **not**
-transfer to a 4xH200 TP4/EP4 box. Take the *rules*, not the literals.
+DeepSeek publishes `temperature=1.0, top_p=0.95` as the **evaluation** setting for V4.1-Flash; the **-1017** and
+**-1214** cards list `top_p: 1.0` as the **serving** recommendation, and the live 1214 serve sends
+`{"temperature":1.0,"top_p":1.0}` (the 1214 card also contradicts the repo's `inference/README.md` `--temperature 0.6`;
+`4530360b`). Reproducing scores needs 0.95; serving rec needs 1.0 — state which you are doing. Thinking-mode defaults
+and effort aliases differ by engine (SGLang vs vLLM; `low/high/max` -> 50/75/100 vs `low/high/xhigh/max` ->
+25/50/75/100; numeric 1-100 only via `chat_template_kwargs`), and vendor recipes are hardware-specific (the SGLang
+cookbook's H200 cell is 8xH200 TP8/EP8, not 4xH200 TP4/EP4 — take the *rules*, not the literals): `reference.md`.
 
 ## Deployment values to resolve locally
 
-- Fleet: 4×H200 nodes `scs04` / `scs05`; two models co-scheduled on an 8-GPU node. Models: `GLM-5.3-Flash` (served
-  target) + its `DFlash2` draft; `DeepSeek-V4.1-Flash`.
-- Serve script of record: `ModelDeploymentApproaches/glm-5.3-flash/glm53-flash-serve.sh`; pinned image
-  `lmsysorg/sglang:glm-5.3-flash`; draft repo-id `incoai/GLM-5.3-Flash-DFlash2`; hub cache
-  `HUGGINGFACE_HUB_CACHE=/mnt/models` + `HF_HUB_OFFLINE=1`; support branch `xinyuan/glm-5.3-flash-support`.
-- Tuned-MoE-config dir `dflash-video/moe_configs/`; node ops runbook `glm-sglang-serving/gpu-operations.md`.
+- Fleet: 4×H200 nodes `scs04` / `scs05`; two models co-scheduled on an 8-GPU node.
+- **Roster (live 2026-12-17):** DeepSeek-V4.1-Flash-1214 + Qwen4-35B-A3B in `project-user-andrew-bydlon`;
+  Inkling-2-Small in `project-user-jeff-oxenberg`. Re-derive each serve script/image/draft/cache from its live
+  Deployment — do not copy literals across models.
+- **Historical (GLM-5.3-Flash/DFLASH, pre-Inkling/pre-1214):** worked example, boot ledger, DSA/MoE/DFLASH details,
+  node runbooks and GLM-era roadmap are in `reference.md`. Serve script of record:
+  `ModelDeploymentApproaches/glm-5.3-flash/glm53-flash-serve.sh`; pinned image `lmsysorg/sglang:glm-5.3-flash`; draft
+  repo-id `incoai/GLM-5.3-Flash-DFlash2`; hub cache `HUGGINGFACE_HUB_CACHE=/mnt/models` + `HF_HUB_OFFLINE=1`; support
+  branch `xinyuan/glm-5.3-flash-support`; tuned-MoE-config dir `dflash-video/moe_configs/`; node ops runbook
+  `glm-sglang-serving/gpu-operations.md`.

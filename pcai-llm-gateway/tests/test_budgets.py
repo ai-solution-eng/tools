@@ -77,8 +77,9 @@ class GateFakeDB:
 
     async def fetchval(self, sql: str, *a: Any) -> Any:
         if "SELECT EXISTS" in sql:
-            rows = self.token_rows if "FROM budgets" in sql else self.usd_rows
-            return bool(rows)
+            # BUD-2: the probe is ONE EXISTS-OR statement over BOTH families;
+            # these fake rows are all model='*', so any row in either matches.
+            return bool(self.token_rows or self.usd_rows)
         return None
 
     async def fetchrow(self, sql: str, *a: Any) -> Any:

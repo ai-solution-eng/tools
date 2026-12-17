@@ -1170,7 +1170,14 @@ class TestGoodput:
             goodput_each={"ttft": 1.0, "tpot": 1.0},
             n_requests=1,
         )
-        bc.write_results_file(str(out), [row], run_header=header, summary_head="", summary_note="")
+        bc.write_results_file(
+            str(out),
+            [row],
+            run_header=header,
+            summary_head="",
+            summary_note="",
+            status="complete — all 1 requested tests completed",
+        )
         text = out.read_text()
         assert "GOODPUT SLOs: ttft<=2000ms, tpot<=50ms" in text
         # thresholds are mandatory: the goodput fraction never appears without them
@@ -1228,7 +1235,14 @@ class TestEndToEndArtifact:
         )
         out = tmp_path / "results" / "qwen_38_27b" / "H200x4_ol.md"
         out.parent.mkdir(parents=True)
-        bc.write_results_file(str(out), rows, run_header=header, summary_head="x:", summary_note="y")
+        bc.write_results_file(
+            str(out),
+            rows,
+            run_header=header,
+            summary_head="x:",
+            summary_note="y",
+            status="complete — all 1 requested tests completed",
+        )
         return tmp_path
 
     def test_open_loop_artifact_round_trip(self, tmp_path):
@@ -1267,8 +1281,13 @@ class TestEndToEndArtifact:
 
 
 class TestResume:
-    """MB-E resume: --output atoms decide what is already done; guardrails
-    refuse model/url/run-shape mismatches; --resume-force overrides."""
+    """MB-E resume: the atoms in --output decide what is already done;
+    guardrails refuse model/url/run-shape mismatches; --resume-force overrides.
+
+    A file's "Status: complete" is NOT one of those guardrails: it describes the
+    roster of the run that wrote it, so a bigger roster (the 128-concurrency
+    case) must resume the new tests instead of refusing.
+    """
 
     PARTIAL_MD = (
         "# partial sweep\n\n"
@@ -1279,6 +1298,22 @@ class TestResume:
         "|:---|:---|:---|:---|---:|---:|\n"
         "| 0 | 1 | coding | 0 | 100.0 / 110.0 / 120.0 / 130.0 | 300.0 / 290.0 / 280.0 / 270.0 |\n"
         "| 0 | 4 | coding | 2 | 200.0 / 210.0 / 220.0 / 230.0 | 40.0 / 39.0 / 38.0 / 37.0 |\n"
+    )
+
+    # the same header, but the table carries BOTH tasks for users 1,4 — i.e.
+    # the file really does cover every test the default _args() asks for,
+    # while claiming completeness. Only THIS shape may be refused.
+    FULL_MD = (
+        "# full sweep\n\n"
+        "- Model: FakeModel name='deepseek-v41-flash'\n"
+        "- MODE: arrival=closed\n"
+        "Status: complete — all 4 requested tests completed (last updated 2026-10-02 12:00:00)\n\n"
+        "| ctx | users | task | failed | TTFT P50/P95/P99/P100 (ms) | tokens/s P50/P95/P99/P100 |\n"
+        "|:---|:---|:---|:---|---:|---:|\n"
+        "| 0 | 1 | coding | 0 | 100.0 / 110.0 / 120.0 / 130.0 | 300.0 / 290.0 / 280.0 / 270.0 |\n"
+        "| 0 | 1 | creative | 0 | 101.0 / 111.0 / 121.0 / 131.0 | 301.0 / 291.0 / 281.0 / 271.0 |\n"
+        "| 0 | 4 | coding | 2 | 200.0 / 210.0 / 220.0 / 230.0 | 40.0 / 39.0 / 38.0 / 37.0 |\n"
+        "| 0 | 4 | creative | 0 | 201.0 / 211.0 / 221.0 / 231.0 | 41.0 / 40.0 / 39.0 / 38.0 |\n"
     )
 
     def _args(self, tmp_path, **kw):
@@ -1314,21 +1349,72 @@ class TestResume:
         assert [(r.ctx, r.users, r.task) for r in seeded] == [(0, 1, "coding"), (0, 4, "coding")]
         assert seeded[0].ttft["P50"] == 100.0 and seeded[1].failed == 2
 
-    def test_complete_file_refused(self, tmp_path):
+    def test_expected_tests_are_the_atom_set(self, tmp_path):
+        """The completeness unit is the (ctx, users, task) ATOM, so adding a
+        128-user level to a completed 64-max roster is new tests, not "the same
+        run" — the exact shape the operator hit on the deepseek 128 test."""
+        args, _out = self._args(tmp_path, users="1,64,128")
+        expected = bc._expected_tests(args)
+        assert expected == [
+            (0, 1, "coding"),
+            (0, 1, "creative"),
+            (0, 64, "coding"),
+            (0, 64, "creative"),
+            (0, 128, "coding"),
+            (0, 128, "creative"),
+        ]
+        present = {(0, 1, "coding"), (0, 1, "creative"), (0, 64, "coding"), (0, 64, "creative")}
+        status = bc._completion_status(expected, present)
+        assert status.startswith("incomplete — 4/6 requested tests completed")
+        assert "ctx=0 users=128 coding, creative" in status
+        assert not status.startswith("complete")
+        assert bc._completion_status(expected, set(expected)) == "complete — all 6 requested tests completed"
+
+    def test_complete_file_missing_a_requested_test_is_resumed(self, tmp_path, capsys):
+        """REGRESSION (the 128-concurrency sweep): a file marked "Status:
+        complete" whose roster predates the requested level must be RESUMED for
+        the missing atoms. Before the fix the gate exited with "is marked
+        complete — nothing to resume", i.e. a 1,4,32,64 sweep could never grow
+        a 128 level."""
         args, out = self._args(tmp_path)
         out.write_text(
-            self.PARTIAL_MD.replace("Status: in progress — 1/2 levels completed", "Status: complete"), encoding="utf-8"
+            self.PARTIAL_MD.replace("in progress — 1/2 levels completed", "complete — all 2 requested tests completed"),
+            encoding="utf-8",
         )
-        with pytest.raises(SystemExit, match="marked complete"):
+        state = bc._resume_check(args)  # must NOT raise
+        assert state == {(0, 1): {"coding"}, (0, 4): {"coding"}}
+        printed = capsys.readouterr().out
+        assert "says 'Status: complete'" in printed
+        assert "missing 2 of the 4 tests" in printed
+        assert "ctx=0 users=1 creative" in printed
+
+    def test_complete_file_covering_every_requested_test_refused(self, tmp_path):
+        """Full coverage is the ONLY case where a complete file is a no-op:
+        every (ctx, users, task) this run would take is already in the file, so
+        an in-place rewrite could only re-emit rows that were just re-read."""
+        args, out = self._args(tmp_path)
+        out.write_text(self.FULL_MD, encoding="utf-8")
+        with pytest.raises(SystemExit, match="already holds all 4 tests"):
             bc._resume_check(args)
 
-    def test_force_overrides_complete_refusal(self, tmp_path):
-        _args_ns, out = self._args(tmp_path, force=True)
-        out.write_text(
-            self.PARTIAL_MD.replace("Status: in progress — 1/2 levels completed", "Status: complete"), encoding="utf-8"
-        )
-        # force skips the guardrails entirely: state is not even consulted
-        assert bc._load_resume_state(str(out), force=True) or True
+    def test_full_coverage_into_a_new_output_still_copies(self, tmp_path, capsys):
+        """--resume-from into a DIFFERENT --output (the webapp's shape) keeps
+        the union-copy path: there is nothing to measure, but the new artifact
+        is still written from the source rows."""
+        src = tmp_path / "prior.md"
+        src.write_text(self.FULL_MD, encoding="utf-8")
+        args, _out = self._args(tmp_path)
+        args.resume_from = str(src)
+        args.output = str(tmp_path / "new.md")
+        state = bc._resume_check(args, str(src))  # no raise
+        assert state == {(0, 1): {"coding", "creative"}, (0, 4): {"coding", "creative"}}
+        assert "nothing to resume" in capsys.readouterr().out
+
+    def test_force_overrides_the_full_coverage_refusal(self, tmp_path):
+        args, out = self._args(tmp_path, force=True)
+        out.write_text(self.FULL_MD, encoding="utf-8")
+        # --resume-force skips the coverage gate entirely: re-run everything
+        assert bc._resume_check(args) == {(0, 1): {"coding", "creative"}, (0, 4): {"coding", "creative"}}
 
     def test_empty_file_refused(self, tmp_path):
         args, out = self._args(tmp_path)
@@ -1420,6 +1506,125 @@ class TestResume:
         assert (0, 8) in state and state[(0, 8)] == {"creative"}
         # (the UNION of old+new levels is the resume run's own doing: main()
         # seeds rows from the file before the sweep — covered by the e2e test)
+
+
+class TestSweepCompleteness:
+    """End-to-end: the artifact Status line is derived from the atoms the sweep
+    actually measured.
+
+    Regression for the 128-concurrency run: users 1,4,32,64 measured fine, the
+    128 level timed out on every request, and the file was still stamped
+    "Status: complete — all N levels completed" because the status was assigned
+    BEFORE the sweep and a level that appends no rows still counted as
+    completed. A later resume then refused with "is marked complete — nothing to
+    resume", so the missing 128 numbers could never be filled in.
+    """
+
+    @staticmethod
+    def _engine(*, fail_at: int = 0):
+        """Stand-in for run_concurrency: every requested task succeeds at a
+        level unless the level concurrency is >= fail_at, where every request
+        fails (the saturated-server shape)."""
+        calls: list[tuple[int, tuple[str, ...]]] = []
+
+        async def run(
+            model,
+            tasks,
+            n_users,
+            requests_per_user,
+            context_length=0,
+            extra_body=None,
+            debug_stream=False,
+            multiturn=False,
+            no_nonce=False,
+            quiet=False,
+        ):
+            calls.append((n_users, tuple(t.name for t in tasks)))
+            if fail_at and n_users >= fail_at:
+                return [_mk_result(success=False, task=t.name, error="Request timed out.") for t in tasks]
+            return [_mk_result(success=True, task=t.name) for t in tasks for _ in range(2)]
+
+        return run, calls
+
+    def _run(self, monkeypatch, argv, *, fail_at=0):
+        real_parse = bc.parse_args
+        monkeypatch.setattr(bc, "parse_args", lambda: real_parse(argv))
+        monkeypatch.setattr(bc, "build_model", lambda args: SimpleNamespace(model_name="fake", model_usage="local"))
+        engine, calls = self._engine(fail_at=fail_at)
+        monkeypatch.setattr(bc, "run_concurrency", engine)
+        asyncio.run(bc.main())
+        return calls
+
+    SWEEP = (
+        "--url",
+        "http://m:8000",
+        "--number_users",
+        "1,4,128",
+        "--context_length",
+        "0",
+        "--requests_per_user",
+        "5",
+        "--tasks",
+        "coding,creative",
+        "--separate_tasks",
+    )
+
+    def test_failed_level_cannot_be_reported_complete(self, tmp_path, monkeypatch, capsys):
+        """A level whose requests ALL fail appends no rows, so the artifact must
+        say so — and name the tests that are missing."""
+        out = tmp_path / "sweep.md"
+        calls = self._run(monkeypatch, [*self.SWEEP, "--output", str(out), "--quiet"], fail_at=128)
+        # the 128 level was attempted (once per task, --separate_tasks) and
+        # produced nothing; the 1 and 4 levels produced rows.
+        assert [n for n, _tasks in calls] == [1, 1, 4, 4, 128, 128]
+        text = out.read_text(encoding="utf-8")
+        assert "Status: incomplete — 4/6 requested tests completed" in text
+        assert "ctx=0 users=128 coding, creative" in text
+        assert "Status: complete" not in text  # the bug: this used to be written
+        assert len(bc._resume_atoms(text)) == 4
+        printed = capsys.readouterr().out
+        assert "produced NO measurements" in printed
+        assert "WARNING: incomplete — 4/6 requested tests completed" in printed
+
+    def test_resume_measures_only_the_missing_level_and_completes(self, tmp_path, monkeypatch):
+        """The operator's next move: resume the incomplete file with the 128
+        level in the roster. Only the missing level is measured, the source's
+        rows ride along, and the union artifact is honestly complete."""
+        src = tmp_path / "prior.md"
+        prior_args = bc.parse_args([*self.SWEEP, "--output", str(src)])
+        header = (
+            "Model: FakeModel name='deepseek-v4.1-flash'\n"
+            "MODE: arrival=closed\n"
+            f"URL: {prior_args.url}\n"
+            f"Resume fingerprint: {bc._resume_config_fingerprint(prior_args)}\n"
+        )
+        rows = [
+            LevelRow(
+                ctx=0,
+                users=u,
+                task=t,
+                failed=0,
+                ttft={"P50": 1000.0, "P95": 1100.0, "P99": 1200.0, "P100": 1300.0},
+                tps={"P50": 40.0, "P95": 39.0, "P99": 38.0, "P100": 37.0},
+            )
+            for u in (1, 4)
+            for t in ("coding", "creative")
+        ]
+        bc.write_results_file(
+            str(src),
+            rows,
+            run_header=header,
+            summary_head="",
+            summary_note="",
+            status="complete — all 4 requested tests completed",
+        )
+        out = tmp_path / "sweep.md"
+        calls = self._run(monkeypatch, [*self.SWEEP, "--output", str(out), "--resume-from", str(src), "--quiet"])
+        # only the 128 atoms were measured (one pass per task)
+        assert [n for n, _tasks in calls] == [128, 128]
+        text = out.read_text(encoding="utf-8")
+        assert "Status: complete — all 6 requested tests completed" in text
+        assert len(bc._resume_atoms(text)) == 6
 
 
 class TestResumeFromWebappPath:

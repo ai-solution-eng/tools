@@ -342,8 +342,11 @@ only — TPM is blind to them.
   directory), `describe` (one server's full schemas — which also PROMOTES that
   server so its tools become directly callable for the rest of the
   CONVERSATION: the promoted set is stored per (key, conversation) for
-  `settings.relay.promoteTtlS`, default 900 s, because a client step that ends
-  in a handback is a NEW request and used to restart at meta-tools-only) and
+  `settings.relay.promoteTtlS`, default 3600 s (1 hour; `0` = per-request, the
+  pre-2026-12-01 behaviour), because a client step that ends in a handback is
+  a NEW request and used to restart at meta-tools-only; grants are re-read on
+  every request, so a remembered server that was de-granted contributes no
+  tools) and
   **`search`** (2026-11-23): BM25 over server name, tool name and description,
   returning the top `tool_search_max_results` candidates (chart:
   `settings.relay.toolSearchMaxResults`). Search
@@ -813,7 +816,10 @@ each hop take".
 - **Reads**: `GET /admin/traces` (filters `user_id`/`key_id`/`since`,
   request-grouped, newest first) and `GET /admin/traces/{request_id}`
   return the full timeline in one query — steps in ts order plus derived
-  totals (`tool_ms`, `chat_ms`, call count). The console Traces tab renders
+  totals (`tool_ms`, `chat_ms`, call count). `level=24h|7d|max` and
+  `refresh=1` follow the console read-cache contract (§ Console read cache
+  (Usage + Traces)): the main windows are cached, custom windows live. The
+  console Traces tab renders
   a conversation as ONE stacked step table: each request in the thread is a
   turn-header row (double rule above, per-user shade) whose step rows
   follow back-to-back — no per-request cards or repeated table headers.
@@ -1246,9 +1252,11 @@ budget full price wastes headroom.
   `PCAI_LLM_OFFPEAK_*` — full defaults in DEPLOYMENT.md § values →
   environment variables): `checkS` cadence (30), `enterPct` / `exitPct`
   hysteresis (20 / 35), `promql` global demand query (DCGM GPU util, 5 m
-  window), `fraction` gateway default fraction (0.5), and `mcpServer` /
+  window), `fraction` gateway default fraction (0.5), `mcpServer` /
   `tool` naming the registered Prometheus MCP server + tool that serves
-  the query (`prometheus` / `prom_query`).
+  the query (`prometheus` / `prom_query`), and `rangeTool` naming the
+  range-query tool for the on-demand history chart (`prom_query_range`;
+  must accept `{query, start, end, step}`).
 - **Per-model evaluators** (`settings.offpeak.modelPromql`, chart key
   `settings.offpeak.modelPromql`): model name → PromQL returning a 0-100
   load percentage for THE RESOURCES THAT MODEL SERVES ON. A model with an
@@ -1273,6 +1281,35 @@ budget full price wastes headroom.
   in `offpeak_model_config`, TTL-refreshed in the evaluator loop,
   invalidated on write; the ledger keeps TRUE usage, so edits are
   forward-looking commercial terms only.
+- **On-demand utilization history chart (2026-12-16)**:
+  `GET /admin/offpeak/history?window=24h|7d` (default `24h`) returns a
+  utilization time series for the global query and every per-model query,
+  drawn as an inline SVG chart (enter/exit threshold lines plus the global and
+  per-model lines) on the Off-peak tab. `window=24h` uses step 5m and `7d`
+  uses step 1h; an unknown window is a 400. The endpoint runs the range tool
+  (`settings.offpeak.rangeTool` / `PCAI_LLM_OFFPEAK_RANGE_TOOL`, default
+  `prom_query_range`) through the same registered Prometheus MCP server
+  (`settings.offpeak.mcpServer`), CONCURRENTLY for the global query
+  (`settings.offpeak.promql`) and every per-model query
+  (`settings.offpeak.modelPromql`); the tool must accept
+  `{query, start, end, step}`. Prometheus/query failures never 500: an empty
+  or unavailable range tool or an unresolvable Prometheus MCP server yields
+  **200** with `available:false` and a named top-level `error` (copied onto
+  each series), while an individual query's failure lands in that series'
+  `error` and the remaining series still render; only an unknown window is a
+  400. The chart keeps its documented 0–100% axis whenever any sample is in
+  range: a pathological out-of-range sample (e.g. one bad DCGM scrape) is
+  clamped to the edge and disclosed in the meta line (`N sample(s) above 100%
+  clamped (max ...%)`) instead of rescaling the whole plot; only a query whose
+  every sample is outside 0–100 falls back to a rounded ceiling (max 1000%).
+  Response shape: `{window, since, until, step,
+  enabled, available, error, source: {mcp_server, tool}, enter_pct, exit_pct,
+  fraction, default_fraction, global: {label, promql, points: [[ISO, float],
+  ...], series_count, last_value_pct, active, fraction, error}, models:
+  {name: {label, promql, points, series_count, last_value_pct, active,
+  fraction, fraction_override, error}}}`. Strictly ON-DEMAND: the history is
+  fetched when the admin presses the 24h/7d buttons — no background polling
+  and no DB writes. The existing 30 s sparklines stay.
 
 ## MCP federation
 
@@ -1892,9 +1929,37 @@ one prompt, one taxonomy, one credential path, one place to maintain.
   the model's claim may be stored but carries `outcome_source: "unverified"`.
   The contract is pure stdlib (`core/playbook.py`) and independently
   retrievable, so a playbook can be consumed without re-reading the session.
+  **Quality gate (2026-12-17)**: because a playbook may be written to a
+  team-shared store, the write path applies a deterministic floor after the
+  structural gate (`core.playbook.playbook_quality_errors`): at least 3
+  substantive steps (>=16 chars, non-placeholder), a specific reusable
+  signature (>=24 chars, >=5 words, >=2 domain tokens; no date, session or
+  first-person reference), a substantive precondition (>=12 chars), at least
+  one named failure mode (>=8 chars), no personal home path anywhere and no
+  credential-shaped value. A weak playbook is OMITTED while the summary is
+  still written with the section stripped; `validate_playbook` /
+  `PLAYBOOK_KEYS` are unchanged, so stored records still parse. The prompt
+  (`PROMPT_VERSION` `dsh-2026-12-17`) teaches the same bar - canonical task
+  class reusable across users, observable preconditions, concrete commands,
+  named traps, omit one-off/personal sessions, never include secrets. Shared
+  playbook recall fields (`playbook_dataset`, `scopes`, per-record
+  `scope`/`dataset`) are ignored by the gateway parser; the evidence loop
+  still scores the bare memory id.
+  **Inherited-evidence marker (2026-12-17)**: when a superseding playbook
+  inherits the prior record's counters (`evidence_inherited`, plus
+  `inherited_text_changed` when its prose was rewritten), the TASK line in the
+  injected block says `[inherited evidence]` or `[inherited evidence; text
+  changed]` between the evidence counters and the `| id:` scoring handle,
+  so evidence transferred onto rewritten prose is not mistaken for the
+  procedure's own record. Normal records render byte-identically; the handle
+  extraction is unchanged.
 
 ## Usage surfaces
 
+- **Cached main windows (2026-12-16)**: `level=24h|7d|max` (and `refresh=1`)
+  on the ledger explorer, rollup and time series are served from the shared
+  Postgres console cache; custom `since`/`until` windows stay live. Flags,
+  headers and the full contract: § Console read cache (Usage + Traces) below.
 - **Admin ledger explorer** (`GET /admin/usage`): last N ledger rows across
   ALL keys with filters (`key_id`, `user_id`, `model`, `status`, `since`,
   `until`), an ACTOR join (`key_name`, `key_prefix`, `user_name`,
@@ -1932,6 +1997,64 @@ one prompt, one taxonomy, one credential path, one place to maintain.
   vs RPM/TPM, and the 20 most recent outcomes — the "why am I 429ing"
   surface, no admin involved. The chat UI's usage panel calls it and
   auto-opens on a 429.
+
+## Console read cache (Usage + Traces)
+
+The console's Usage and Traces tabs read full-ledger aggregates and
+full-timeline trace reads. The three heavy "main levels" are served from a
+shared Postgres cache so opening or switching a tab does not pay for the same
+366-day aggregate on every click; everything else stays live.
+
+- **Cached levels**: `24h` (last 24 hours), `7d` (last 7 days) and `max` (the
+  366-day query cap). The query param is explicit — `level=24h|7d|max` — and
+  cannot be combined with `since`/`until` (400). Other `since`/`until`
+  windows remain LIVE; a `since`-only request (no explicit `until`) within
+  ~2 minutes of now-24h, now-7d or now-366d is canonicalized to the matching
+  level and cached — a request with an explicit `until` (a canned custom
+  range) is never canonicalized. A span genuinely past 366 days (+2 min
+  client-latency slack) is a 400, never a silent narrowing to the 366-day
+  level.
+- **Shared storage, 5-minute default**: entries live in the Postgres table
+  `console_cache(cache_key PK, payload JSONB, computed_at timestamptz)`, so
+  replicas share one snapshot instead of each warming process memory. The
+  refresh interval / TTL is `settings.console_cache_refresh_s`
+  (`PCAI_LLM_CONSOLE_CACHE_REFRESH_S`, chart
+  `settings.cache.console.refreshS`), default **300 s (5 minutes)**; `0`
+  disables caching entirely (every load is live — the pre-2026-12-16
+  behaviour, and the rollback). A background prefetch loop refreshes the main
+  admin views (usage summary, usage timeseries default view, usage ledger
+  default view, traces default view) once per TTL, skipping an entry another
+  replica refreshed within the last half-TTL; team-leader views cache lazily
+  per enrollment. Rows are pure cache state and housekeeping prunes entries
+  older than 7 days; a cache DB fault is swallowed (the live payload is still
+  served), while a loader error (bad window/level) reaches the caller
+  unchanged.
+- **Live refresh**: `refresh=1` bypasses the cached entry, computes live and
+  updates the shared cache entry. The consoles' refresh/reload buttons send
+  it: the team leader Usage and Traces window selectors send `level=` for
+  24h/7d/max and `refresh=1` on reload; the admin Usage window selector sends
+  `level` for 24h/7d/max (30/90/365/custom remain live); admin Traces has a
+  Window selector (24h/7d/max/custom) and its reload is live; the Usage
+  over-time chart follows the same level and its render button forces
+  `refresh=1`.
+- **Cache metadata**: the summary/timeseries endpoints
+  (`/admin/usage/summary`, `/admin/usage/timeseries`,
+  `/team_leader/usage/summary`) add a top-level `cache = {enabled, level,
+  hit, refreshed, cached_at, age_s, ttl_s}` when a level is used. The
+  array-returning admin endpoints (`/admin/usage`, `/admin/traces`) keep
+  their shape and carry the metadata in headers: `X-PCAI-Cache`
+  (`hit|miss|refresh|disabled|bypass` — a cold/stale compute is `miss`, an
+  explicit `refresh=1` is `refresh`), `X-PCAI-Cache-Age-S`,
+  `X-PCAI-Cache-TTL-S`, `X-PCAI-Cache-Level`, `X-PCAI-Cache-At`.
+  `/team_leader/traces` and `/team_leader/usage/summary` accept `level` +
+  `refresh` (the traces array keeps its shape and the same headers);
+  `/team_leader/usage` remains live.
+- **What is not cached**: every non-preset `since`/`until` window (the admin
+  Usage 30/90/365-day presets and custom ranges), the ledger explorer
+  `/team_leader/usage`, single-request trace detail, and every request when
+  `settings.cache.console.refreshS` is 0 (every load live). A cache hit or
+  miss is metadata only — the payload of a level response is the same shape
+  the live query returns. See API.md §4.5 and §4.11 for the endpoint rows.
 
 ## Console help panels (`[?]` readiness checklists)
 
@@ -2465,11 +2588,11 @@ The full method/path/auth/body/response reference now lives in
 | MCP admin | `/admin/mcp-servers` (+ PATCH, tools), `POST /admin/registry/refresh` | admin key |
 | Costs | `POST/GET /admin/costs` — returns an OBJECT `{costs, unpriced, unit_mismatch}` (4.0.0 breaking change; the console accepts both shapes during a rolling upgrade, API clients must read `.costs`) | admin key |
 | Profiles | `/admin/profiles` (+ DELETE), `PUT /admin/users/{id}/profile` | admin key |
-| Usage | `GET /admin/usage` (+ `/summary`) | admin key |
+| Usage | `GET /admin/usage` (+ `/summary`, `/timeseries`; `level=24h\|7d\|max` cached — § Console read cache) | admin key |
 | Audit | `GET /admin/audit` (filters, paging, CSV export) | admin key |
-| Traces | `GET /admin/traces[/{request_id}]` | admin key |
+| Traces | `GET /admin/traces[/{request_id}]` (`level=24h\|7d\|max` cached) | admin key |
 | Effective prompts | `GET /admin/effective-prompts` (per key/thread capture review) | admin key |
-| Off-peak | `GET /admin/offpeak`, `PUT /admin/offpeak/models/{model}/fraction` | admin key |
+| Off-peak | `GET /admin/offpeak`, `GET /admin/offpeak/history?window=24h\|7d` (on-demand chart), `PUT /admin/offpeak/models/{model}/fraction` | admin key |
 | Enrollments | `/admin/enrollments` (+ revoke) | admin key |
 | Guardrails | `/admin/guardrails` (+ models picker, attach, PATCH, DELETE) | admin key |
 | Team leader | `/team_leader` (console page), `/team_leader/overview`, `/settings` (PATCH), `/keys` (+ POST/PATCH/DELETE, `/budgets` PUT, `/usage`), `/usage[/summary]`, `/traces[/{request_id}]`, `/topup-requests` (POST/GET), `/presented-models`, `/help` | team-leader key (Bearer or `X-API-Key`; enrollment-scoped) |

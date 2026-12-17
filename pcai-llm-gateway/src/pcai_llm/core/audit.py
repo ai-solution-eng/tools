@@ -36,7 +36,6 @@ CONTRACTS (enforced here, documented in schema.py):
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import re
 from typing import Any
@@ -45,6 +44,8 @@ from ..db import db
 from .chain_audit import (  # noqa: F401  (ADMIN_AUDIT_CHAIN_FIELDS = the chain contract)
     ADMIN_AUDIT_CHAIN_FIELDS,
     canonical,
+    details_canonical_json,
+    details_digest,
     is_unique_violation,
     refresh_anchor,
     unchained_tombstone,
@@ -208,7 +209,10 @@ async def audit_action(
     to remember; redaction-at-the-single-writer is the enforceable point.
     """
     payload = details_redact(details or {})
-    details_json = json.dumps(payload, default=str)
+    # CORE-4 (audit 2026-12-15): canonical JSON (sorted keys, compact) so the
+    # verifier can recompute the digest from the JSONB column, whose key
+    # order Postgres normalises. The digest carries chain_audit's v2 prefix.
+    details_json = details_canonical_json(payload)
     # Hash chain (2026-10-26 hardening plan P2-2): the row commits with a
     # prev_hash/row_hash pair so an edited or deleted row is detectable after
     # the fact. The prev row is read INSIDE the inserting statement, so the
@@ -217,7 +221,7 @@ async def audit_action(
     # core.chain_audit and reported distinctly by verify_admin_audit_chain).
     # details_sha256 chains the REDACTED payload by digest - see schema.py for
     # why the JSONB column itself is not chained.
-    details_sha = hashlib.sha256(details_json.encode("utf-8")).hexdigest()
+    details_sha = details_digest(payload)
     chain_parts = canonical(
         [
             actor_key_id,

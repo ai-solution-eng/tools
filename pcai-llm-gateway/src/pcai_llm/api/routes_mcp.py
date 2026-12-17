@@ -1588,12 +1588,35 @@ async def _gated_mcp_call(
 
     # --- validation (defensive; the JSON schema already narrows most) ---
     arguments = _unwrap_stringy_arguments(arguments)
+    # MCP-2 (audit 2026-12-15): these refusals fire BEFORE the rate gate, but
+    # the module's refusal contract says refused calls are recorded like real
+    # calls — previously they left NO ledger row and NO mcp_call_audit row.
+    # Bound the identity parts defensively (an invalid type is not an endpoint)
+    # and record settle "error" + bounded metric + chained audit row before
+    # raising ToolError. detail="invalid_call" keeps the reason auditable.
+    _v_server = server[:200] if isinstance(server, str) else ""
+    _v_tool = tool[:200] if isinstance(tool, str) else ""
+    _v_endpoint = f"mcp:{_v_server}:{_v_tool}"
+    _v_args = arguments if isinstance(arguments, dict) else None
+
+    async def _refuse_invalid_call(message: str) -> ToolError:
+        await _settle_quiet(
+            key.id,
+            _v_endpoint,
+            "error",
+            started,
+            request_id,
+            arguments=_v_args,
+            detail="invalid_call",
+        )
+        return ToolError(message)
+
     if not isinstance(server, str) or not server:
-        raise ToolError("invalid call: server must be a non-empty string")
+        raise await _refuse_invalid_call("invalid call: server must be a non-empty string")
     if not isinstance(tool, str) or not tool:
-        raise ToolError("invalid call: tool must be a non-empty string")
+        raise await _refuse_invalid_call("invalid call: tool must be a non-empty string")
     if not isinstance(arguments, dict):
-        raise ToolError("invalid call: arguments must be an object")
+        raise await _refuse_invalid_call("invalid call: arguments must be an object")
     # Cap + sanitize the ledger endpoint string (audit finding 20): on the
     # EARLY refusal paths below, caller-chosen server/tool text lands in
     # usage_ledger.endpoint verbatim — unbounded and unfiltered otherwise.

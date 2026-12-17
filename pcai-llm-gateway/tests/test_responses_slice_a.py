@@ -362,7 +362,7 @@ def test_the_relay_executes_tools_and_returns_the_final_answer(monkeypatch: pyte
 
     executed: list[tuple[str, str, dict]] = []
 
-    async def _executor(key, request_id, *, grants=None, served_model=""):
+    async def _executor(key, request_id, *, grants=None, served_model="", pin_verdicts=None):
         async def execute(server: str, tool: str, arguments: dict):
             executed.append((server, tool, arguments))
             return True, {"temp_f": 41}

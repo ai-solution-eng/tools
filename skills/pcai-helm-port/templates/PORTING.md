@@ -9,7 +9,7 @@
 |---|---|
 | Chart | `<name>` v`<version>` (appVersion `<appVersion>`) |
 | Source | Ported from `<original path/URL>` / Scaffolded from scratch |
-| Packaged | `<path>/<name>-<version>.tgz` |
+| Packaged | `<path>/<name>-<version>.tar.gz`, written by `helm-p` (host-only wrapper) |
 | Date | `<YYYY-MM-DD>` |
 
 ## Changes made
@@ -58,7 +58,8 @@ probes, securityContext, namespace additions. Write "None" if nothing else.>
 
 ## Deploying on PCAI
 
-```bash
-helm install <release-name> <name>-<version>.tgz -n <namespace>
-# Reachable at https://<app-name>.${DOMAIN_NAME}
-```
+1. Package on the host: `helm-p <chart-dir>` (writes `<name>-<version>.tar.gz`, mode 775) — or the repo's
+   `./automation.sh <version>`.
+2. Import through the `ezapp-deploy` MCP server (chart upload, then the EzAppConfig CR — see `pcai-app-import`),
+   or AI Essentials → Tools & Frameworks → Import Framework.
+3. Reachable at `https://<app-name>.${DOMAIN_NAME}` once the VirtualService is live.

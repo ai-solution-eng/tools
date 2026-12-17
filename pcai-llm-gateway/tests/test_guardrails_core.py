@@ -92,8 +92,23 @@ class RecordingClient:
         self.payload = payload or {"verdict": "pass"}
         self.calls: list[dict[str, Any]] = []
 
-    async def post(self, url: str, json: Any = None, headers: Any = None, timeout: Any = None):
-        self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+    async def post(
+        self,
+        url: str,
+        json: Any = None,
+        headers: Any = None,
+        timeout: Any = None,
+        follow_redirects: Any = None,
+    ):
+        self.calls.append(
+            {
+                "url": url,
+                "json": json,
+                "headers": headers,
+                "timeout": timeout,
+                "follow_redirects": follow_redirects,
+            }
+        )
         return httpx2.Response(200, json=self.payload)
 
 
@@ -593,8 +608,8 @@ async def test_webhook_pass_verdict_and_garbage() -> None:
 
 async def test_webhook_api_key_env_and_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
-    monkeypatch.setenv("PCAI_TEST_GUARD_KEY", "sekrit-123")
-    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_TEST_GUARD_KEY"})]
+    monkeypatch.setenv("PCAI_LLM_GUARDRAIL_KEY__TEST", "sekrit-123")
+    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_LLM_GUARDRAIL_KEY__TEST"})]
     await run_pre_call(guards, [{"role": "user", "content": "hello"}], _client(_recording_handler(seen)))
     assert seen["authorization"] == "Bearer sekrit-123"
     assert seen["content_type"] == "application/json"
@@ -602,14 +617,22 @@ async def test_webhook_api_key_env_and_payload(monkeypatch: pytest.MonkeyPatch) 
 
     # unset env var -> no Authorization header, request still fires
     seen.clear()
-    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_TEST_GUARD_MISSING"})]
+    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_LLM_GUARDRAIL_KEY__MISSING"})]
     await run_pre_call(guards, [{"role": "user", "content": "hello"}], _client(_recording_handler(seen)))
     assert seen["authorization"] is None
 
     # empty env value -> no Authorization header either
-    monkeypatch.setenv("PCAI_TEST_GUARD_EMPTY", "")
+    monkeypatch.setenv("PCAI_LLM_GUARDRAIL_KEY__EMPTY", "")
     seen.clear()
-    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_TEST_GUARD_EMPTY"})]
+    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_LLM_GUARDRAIL_KEY__EMPTY"})]
+    await run_pre_call(guards, [{"role": "user", "content": "hello"}], _client(_recording_handler(seen)))
+    assert seen["authorization"] is None
+
+    # RELAY-5b: an env var outside the dedicated prefix is NEVER read into
+    # the Authorization header (it would exfiltrate arbitrary process secrets).
+    seen.clear()
+    monkeypatch.setenv("PCAI_TEST_GUARD_KEY", "process-secret")
+    guards = [_spec("webhook", {"url": "http://mod/score", "api_key_env": "PCAI_TEST_GUARD_KEY"})]
     await run_pre_call(guards, [{"role": "user", "content": "hello"}], _client(_recording_handler(seen)))
     assert seen["authorization"] is None
 

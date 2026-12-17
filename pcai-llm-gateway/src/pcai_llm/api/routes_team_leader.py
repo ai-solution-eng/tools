@@ -47,10 +47,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from ..core import teams, traces
+from ..core import console_cache, teams, traces
 from ..core.budgets import (
     _COSTED_SQL,
     MAX_LIMIT_TOKENS,
@@ -75,6 +75,7 @@ from .routes_admin import (
     _bounded_window,
     _check_list_len,
     _csv_response,
+    _set_cache_headers,
     key_usage,
     presented_models_payload,
 )
@@ -912,10 +913,15 @@ async def replace_team_budgets(
     (declarative state, one transaction) PLUS the team envelope check.
 
     Order matters: body validation (400s, no DB), scoped existence (404,
-    no oracle), THEN the envelope check (409, nothing written — the check
-    reads the key's current rows only, it does not depend on the write),
-    then the replace-all transaction. teams.invalidate() runs after the
-    commit: the promised rows changed, the gate's lookups must re-read."""
+    no oracle), then the replace-all transaction — INSIDE which the
+    enrollment row is locked (SELECT ... FOR UPDATE) and the envelope
+    check runs (409, nothing written: the check reads the key's current
+    rows only, it does not depend on the write). The lock serializes
+    concurrent replaces and replaces vs mints (mint takes the same
+    enrollment row via its seat-claim UPDATE); before the move two
+    concurrent calls could read the same headroom and both commit
+    promises over cap. teams.invalidate() runs after the commit: the
+    promised rows changed, the gate's lookups must re-read."""
     e = ctx.enrollment
     _check_list_len(body.budgets, "budgets")
     if not body.budgets:
@@ -941,12 +947,21 @@ async def replace_team_budgets(
             raise HTTPException(400, f"limit_tokens exceeds the column maximum {MAX_LIMIT_TOKENS}")
         if has_usd and b.limit_usd is not None and b.limit_usd > MAX_LIMIT_USD:
             raise HTTPException(400, f"limit_usd exceeds the column maximum {MAX_LIMIT_USD}")
-    # THE ENVELOPE CHECK — before any write, with the key's own current
-    # same-period rows excluded (replace-all removes them)
-    await _check_envelope(e, body.budgets, key_id=key_id)
     token_rows = [(key_id, b.model, b.period, b.limit_tokens) for b in body.budgets if b.limit_tokens is not None]
     usd_rows = [(key_id, b.model, b.period, b.limit_usd) for b in body.budgets if b.limit_usd is not None]
     async with db.acquire() as conn, conn.transaction():
+        # ADMIN-5: lock the enrollment row INSIDE the transaction before the
+        # envelope check — the same row the mint path locks with its seat-claim
+        # UPDATE — so a concurrent replace/mint serializes here instead of both
+        # reading the same headroom and both committing over cap. The check
+        # itself is unchanged (409 -> the transaction rolls back, nothing
+        # written, no teams.invalidate()).
+        locked = await conn.fetchval("SELECT id FROM enrollments WHERE id = $1 FOR UPDATE", e.id)
+        if locked is None:
+            raise HTTPException(409, f"enrollment {e.id} no longer exists — refresh and retry")
+        # THE ENVELOPE CHECK — inside the lock, with the key's own current
+        # same-period rows excluded (replace-all removes them)
+        await _check_envelope(e, body.budgets, key_id=key_id)
         # REPLACE-ALL across BOTH kinds (declarative state — the admin shape)
         await conn.execute("DELETE FROM budgets WHERE key_id = $1", key_id)
         await conn.execute("DELETE FROM cost_budgets WHERE key_id = $1", key_id)
@@ -1003,8 +1018,8 @@ async def team_usage(
     key_id: uuid.UUID | None = None,
     model: str | None = None,
     status: str | None = None,
-    since: datetime | None = None,
-    until: datetime | None = None,
+    since: str | None = None,
+    until: str | None = None,
     group_by: str | None = None,
     format: str = "json",
 ) -> Any:
@@ -1013,7 +1028,11 @@ async def team_usage(
     enrollment scope as the FIRST condition of every query:
     "l.key_id IN (SELECT id FROM api_keys WHERE enrollment_id = $1)". A
     key_id filter that names a foreign key is a 404 (scoped existence), not
-    an empty list — filters are for narrowing WITHIN the team."""
+    an empty list — filters are for narrowing WITHIN the team.
+
+    Window (audit ADMIN-13): the same _bounded_window the summary/timeseries
+    siblings enforce — 30-day default, 366-day cap, naive datetimes rejected
+    — applies to EVERY path incl. group_by."""
     if group_by is not None and group_by not in USAGE_GROUP_BYS:
         raise HTTPException(400, f"group_by must be one of {sorted(USAGE_GROUP_BYS)}")
     if format not in ("json", "csv"):
@@ -1021,6 +1040,7 @@ async def team_usage(
     if key_id is not None:
         await _scoped_key_or_404(key_id, ctx.enrollment.id)
     capped = max(1, min(limit, 1000))
+    since_dt, until_dt = _bounded_window(since, default_days=30, until=until)
 
     conds: list[str] = []
     args: list[Any] = [ctx.enrollment.id]
@@ -1035,12 +1055,10 @@ async def team_usage(
     if status is not None:
         args.append(status)
         conds.append(f"l.status = ${len(args)}")
-    if since is not None:
-        args.append(since)
-        conds.append(f"l.ts >= ${len(args)}::timestamptz")
-    if until is not None:
-        args.append(until)
-        conds.append(f"l.ts <= ${len(args)}::timestamptz")
+    args.append(since_dt)
+    conds.append(f"l.ts >= ${len(args)}::timestamptz")
+    args.append(until_dt)
+    conds.append(f"l.ts <= ${len(args)}::timestamptz")
     where = "WHERE " + " AND ".join(conds)
 
     if group_by is not None:
@@ -1137,19 +1155,86 @@ def _billable_tokens_sql(alias: str) -> str:
     return f"SUM({_budget_token_value(alias)}) FILTER (WHERE {alias}.status IN ({_COSTED_SQL}))"
 
 
+def _validated_level(level: str) -> str:
+    """Validated console-cache level (24h / 7d / max) or a 400.
+
+    core.console_cache.validate_level is the one definition of the presets;
+    the route only translates its ValueError to the HTTP surface (an unknown
+    level is a bad request, never a silent fallback to a live full scan)."""
+    try:
+        return console_cache.validate_level(level)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
 @router.get("/usage/summary")
-async def team_usage_summary(ctx: TeamDep, since: str | None = None) -> dict[str, Any]:
+async def team_usage_summary(
+    ctx: TeamDep,
+    since: str | None = None,
+    until: str | None = None,
+    level: str | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
     """Scoped rollup of the enrollment's ledger (the /admin/usage/summary
     shape: totals, by-model, by-key, window). Same bounded window (30d
     default, 366 max); the scope subselect keeps every aggregate to the
-    enrollment's keys in ONE statement."""
-    _since_dt, _until_dt = _bounded_window(since, default_days=30)
-    args: list[Any] = [ctx.enrollment.id]
+    enrollment's keys in ONE statement.
+
+    CACHED MAIN LEVELS (2026-12-16): the console's main windows (level=24h /
+    7d / max, or a legacy `since` that lands on one of those presets) ride
+    core.console_cache keyed by enrollment id — the heavy rollup runs once per
+    TTL and repeated loads are served from Postgres. refresh=1 forces a live
+    read and updates the shared entry. Any other window (a custom since/until
+    range or a non-preset span) stays LIVE and never touches the cache table.
+    """
+    if level is not None:
+        level = _validated_level(level)
+        if since is not None or until is not None:
+            raise HTTPException(400, "level cannot be combined with since/until")
+        since_dt, until_dt = console_cache.level_window(level)
+    else:
+        bounded_since, bounded_until = _bounded_window(since, default_days=30, until=until)
+        # default_days=30 always bounds the pair (the None shape belongs to
+        # default_days=None callers); asserted for the type checker, not a branch.
+        assert bounded_since is not None and bounded_until is not None
+        since_dt, until_dt = bounded_since, bounded_until
+        # A preset is inferred only when the caller supplied no explicit until
+        # (a custom end is never a "main level"); the resolved level then uses
+        # the cache's OWN window, identical to a level= request.
+        inferred = console_cache.infer_level(since_dt, until_dt if until is not None else None)
+        if inferred is not None:
+            level = inferred
+            since_dt, until_dt = console_cache.level_window(level)
+
+    async def _load() -> dict[str, Any]:
+        return await _team_usage_summary_payload(ctx.enrollment.id, since_dt, until_dt)
+
+    if level is None:
+        return await _load()
+    payload, meta = await console_cache.get_or_compute(
+        console_cache.make_key("team_usage_summary", level, enrollment_id=str(ctx.enrollment.id)),
+        _load,
+        refresh=refresh,
+        level=level,
+    )
+    return {**payload, "cache": meta}
+
+
+async def _team_usage_summary_payload(
+    enrollment_id: uuid.UUID,
+    since_dt: datetime | None,
+    until_dt: datetime | None,
+) -> dict[str, Any]:
+    """The four heavy rollup queries behind /team_leader/usage/summary (the
+    cache's loader; also called live when no main level applies). SQL and
+    projections are unchanged from the pre-cache route — only the window
+    bounds are passed in."""
+    args: list[Any] = [enrollment_id]
     conds = ["l.key_id IN (SELECT id FROM api_keys WHERE enrollment_id = $1)"]
-    if _since_dt:
-        args.append(_since_dt)
+    if since_dt:
+        args.append(since_dt)
         conds.append(f"l.ts >= ${len(args)}::timestamptz")
-        args.append(_until_dt)
+        args.append(until_dt)
         conds.append(f"l.ts <= ${len(args)}::timestamptz")
     where_l = " WHERE " + " AND ".join(conds)
     totals = await db.fetchrow(
@@ -1229,15 +1314,15 @@ async def team_usage_summary(ctx: TeamDep, since: str | None = None) -> dict[str
     # "ever" gets the truth for THEIR rows, not the fleet's oldest row.
     oldest = await db.fetchval(
         "SELECT MIN(ts) FROM usage_ledger WHERE key_id IN (SELECT id FROM api_keys WHERE enrollment_id = $1)",
-        ctx.enrollment.id,
+        enrollment_id,
     )
     return {
         "totals": dict(totals) if totals else {},
         "by_model": [dict(r) for r in by_model],
         "by_key": [dict(r) for r in by_key],
         "window": {
-            "since": _since_dt.isoformat() if _since_dt else None,
-            "until": _until_dt.isoformat() if _until_dt else None,
+            "since": since_dt.isoformat() if since_dt else None,
+            "until": until_dt.isoformat() if until_dt else None,
             "default_days": 30,
             "max_days": _MAX_WINDOW_DAYS,
             "oldest_ts": oldest.isoformat() if hasattr(oldest, "isoformat") else None,
@@ -1248,19 +1333,65 @@ async def team_usage_summary(ctx: TeamDep, since: str | None = None) -> dict[str
 @router.get("/traces")
 async def team_traces(
     ctx: TeamDep,
+    response: Response,
     key_id: uuid.UUID | None = None,
     since: str | None = None,
     limit: int = 50,
+    level: str | None = None,
+    refresh: bool = False,
 ) -> list[dict[str, Any]]:
     """Request-grouped traces of the enrollment's keys. The scoping rides
     INSIDE traces.recent (its enrollment_id condition is a key_id IN
-    subselect — no post-filter, no leak)."""
-    return await traces.recent(
-        key_id=key_id,
-        since=_bounded_window(since, default_days=30)[0],
-        limit=max(1, min(limit, TRACE_LIMIT_CAP)),
-        enrollment_id=ctx.enrollment.id,
+    subselect — no post-filter, no leak).
+
+    CACHED MAIN LEVELS (2026-12-16): level=24h / 7d / max (or a legacy since
+    that lands on one of those presets) is served through core.console_cache
+    keyed by enrollment id + key filter + limit; refresh=1 forces a live read
+    and updates the shared entry. A custom / non-preset window stays live and
+    the returned rows list is the same shape either way (the cache wrapper is
+    invisible to the console).
+    """
+    if level is not None:
+        level = _validated_level(level)
+        if since is not None:
+            raise HTTPException(400, "level cannot be combined with since/until")
+        since_dt = console_cache.level_window(level)[0]
+    else:
+        bounded_since = _bounded_window(since, default_days=30)[0]
+        # default_days=30 always bounds the pair; asserted for the type checker.
+        assert bounded_since is not None
+        since_dt = bounded_since
+        inferred = console_cache.infer_level(since_dt, None)
+        if inferred is not None:
+            level = inferred
+            since_dt = console_cache.level_window(level)[0]
+    capped = max(1, min(limit, TRACE_LIMIT_CAP))
+
+    async def _load() -> list[dict[str, Any]]:
+        return await traces.recent(
+            key_id=key_id,
+            since=since_dt,
+            limit=capped,
+            enrollment_id=ctx.enrollment.id,
+        )
+
+    if level is None:
+        response.headers["X-PCAI-Cache"] = "bypass"
+        return await _load()
+    payload, meta = await console_cache.get_or_compute(
+        console_cache.make_key(
+            "team_traces",
+            level,
+            limit=capped,
+            key_id=str(key_id or ""),
+            enrollment_id=str(ctx.enrollment.id),
+        ),
+        _load,
+        refresh=refresh,
+        level=level,
     )
+    _set_cache_headers(response, meta, level, refresh=refresh)
+    return payload
 
 
 @router.get("/traces/{request_id}")

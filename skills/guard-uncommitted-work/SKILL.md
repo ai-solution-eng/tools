@@ -1,6 +1,6 @@
 ---
 name: guard-uncommitted-work
-description: 'Use when about to spawn ANY agent or subagent that can write files, when integrating a stopped, killed, or partial agent work, or when a cleanup step is about to run a git state operation. Protects the user uncommitted work from agent rollback, and covers the twin/mirror recovery path when something was already lost. NOT for organizing scratch working directories (that is scratch-dirs) and NOT for shared-file propagation across repos (that is fleet-drift).'
+description: 'Use when spawning an agent that can write files, integrating a stopped or partial agent\'s work, or when a cleanup step may run a git state operation. Protects uncommitted work from agent rollback, covers twin/mirror recovery when something was lost, and the scratch-directory contract (hidden, tracked, cleaned up). NOT for propagating shared changes across repos (shared-file-propagation).'
 ---
 
 # guard-uncommitted-work
@@ -41,9 +41,13 @@ Do all four before believing its zone:
 
 A stopped agent leaves **inconsistent** state, not merely incomplete state — in the reference incident a killed run left one module inconsistent mid-file.
 
+## Full-file rewrites: verify you hold the whole file
+
+`tools.read`/`bash` output can be truncated. A read of a ~1,490-line file returned only ~1,140 lines; writing that buffer back produced a `SyntaxError` (memory 1fe61391). Before any full-file rewrite, `wc -l` the file and compare it with the number of lines you actually hold; if short, page with `offset`/`limit` (or use `grep` and targeted edits) — never write back a truncated buffer.
+
 ## Recovery from the twin
 
-A repo family may be mirrored by a **twin** — a second working copy produced by the family's hardlinker. Resolve it from the repo's own `hardlink_config.json`: its `source` key names the source repo, its `dest` key names the mirror. **Check that config before assuming no mirror exists.** Hardlinking can be detached (git ops and sync daemons silently re-inode files), so treat the twin as a copy to read from, not a guaranteed live view.
+A repo family may be mirrored by a **twin** — a second working copy produced by the family's hardlinker. Resolve it from the repo's own `hardlink_config.json`: its `source` key names the source repo, its `dest` key names the mirror. **Check that config before assuming no mirror exists.** Hardlinking can be detached (git ops, sync daemons, and the DSH `edit`/`write` tools silently re-inode files), so treat the twin as a copy to read from, not a guaranteed live view.
 
 The twin is a real recovery source **even when the hardlinking is currently detached** — it holds a separate copy of the tree, so a file wiped from the source is often still present there.
 
@@ -55,14 +59,45 @@ Recovery = **restore the file from the twin, then re-apply the agent's small, do
 
 ## Environment gotchas
 
-- **A file-sync daemon can race file writes** — conflict-copy litter (`*sync-conflict*`, e.g. `.pyc` files under `__pycache__`) is the tell. Check for it when files "change between checks".
+- **A file-sync daemon can race file writes** — conflict-copy litter (`*sync-conflict*`, e.g. `.pyc` files under `__pycache__`) is the tell. Check for it when files "change between checks". Syncthing replaces files with new inodes: after a machine migration, mass `[OVERWRITE]` from `hardlinker.py` is link breakage, not content drift — old mtime plus new ctime proves it (memories 01e3e1d7, e450e044; see `shared-file-propagation`).
+- **The DSH `edit`/`write` tools detach hardlinks** — they replace the inode (rename-based), so a shared file written that way leaves its twin on the old bytes (memories 6005c850, db6701c5). If a file must stay linked, truncate-write it in place through the shell (`cat > path`) or tell the user to re-link it; see `shared-file-propagation`.
 - **`/tmp` does not persist between bash tool calls** — every verification must be one self-contained call; never stage a file in `/tmp` and read it in a later call.
 - Do **not** sync or write to the mirror from a session — the maintainer manages the hardlinking. Editing files under the source repo only is the correct scope.
-- **Never run a git state operation to "fix" link or drift state** — the repair is the linker, not a reset (see `fleet-drift`).
+- **Never run a git state operation to "fix" link or drift state** — the repair is the linker, not a reset (see `shared-file-propagation`).
+
+## Scratch directories (hidden, tracked, always cleaned up)
+
+Every scratch directory is a promise to clean up. Untracked scratch dirs are how a workspace fills
+with `new` folders, extracted tarballs, and mystery dumps — invisible because they sit among real
+work. The contract, in order:
+
+1. **Hidden** — always `.scratch` (dot-prefixed), so it never shows in directory listings,
+   tab-completion, glob sweeps, or `git status`.
+2. **Named** — one dir per task, named for the task: `.scratch/values-diff-20261011`, never `tmp`
+   or a bare shared `.scratch` dumping ground.
+3. **Tracked** — append to `~/.dsh/.scratch-manifest.json` whenever a scratch dir outlives its
+   immediate command: `{"path": "/abs/path/.scratch/<task>", "task": "...", "created": "<ISO>"}`.
+   Cleanup must never depend on memory.
+4. **Deleted** — removed when the task completes, in the same breath as its final step.
+
+**Location.** Inside the task's working context (`<workdir>/.scratch/<task>/`) — but never inside a
+path a build or package step sweeps (a chart templates dir, a repo dir that gets `.tgz`-packaged, a
+synced path). If the workdir is sweep-risky, use `~/.dsh/tmp-<task-name>/` instead.
+
+**Delete vs ask.** Default is auto-delete on completion, and say so. **Ask instead** when the dir
+holds output the user may want (a report, a rendered diff, an agent artifact), when the task ended
+abnormally (contents may be diagnostic), when the contents came from the user rather than from the
+work, or when deletion would reach outside the dir you created. When asking: path, size, one-line
+contents, and the options delete / keep / move. Never delete user-sourced content without asking.
+
+**Session-end sweep.** Check the manifest plus `find . -maxdepth 3 -name .scratch -type d` over the
+workdirs touched; report survivors; drop manifest entries for dirs that no longer exist.
+
+Scratch cleanup must never eat uncommitted work: the git prohibition above gates first.
 
 ## Handoff
 
-Spawning writable agents at scale? Read `audit-wave` for zone partitioning and the stopped-agent integration rules. Doing the review itself? `cross-validate`. Link/drift state in question? `fleet-drift`.
+Spawning writable agents at scale? Read `audit-wave` for zone partitioning and the stopped-agent integration rules. Doing the review itself? `cross-validate`. Link/drift state in question? `shared-file-propagation`.
 
 ## Deployment values to resolve locally
 

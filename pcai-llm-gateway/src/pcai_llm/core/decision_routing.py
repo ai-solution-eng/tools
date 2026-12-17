@@ -53,6 +53,7 @@ import logging
 import math
 import re
 import time
+from bisect import bisect_left
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -271,10 +272,77 @@ _HARNESS_LINE_RE = re.compile(
 # decision model, so the block was suppressing every decision below the 0.60
 # floor and handing the pick to the size heuristic. The block is not the user
 # speaking, so it is removed WHOLE before the line filter runs.
-_BLOCK_TAG_RE = re.compile(
-    r"<(system-reminder|system_reminder|available_tools|available_skills)\b[^>]*>.*?</\1\s*>",
-    re.DOTALL | re.IGNORECASE,
-)
+# P1-8 (audit 2026-12-15): the original single lazy regex
+#   <(system-reminder|system_reminder|available_tools|available_skills)\b[^>]*>.*?</\1\s*>
+# (DOTALL|IGNORECASE) is QUADRATIC on an unterminated opener over unbounded
+# user text: every "<system-reminder" start position re-scans the rest of the
+# message for a closing tag, so 500 KB of such text sync-blocked the event loop
+# for minutes pre-admission from any authenticated key. The scanner below is
+# linear while reproducing the regex's exact semantics:
+#   * same four tag names, case-insensitive, same word-boundary after the name;
+#   * an opening tag ends at the FIRST '>' after the name ([^>]*>);
+#   * the body is non-greedy: it closes at the FIRST closing tag of the SAME
+#     name (</name\s*>) starting at/after the opening tag's end;
+#   * leftmost match wins; an opener with no matching closer is left in place
+#     and the scan continues at any later '<' inside its would-be span (the
+#     regex engine tries every position after a failed start);
+#   * the matched span (inclusive) is replaced by a single "\n".
+_BLOCK_TAG_SCAN_MAX = 262144  # 256 KiB head scan bound (P1-8 follow-up)
+_BLOCK_TAG_NAMES = ("system-reminder", "system_reminder", "available_tools", "available_skills")
+_BLOCK_TAG_ALT = "|".join(_BLOCK_TAG_NAMES)
+_BLOCK_TAG_OPEN_RE = re.compile(rf"<(?P<name>{_BLOCK_TAG_ALT})\b", re.IGNORECASE)
+_BLOCK_TAG_CLOSE_RE = re.compile(rf"</(?P<name>{_BLOCK_TAG_ALT})\s*>", re.IGNORECASE)
+
+
+def _strip_block_tags(text: str) -> str:
+    """Remove the harness wrapper blocks from text in one linear pass."""
+    if "<" not in text:
+        return text
+    opens: list[tuple[int, int, str]] = []  # (start, end_of_open_tag, name)
+    closes: dict[str, tuple[list[int], list[int]]] = {}
+    # Cache the FIRST '>' at/after an increasing search position: find() calls
+    # total O(len(text)) even when many candidate openers share one far-away
+    # '>'. -1 is sticky (no later position can have a '>' either).
+    next_gt = -1
+    have_gt = False
+    i = text.find("<")
+    while i != -1:
+        m = _BLOCK_TAG_OPEN_RE.match(text, i)
+        if m is not None:
+            name_end = m.end()
+            if not have_gt or (next_gt != -1 and next_gt < name_end):
+                next_gt = text.find(">", name_end)
+                have_gt = True
+            if next_gt != -1:
+                opens.append((i, next_gt + 1, m.group("name").lower()))
+        elif text.startswith("</", i):
+            m = _BLOCK_TAG_CLOSE_RE.match(text, i)
+            if m is not None:
+                starts, ends = closes.setdefault(m.group("name").lower(), ([], []))
+                starts.append(i)
+                ends.append(m.end())
+        i = text.find("<", i + 1)
+    if not opens or not closes:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for open_start, open_end, name in opens:
+        if open_start < cursor:
+            continue  # swallowed by an earlier match
+        pair = closes.get(name)
+        if pair is None:
+            continue
+        starts, ends = pair
+        # First closing tag of this name that starts at/after the opening tag.
+        j = bisect_left(starts, open_end)
+        if j >= len(starts):
+            continue
+        end = ends[j]
+        out.append(text[cursor:open_start])
+        out.append("\n")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def strip_harness_context(text: str) -> str:
@@ -294,7 +362,15 @@ def strip_harness_context(text: str) -> str:
     # the state (a reminder body can contain anything, including text that looks
     # like a preamble). Removing the whole block is also what makes the
     # "entirely plumbing -> empty string" signal work.
-    text = _BLOCK_TAG_RE.sub("\n", text)
+    # P1-8 follow-up (cross-validation): the scan is linear but allocates per
+    # opener; a multi-MB message of unterminated "<system-reminder " openers
+    # still pinned the event loop (~3 s at 15 MB). Harness preamble blocks live
+    # at the HEAD of the message, so bound the scan: the tail past the bound is
+    # kept verbatim (never block-stripped) and costs nothing.
+    if len(text) > _BLOCK_TAG_SCAN_MAX:
+        text = _strip_block_tags(text[:_BLOCK_TAG_SCAN_MAX]) + text[_BLOCK_TAG_SCAN_MAX:]
+    else:
+        text = _strip_block_tags(text)
     kept: list[str] = []
     for line in text.splitlines():
         # Prefix first, so preamble+human text on ONE line keeps the human half.

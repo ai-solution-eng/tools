@@ -35,6 +35,7 @@ Contract:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -45,11 +46,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx2
 
 from ..config import settings
 from ..db import db
+from . import url_guard
 
 log = logging.getLogger(__name__)
 
@@ -847,8 +850,95 @@ def _length_limit(guard: GuardrailSpec, cfg: dict) -> int:
         return default
 
 
+# --- webhook SSRF + key-env hardening (RELAY-5, audit 2026-12-15) ----------
+# A webhook api_key_env may reference ONLY a process env var carrying this
+# dedicated prefix. Accepting any env-var name let an admin-registered URL
+# exfiltrate arbitrary process secrets (master key, DB credentials) as a
+# Bearer token. routes_admin.py imports webhook_key_env_allowed for
+# registration-time validation; the call-time read below enforces the SAME
+# predicate (defence in depth for rows written before the validation landed).
+WEBHOOK_KEY_ENV_PREFIX = "PCAI_LLM_GUARDRAIL_KEY__"
+
+# Bounded call-time DNS re-check window (arg_policy parity). Resolution never
+# extends the webhook's own timeout by more than this.
+_WEBHOOK_RESOLVE_TIMEOUT_S = 2.0
+
+
+def webhook_key_env_allowed(name: str) -> bool:
+    """True when name is a permitted webhook api_key_env variable. PURE.
+
+    Only a str carrying the dedicated WEBHOOK_KEY_ENV_PREFIX namespace is
+    allowed; anything else (DATABASE_URL, PCAI_LLM_SECRETS_MASTER_KEY, ...)
+    must never be read into an Authorization header.
+    """
+    return isinstance(name, str) and name.startswith(WEBHOOK_KEY_ENV_PREFIX)
+
+
+def _webhook_url_refusal(url: str) -> str:
+    """Call-time SSRF re-check for a guardrail webhook URL; '' when allowed.
+
+    WHY CALL-TIME (RELAY-5): routes_admin._check_url validates the URL at
+    REGISTRATION, but DNS can be rebound afterwards — a name that resolved to
+    a public address (or could not resolve) at registration can point at
+    loopback / link-local / metadata when the guardrail actually POSTs. This
+    re-runs the SAME predicates via core.url_guard at call time:
+      * non-http(s) scheme, missing host, userinfo/backslash in the authority
+        (the WHATWG parse differential) -> refused;
+      * trailing-dot FQDN normalisation (one dot stripped; double dot refused);
+      * localhost / *.localhost -> refused;
+      * an address literal in a denied range (loopback, link-local-metadata,
+        unspecified, CGNAT, operator extra CIDRs) -> refused;
+      * an IP-shaped but undecodable host (malformed literal) -> refused;
+      * hostnames: resolve NOW and refuse when ANY address is denied;
+      * resolver saturation (url_guard.ResolverSaturated) -> refused (the
+        check was NOT performed: fail CLOSED, per url_guard's contract);
+      * an ordinary resolver failure is NOT evidence of danger (url_guard
+        design rule 4): log and fall through to the POST, which will fail as
+        a transport error and take the existing fail-open path.
+
+    Returns the refusal reason, or '' when the destination is permitted.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "unparseable url"
+    if parsed.scheme not in ("http", "https"):
+        return f"non-http(s) scheme {parsed.scheme!r}"
+    host = parsed.hostname
+    if not host:
+        return "no host"
+    if "@" in parsed.netloc or "\\" in parsed.netloc:
+        return "url carries userinfo or backslash in authority"
+    if host.endswith("."):
+        stripped = host[:-1]
+        if stripped.endswith("."):
+            return "trailing-dot host form"
+        host = stripped
+    if host.lower() == "localhost" or host.lower().endswith(".localhost"):
+        return "loopback host"
+    denied = url_guard.denied_ip_reason(host, extra_cidrs=settings.url_deny_cidrs)
+    if denied:
+        return denied
+    if url_guard.decode_ip_literal(host) is not None:
+        return ""  # allowed literal already range-checked above
+    if url_guard.looks_like_ip_literal(host):
+        return "malformed IP-literal host"
+    try:
+        addresses = url_guard.resolve_host_addresses(host, timeout_s=_WEBHOOK_RESOLVE_TIMEOUT_S)
+    except url_guard.ResolverSaturated:
+        return "url resolver saturated — destination check not performed"
+    except Exception as exc:  # gaierror / OSError / UnicodeError / timeout
+        log.debug("guardrail webhook: could not resolve host for call-time SSRF check (%s) — proceeding", exc)
+        return ""
+    for address in addresses:
+        denied = url_guard.denied_ip_reason(address, extra_cidrs=settings.url_deny_cidrs)
+        if denied:
+            return f"host resolves to {denied}"
+    return ""
+
+
 async def _webhook_verdict(http: httpx2.AsyncClient, guard: GuardrailSpec, text: str) -> tuple[str, str]:
-    """One moderator round-trip, ALWAYS fail-open.
+    """One moderator round-trip, fail-open for TRANSPORT faults only.
 
     Returns (kind, payload): kind 'block' | 'mask' | 'pass'; payload is the
     block detail for 'block' and the masked text for 'mask'. Transport
@@ -856,17 +946,41 @@ async def _webhook_verdict(http: httpx2.AsyncClient, guard: GuardrailSpec, text:
     >= 400 and non-JSON bodies all degrade to ('pass', 'webhook error:'):
     the gateway must not go down with its moderator, but the failure must
     be visible in the event.
+
+    RELAY-5 (audit 2026-12-15) exceptions to that fail-open rule:
+      * a destination refused by the call-time SSRF re-check is a BLOCK
+        verdict — fail CLOSED; the gateway must never POST to a rebinding /
+        loopback / metadata target just because the moderator is unreachable;
+      * an api_key_env outside the WEBHOOK_KEY_ENV_PREFIX namespace is never
+        read (warning logged, no Authorization header sent);
+      * redirects are never followed (follow_redirects=False), so a 30x from
+        an allowed webhook cannot bounce the POST to an internal target.
     """
     cfg = _cfg_of(guard)
     url = cfg.get("url")
     if not url or not isinstance(url, str):
         return "pass", "no url configured"
+    # The DNS leg is blocking (url_guard joins a per-call daemon thread), so
+    # run the whole call-time SSRF check off the event loop — the same
+    # asyncio.to_thread offload routes_admin._check_url_async uses.
+    refusal = await asyncio.to_thread(_webhook_url_refusal, url)
+    if refusal:
+        log.error("guardrail %r: webhook destination refused (%s)", guard.name, refusal)
+        return "block", f"webhook destination refused: {refusal}"[:200]
     headers = {"Content-Type": "application/json"}
     api_key_env = cfg.get("api_key_env")
     if isinstance(api_key_env, str) and api_key_env:
-        key = os.environ.get(api_key_env)
-        if key:  # unset/empty secret means "no auth", never a hard stop
-            headers["Authorization"] = f"Bearer {key}"
+        if not webhook_key_env_allowed(api_key_env):
+            log.warning(
+                "guardrail %r: api_key_env %r is outside the allowed %s* namespace — sending no Authorization header",
+                guard.name,
+                api_key_env,
+                WEBHOOK_KEY_ENV_PREFIX,
+            )
+        else:
+            key = os.environ.get(api_key_env)
+            if key:  # unset/empty secret means "no auth", never a hard stop
+                headers["Authorization"] = f"Bearer {key}"
     timeout = settings.guardrail_webhook_timeout_s
     raw_timeout = cfg.get("timeout_s")
     if raw_timeout is not None:
@@ -887,7 +1001,7 @@ async def _webhook_verdict(http: httpx2.AsyncClient, guard: GuardrailSpec, text:
     timeout = max(0.5, min(timeout, max(settings.guardrail_webhook_timeout_s, 30.0)))
     payload = {"text": text, "guardrail": guard.name}
     try:
-        response = await http.post(url, json=payload, headers=headers, timeout=timeout)
+        response = await http.post(url, json=payload, headers=headers, timeout=timeout, follow_redirects=False)
     except Exception as exc:  # fail-open by design (see docstring)
         return "pass", f"webhook error: {exc}"[:200]
     if response.status_code >= 400:

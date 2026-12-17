@@ -212,7 +212,7 @@ def test_api_serves_the_hover_text_and_the_link_the_chip_renders(client):
     """The chip is client-side; the hover text and the runbook URL have to
     survive the JSON hop, or the button renders with nothing behind it."""
     nodes = _configs(client)
-    engram = next(c for c in nodes if c["entry"]["catalog_id"] == "seed-h200-deepseek-v41-flash-1017")
+    engram = next(c for c in nodes if c["entry"]["catalog_id"] == "seed-h200-deepseek-v41-flash-1214")
     (caveat,) = engram["caveats"]
     assert caveat["chip"] == "hugepages"
     assert caveat["hover"]

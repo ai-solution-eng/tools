@@ -116,8 +116,9 @@ spec:
           {{- if hasKey .Values.deployment "terminationGracePeriodSeconds" }}
           # preStop (container field — see the pod-spec comment above): sleep
           # past endpoint removal so the mesh stops routing before SIGTERM.
-          # Counts against the grace period (values default 120s -> ~115s
-          # of drain after the 5s sleep).
+          # Counts against the grace period (values default 960s -> ~955s
+          # of drain after the 5s sleep — sized to the 900s upstream/relay
+          # deadline with the VirtualService's 960s as the reference).
           lifecycle:
             preStop:
               exec:
@@ -217,6 +218,11 @@ spec:
               value: {{ .Values.settings.cache.response.mode | quote }}
             - name: PCAI_LLM_RESPONSE_CACHE_TTL_S
               value: {{ .Values.settings.cache.response.ttlS | quote }}
+            # --- admin console read cache (Usage + Traces main levels) ---
+            # 0 = disable caching (every load live); seconds between background
+            # refreshes of the 24h / 7d / max response snapshots.
+            - name: PCAI_LLM_CONSOLE_CACHE_REFRESH_S
+              value: {{ .Values.settings.cache.console.refreshS | int | quote }}
             # --- tool-use relay (server-side model<->MCP loop) ---
             - name: PCAI_LLM_TOOL_RELAY_ENABLED
               value: {{ .Values.settings.relay.enabled | quote }}
@@ -230,9 +236,11 @@ spec:
             - name: PCAI_LLM_TOOL_RELAY_WALL_CLOCK_S
               value: {{ .Values.settings.relay.wallClockS | int | quote }}
             # How long a describe-promotion is remembered per (key, conversation).
-            # 0 = per-request (the pre-2026-12-01 behaviour).
+            # 1 hour by default; 0 = per-request (the pre-2026-12-01 behaviour).
+            # dig, not `| default`: 0 is a documented kill-switch and Helm's
+            # default treats 0 as empty.
             - name: PCAI_LLM_TOOL_PROMOTE_TTL_S
-              value: {{ .Values.settings.relay.promoteTtlS | default 900 | int | quote }}
+              value: {{ dig "relay" "promoteTtlS" 3600 .Values.settings | int | quote }}
             # One prompt line naming the relayed tools callable right now.
             - name: PCAI_LLM_TOOL_RELAY_SURFACE_HINT
               value: {{ dig "relay" "surfaceHint" true .Values.settings | quote }}
@@ -623,6 +631,9 @@ spec:
               value: {{ .Values.settings.offpeak.mcpServer | quote }}
             - name: PCAI_LLM_OFFPEAK_TOOL
               value: {{ .Values.settings.offpeak.tool | quote }}
+            # Range-query tool for the on-demand 24h/7d utilization chart.
+            - name: PCAI_LLM_OFFPEAK_RANGE_TOOL
+              value: {{ .Values.settings.offpeak.rangeTool | default "prom_query_range" | quote }}
             {{- with .Values.settings.offpeak.modelPromql }}
             # Per-model off-peak evaluators (JSON object: model name ->
             # PromQL). Omitted entirely when unset — the default render stays
@@ -864,6 +875,15 @@ spec:
               value: {{ .Values.proxy.noProxy | quote }}
             - name: no_proxy
               value: {{ .Values.proxy.noProxy | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            # Operator escape hatch (values.extraEnv): appended AFTER every
+            # chart-rendered env entry — a later duplicate name wins, so a
+            # site can set a knob the chart does not model (e.g.
+            # PCAI_LLM_CSP_FRAME_ANCESTORS) without forking the template. Same
+            # list-of-maps shape as any Kubernetes env list. Empty by default
+            # — the default render is byte-identical.
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           # StartupProbe: the first /ready can take a while (schema DDL on a
           # fresh DB, cold pool). Without it, slow-but-healthy starts can be

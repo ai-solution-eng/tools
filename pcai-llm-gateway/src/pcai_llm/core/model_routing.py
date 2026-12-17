@@ -969,19 +969,36 @@ async def resolve_routed_model(
         # the BARE form used to take order[0] raw — so bare `routing` under an
         # 'active' policy served the ladder head the operator UNTICKED in the
         # routing panel, and the shadow ledger trained on it. When the ladder
-        # head is unticked, the ceiling is the most capable TICKED model; an
-        # entirely stale allowlist falls back to the ladder head (a mis-ticked
-        # panel must not 404 the request — the same graceful degradation
-        # expand_candidates applies).
+        # head is unticked, the ceiling is the most capable TICKED model.
+        #
+        # CORE-7 (audit 2026-12-15): the bare ceiling is derived from the
+        # EXPANDED/ALLOWLISTED WINDOW, never from the raw ladder. The old loop
+        # left ceiling = order[0] when NO ticked ladder model existed (only
+        # off-ladder models ticked) and pick_serving_model's no_ladder branch
+        # then served that allowlist-EXCLUDED head; the same happened when
+        # available() filtered the ticked off-ladder models out and
+        # expand_candidates fell back to the full ladder. Now:
+        #   * no allowlist -> the full ladder, head as ceiling (unchanged);
+        #   * ticked ladder models -> the most capable ticked one (unchanged
+        #     answer: the window keeps the ladder cheap-first, so its last
+        #     ticked member is the most capable ticked rung);
+        #   * only off-ladder models ticked -> the most capable ticked
+        #     SURVIVING window entry (the window is exactly the ticked set,
+        #     availability-filtered for the additions);
+        #   * nothing ticked survives -> ceiling "" -> pick_serving_model's
+        #     empty-model sentinel: routing serves NOTHING (the caller's
+        #     legacy degrade / shadow harvest) instead of an unticked model.
+        #     A mis-ticked panel still does not 404: the request degrades
+        #     exactly like the all-unavailable window (XV-2).
         if pseudo.kind == "named":
             ceiling = pseudo.target
         else:
-            ceiling = order[0]
-            if routable_models and ceiling not in {str(m) for m in routable_models}:
-                for cand in order:
-                    if cand in {str(m) for m in routable_models}:
-                        ceiling = cand
-                        break
+            wanted = {str(m) for m in routable_models} if routable_models else set()
+            if not wanted:
+                ceiling = order[0]
+            else:
+                ticked_window = [m for m in cheap_first if m in wanted]
+                ceiling = ticked_window[-1] if ticked_window else ""
 
         # R4 (audit 2026-10-29): a named ceiling the profile ladder cannot rank
         # used to skip routing_min_model entirely (pick_serving_model's

@@ -393,10 +393,12 @@ async def test_nothing_is_logged_at_info_when_nothing_is_reclaimed(
 async def test_the_sweep_deletes_from_no_other_table(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never agent_traces / agent_trace_payloads (own retention), never an
     audit/ledger table, and never tool_approvals (the TOKEN table: a grant's
-    lifetime is the operator's expires_at/revoked_at, not a retention window)."""
+    lifetime is the operator's expires_at/revoked_at, not a retention window).
+    console_cache IS expected: its rows are pure cache state (7-day prune), never
+    data — a dropped row only costs the next reader one live compute."""
     db = RetentionFakeDB()
     await _sweep(monkeypatch, db)  # both defaults ON
 
     deleted = {match.group(1) for sql in db.sql if (match := re.search(r"DELETE\s+FROM\s+(\w+)", sql))}
-    assert deleted == {"rate_windows", *OWNED}, f"unexpected DELETE targets: {sorted(deleted)}"
+    assert deleted == {"rate_windows", "console_cache", *OWNED}, f"unexpected DELETE targets: {sorted(deleted)}"
     assert "DELETE FROM tool_approvals" not in "\n".join(db.sql)

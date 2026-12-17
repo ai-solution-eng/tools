@@ -87,7 +87,7 @@ def test_usage_chart_button_card_and_lazy_fetch() -> None:
 
     # the fetch is in uChartLoad ONLY (one occurrence => no eager load) and it
     # reuses the tab's window helper instead of inventing a second window
-    load = _js_function(s, "async function uChartLoad() {")
+    load = _js_function(s, "async function uChartLoad(force) {")
     assert "'/usage/timeseries'" in load
     assert "usageWindowArgs()" in load
     assert s.count("/usage/timeseries") == 1
@@ -628,7 +628,7 @@ def test_usage_chart_can_be_split_by_model() -> None:
     options = sel.group(1)
     assert 'value="user"' in options and 'value="model"' in options
     assert 'value="user" selected' in options, "user stays the default"
-    load = _js_function(s, "async function uChartLoad() {")
+    load = _js_function(s, "async function uChartLoad(force) {")
     assert "uChartDim()" in load
     assert "'&dimension=' + encodeURIComponent(dim)" in load
     assert "$('u-chart-dim').addEventListener('change'" in s

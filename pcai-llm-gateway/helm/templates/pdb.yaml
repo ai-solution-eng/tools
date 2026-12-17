@@ -8,7 +8,11 @@
      counters, dispatch hub) and long-lived SSE streams make a
      simultaneous restart far noisier than a rolling one. */}}
 {{- if .Values.podDisruptionBudget.enabled }}
-{{- if and (not .Values.autoscaling.enabled) (le (int .Values.deployment.replicaCount) 1) }}
+{{- if .Values.autoscaling.enabled }}
+{{- if lt (int .Values.autoscaling.minReplicas) 2 }}
+{{- fail (printf "podDisruptionBudget.enabled=true with autoscaling.minReplicas=%d is meaningless (and blocks all drains): the HPA may sit at its floor and pin the deployment to a single replica. Set autoscaling.minReplicas >= 2, or disable autoscaling and raise deployment.replicaCount." (int .Values.autoscaling.minReplicas) ) }}
+{{- end }}
+{{- else if le (int .Values.deployment.replicaCount) 1 }}
 {{- fail (printf "podDisruptionBudget.enabled=true is meaningless (and blocks all drains) with a single replica: set deployment.replicaCount >= 2 or enable autoscaling first." ) }}
 {{- end }}
 apiVersion: policy/v1
@@ -21,7 +25,8 @@ metadata:
     "hpe-ezua/type": vendor-service
     "hpe-ezua/app": {{ .Chart.Name }}
 spec:
-  {{- if .Values.podDisruptionBudget.minAvailable }}
+  {{- if hasKey .Values.podDisruptionBudget "minAvailable" }}
+  # hasKey, NOT truthiness: an explicit minAvailable: 0 is a legal (if odd) PDB and is honored, not silently rewritten to maxUnavailable.
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
   {{- else }}
   maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable | default 1 }}

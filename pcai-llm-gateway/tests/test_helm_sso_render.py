@@ -284,6 +284,9 @@ class TestMetricsReliefRule:
                 "service:\n"
                 "  port: 9300\n"
                 "  targetPort: 9300\n"
+                "settings:\n"
+                "  server:\n"
+                "    port: 9300\n"
             )
             path = f.name
         try:
@@ -352,11 +355,14 @@ class TestExcludeInboundPortsWiring:
             "--set",
             "ezua.authorizationPolicy.enabled=true",
             "--set",
-            "ezua.authorizationPolicy.excludeInboundPorts={9200}",
+            # a NON-traffic port: excluding service.targetPort itself is a
+            # render FAIL (HELM-6), so the annotation wiring is pinned on a
+            # legitimate exclusion
+            "ezua.authorizationPolicy.excludeInboundPorts={15090}",
         )
         dep = next(d for d in yaml.safe_load_all(rendered) if d and d.get("kind") == "Deployment")
         ann = dep["spec"]["template"]["metadata"]["annotations"]
-        assert ann["traffic.sidecar.istio.io/excludeInboundPorts"] == "9200"
+        assert ann["traffic.sidecar.istio.io/excludeInboundPorts"] == "15090"
 
     def test_no_annotation_when_policy_off(self) -> None:
         """Policy off (even with a non-empty port list): no annotation —
@@ -679,13 +685,16 @@ class TestTraceRetentionG2:
 
 @helm_skip
 class TestHpaPoolOversubscription:
-    """W6 F5: each replica holds its own pool of dbPoolMax connections, so the
-    HPA's worst-case aggregate demand is maxReplicas × dbPoolMax — exceeding
-    the DB's connection budget makes pods fail to ACQUIRE connections at the
-    very spike that triggered the scale-up. NOTES.txt must make the arithmetic
-    LOUD (warn, never fail — existing installs must still upgrade):
-    demand > budget (embedded or explicit) → ⚠️ naming both numbers;
-    external DB with no known budget → the arithmetic as a one-line NOTE;
+    """W6 F5 / HELM-9 (audit 2026-12-15): each replica holds its own pool of
+    dbPoolMax connections, so the HPA's worst-case aggregate demand is
+    maxReplicas × dbPoolMax — exceeding the DB's connection budget makes pods
+    fail to ACQUIRE connections at the very spike that triggered the
+    scale-up. The arithmetic must be LOUD — and for the embedded budget,
+    which is deterministic, a render FAIL (values-guard.yaml), not just a
+    note:
+    demand > embedded budget → render FAIL (HELM-9);
+    demand > external explicit budget → ⚠️ naming both numbers;
+    external DB with no known budget → ⚠️ arithmetic (upgraded NOTE, HELM-9);
     HPA off or within budget → nothing at all."""
 
     def test_oversubscribed_explicit_budget_warns(self) -> None:
@@ -698,15 +707,29 @@ class TestHpaPoolOversubscription:
         assert "100" in notes, "the budget must be shown"
         assert "maxConnectionsBudget" in notes, "the budget knob must be named"
 
-    def test_oversubscribed_embedded_budget_warns(self) -> None:
+    def test_oversubscribed_embedded_budget_fails_render(self) -> None:
+        """HELM-9 (audit 2026-12-15): embedded mode is deterministic —
+        demand (6 × 25 = 150) above the embedded budget (120) is a render
+        FAIL in values-guard.yaml, not a NOTES warning; the operator escape
+        is raising database.embedded.maxConnections (or lowering the
+        product). External mode keeps the ⚠️ warning (see below)."""
+        cmd = ["helm", "install", "--dry-run=client", "pcai-llm-gateway", str(HELM_CHART),
+               "--set", "autoscaling.enabled=true",
+               "--set", "database.embedded.enabled=true",
+               "--set", "database.embedded.maxConnections=120",
+               *_helm_argv()]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        assert r.returncode != 0, "embedded oversubscription must fail the render"
+        assert "150" in r.stderr and "120" in r.stderr
+        assert "database.embedded.maxConnections" in r.stderr, "the embedded knob must be named"
+
+    def test_within_budget_embedded_renders_quietly(self) -> None:
         notes = _render_notes(
             "--set autoscaling.enabled=true",
             "--set database.embedded.enabled=true",
-            "--set database.embedded.maxConnections=120",
+            "--set database.embedded.maxConnections=200",
         )
-        assert "POSTGRES CONNECTION OVERSUBSCRIPTION" in notes
-        assert "150" in notes and "120" in notes
-        assert "database.embedded.maxConnections" in notes, "the embedded knob must be named"
+        assert "POSTGRES CONNECTION" not in notes, "within budget → no block at all"
 
     def test_g2_example_does_not_warn(self) -> None:
         notes = _render_notes("-f", str(G2_EXAMPLE_YAML))

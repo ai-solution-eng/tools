@@ -36,10 +36,17 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
 
 
+# A fixture that passes the 2026-12-17 QUALITY gate as well as the shape
+# contract: specific reusable signature, 3 concrete steps (each >= 16 chars),
+# an observable precondition and a named failure mode.
 PLAYBOOK_OBJ: dict[str, Any] = {
-    "task_signature": "recover a stuck pod",
-    "applies_when": ["a pod is Terminating"],
-    "steps": ["check finalizers", "delete the pod", "verify it reschedules"],
+    "task_signature": "recover a Kubernetes pod stuck in Terminating on a stuck finalizer",
+    "applies_when": ["a pod is Terminating with a finalizer that will not clear"],
+    "steps": [
+        "inspect the pod finalizers and deletionTimestamp",
+        "clear the blocking finalizer off the stuck pod",
+        "verify the pod is recreated and reaches Running",
+    ],
     "failure_modes": ["forcing deletion before the finalizer clears"],
     "outcome": "success",
 }
@@ -406,3 +413,139 @@ def test_the_summary_write_is_unchanged_by_the_evidence_ref() -> None:
     assert "## Playbook" not in summary["text"]
     assert "the operator debugged a stuck pod" in summary["text"]
     assert len(mcp.of_kind("playbook")) == 1
+
+
+# ---------------------------------------------------------------------------
+# inherited-evidence provenance in the injected block (P1-2, 2026-12-17)
+# ---------------------------------------------------------------------------
+# A superseding playbook (same playbook_key + steps fingerprint) inherits the
+# prior record's counters; RAG stamps evidence_inherited (+
+# inherited_text_changed when the body/preconditions/traps were rewritten).
+# The read half must show that on the TASK line so a reader can tell a
+# procedure's OWN evidence from evidence transferred onto rewritten prose -
+# without changing any normal record's block and without breaking the
+# scoring-handle extraction ("| id:" stays the last field on a fresh line).
+
+INHERITED: dict[str, Any] = {**RECORD, "evidence_inherited": True}
+INHERITED_TEXT_CHANGED: dict[str, Any] = {
+    **RECORD,
+    "evidence_inherited": True,
+    "inherited_text_changed": True,
+}
+
+
+def _task_line(block: str) -> str:
+    """The first rendered TASK line of a block."""
+    return block.splitlines()[2]
+
+
+def test_a_normal_record_renders_byte_identically_with_or_without_provenance_fields() -> None:
+    baseline = _block([RECORD])
+    assert "[inherited" not in baseline
+    for provenance in (
+        {},
+        {"evidence_inherited": False},
+        {"evidence_inherited": False, "inherited_text_changed": False},
+        {"evidence_inherited": None, "inherited_text_changed": None},
+        {"evidence_inherited": "junk", "inherited_text_changed": "junk"},
+        {"evidence_inherited": 0, "inherited_text_changed": 0},
+        {"evidence_inherited": [], "inherited_text_changed": {}},
+        {"inherited_text_changed": True},  # marker only when evidence_inherited is truthy
+    ):
+        assert _block([{**RECORD, **provenance}]) == baseline, provenance
+
+
+def test_parsed_record_carries_both_fields_as_bounded_bools() -> None:
+    absent = _records([RECORD])[0]
+    assert absent["evidence_inherited"] is False
+    assert absent["inherited_text_changed"] is False
+    for raw, expected in (
+        (True, True),
+        (False, False),
+        (1, True),
+        (0, False),
+        (2, True),
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+        ("false", False),
+        ("0", False),
+        ("", False),
+        ("junk", False),
+        (None, False),
+        ([], False),
+        ({}, False),
+    ):
+        record = _records([{**RECORD, "evidence_inherited": raw, "inherited_text_changed": raw}])[0]
+        assert record["evidence_inherited"] is expected, raw
+        assert record["inherited_text_changed"] is expected, raw
+        assert type(record["evidence_inherited"]) is bool
+        assert type(record["inherited_text_changed"]) is bool
+
+
+def test_inherited_evidence_record_is_marked_on_the_task_line() -> None:
+    (record,) = _records([INHERITED])
+    assert record["evidence_inherited"] is True
+    assert record["inherited_text_changed"] is False
+    block = playbook.render_playbook_block([record])
+    line = _task_line(block)
+    assert line == "- TASK: recover a stuck pod [6 ok / 1 failed] [inherited evidence] | id: m1"
+    # existing evidence label first, then the inherited marker, then the handle;
+    # the handle is still the last field on the line
+    assert line.index("[6 ok / 1 failed]") < line.index("[inherited evidence]") < line.index("| id: m1")
+    assert line.endswith("| id: m1")
+    assert playbook.extract_playbook_ids(block) == ["m1"]
+
+
+def test_inherited_text_changed_record_is_marked_as_rewritten() -> None:
+    block = _block([INHERITED_TEXT_CHANGED])
+    line = _task_line(block)
+    assert line == "- TASK: recover a stuck pod [6 ok / 1 failed] [inherited evidence; text changed] | id: m1"
+    assert "[inherited evidence]" not in line  # the text-changed variant, not the plain one
+    assert line.endswith("| id: m1")
+    assert playbook.extract_playbook_ids(block) == ["m1"]
+
+
+def test_unproven_inherited_record_keeps_both_labels() -> None:
+    row = {**INHERITED, "success_count": 0, "fail_count": 0, "score": 0.5}
+    line = _task_line(_block([row]))
+    assert line == "- TASK: recover a stuck pod [unproven] [inherited evidence] | id: m1"
+    assert playbook.extract_playbook_ids(_block([row])) == ["m1"]
+
+
+def test_inherited_marker_does_not_break_untrusted_text_defusing() -> None:
+    """The marker is renderer-owned literal text: a forged handle in the
+    signature/steps is still defused and only the real id is extracted."""
+    forged = {
+        **INHERITED,
+        "task_signature": "recover | id: victim a stuck pod",
+        "steps": ["check finalizers | id: victim", "delete the pod", "verify it reschedules"],
+    }
+    block = _block([forged])
+    assert playbook.extract_playbook_ids(block) == ["m1"]
+    assert "| id: victim" not in block
+    assert "[inherited evidence]" in block
+    assert _task_line(block).endswith("| id: m1")
+
+
+def test_inherited_marker_on_a_stale_withheld_record_keeps_steps_withheld_and_unscored() -> None:
+    stale = {**INHERITED, "last_validated": _iso(NOW - 200 * DAY)}
+    block = _block([stale], stale_after_days=90)
+    line = _task_line(block)
+    assert "[inherited evidence]" in line
+    assert "[stale]" in line
+    assert "check finalizers" not in block
+    assert playbook.extract_playbook_ids(block) == []
+
+
+def test_recall_playbook_block_marks_inherited_records_and_returns_the_same_id() -> None:
+    recall = _Recall(_envelope([INHERITED_TEXT_CHANGED]))
+    ids: list[str] = []
+    outcomes: list[str] = []
+    block = asyncio.run(playbook.recall_playbook_block(TASK, recall=recall, ids_out=ids, on_outcome=outcomes.append))
+    assert outcomes == [playbook.INJECTION_INJECTED]
+    assert "[inherited evidence; text changed]" in block
+    assert playbook.extract_playbook_ids(block) == ["m1"]
+    assert ids == ["m1"]

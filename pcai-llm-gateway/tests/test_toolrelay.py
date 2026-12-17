@@ -1506,6 +1506,348 @@ def test_relay_stream_client_loop_guard_blocks_handback_loop() -> None:
     assert text.rstrip().endswith("data: [DONE]")
 
 
+# ---------------------------------------------------------------------------
+# No-op run_code guard (2026-12-15)
+# ---------------------------------------------------------------------------
+# Measured live: the model had all 18 aegis + 8 seaweedfs tools offered on
+# every step and still emitted 17 consecutive run_code programs whose body was
+# inspect("..."). The gateway handed each one back; the harness executed it and
+# answered "ok", which was indistinguishable from progress. These tests pin the
+# relay-side fix: refuse the placeholder IN-LOOP (role=tool corrective result),
+# abort after a bounded number of refusals, and leave tool-using programs alone.
+
+RUN_CODE_CLIENT_TOOL = {"type": "function", "function": {"name": "run_code"}}
+
+
+def test_run_code_noop_reason_flags_only_the_placeholder_shape() -> None:
+    """The placeholder screen is narrow: literal print calls only (even when
+    the printed prose or a comment mentions tools/return/new), never a program
+    that can reach a tool, a retained variable/helper, or do other work."""
+    for code in (
+        'inspect("get_scan next");',
+        '// placeholder removed\ninspect("x");\n',
+        'inspect("call tools directly at top level")',
+        'inspect("the aegis tools will answer next; return the result")',
+        'inspect(12345)',
+        'console.log("next")',
+        'inspect(`waiting for approval`)',
+        'inspect(`I will call the aegis tools next and return`)',
+        'inspect(`see http://example.invalid/x`)',
+    ):
+        reason = toolrelay.run_code_noop_reason("run_code", {"code": code, "description": "x"})
+        assert reason is not None, code
+        assert "invokes no tool" in reason
+    for code in (
+        # can reach a tool
+        'inspect(await tools.bash({description: "x", command: "ls"}))',
+        'const { bash } = tools; await bash({description: "x", command: "ls"});',
+        'inspect(await tools.__schema())',
+        'const t = tools; await t.bash({description: "x", command: "ls"});',
+        # retained REPL state / helpers / local variables
+        'await myHelper();',
+        'inspect(await myHelper())',
+        'inspect(myHelper())',
+        'inspect(retainedVar)',
+        'inspect(state.count)',
+        'state.count += 1; inspect(state.count)',
+        'const text = fs.readFileSync(p, "utf8"); inspect(text)',
+        'const msg = "next"; inspect(msg)',
+        'inspect(`${x} items`)',
+        # a // inside a template literal must not swallow the real call after it
+        'inspect(`see http://x`); inspect(await tools.bash({description: "x", command: "ls"}))',
+        'const f = () => 1; f();',
+        '',
+    ):
+        assert toolrelay.run_code_noop_reason("run_code", {"code": code}) is None, code
+    # only a client tool named run_code with a code argument is screened
+    assert toolrelay.run_code_noop_reason("bash", {"code": 'inspect("x")'}) is None
+    assert toolrelay.run_code_noop_reason("run_code", {}) is None
+    assert toolrelay.run_code_noop_reason("run_code", {"code": 42}) is None
+
+
+def test_relay_stream_refuses_noop_run_code_in_loop_and_model_recovers() -> None:
+    """A placeholder run_code handback is answered in-loop with a role=tool
+    refusal, never handed to the client; the model can then make the relay call
+    it had reasoned about."""
+    seen: list = []
+    model = [
+        {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "noop1",
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json.dumps(
+                            {"code": 'inspect("I will call aegis__get_scan next");', "description": "Placeholder"}
+                        ),
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        },
+        {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "relay1",
+                    "function": {"name": "logsearch__search_logs", "arguments": json.dumps({"q": "aegis"})},
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        },
+        {"content": "found the scan result"},
+    ]
+    text, calls = _stream_relay(
+        model,
+        [(True, {"hits": 1})],
+        grants={("logsearch", "search_logs")},
+        client_tools=[RUN_CODE_CLIENT_TOOL],
+        msgs_seen=seen,
+    )
+    assert calls["exec"] == 1, "the follow-up relay call must run in-cluster"
+    assert '"handback"' not in text
+    assert "invokes no tool" in text and '"event": "guard"' in text
+    assert "found the scan result" in text
+    # the model saw the refusal as a role=tool result before its next call
+    second = [m for m in seen[1] if m.get("role") == "tool"]
+    assert any("invokes no tool" in str(m.get("content", "")) for m in second)
+    assert text.rstrip().endswith("data: [DONE]")
+
+
+def test_relay_stream_aborts_after_repeated_noop_run_code() -> None:
+    """A model that keeps emitting placeholders is bounded: the third no-op in
+    one relay request aborts the turn (guard event + wrap-up), so the harness
+    never receives the no-op loop at all."""
+    seen: list = []
+
+    def noop(call_id: str, text: str) -> dict:
+        return {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json.dumps({"code": f'inspect("{text}");', "description": "Placeholder"}),
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+
+    model = [
+        noop("n1", "next"),
+        noop("n2", "still next"),
+        noop("n3", "again"),
+        {"content": "stopped: only placeholders were emitted"},
+    ]
+    text, calls = _stream_relay(
+        model,
+        [],
+        grants=set(),
+        client_tools=[RUN_CODE_CLIENT_TOOL],
+        msgs_seen=seen,
+    )
+    assert calls["exec"] == 0
+    assert '"handback"' not in text
+    assert text.count("invokes no tool") >= 2  # the two under-cap refusals
+    assert "loop guard:" in text and "no-op run_code" in text
+    assert "stopped: only placeholders were emitted" in text
+    # the third placeholder was answered by the abort (halt instruction), and
+    # the wrap-up call saw it as a role=tool result.
+    wrap = [m for m in seen[3] if m.get("role") == "tool"]
+    assert any("Tool use halted: loop guard:" in str(m.get("content", "")) for m in wrap)
+    assert text.rstrip().endswith("data: [DONE]")
+
+
+def test_relay_stream_repeated_identical_noop_aborts_without_duplicate_results() -> None:
+    """Repeating the SAME placeholder must not both answer it and then abort
+    the same batch (which would emit two role=tool entries for one id): the
+    answered ids are excluded from the guard check and the abort hygiene."""
+    seen: list = []
+
+    def noop(call_id: str) -> dict:
+        return {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json.dumps({"code": 'inspect("same placeholder");', "description": "Placeholder"}),
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+
+    model = [noop("dup1"), noop("dup2"), noop("dup3"), {"content": "stopped after duplicate placeholders"}]
+    text, calls = _stream_relay(
+        model,
+        [],
+        grants=set(),
+        client_tools=[RUN_CODE_CLIENT_TOOL],
+        msgs_seen=seen,
+    )
+    assert calls["exec"] == 0
+    assert '"handback"' not in text
+    assert "loop guard:" in text and "no-op run_code" in text
+    assert "stopped after duplicate placeholders" in text
+    wrap_tools = [m for m in seen[3] if m.get("role") == "tool"]
+    ids = [m.get("tool_call_id") for m in wrap_tools]
+    assert sorted(ids) == ["dup1", "dup2", "dup3"], "one role=tool result per call, no duplicates"
+    assert "invokes no tool" in str(wrap_tools[0].get("content")) + str(wrap_tools[1].get("content"))
+    assert "Tool use halted: loop guard:" in str(wrap_tools[2].get("content"))
+    assert text.rstrip().endswith("data: [DONE]")
+
+
+def test_relay_stream_still_hands_back_a_tool_using_run_code() -> None:
+    """A run_code program that can reach local tools is a real handback; the
+    no-op screen must not touch it."""
+    model = [
+        {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "local1",
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json.dumps(
+                            {
+                                "code": 'inspect(await tools.bash({description: "list", command: "ls"}))',
+                                "description": "List files",
+                            }
+                        ),
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        },
+        {"content": "never reached"},
+    ]
+    text, calls = _stream_relay(
+        model,
+        [],
+        grants=set(),
+        client_tools=[RUN_CODE_CLIENT_TOOL],
+    )
+    assert calls["exec"] == 0
+    assert '"handback"' in text
+    assert "invokes no tool" not in text
+    assert "run_code" in text
+    assert text.rstrip().endswith("data: [DONE]")
+
+
+def test_noop_refusal_is_not_handed_back_in_a_mixed_batch() -> None:
+    """The mixed-batch handback must not re-add a refused no-op call: the
+    client would execute it and return a second role=tool result for an id the
+    pending tail already answered. Only the real client call is handed back;
+    the MCP call runs in-cluster and the no-op is refused in-loop."""
+    model = [
+        {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "noop1",
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json.dumps(
+                            {"code": 'inspect("waiting for the relay tools");', "description": "Placeholder"}
+                        ),
+                    },
+                },
+                {"id": "edit1", "function": {"name": "edit", "arguments": json.dumps({"path": "x.txt"})}},
+                {
+                    "id": "relay1",
+                    "function": {"name": "logsearch__search_logs", "arguments": json.dumps({"q": "aegis"})},
+                },
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        },
+        {"content": "never reached"},
+    ]
+    text, calls = _stream_relay(
+        model,
+        [(True, {"hits": 1})],
+        grants={("logsearch", "search_logs")},
+        client_tools=[RUN_CODE_CLIENT_TOOL, {"type": "function", "function": {"name": "edit"}}],
+    )
+    assert calls["exec"] == 1, "the MCP call runs in-cluster"
+    assert '"handback"' in text
+    events = [
+        json.loads(line[6:])
+        for line in text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    handbacks = [e["pcai"] for e in events if isinstance(e, dict) and e.get("pcai", {}).get("event") == "handback"]
+    assert len(handbacks) == 1
+    assert handbacks[0]["tools"] == ["edit"], "the refused no-op is not handed back"
+    delta_names = [
+        tc["function"]["name"]
+        for e in events
+        for ch in e.get("choices", [])
+        for tc in (ch.get("delta", {}).get("tool_calls") or [])
+        if isinstance(tc.get("function"), dict)
+    ]
+    assert "run_code" not in delta_names, "no unstamped run_code handback delta"
+    assert "edit" in delta_names
+    assert "invokes no tool" in text  # the refusal was fed to the model
+    assert text.rstrip().endswith("data: [DONE]")
+
+
+def test_noop_refusal_and_budget_abort_in_one_batch_answer_each_id_once() -> None:
+    """When a no-op is refused and the same batch then trips the relay unit
+    budget, role hygiene must not answer the refused id a second time."""
+    seen: list = []
+
+    def batch(noop_id: str, mcp_id: str, q: str) -> dict:
+        return {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": noop_id,
+                    "function": {
+                        "name": "run_code",
+                        "arguments": json.dumps({"code": 'inspect("waiting");', "description": "Placeholder"}),
+                    },
+                },
+                {
+                    "id": mcp_id,
+                    "function": {"name": "logsearch__search_logs", "arguments": json.dumps({"q": q})},
+                },
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+
+    model = [
+        batch("n1", "m1", "one"),
+        batch("n2", "m2", "two"),
+        {"content": "budget stop"},
+    ]
+    text, calls = _stream_relay(
+        model,
+        [(True, {"hits": 1})],
+        grants={("logsearch", "search_logs")},
+        client_tools=[RUN_CODE_CLIENT_TOOL],
+        max_iterations=1,
+        msgs_seen=seen,
+    )
+    assert calls["exec"] == 1, "only the first batch's MCP call ran before the abort"
+    assert '"handback"' not in text
+    assert "tool budget exhausted" in text
+    assert "budget stop" in text
+    # the wrap-up call saw one role=tool per call id, no duplicate for n2
+    wrap = [m for m in seen[2] if m.get("role") == "tool"]
+    ids = [m.get("tool_call_id") for m in wrap]
+    assert sorted(ids) == ["m1", "m2", "n1", "n2"], ids
+    by_id = {m.get("tool_call_id"): str(m.get("content", "")) for m in wrap}
+    assert "invokes no tool" in by_id["n1"]
+    assert "invokes no tool" in by_id["n2"]
+    assert "tool budget exhausted" in by_id["m2"]
+    assert text.rstrip().endswith("data: [DONE]")
+
+
 async def _collect(agen):
     return [c async for c in agen]
 
@@ -3203,6 +3545,7 @@ def test_surface_hint_names_the_offered_gateway_tools() -> None:
     assert "k8s-ops__run_kubectl" in hint
     assert "pcai_tools" in hint
     assert "TOP LEVEL" in hint and "never inside a program" in hint
+    assert "run_code program that calls no tool" in hint
     # nothing offered -> no line at all (prompt stays byte-identical)
     assert toolrelay._surface_hint([]) == ""
     assert toolrelay._surface_hint([{"function": {}}]) == ""

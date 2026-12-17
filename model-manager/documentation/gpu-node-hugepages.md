@@ -1,6 +1,6 @@
 # Huge pages on GPU serving nodes — THP (madvise) enablement
 
-**This is a node-level tuning, not a chart value and not a Model Manager setting.** It is documented here because the `deepseek-v41-flash-1017` catalog entries in `seed_catalog.json` encode a serving configuration whose host-memory tier (the Engram host table) only reaches its intended behaviour when the node's transparent-hugepage knobs are set as below. On **SGLang 1.0** that placement is spelled `--engram-config {"placement":"cpu"}`; on **0.5.x** it was `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` (removed in 1.0). The node-side tuning is identical either way. If you deploy those entries onto an untuned node, the model still serves — it just silently runs its host table on 4 KiB pages, and every performance number you take there is not comparable to ours. Those same catalog configurations carry a **`hugepages`** chip in Model Manager, which links to this page.
+**This is a node-level tuning, not a chart value and not a Model Manager setting.** It is documented here because the `deepseek-v41-flash-1214` catalog entries in `seed_catalog.json` encode a serving configuration whose host-memory tier (the Engram host table) only reaches its intended behaviour when the node's transparent-hugepage knobs are set as below. On **SGLang 1.0** that placement is spelled `--engram-config {"placement":"cpu"}`; on **0.5.x** it was `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` (removed in 1.0). The node-side tuning is identical either way. If you deploy those entries onto an untuned node, the model still serves — it just silently runs its host table on 4 KiB pages, and every performance number you take there is not comparable to ours. Those same catalog configurations carry a **`hugepages`** chip in Model Manager, which links to this page.
 
 Everything below was applied on **`pcai-se-scs04.hst.lab`** (the internal **G2** cluster, 4×H200) on **2026-10-02**, re-verified **2026-10-17**. It is mode-only, needs no memory reservation, and is reversible by deleting one file. Re-read from the host on **2026-11-19** — still in force, no drift (§2).
 
@@ -277,7 +277,7 @@ If you are re-running any of these to reproduce the dashboard gap, **equalize me
 | Interactive one-liner used for the flip | `ModelDeploymentApproaches/apply_huge_pages.sh` | 2026-10-02 |
 | Two-page write-up generated for a colleague | `ModelDeploymentApproaches/deepseek-g2-thp-madvise-enablement.pdf` | 2026-10-20 |
 | Re-verification on the -1017 boot (14/14 layers, 100 %) | session record | 2026-10-17 |
-| The measurement the catalog entry quotes | `seed_catalog.json`, `deepseek-v41-flash-1017` `notes` ("96681 MiB resident, 100% huge pages") | 2026-10-30 |
+| The measurement the catalog entry quotes | `seed_catalog.json`, `deepseek-v41-flash-1214` `notes` (measured on the -1017 boot) ("96681 MiB resident, 100% huge pages") | 2026-10-30 |
 | THP guidance in the serving stack's own docs (layout trade-off, the `No huge pages` warning) | `ModelDeploymentApproaches/sproket/deepseek-v4.1/DSV41-SGLANG/docs/memory-ledger.md` | 2026-10 |
 | Both sides of the benchmark pair measured with THP already on | `ModelBenchmarker/results/deepseek_v41_flash/H200x4_engram_offload.md` | 2026-10-04 / 2026-10-18 |
 | Live node state re-read (both nodes, sysfs + `/proc/meminfo`) | this document, §2 | 2026-11-19 |

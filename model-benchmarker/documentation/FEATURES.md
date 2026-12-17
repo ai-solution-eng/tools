@@ -89,9 +89,13 @@ it is measured, not assumed.
 Python module), `creative` (a 1,500–2,000-word story), `mixed` — plus
 `custom`. Fixed prompts make runs comparable across machines and time.
 
-**Resume:** `--resume-from` continues an interrupted sweep; completed
-levels are skipped and the final file is the union, guarded against
-model/target/run-shape mismatch.
+**Resume:** `--resume-from` continues an interrupted — or an *extended* —
+sweep; completed tests are skipped and the final file is the union, guarded
+against model/target/run-shape mismatch. What counts as done is the
+`(ctx, users, task)` atom set, not the source's `Status:` line: adding a
+128-user level to a completed `1,4,32,64` sweep resumes just that level
+instead of refusing, and `Status: complete` is only ever written when every
+requested test is actually in the table.
 
 Full flag reference: [cli-reference.md](cli-reference.md); capacity-suite
 playbooks: runbook.md §1.

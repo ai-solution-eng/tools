@@ -613,7 +613,7 @@ def test_unified_memory_exclusions_are_real_and_reasoned():
 
 
 def test_engram_hugepages_caveat_is_ui_only_and_copied():
-    entry = next(e for e in SEED if e["catalog_id"] == "seed-h200-deepseek-v41-flash-1017")
+    entry = next(e for e in SEED if e["catalog_id"] == "seed-h200-deepseek-v41-flash-1214")
     first = next(c for c in entry_caveats(entry) if c["id"] == "engram-hugepages")
     first["link"]["url"] = "mutated"
     first["commands"][0]["command"] = "mutated"

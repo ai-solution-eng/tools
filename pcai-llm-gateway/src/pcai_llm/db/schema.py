@@ -733,6 +733,15 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS idx_conversations_group ON conversations(key_group, updated_at DESC);
 
+-- updated_at-leading (audit 2026-12-15 BUD-12): the retention prune
+-- (housekeeping._sweep_once) deletes WHERE updated_at < now() - interval when
+-- retention_conversation_days is enabled; idx_conversations_key and
+-- idx_conversations_group above both lead with key_id / key_group, so that
+-- predicate seq-scanned the transcript table every sweep. Same discipline as
+-- idx_canonical_conversations_updated. Additive only — the schema-replay cost
+-- of the new index on every boot is a separate, deferred question.
+CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at);
+
 -- Session distiller state (2026-10): one row per distilled conversation.
 -- Mirrors the DSH plugin's session lifecycle: a conversation is distilled
 -- when it goes quiet and RE-DISTILLED when it continues (the memory tracks
@@ -1940,4 +1949,30 @@ CREATE INDEX IF NOT EXISTS idx_judge_verdicts_dim_ts ON judge_verdicts(dimension
 -- Retention (housekeeping step 1g) deletes WHERE judged_at < cutoff. The composite
 -- above leads with dimension, so it cannot serve that predicate: this one can.
 CREATE INDEX IF NOT EXISTS idx_judge_verdicts_judged_at ON judge_verdicts(judged_at);
+
+-- Console read cache (2026-12-16): the admin console Usage/Traces tabs run
+-- full-ledger / full-trace aggregates on every load. This table caches the
+-- MAIN WINDOW LEVELS only (24h / 7d / max=366d) of those read endpoints so a
+-- page load is one indexed row read instead of four heavy queries. WHY a
+-- table and not in-process memory: every replica serves the same table, so a
+-- live refresh (refresh=1) on one pod is immediately visible to the others,
+-- and a rolling deploy does not restart from a cold per-process cache.
+--
+-- payload is the JSON the endpoint returns (minus the per-response cache
+-- meta); computed_at is BOTH the freshness stamp (age = now() - computed_at
+-- vs settings.console_cache_refresh_s, default 300s) and the prune key.
+-- Bounded by design: core/console_cache.py refreshes only the registered main
+-- levels (one row per level/route/filter combination; the routes register a
+-- fixed small set), and core/housekeeping.py deletes rows whose computed_at is
+-- older than 7 days — a filtered view nobody refreshes ages out, and a dropped
+-- row only costs the next reader one live compute. Rows are pure cache state:
+-- no FK, no reader may assume a row exists, and losing one is never data loss.
+CREATE TABLE IF NOT EXISTS console_cache (
+    cache_key   TEXT PRIMARY KEY,
+    payload     JSONB NOT NULL,
+    computed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- The housekeeping prune (7-day cutoff) and a diagnostic "what is stale" read
+-- both filter on computed_at; the PK serves the by-key lookup.
+CREATE INDEX IF NOT EXISTS idx_console_cache_computed_at ON console_cache(computed_at);
 """

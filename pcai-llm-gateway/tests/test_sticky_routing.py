@@ -826,11 +826,16 @@ async def test_r2_shadow_also_respects_the_allowlist_ceiling(monkeypatch) -> Non
     assert ctx.would != DS
 
 
-async def test_r2_stale_allowlist_falls_back_to_ladder_head(monkeypatch) -> None:
-    """A fully-stale tick list must not 404 the request (graceful degradation)."""
+async def test_r2_stale_allowlist_serves_ticked_entry_never_unticked_head(monkeypatch) -> None:
+    """CORE-7 (audit 2026-12-15): a fully-stale tick list must not 404, but it
+    must also not serve an UNTICKED ladder head. Pre-fix this exact case
+    returned DS (unticked) via no_ladder — the vulnerability the allowlist is
+    supposed to close. Now the ticked window entry serves and the ceiling is
+    derived from that window."""
     model, ctx = await _resolve_with(monkeypatch, policy_pair=("active", ""), routable=["Retired-Model"])
-    assert model == DS  # nothing survived expand_candidates -> the ladder stands
-    assert ctx.ceiling == DS
+    assert model == "Retired-Model"  # the ticked window entry serves ...
+    assert model != DS  # ... the UNTICKED ladder head never does
+    assert ctx.ceiling == "Retired-Model"
 
 
 async def test_r3_global_floor_downgrades_when_profile_has_none(monkeypatch) -> None:

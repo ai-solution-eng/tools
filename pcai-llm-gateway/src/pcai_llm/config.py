@@ -207,6 +207,15 @@ class Settings(BaseSettings):
     # worth a row, and replaying it would distort latency expectations).
     response_cache_max_bytes: int = 256 * 1024
 
+    # --- admin console read cache (Usage + Traces tabs) --------------------
+    # The console's Usage and Traces tabs run full-ledger aggregates and
+    # full-timeline trace reads; the heavy "main levels" (last 24 hours, last
+    # 7 days, max = 366 days) are cached in Postgres and refreshed in the
+    # background every N seconds. A manual refresh bypasses the cache, reads
+    # live and updates the cached entry. 0 disables caching entirely (every
+    # load is live, the pre-2026-12-16 behaviour).
+    console_cache_refresh_s: int = 300
+
     # --- OpenTelemetry tracing (optional dependency) -----------------------
     # Off by default: the SDK is an optional import (like prometheus_client),
     # so a deployment with no collector pays nothing. OTLP/HTTP (4318) is the
@@ -367,10 +376,12 @@ class Settings(BaseSettings):
     # program and got "tools.prometheus__prom_query is not a function").
     # Now the promoted set is remembered per (key, conversation) for this
     # many seconds, so discovery is paid once per conversation instead of
-    # once per step. 0.0 = the old per-request behaviour, byte for byte.
-    # Grants are still re-checked on every request (load_grants is uncached),
-    # so a remembered server that was de-granted simply contributes no tools.
-    tool_promote_ttl_s: float = 900.0
+    # once per step. 3600 s (one hour, 2026-12-16) keeps long harness/DSH
+    # sessions from re-paying discovery across a multi-step turn. 0.0 = the
+    # old per-request behaviour, byte for byte. Grants are still re-checked on
+    # every request (load_grants is uncached), so a remembered server that was
+    # de-granted simply contributes no tools.
+    tool_promote_ttl_s: float = 3600.0
     # --- relay-surface hint (2026-12-02) ---------------------------------
     # In "hybrid" the harness prompt devotes hundreds of lines to teaching its
     # own `run_code` program entry (a generated SDK section) and says NOTHING
@@ -481,7 +492,7 @@ class Settings(BaseSettings):
 
     # --- procedural memory: pre-task playbook injection (2026-11-23) -------
     # The distiller already writes outcome-labelled playbooks (core.playbook,
-    # PROMPT_VERSION "dsh-2026-11-10") and mm-rag exposes recall_playbooks, but
+    # PROMPT_VERSION "dsh-2026-12-17") and mm-rag exposes recall_playbooks, but
     # nothing PUT one in front of a model before it started work: an agent had
     # to choose to call the tool. This is the missing read half of the loop —
     # retrieve top-k procedures for the task signature and prepend them to the
@@ -987,6 +998,11 @@ class Settings(BaseSettings):
     # the same mcp_servers snapshot the federation layer uses).
     offpeak_mcp_server: str = "prometheus"
     offpeak_tool: str = "prom_query"
+    # The RANGE-query MCP tool the console's on-demand 24h/7d utilization chart
+    # calls (GET /admin/offpeak/history); must accept {query, start, end, step}.
+    # The evaluator's instant-query path above never reads this; a deployment
+    # whose server has no range tool simply sees a named error on the chart.
+    offpeak_range_tool: str = "prom_query_range"
     # Per-model off-peak queries: model name -> PromQL returning a 0-100 load
     # percentage for THE RESOURCES THAT MODEL SERVES ON. A model with an entry
     # bills by its OWN hysteresis state; models without one fall back to the

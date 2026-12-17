@@ -25,11 +25,32 @@
 {{- $hpaUnknown := and .Values.autoscaling.enabled (not $embedded) (le $hpaBudget 0) -}}
 
 pcai-llm-gateway {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) deployed to namespace {{ $ns }}.
-{{- if and .Values.settings.auth.trustProxyIdentity (not .Values.ezua.authorizationPolicy.ingressGatewayPrincipals) }}
+{{- if .Values.settings.auth.trustProxyIdentity }}
+{{- if not .Values.ezua.authorizationPolicy.enabled }}
+⚠️  IDENTITY HEADERS UNHEDGED — settings.auth.trustProxyIdentity is ON but
+    ezua.authorizationPolicy.enabled is FALSE: no AuthorizationPolicy is
+    rendered at all, so NOTHING at the mesh stops a direct caller (any
+    in-cluster workload, or anyone who can reach the pod) from delivering
+    spoofed X-Auth-Request-* headers to the trusted-header surfaces
+    (identity reads on /v1/identity, key mints on POST /v1/keys/for-me,
+    enrollment redemption on /v1/enroll, the admin API on /admin and
+    /admin/*) and binding them to arbitrary subjects.
+    The ingressGatewayPrincipals list is IRRELEVANT here — it only scopes
+    WHICH sources the edge rule (i) admits once a policy exists; with no
+    policy there is no rule to scope.
+    FIX: enable ezua.authorizationPolicy (with a VERIFIED
+    ingressGatewayPrincipals — see below), or set
+    settings.auth.trustProxyIdentity back to false.
+    (deliberately non-fatal — this must not block a live deploy.)
+{{ end }}
+{{- if not .Values.ezua.authorizationPolicy.ingressGatewayPrincipals }}
 ⚠️  IDENTITY SPOOFING RISK — settings.auth.trustProxyIdentity is ON but
-    ezua.authorizationPolicy.ingressGatewayPrincipals is EMPTY, so the
-    AuthorizationPolicy edge rule admits the ENTIRE ingressNamespace
-    ({{ .Values.ezua.authorizationPolicy.ingressNamespace }}) to every path:
+    ezua.authorizationPolicy.ingressGatewayPrincipals is EMPTY{{ if .Values.ezua.authorizationPolicy.enabled }}, so the
+    AuthorizationPolicy edge rule (i) admits the ENTIRE ingressNamespace
+    ({{ .Values.ezua.authorizationPolicy.ingressNamespace }}) to every path{{ else }} —
+    and ezua.authorizationPolicy.enabled is FALSE, so no AuthorizationPolicy is
+    rendered at all (see the IDENTITY HEADERS UNHEDGED warning above); an
+    empty principal list is unfixable until a policy exists{{ end }}:
     any workload in that namespace can deliver spoofed X-Auth-Request-*
     headers to the trusted-header surfaces (identity reads on /v1/identity,
     key mints on POST /v1/keys/for-me, enrollment redemption on /v1/enroll,
@@ -44,6 +65,28 @@ pcai-llm-gateway {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) deployed to 
         -o jsonpath='{.items[0].spec.serviceAccountName}'
     (deliberately non-fatal — this must not block a live deploy; tighten
     the knob, then re-apply).
+{{ end }}
+{{- end }}
+{{- if and .Values.metrics.enabled .Values.ezua.authorizationPolicy.enabled (not .Values.ezua.authorizationPolicy.allowMetricsScrape) }}
+⚠️  METRICS SCRAPE DENIED — metrics.enabled and
+    ezua.authorizationPolicy.enabled are both ON, but
+    ezua.authorizationPolicy.allowMetricsScrape is FALSE. The policy has no
+    ANY-source rule for /metrics, so the ServiceMonitor scrapes die: the
+    pod passes its probes, the ServiceMonitor reports an empty target, and
+    every gateway_* series silently disappears.
+    FIX: set ezua.authorizationPolicy.allowMetricsScrape: true (and
+    metricsNamespace to your Prometheus namespace), or disable the policy.
+    (deliberately non-fatal — this must not block a live deploy.)
+{{ end }}
+{{- if and (dig "memory" "playbookScore" "enabled" false .Values.settings) (not (dig "memory" "playbookInject" "requireMatch" false .Values.settings)) }}
+⚠️  PLAYBOOK SCORING WITHOUT REQUIRE-MATCH —
+    settings.memory.playbookScore.enabled is ON but
+    settings.memory.playbookInject.requireMatch is OFF. An unmatched recall
+    injects the store’s WHOLE fallback and the scorer records a false
+    success against it — manufactured evidence in the playbook counters.
+    The app logs the same at boot; the chart surfaces it here.
+    FIX: set settings.memory.playbookInject.requireMatch: true, or disable
+    settings.memory.playbookScore.enabled.
 {{ end }}
 {{- if $hpaOver }}
 ⚠️  POSTGRES CONNECTION OVERSUBSCRIPTION — autoscaling scales to
@@ -60,12 +103,18 @@ pcai-llm-gateway {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) deployed to 
     maxReplicas × settings.dbPool.max fits the budget.
 {{ end }}
 {{- if $hpaUnknown }}
-NOTE (POSTGRES CONNECTIONS): autoscaling scales to
+⚠️  POSTGRES CONNECTIONS AT RISK — autoscaling scales to
     {{ .Values.autoscaling.maxReplicas }} replicas × settings.dbPool.max {{ .Values.settings.dbPool.max }}
-    = {{ $hpaDemand }} connections of worst-case aggregate demand. The external
-    database's max_connections is unknown to this chart — verify it can cover
-    {{ $hpaDemand }} under spike, or set database.maxConnectionsBudget to the real
-    limit to turn this into a warning.
+    = {{ $hpaDemand }} connections of worst-case aggregate demand, and this
+    chart does NOT KNOW your external database's max_connections (0 =
+    unknown). If the real limit cannot cover {{ $hpaDemand }}, pods will fail
+    to ACQUIRE connections at the scale-up spike — bounded acquire turns
+    that into fast 503s, i.e. autoscaling amplifies the pressure instead of
+    relieving it.
+    FIX: verify the external database's max_connections covers
+    {{ $hpaDemand }} (plus the gateway's own sessions), or raise it, or set
+    database.maxConnectionsBudget to the real limit so this prints the
+    actual warning, or lower autoscaling.maxReplicas / settings.dbPool.max.
 {{ end }}
 
 ════════════════════════════════════════════════════════════════════

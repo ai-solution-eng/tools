@@ -80,6 +80,46 @@ def chain_hash(prev_hash: str, parts: list[Any]) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+# Audit 2026-12-15 CORE-4: the details digest is computed over a CANONICAL
+# (sorted-key, compact, ASCII-escaped) JSON form so the verifier can recompute
+# it from the JSONB column, whose key order Postgres normalises (length then
+# byte order) and is not the writer's insertion order. v2 rows carry this
+# prefix so a pre-v2 digest (computed over insertion order, not reproducible
+# from JSONB) is never misread as tamper; legacy rows are counted as
+# details_unverified in the verify result instead.
+DETAILS_DIGEST_PREFIX = "v2:"
+
+
+def details_canonical_json(details: Any) -> str:
+    """The canonical JSON text hashed into details_sha256 (v2 scheme)."""
+    return json.dumps(details, default=str, sort_keys=True, separators=(",", ":"))
+
+
+def details_digest(details: Any) -> str:
+    """The details_sha256 of one admin_audit ``details`` payload (v2 scheme).
+
+    MUST stay byte-identical to what core.audit.audit_action hashes at write
+    time — both call details_canonical_json/details_digest. The computation
+    lives here next to the chain contract for the same reason the field
+    lists do: a change in one place without the other is a break.
+
+    Audit 2026-12-15 CORE-4: the verifier never recomputed the digest at
+    all, so an attacker with DB write access could rewrite or empty the
+    details payload and verify_admin_audit_chain still reported ok — the
+    chain covered the row FIELDS, not the payload they describe.
+    """
+    # The pool registers no JSONB codec (schema.py), so the verifier reads the
+    # details column as a RAW JSON STRING while the writer hashed the Python
+    # dict. Parse before canonicalising so both sides hash the same object —
+    # without this every honest v2 row would be flagged details-mismatch.
+    if isinstance(details, str):
+        try:
+            details = json.loads(details)
+        except (TypeError, ValueError):
+            pass
+    return DETAILS_DIGEST_PREFIX + hashlib.sha256(details_canonical_json(details).encode("utf-8")).hexdigest()
+
+
 def unchained_tombstone() -> str:
     """A UNIQUE "unchained-<uuid4>" tombstone for the degraded write path.
 
@@ -477,7 +517,7 @@ async def _anchor_verdict(table: str, last_id: int, last_row_hash: str) -> dict[
     return mismatch
 
 
-async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
+async def _verify(table: str, fields: list[str], *, check_details: bool = False) -> dict[str, Any]:
     """Walk one chained table by id ASC and report the worst real break.
 
     SEVERITY-ORDERED VERDICT (audit C5, 2026-10-29). The walk used to RETURN at
@@ -490,6 +530,10 @@ async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
 
       * break           - the row's hash does not match its OWN content
                           (edited fields, or an edited row_hash): TAMPER.
+      * details-mismatch - (admin_audit only, check_details) the row's
+                          details payload does not recompute to its stored
+                          details_sha256: the payload was rewritten (or the
+                          digest lost) outside the writer: TAMPER.
       * fork-or-legacy  - the row is internally consistent but does not follow
                           THIS row: two concurrent writers chained from the
                           same prev (the accepted residual), a row written
@@ -523,9 +567,12 @@ async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
     first_unchained: dict[str, Any] | None = None
     first_fork: dict[str, Any] | None = None
     first_break: dict[str, Any] | None = None
+    first_details: dict[str, Any] | None = None
+    details_unverified = 0
     while True:
+        columns = "id, prev_hash, row_hash" + (", details" if check_details else "")
         batch = await db.fetch(
-            f"SELECT id, prev_hash, row_hash, {', '.join(fields)} FROM {table} WHERE id > $1 ORDER BY id ASC LIMIT $2",
+            f"SELECT {columns}, {', '.join(fields)} FROM {table} WHERE id > $1 ORDER BY id ASC LIMIT $2",
             last_id,
             _VERIFY_PAGE,
         )
@@ -566,6 +613,35 @@ async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
                         first_break = finding
                 elif first_fork is None:
                     first_fork = finding
+            # DETAILS DIGEST (audit 2026-12-15 CORE-4, admin_audit only): the
+            # chain covers the details payload by DIGEST, so the verifier must
+            # recompute it — a DB-write attacker who rewrote or emptied the
+            # JSONB details without recomputing details_sha256 used to verify
+            # ok (the walk only ever read the row FIELDS). Rows without a
+            # digest ('' — the degraded write path, or a pre-migration row) are
+            # skipped: the chain walk already reports them (unchained), and no
+            # digest was ever computed for them.
+            if check_details:
+                stored_digest = row["details_sha256"] or ""
+                if stored_digest:
+                    if not stored_digest.startswith(DETAILS_DIGEST_PREFIX):
+                        # Legacy (pre-v2) digest: hashed the writer's Python
+                        # insertion order before JSONB normalised the key
+                        # order, so it cannot be recomputed from the DB row.
+                        # Count it instead of flagging a legitimate row as
+                        # tamper; new rows always carry the v2 prefix.
+                        details_unverified += 1
+                    else:
+                        recomputed = details_digest(row.get("details"))
+                        if recomputed != stored_digest and first_details is None:
+                            first_details = {
+                                "ok": False,
+                                "table": table,
+                                "first_bad_id": row["id"],
+                                "kind": "details-mismatch",
+                                "expected": recomputed,
+                                "found": stored_digest,
+                            }
             # ADVANCE UNCONDITIONALLY: a degraded row's '' IS the predecessor state
             # the following row chained from, so stepping over it keeps every later
             # row's expectation correct (this is what lets the walk reach a real
@@ -584,7 +660,7 @@ async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
             break  # final page
     # `checked` is the number of rows this verification EXAMINED (the whole
     # trail now, always) — in both the ok and the not-ok shape.
-    worst = first_break or first_fork or first_unchained
+    worst = first_break or first_details or first_fork or first_unchained
     result = (
         {
             "ok": True,
@@ -604,6 +680,11 @@ async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
     anchor = await _anchor_verdict(table, last_id, prev)
     hardened = anchor.pop("hardened", None)
     result.update(anchor)
+    if details_unverified:
+        # Additive: only present when pre-v2 rows were seen. Not tamper — a
+        # visibility marker that N rows' details payloads could not be
+        # cryptographically re-verified (their chain fields still verified).
+        result["details_unverified"] = details_unverified
     # The anchor's fail-closed kinds (anchor-mismatch / anchor-missing /
     # anchor-invalid) are TAMPER-or-worse: they outrank the benign classes.
     # They override a clean walk or a merely-degraded ("unchained") verdict;
@@ -617,8 +698,12 @@ async def _verify(table: str, fields: list[str]) -> dict[str, Any]:
 
 async def verify_admin_audit_chain() -> dict[str, Any]:
     """Verify admin_audit. Fields MUST match the order core.audit.audit_action
-    chains over - a change in one place without the other is a chain break."""
-    return await _verify("admin_audit", ADMIN_AUDIT_CHAIN_FIELDS)
+    chains over - a change in one place without the other is a chain break.
+
+    check_details=True: the details payload is verified against its stored
+    details_sha256 digest as well (audit 2026-12-15 CORE-4) — see
+    details_digest for the canonical form and the jsonb caveat."""
+    return await _verify("admin_audit", ADMIN_AUDIT_CHAIN_FIELDS, check_details=True)
 
 
 async def verify_mcp_call_chain() -> dict[str, Any]:

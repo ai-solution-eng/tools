@@ -33,6 +33,7 @@ import time
 import uuid
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -43,7 +44,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config import settings
 from ..core import agents as agents_mod
-from ..core import costs, mcp_weights, registry, secretbox, teams, url_guard
+from ..core import console_cache, costs, mcp_weights, registry, secretbox, teams, url_guard
+from ..core import guardrails as _guardrails_mod
 from ..core import metrics as _metrics
 from ..core.audit import audit_action, stable_actor_label
 from ..core.budgets import (
@@ -94,14 +96,28 @@ _URL_RESOLVE_TIMEOUT_S = 5.0
 # ---------------------------------------------------------------------------
 
 
-def _admin_key_hashes() -> set[str]:
+@lru_cache(maxsize=4)
+def _admin_key_hashes_cached(raw: str) -> frozenset[str]:
+    """Memoized parse of the comma-separated admin keys (keyed on the raw
+    settings value, so a changed value re-derives instead of serving stale
+    digests)."""
+    return frozenset(hash_key(k.strip()) for k in raw.split(",") if k.strip())
+
+
+@lru_cache(maxsize=4)
+def _admin_group_set_cached(raw: str) -> frozenset[str]:
+    """Memoized parse of the admin groups env (same keyed-on-raw-value contract)."""
+    return frozenset(g.strip() for g in raw.split(",") if g.strip())
+
+
+def _admin_key_hashes() -> frozenset[str]:
     """Parse the comma-separated operator-provisioned admin keys into a hash set."""
-    return {hash_key(k.strip()) for k in settings.admin_api_keys.split(",") if k.strip()}
+    return _admin_key_hashes_cached(settings.admin_api_keys)
 
 
-def _admin_group_set() -> set[str]:
+def _admin_group_set() -> frozenset[str]:
     """The configured admin groups (comma-separated env) as a set."""
-    return {g.strip() for g in settings.admin_groups.split(",") if g.strip()}
+    return _admin_group_set_cached(settings.admin_groups)
 
 
 def _browser_admin_identity(request: Request) -> list[str] | None:
@@ -143,9 +159,14 @@ async def require_admin(request: Request) -> None:
     hashes = _admin_key_hashes()
     auth = request.headers.get("authorization", "")
     bearer_present = auth.lower().startswith("bearer ")
-    bearer_valid = bearer_present and hash_key(auth[7:].strip()) in hashes
+    bearer_key = auth[7:].strip() if bearer_present else ""
+    bearer_valid = bearer_present and hash_key(bearer_key) in hashes
     # (a) a VALID bearer authenticates — today's path, untouched.
     if bearer_valid:
+        # ADMIN-1: stash the winning credential once so the audit trail
+        # attributes the mutation to THIS envelope (not to a co-forwarded
+        # proxy Bearer or a bare browser claim).
+        request.state.admin_actor = ("admin-key", stable_actor_label(bearer_key))
         return
     # (b) the SECOND envelope (audit W6 follow-up F4): X-API-Key, hash-
     # compared exactly like the Bearer, consulted whenever the bearer did
@@ -156,6 +177,7 @@ async def require_admin(request: Request) -> None:
     # gained by accepting it.
     envelope = request.headers.get("x-api-key", "").strip()
     if envelope and hash_key(envelope) in hashes:
+        request.state.admin_actor = ("admin-key", stable_actor_label(envelope))
         return
     # (c) a credential was presented and NEITHER envelope validated: hard
     # 401 with the same detail as today. THE INVARIANT: a bad credential is
@@ -175,6 +197,7 @@ async def require_admin(request: Request) -> None:
         groups = _browser_admin_identity(request)
         if groups is not None:
             if admin_groups.intersection(groups):
+                request.state.admin_actor = ("proxy-identity", groups[0])
                 return
             log.warning(
                 "admin auth failed: browser identity groups %s not in admin_groups on %s",
@@ -234,6 +257,7 @@ AUDIT_ACTIONS_DOC = (
     "user.create agent.upsert agent.delete "
     "guardrail.create guardrail.patch guardrail.delete guardrail.models.set offpeak.set "
     "distiller.config routing.config "
+    "model.probe model.detect registry.refresh "
     "enroll.code.mint enroll.code.revoke enroll.redeem enroll.sso_mint enroll.delete enroll.envelope.patch "
     "team.key.create team.key.patch team.key.revoke team.key.rotate team.budget.set "
     "team.settings.set team.topup.request "
@@ -266,14 +290,28 @@ def _source_ip_of(request: Request) -> str | None:
 
 def _actor_source_of(request: Request) -> str:
     """WHICH credential kind authenticated this admin request (the
-    actor_source vocabulary, mirroring require_admin's two paths):
-    'admin-key' for the Secret-configured bearer, 'proxy-identity' for the
-    trusted browser-group path, 'token' reserved for the Phase B Keycloak
-    rung (require_admin does not accept bare tokens today; the value is
-    part of the contract so a future rung audits without a vocabulary
-    change). Enrollment redemption audits with 'enroll' at its call site,
-    never here."""
+    actor_source vocabulary, mirroring require_admin's three paths):
+    'admin-key' for the Secret-configured bearer (or X-API-Key envelope),
+    'proxy-identity' for the trusted browser-group path, 'token' reserved
+    for the Phase B Keycloak rung (require_admin does not accept bare
+    tokens today; the value is part of the contract so a future rung
+    audits without a vocabulary change). Enrollment redemption audits with
+    'enroll' at its call site, never here.
+
+    Consumes the winning credential require_admin stashed on
+    request.state (ADMIN-1: the X-API-Key envelope path and the co-forwarded
+    proxy Bearer resolve correctly there); the header sniff is kept only as
+    a fallback for requests that never went through require_admin."""
+    stashed = getattr(request.state, "admin_actor", None)
+    if stashed is not None:
+        return stashed[0]
     if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return "admin-key"
+    envelope = request.headers.get("x-api-key", "").strip()
+    if envelope:
+        # X-API-Key presented but require_admin never stashed (or its
+        # hash check did not run): treat the envelope as the credential
+        # kind rather than falling through to token.
         return "admin-key"
     if _browser_admin_identity(request) is not None:
         return "proxy-identity"
@@ -284,9 +322,18 @@ def _actor_subject_of(request: Request) -> str:
     """Stable actor identity for the audit row. Admin bearers are Secret
     material (no DB row): recorded as a short digest label via
     stable_actor_label — stable per key, never reversible, never the full
-    hash. The proxy-identity path records the actual subject claim."""
+    hash. The proxy-identity path records the actual subject claim.
+
+    Consumes the winning credential require_admin stashed on request.state
+    (ADMIN-1); the header sniff is kept only as a fallback."""
+    stashed = getattr(request.state, "admin_actor", None)
+    if stashed is not None:
+        return stashed[1]
     if request.headers.get("authorization", "").lower().startswith("bearer "):
         return stable_actor_label(request.headers.get("authorization", "")[7:].strip())
+    envelope = request.headers.get("x-api-key", "").strip()
+    if envelope:
+        return stable_actor_label(envelope)
     browser = _browser_admin_identity(request)
     if browser is not None:
         return browser[0]
@@ -897,6 +944,7 @@ async def admin_index(_: AdminDep) -> dict[str, Any]:
             "GET    /admin/traces",
             "GET    /admin/traces/{request_id}",
             "GET    /admin/offpeak",
+            "GET    /admin/offpeak/history",
             "PUT    /admin/offpeak/models/{model}/fraction",
             "GET    /admin/guardrails",
             "POST   /admin/guardrails",
@@ -2049,33 +2097,21 @@ def _billable_tokens_sql(alias: str) -> str:
     return _budget_token_expr(alias)
 
 
-@router.get("/usage")
-async def usage(
-    _: AdminDep,
-    limit: int = 100,
+def _usage_filter_sql(
+    since_dt: datetime,
+    until_dt: datetime,
+    *,
     key_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
     model: str | None = None,
     status: str | None = None,
-    since: datetime | None = None,
-    until: datetime | None = None,
-    group_by: str | None = None,
-    format: str = "json",
-) -> Any:
-    """Ledger explorer (gaps P2 backend): last N rows across all keys with
-    optional filters (key_id/model/status/since/until), an ACTOR join
-    (key_name/key_prefix/user_name/tenant_name — "who called what when"),
-    GROUP BY rollups (key|model|tenant|day), and CSV export
-    (format=csv -> text/csv + Content-Disposition attachment).
+) -> tuple[str, list[Any]]:
+    """Build the WHERE clause + bind args shared by the /usage ledger queries.
 
-    The 1000-row cap from the original handler is kept as the export bound.
+    The time bounds are ALWAYS bound ($N::timestamptz) and come after the
+    optional filters, so the positional placeholders keep matching the arg
+    list for every filter combination. Callers append the LIMIT arg next.
     """
-    if group_by is not None and group_by not in USAGE_GROUP_BYS:
-        raise HTTPException(400, f"group_by must be one of {sorted(USAGE_GROUP_BYS)}")
-    if format not in ("json", "csv"):
-        raise HTTPException(400, "format must be 'json' or 'csv'")
-    capped = max(1, min(limit, 1000))
-
     conds: list[str] = []
     args: list[Any] = []
     if key_id is not None:
@@ -2090,15 +2126,148 @@ async def usage(
     if status is not None:
         args.append(status)
         conds.append(f"l.status = ${len(args)}")
-    if since is not None:
-        args.append(since)
-        conds.append(f"l.ts >= ${len(args)}::timestamptz")
-    if until is not None:
-        args.append(until)
-        conds.append(f"l.ts <= ${len(args)}::timestamptz")
+    args.append(since_dt)
+    conds.append(f"l.ts >= ${len(args)}::timestamptz")
+    args.append(until_dt)
+    conds.append(f"l.ts <= ${len(args)}::timestamptz")
     where = f"WHERE {' AND '.join(conds)}" if conds else ""
+    return where, args
+
+
+async def _usage_ledger_payload(
+    since_dt: datetime,
+    until_dt: datetime,
+    *,
+    capped: int,
+    key_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
+    model: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """The plain (ungrouped) ledger row list for one window.
+
+    Live /usage and the console-cache loader share this query (the endpoint
+    wraps it with CSV rendering and the cache around it); the per-row
+    projection is the wire contract the console renders, so it stays identical
+    on both paths.
+    """
+    where, args = _usage_filter_sql(since_dt, until_dt, key_id=key_id, user_id=user_id, model=model, status=status)
+    args.append(capped)
+    rows = await db.fetch(
+        f"""
+        SELECT l.id, l.key_id, l.model, l.endpoint, l.prompt_tokens,
+               l.completion_tokens, l.total_tokens, l.status, l.latency_ms,
+               l.request_id, l.ts,
+               -- cached_tokens / cost_usd / billing_fraction were MISSING from
+               -- this projection while the console rendered all three: every row
+               -- showed a hard 0 for cached and a bare dash for cost, which reads
+               -- as "the upstream never caches and nothing is priced" — the
+               -- opposite of the truth (98.4% of input tokens are cache-served
+               -- fleet-wide). The rollups above always summed these columns; only
+               -- the per-row view dropped them, so the two halves of the same tab
+               -- disagreed with each other.
+               l.cached_tokens, l.cost_usd, l.billing_fraction,
+               -- P10: the unit the row billed in (NULL on legacy measured-
+               -- token rows) and the quantity, so a 'second'/'char_estimate'
+               -- row reads as what it is instead of as a token count.
+               l.billable_units, l.unit_kind,
+               k.name AS key_name, k.key_prefix AS key_prefix,
+               u.name AS user_name, t.name AS tenant_name,
+               k.bound_via AS bound_via, s.subject AS subject, s.idp AS subject_idp
+        FROM usage_ledger l
+        LEFT JOIN api_keys k ON k.id = l.key_id
+        LEFT JOIN users u ON u.id = k.user_id
+        LEFT JOIN tenants t ON t.id = u.tenant_id
+        LEFT JOIN subjects s ON s.id = k.subject_id
+        {where}
+        ORDER BY l.ts DESC LIMIT ${len(args)}
+        """,
+        *args,
+    )
+    return [dict(r) for r in rows]
+
+
+@router.get("/usage")
+async def usage(
+    _: AdminDep,
+    response: Response,
+    limit: int = 100,
+    key_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
+    model: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    group_by: str | None = None,
+    format: str = "json",
+    level: str | None = None,
+    refresh: bool = False,
+) -> Any:
+    """Ledger explorer (gaps P2 backend): last N rows across all keys with
+    optional filters (key_id/model/status/since/until), an ACTOR join
+    (key_name/key_prefix/user_name/tenant_name — "who called what when"),
+    GROUP BY rollups (key|model|tenant|day), and CSV export
+    (format=csv -> text/csv + Content-Disposition attachment).
+
+    Window (audit ADMIN-13): the same _bounded_window the summary/timeseries
+    siblings enforce — 30-day default, 366-day cap, naive datetimes rejected
+    — applies to EVERY path incl. group_by (the ledger is never pruned; an
+    unbounded aggregate stalls tenant traffic on every console refresh).
+
+    The 1000-row cap from the original handler is kept as the export bound.
+
+    Console cache (2026-12-16): with level=24h|7d|max (or a legacy since-only
+    window that lands on a main level), the plain JSON list is served from /
+    refreshed into the shared Postgres console_cache (core/console_cache.py);
+    refresh=1 bypasses the read and recomputes live. CSV exports and group_by
+    rollups are one-off shapes and stay live; X-PCAI-Cache* response headers
+    report hit/miss/refresh/disabled/bypass.
+    """
+    if group_by is not None and group_by not in USAGE_GROUP_BYS:
+        raise HTTPException(400, f"group_by must be one of {sorted(USAGE_GROUP_BYS)}")
+    if format not in ("json", "csv"):
+        raise HTTPException(400, "format must be 'json' or 'csv'")
+    # An empty filter string is "no filter", never a literal l.model = '' / l.status = ''
+    # (which would 400 or, worse, share the unfiltered cache key while returning
+    # filtered rows on a miss -> cache poisoning). Normalize BEFORE key+SQL.
+    model = model or None
+    status = status or None
+    resolved_level, since_dt, until_dt = _resolve_console_window(level, since, until)
+    capped = max(1, min(limit, 1000))
+
+    if resolved_level is not None and format == "json" and group_by is None:
+        key = console_cache.make_key(
+            "usage_ledger",
+            resolved_level,
+            limit=capped,
+            user_id=str(user_id or ""),
+            key_id=str(key_id or ""),
+            model=model or "",
+            status=status or "",
+        )
+        body, meta = await console_cache.get_or_compute(
+            key,
+            lambda: _usage_ledger_payload(
+                since_dt,
+                until_dt,
+                capped=capped,
+                key_id=key_id,
+                user_id=user_id,
+                model=model,
+                status=status,
+            ),
+            refresh=refresh,
+            level=resolved_level,
+        )
+        _set_cache_headers(response, meta, resolved_level, refresh=refresh)
+        return body
+    # CSV exports and grouped rollups are never cached: the response is a
+    # one-off shape, so it stays live (on the resolved level window when
+    # level= was given). Say so explicitly in the cache diagnostic header.
+    response.headers["X-PCAI-Cache"] = "bypass"
 
     if group_by is not None:
+        where, args = _usage_filter_sql(since_dt, until_dt, key_id=key_id, user_id=user_id, model=model, status=status)
         # SELECT and GROUP BY carry SEPARATE expressions (audit 2026-11-10
         # P1-1): four of the five dimensions alias in the projection
         # ("expr AS alias"), and PostgreSQL's group_by_item accepts only
@@ -2153,44 +2322,20 @@ async def usage(
         )
         out = [dict(r) for r in rows]
         if format == "csv":
-            return _csv_response(out, f"usage-by-{group_by}.csv")
+            # _csv_response builds a fresh Response, so the bypass header set on
+            # the injected `response` above would be lost — stamp it here.
+            csv_resp = _csv_response(out, f"usage-by-{group_by}.csv")
+            csv_resp.headers["X-PCAI-Cache"] = "bypass"
+            return csv_resp
         return out
 
-    args.append(capped)
-    rows = await db.fetch(
-        f"""
-        SELECT l.id, l.key_id, l.model, l.endpoint, l.prompt_tokens,
-               l.completion_tokens, l.total_tokens, l.status, l.latency_ms,
-               l.request_id, l.ts,
-               -- cached_tokens / cost_usd / billing_fraction were MISSING from
-               -- this projection while the console rendered all three: every row
-               -- showed a hard 0 for cached and a bare dash for cost, which reads
-               -- as "the upstream never caches and nothing is priced" — the
-               -- opposite of the truth (98.4% of input tokens are cache-served
-               -- fleet-wide). The rollups above always summed these columns; only
-               -- the per-row view dropped them, so the two halves of the same tab
-               -- disagreed with each other.
-               l.cached_tokens, l.cost_usd, l.billing_fraction,
-               -- P10: the unit the row billed in (NULL on legacy measured-
-               -- token rows) and the quantity, so a 'second'/'char_estimate'
-               -- row reads as what it is instead of as a token count.
-               l.billable_units, l.unit_kind,
-               k.name AS key_name, k.key_prefix AS key_prefix,
-               u.name AS user_name, t.name AS tenant_name,
-               k.bound_via AS bound_via, s.subject AS subject, s.idp AS subject_idp
-        FROM usage_ledger l
-        LEFT JOIN api_keys k ON k.id = l.key_id
-        LEFT JOIN users u ON u.id = k.user_id
-        LEFT JOIN tenants t ON t.id = u.tenant_id
-        LEFT JOIN subjects s ON s.id = k.subject_id
-        {where}
-        ORDER BY l.ts DESC LIMIT ${len(args)}
-        """,
-        *args,
+    out = await _usage_ledger_payload(
+        since_dt, until_dt, capped=capped, key_id=key_id, user_id=user_id, model=model, status=status
     )
-    out = [dict(r) for r in rows]
     if format == "csv":
-        return _csv_response(out, "usage.csv")
+        csv_resp = _csv_response(out, "usage.csv")
+        csv_resp.headers["X-PCAI-Cache"] = "bypass"
+        return csv_resp
     return out
 
 
@@ -2273,13 +2418,26 @@ async def audit_chain_status(_: AdminDep) -> dict[str, Any]:
     admin_chain = await verify_admin_audit_chain()
     mcp_chain = await verify_mcp_call_chain()
     # Anchor roll-up (worst-of): a mismatch anywhere is a mismatch; an
-    # unavailable verifier must not read as a verified anchor. The ordering
-    # mirrors core.chain_audit's own severity (a mismatch can flip ok, the
-    # rest only report) — "stale" (rows appended after the last anchor) is
-    # the LEAST alarming state that still says not-fully-anchored.
-    _ANCHOR_SEVERITY = ("anchor-mismatch", "unavailable", "unanchored", "no-master-key", "stale", "anchored")
+    # unavailable verifier must not read as a verified anchor. Rank dict, not
+    # tuple.index — CORE-3: statuses the old tuple lacked (empty-trail,
+    # trail-wiped, anchor-missing, anchor-invalid) made min() raise
+    # ValueError and the whole endpoint 500, swallowing the tamper verdict.
+    # UNKNOWN statuses rank as the MOST severe so a state this build has
+    # never seen fails closed and surfaces, never 500s.
+    _ANCHOR_RANK = {
+        "anchor-mismatch": 0,
+        "trail-wiped": 1,
+        "anchor-invalid": 2,
+        "anchor-missing": 3,
+        "unavailable": 4,
+        "no-master-key": 5,
+        "empty-trail": 6,
+        "unanchored": 7,
+        "stale": 8,
+        "anchored": 9,
+    }
     statuses = [str(c.get("anchor_status") or "unanchored") for c in (admin_chain, mcp_chain)]
-    anchor_status = min(statuses, key=_ANCHOR_SEVERITY.index) if statuses else "unanchored"
+    anchor_status = min(statuses, key=lambda s: _ANCHOR_RANK.get(s, -1)) if statuses else "unanchored"
     return {
         "ok": bool(admin_chain.get("ok")) and bool(mcp_chain.get("ok")),
         "anchored": bool(admin_chain.get("anchored")) and bool(mcp_chain.get("anchored")),
@@ -2541,6 +2699,20 @@ async def upsert_model(body: ModelUpsert, request: Request, _: AdminDep) -> list
             body.model_name,
             [ep.base_url for ep in body.endpoints],
         )
+        # ADMIN-8: read back the credential OUTCOME (never the values) so the
+        # audit row can state what the DB actually holds — the request intent
+        # alone lied in both directions ("clear" recorded set:true via
+        # ``ep.api_key is not None``; "keep" recorded false while the stored
+        # credential survived). One extra SELECT inside the write's own
+        # transaction; admin-path cadence.
+        stored_creds = {
+            r["base_url"]: bool(r["auth_configured"])
+            for r in await conn.fetch(
+                "SELECT base_url, (auth_token_enc IS NOT NULL) AS auth_configured "
+                "FROM model_endpoints WHERE model_name = $1",
+                body.model_name,
+            )
+        }
     await _refresh_registry_best_effort()
     # details: pool shape + WHICH endpoints carry panel credentials — the
     # api_key VALUES are gone (encrypted into the rows); names/count only.
@@ -2557,7 +2729,19 @@ async def upsert_model(body: ModelUpsert, request: Request, _: AdminDep) -> list
                     "priority": ep.priority,
                     "weight": ep.weight,
                     "api_key_secret": ep.api_key_secret,
-                    "panel_credential_set": ep.api_key is not None,  # set/clear marker, never the value
+                    # panel_credential_set keeps its historical meaning (a
+                    # credential was TYPED in this request) but the clear
+                    # path no longer reports set:true (ADMIN-8). The DB
+                    # OUTCOME is panel_credential_stored; state is the
+                    # tri-state: set = typed this request, cleared = explicit
+                    # clear typed, kept = field omitted (stored credential,
+                    # if any, untouched — see panel_credential_stored).
+                    "panel_credential_set": ep.api_key not in (None, ""),
+                    "panel_credential_stored": stored_creds.get(ep.base_url, False),
+                    "panel_credential_state": (
+                        "set" if ep.api_key not in (None, "") else ("cleared" if ep.api_key == "" else "kept")
+                    ),
+                    "panel_credential_cleared": ep.api_key == "" and not stored_creds.get(ep.base_url, False),
                     # A base_url edit that carried the stored ciphertext over
                     # names the row it came FROM (never the value). Without
                     # this the trail read "panel_credential_set: false" and
@@ -2674,7 +2858,7 @@ async def list_endpoints(_: AdminDep) -> list[dict[str, Any]]:
 
 
 @router.post("/models/{model_name:path}/probe")
-async def probe_model(model_name: str, _: AdminDep) -> dict[str, Any]:
+async def probe_model(model_name: str, request: Request, _: AdminDep) -> dict[str, Any]:
     """On-demand upstream probe: GET {base_url}/models (both vLLM and SGLang
     implement it) with a hard 5s timeout. Metadata discipline: NO ledger row.
 
@@ -2707,19 +2891,35 @@ async def probe_model(model_name: str, _: AdminDep) -> dict[str, Any]:
                 f"{ep.base_url}/models", headers=_upstream_headers(ep, f"probe-{uuid.uuid4().hex[:12]}")
             )
     except httpx2.HTTPError as exc:
-        return {
+        out = {
             "ok": False,
             "status_code": 0,
             "latency_ms": int((time.monotonic() - started) * 1000),
             "endpoint": ep.base_url,
             "error": type(exc).__name__,
         }
-    return {
-        "ok": 200 <= resp.status_code < 300,
-        "status_code": resp.status_code,
-        "latency_ms": int((time.monotonic() - started) * 1000),
-        "endpoint": ep.base_url,
-    }
+    else:
+        out = {
+            "ok": 200 <= resp.status_code < 300,
+            "status_code": resp.status_code,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "endpoint": ep.base_url,
+        }
+    # ADMIN-15: the probe issued real upstream traffic — it leaves an audit row
+    # like every other admin action (no secrets: endpoint + outcome only).
+    await _audit(
+        request,
+        action="model.probe",
+        resource_type="model",
+        resource_id=model_name,
+        details={
+            "endpoint": ep.base_url,
+            "ok": out["ok"],
+            "status_code": out["status_code"],
+            "latency_ms": out["latency_ms"],
+        },
+    )
+    return out
 
 
 async def _probe_endpoint_type(
@@ -2798,7 +2998,7 @@ async def _probe_endpoint_type(
 
 
 @router.post("/models/{model_name:path}/detect-type")
-async def detect_model_type(model_name: str, _: AdminDep) -> dict[str, Any]:
+async def detect_model_type(model_name: str, request: Request, _: AdminDep) -> dict[str, Any]:
     """Probe an endpoint and report what TYPE it serves, with the evidence.
 
     WHY: registering a pool meant knowing the taxonomy by hand, and a mis-typed
@@ -2826,6 +3026,20 @@ async def detect_model_type(model_name: str, _: AdminDep) -> dict[str, Any]:
 
     found = await _probe_endpoint_type(ep.base_url, ep.api_key_secret, ep.auth_token_enc)
 
+    # ADMIN-15: the detection issued real upstream requests (GPU work) — it
+    # leaves an audit row like every other admin action (metadata, no secrets).
+    await _audit(
+        request,
+        action="model.detect",
+        resource_type="model",
+        resource_id=model_name,
+        details={
+            "endpoint": ep.base_url,
+            "type": found.type,
+            "current_type": ep.model_type,
+            "served_id": found.served_id,
+        },
+    )
     return {
         "model": model_name,
         "endpoint": ep.base_url,
@@ -4168,7 +4382,7 @@ async def invoke_server_tool(
 
 
 @router.post("/registry/refresh")
-async def refresh_registry(_: AdminDep) -> dict[str, Any]:
+async def refresh_registry(request: Request, _: AdminDep) -> dict[str, Any]:
     """Manual resync of router/registry caches from the DB.
 
     Needed after out-of-band changes (a K8s Secret for an upstream key was
@@ -4184,7 +4398,18 @@ async def refresh_registry(_: AdminDep) -> dict[str, Any]:
 
     catalog_cache_clear()
     _guardrail_spec_cache_clear()  # the operator's resync-everything button clears both data-plane caches
-    return {"models": model_router.models(), "mcp_servers": _redact_server_headers(await registry.mcp_servers())}
+    models = model_router.models()
+    servers = _redact_server_headers(await registry.mcp_servers())
+    # ADMIN-15: the resync mutates in-process caches — it leaves an audit row
+    # like every other admin action (counts only, no secrets).
+    await _audit(
+        request,
+        action="registry.refresh",
+        resource_type="registry",
+        resource_id="refresh",
+        details={"models": len(models), "mcp_servers": len(servers)},
+    )
+    return {"models": models, "mcp_servers": servers}
 
 
 # ---------------------------------------------------------------------------
@@ -4841,6 +5066,29 @@ async def create_profile(body: ProfileCreate, request: Request, _: AdminDep) -> 
         # An explicit null clears the recorded preset NAME without touching the
         # pairs it once expanded to (the operator is editing the grants now).
         defaults.pop("mcp_grant_preset", None)
+    # ADMIN-4: agent-existence validation runs BEFORE the profiles upsert.
+    # The old order upserted the profile (and invalidated the team-envelope
+    # cache) and only THEN refused an unknown agent with a 400 — a failed
+    # request left a persisted, unaudited write plus a stale routing cache.
+    # The 400 now fires before any write; the audit/invalidate order below
+    # is unchanged.
+    wanted: list[str] | None = None
+    if body.agents is not None:
+        wanted = list(dict.fromkeys(str(a) for a in body.agents))
+        if wanted:
+            known = {
+                str(r["name"]): r["id"]
+                for r in await db.fetch("SELECT id, name FROM agent_profiles WHERE name = ANY($1::text[])", wanted)
+            }
+            missing = [a for a in wanted if a not in known]
+            if missing:
+                # FAIL LOUD: a profile offering a non-existent agent would look
+                # configured while offering nothing (the stale-model_order
+                # defect class this endpoint already refuses for models).
+                raise HTTPException(
+                    400,
+                    f"agents not defined: {missing} — create them under POST /admin/agents first",
+                )
     row = await db.fetchrow(
         # The NEW column is bound at $7 and listed FIRST, while the argument
         # tuple keeps the historical order (name, model_order, defaults,
@@ -4876,21 +5124,9 @@ async def create_profile(body: ProfileCreate, request: Request, _: AdminDep) -> 
     # The three-state body.agents (None = untouched, [] = clear) is what keeps
     # "an older console saves a budget change" from erasing the selection.
     if body.agents is not None:
-        wanted = list(dict.fromkeys(str(a) for a in body.agents))
-        if wanted:
-            known = {
-                str(r["name"]): r["id"]
-                for r in await db.fetch("SELECT id, name FROM agent_profiles WHERE name = ANY($1::text[])", wanted)
-            }
-            missing = [a for a in wanted if a not in known]
-            if missing:
-                # FAIL LOUD: a profile offering a non-existent agent would look
-                # configured while offering nothing (the stale-model_order
-                # defect class this endpoint already refuses for models).
-                raise HTTPException(
-                    400,
-                    f"agents not defined: {missing} — create them under POST /admin/agents first",
-                )
+        # `wanted` was validated ABOVE the upsert (ADMIN-4); reuse it here.
+        assert wanted is not None
+        wanted = wanted or []
         assert row is not None
         # BOTH halves are load-bearing (2026-11-06 incident, and the review
         # that followed it):
@@ -5170,9 +5406,12 @@ async def propagate_profile_grants(profile_id: uuid.UUID, request: Request, _: A
 async def delete_profile(profile_id: uuid.UUID, request: Request, _: AdminDep, force: bool = False) -> dict[str, Any]:
     """Delete a profile.
 
-    Guard: users still attached to the profile would silently lose their
+    Guards: users still attached to the profile would silently lose their
     cascade behavior (direct model resolution) — refused with a count unless
     ?force=true, which detaches them (users.profile_id -> NULL) and deletes.
+    Enrollments referencing the profile would silently lose their derived
+    team budget envelope (enrollments.profile_id -> NULL) — ALWAYS refused
+    with a count (no force override): reassign the enrollments first.
     Keys created from the profile are UNAFFECTED either way: budgets and MCP
     grants were copied onto the key at creation, not referenced.
     """
@@ -5186,7 +5425,31 @@ async def delete_profile(profile_id: uuid.UUID, request: Request, _: AdminDep, f
             f"profile has {n} attached user(s) — they would lose their cascade. "
             "Reassign them or retry with ?force=true to detach and delete.",
         )
+    # CORE-9: enrollments.profile_id is ON DELETE SET NULL, so deleting a
+    # profile an enrollment references SILENTLY strips the team's derived
+    # budget envelope (the cap derives live from the profile's preset) while
+    # the team's keys keep working — an invisible budget loss. Refused
+    # unconditionally (even ?force=true: force detaches USERS explicitly,
+    # it must not silently disarm an enrollment's cap). Reassign the
+    # enrollments to another profile (or delete them) first.
+    enrolled = await db.fetchval("SELECT count(*) FROM enrollments WHERE profile_id = $1", profile_id)
+    m = int(enrolled or 0)
+    if m:
+        raise HTTPException(
+            409,
+            f"profile is referenced by {m} enrollment(s) — deleting would silently drop their "
+            "derived team budget envelope (enrollments.profile_id -> NULL). "
+            "Reassign those enrollments to another profile (or delete them) first.",
+        )
     await db.execute("DELETE FROM profiles WHERE id = $1", profile_id)
+    # The delete rewrote rows both caches mirror (teams.enrollment_from_row
+    # derives the envelope from the profile; model_routing caches the
+    # per-user policy derived from the profile). Drop both now — the create
+    # path already invalidates the teams cache for the same reason.
+    teams.invalidate()
+    from ..core import model_routing  # local: the module is deliberately import-light
+
+    model_routing.clear_policy_cache()
     await _audit(
         request,
         action="profile.delete",
@@ -5275,40 +5538,15 @@ def _fold_unit_rows(rows: list[Any], group_cols: tuple[str, ...]) -> list[dict[s
     return folded
 
 
-@router.get("/usage/summary")
-async def usage_summary(_: AdminDep, since: str | None = None, until: str | None = None) -> dict[str, Any]:
-    """Ledger rollup: requests, tokens (in/out/cached split), cache hits,
-    and USD totals — the numbers a capacity/chargeback view needs.
+async def _usage_summary_payload(since_dt: datetime | None, until_dt: datetime | None) -> dict[str, Any]:
+    """Ledger rollup body for one bounded window (the console-cache loader).
 
-    The token sums are cast ::bigint: SUM(bigint) yields numeric, which
-    asyncpg decodes as Decimal and the JSON layer then stringifies — the
-    console received "4427047307" (a string) and its String.toLocaleString
-    rendered it comma-less. bigint decodes as a plain int, so the wire
-    carries real JSON numbers (exact well past any plausible token count).
-
-    Status scope (cross-validation wave 2, 2026-11-10): the totals row is
-    the number the USD budget GATE can be compared against, so its
-    requests/billed_tokens projections carry the gate's OWN predicate —
-    status IN _COSTED_SQL for billed tokens (cache_hit rows are free) and
-    routing rows excluded from requests — instead of counting the
-    gateway's own routing turns as if the tenant made them. The routing
-    spend stays VISIBLE as its own routing_requests/routing_cost_usd line
-    so chargeback still sees the decision model's real GPU time.
-
-    Unit-aware rows (P10): by_model/by_key carry billable_units_by_unit —
-    an object keyed by unit kind ({"second": 30.0, "char_estimate": 1000.0})
-    — instead of one SUM across kinds (adding chars to seconds is not a
-    number, it is a typo with a decimal point).
-
-    Bounded (audit P1-4): defaults to the last 30 days; the ledger is never
-    pruned and an unbounded aggregate on the pool the data plane shares
-    stalls tenant traffic on every console refresh. Pass since= to widen,
-    and since= together with until= for a CUSTOM range (quarterly/yearly
-    chargeback reports pin both ends; span max 366 days, until >= since,
-    both ISO-8601 WITH a UTC offset — 400 otherwise). The response's
-    window block echoes the effective since/until either way.
+    Split out of the /usage/summary route so the live, cached and prefetched
+    paths all run the identical four queries. The wire contract (the bigint
+    casts, the gate's own status predicate, the unit-aware folds and the
+    window echo) is documented in full on the route below.
     """
-    _since_dt, _until_dt = _bounded_window(since, default_days=30, until=until)
+    _since_dt, _until_dt = since_dt, until_dt
     _cond = " WHERE ts >= $1 AND ts <= $2" if _since_dt else ""
     _cond_l = " WHERE l.ts >= $1 AND l.ts <= $2" if _since_dt else ""
     _win = [_since_dt, _until_dt] if _since_dt else []
@@ -5498,6 +5736,66 @@ async def usage_summary(_: AdminDep, since: str | None = None, until: str | None
     }
 
 
+@router.get("/usage/summary")
+async def usage_summary(
+    _: AdminDep,
+    since: str | None = None,
+    until: str | None = None,
+    level: str | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Ledger rollup: requests, tokens (in/out/cached split), cache hits,
+    and USD totals — the numbers a capacity/chargeback view needs.
+
+    The token sums are cast ::bigint: SUM(bigint) yields numeric, which
+    asyncpg decodes as Decimal and the JSON layer then stringifies — the
+    console received "4427047307" (a string) and its String.toLocaleString
+    rendered it comma-less. bigint decodes as a plain int, so the wire
+    carries real JSON numbers (exact well past any plausible token count).
+
+    Status scope (cross-validation wave 2, 2026-11-10): the totals row is
+    the number the USD budget GATE can be compared against, so its
+    requests/billed_tokens projections carry the gate's OWN predicate —
+    status IN _COSTED_SQL for billed tokens (cache_hit rows are free) and
+    routing rows excluded from requests — instead of counting the
+    gateway's own routing turns as if the tenant made them. The routing
+    spend stays VISIBLE as its own routing_requests/routing_cost_usd line
+    so chargeback still sees the decision model's real GPU time.
+
+    Unit-aware rows (P10): by_model/by_key carry billable_units_by_unit —
+    an object keyed by unit kind ({"second": 30.0, "char_estimate": 1000.0})
+    — instead of one SUM across kinds (adding chars to seconds is not a
+    number, it is a typo with a decimal point).
+
+    Bounded (audit P1-4): defaults to the last 30 days; the ledger is never
+    pruned and an unbounded aggregate on the pool the data plane shares
+    stalls tenant traffic on every console refresh. Pass since= to widen,
+    and since= together with until= for a CUSTOM range (quarterly/yearly
+    chargeback reports pin both ends; span max 366 days, until >= since,
+    both ISO-8601 WITH a UTC offset — 400 otherwise). The response's
+    window block echoes the effective since/until either way.
+
+    Console cache (2026-12-16): level=24h|7d|max (or a legacy since-only
+    window that lands on a main level) is served from / refreshed into the
+    shared Postgres console_cache (core/console_cache.py), and the response
+    gains a top-level `cache` block (enabled/level/hit/refreshed/cached_at/
+    age_s/ttl_s). refresh=1 bypasses the read and recomputes live. Non-level
+    windows (30/90/365-day, or a custom since+until) keep the exact old live
+    shape — no `cache` key and no cache-table access.
+    """
+    resolved_level, since_dt, until_dt = _resolve_console_window(level, since, until)
+    if resolved_level is None:
+        return await _usage_summary_payload(since_dt, until_dt)
+    key = console_cache.make_key("usage_summary", resolved_level)
+    payload, meta = await console_cache.get_or_compute(
+        key,
+        lambda: _usage_summary_payload(since_dt, until_dt),
+        refresh=refresh,
+        level=resolved_level,
+    )
+    return {**payload, "cache": meta}
+
+
 # ---------------------------------------------------------------------------
 # usage time series (per-user chart on the Usage tab)
 # ---------------------------------------------------------------------------
@@ -5582,14 +5880,12 @@ def _bucket_axis(since: datetime, until: datetime, bucket: str) -> list[datetime
     return axis
 
 
-@router.get("/usage/timeseries")
-async def usage_timeseries(
-    _: AdminDep,
-    since: str | None = None,
-    until: str | None = None,
-    bucket: str = "auto",
-    dimension: str = "user",
-    limit: int = 50,
+async def _usage_timeseries_payload(
+    since_dt: datetime,
+    until_dt: datetime,
+    bucket: str,
+    dimension: str,
+    limit: int,
 ) -> dict[str, Any]:
     """Ledger time series: cache-free input tokens and output tokens per
     bucket, split per USER (default), per MODEL, or per (user, model) PAIR —
@@ -5636,12 +5932,10 @@ async def usage_timeseries(
     contract as /usage/summary (default 30d, 366-day cap, both bounds
     ISO-8601 with a UTC offset).
     """
-    since_dt, until_dt = _bounded_window(since, default_days=30, until=until)
-    # default_days=30 always bounds the pair; the None shape belongs to the
-    # default_days=None callers. Asserted for the type checker, not as a branch.
-    assert since_dt is not None and until_dt is not None
     if bucket not in _TS_BUCKETS:
         raise HTTPException(400, f"bucket must be one of {sorted(_TS_BUCKETS)}")
+    if dimension not in _TS_DIMENSIONS:
+        raise HTTPException(400, f"dimension must be one of {sorted(_TS_DIMENSIONS)}")
     span = until_dt - since_dt
     if bucket == "auto":
         if span <= _TS_AUTO_HOUR_MAX:
@@ -5772,6 +6066,60 @@ async def usage_timeseries(
     }
 
 
+@router.get("/usage/timeseries")
+async def usage_timeseries(
+    _: AdminDep,
+    since: str | None = None,
+    until: str | None = None,
+    bucket: str = "auto",
+    dimension: str = "user",
+    limit: int = 50,
+    level: str | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Per-bucket cache-free input / output token series for the Usage chart.
+
+    The full contract (excluded statuses, user-not-key grouping, the three
+    dimensions and the gap-free zero-filled axis) is documented on
+    _usage_timeseries_payload above; the wire shape is unchanged.
+
+    Window: same contract as /usage/summary (default 30d, 366-day cap, both
+    bounds ISO-8601 with a UTC offset). Console cache (2026-12-16): with
+    level=24h|7d|max (or a legacy since-only window that lands on a main
+    level) the payload is served from / refreshed into the shared Postgres
+    console_cache (core/console_cache.py); refresh=1 bypasses the read and
+    recomputes live. bucket/dimension are validated BEFORE any cache access,
+    and a non-level window stays live with the exact old payload (no `cache`
+    key). A cached response gains a top-level `cache` block next to the
+    unchanged window/bucket/dimension/t/series/users_* fields.
+    """
+    resolved_level, since_dt, until_dt = _resolve_console_window(level, since, until)
+    # Validate BEFORE the cache: a bad bucket/dimension is a 400 regardless of
+    # what happens to be cached, and the cache key below is built from the
+    # validated names (never from unvalidated request text).
+    if bucket not in _TS_BUCKETS:
+        raise HTTPException(400, f"bucket must be one of {sorted(_TS_BUCKETS)}")
+    if dimension not in _TS_DIMENSIONS:
+        raise HTTPException(400, f"dimension must be one of {sorted(_TS_DIMENSIONS)}")
+    eff_limit = max(1, min(limit, _TS_MAX_USERS))
+    if resolved_level is None:
+        return await _usage_timeseries_payload(since_dt, until_dt, bucket, dimension, eff_limit)
+    key = console_cache.make_key(
+        "usage_timeseries",
+        resolved_level,
+        bucket=bucket,
+        dimension=dimension,
+        limit=eff_limit,
+    )
+    payload, meta = await console_cache.get_or_compute(
+        key,
+        lambda: _usage_timeseries_payload(since_dt, until_dt, bucket, dimension, eff_limit),
+        refresh=refresh,
+        level=resolved_level,
+    )
+    return {**payload, "cache": meta}
+
+
 # ---------------------------------------------------------------------------
 # agent traces (0.3.x observability wave) — request-grouped relay timelines
 # ---------------------------------------------------------------------------
@@ -5826,18 +6174,98 @@ def _bounded_window(
     end = dt_until if dt_until is not None else now
     if dt > end:
         raise HTTPException(400, "until must not be earlier than since")
-    if (end - dt).days > _MAX_WINDOW_DAYS:
+    # A 2-minute slack over the nominal cap absorbs a legacy Max client that
+    # computed since=now-366d a moment before the request. Anything genuinely
+    # wider is refused, never silently narrowed by the level canonicalizer.
+    if (end - dt) > timedelta(days=_MAX_WINDOW_DAYS) + timedelta(seconds=120):
         raise HTTPException(400, f"window too large: more than {_MAX_WINDOW_DAYS} days")
     return dt, end
+
+
+def _resolve_console_window(
+    level: str | None, since: str | None, until: str | None
+) -> tuple[str | None, datetime, datetime]:
+    """Shared (level, since_dt, until_dt) resolver for the four console reads.
+
+    - level= given: validated (400 on an unknown name), refused when combined
+      with since/until (400), and expanded to the canonical level window.
+    - no level: the legacy _bounded_window contract runs unchanged (same
+      400s). A since-only window whose age lands on a main level is mapped to
+      that level and canonicalized to its window, so legacy console/API
+      callers get the cache too; a custom `until` is NEVER inferred (a pinned
+      quarterly range must stay live). Anything else returns level None and the
+      legacy bounds.
+    """
+    if level is not None:
+        try:
+            norm = console_cache.validate_level(level)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if since is not None or until is not None:
+            raise HTTPException(400, "level cannot be combined with since/until")
+        since_dt, until_dt = console_cache.level_window(norm)
+        return norm, since_dt, until_dt
+    bounded_since, bounded_until = _bounded_window(since, default_days=30, until=until)
+    # default_days=30 always bounds the pair; the None shape belongs to the
+    # default_days=None callers. Asserted for the type checker, not a branch.
+    assert bounded_since is not None and bounded_until is not None
+    # `until` here is the CALLER's explicit bound, not the synthesized now:
+    # a since-only request may infer a main level, a pinned-until range never.
+    inferred = console_cache.infer_level(bounded_since, bounded_until if until is not None else None)
+    if inferred is not None:
+        lo, hi = console_cache.level_window(inferred)
+        return inferred, lo, hi
+    return None, bounded_since, bounded_until
+
+
+def _set_cache_headers(
+    response: Response, meta: dict[str, Any], level: str | None, *, refresh: bool | None = None
+) -> None:
+    """Stamp the X-PCAI-Cache* diagnostic headers from a get_or_compute meta.
+
+    State = disabled (refresh_s <= 0) / hit (served from console_cache) /
+    refresh (the caller sent refresh=1 and forced a live recompute) / miss
+    (no fresh row, so the live compute was stored). `refresh=None` is the
+    helper's direct-call legacy mode and falls back to meta['refreshed'];
+    routes always pass their own `refresh` flag so a cold load reads `miss`
+    and an operator-forced reload reads `refresh`. Age/TTL/level/at are
+    emitted only when they have a value, so a disabled cache reports
+    `disabled` + TTL 0 without a fake age.
+    """
+    if not meta.get("enabled"):
+        state = "disabled"
+    elif meta.get("hit"):
+        state = "hit"
+    elif refresh is False:
+        state = "miss"
+    elif meta.get("refreshed"):
+        state = "refresh"
+    else:
+        state = "miss"
+    response.headers["X-PCAI-Cache"] = state
+    age = meta.get("age_s")
+    if age is not None:
+        response.headers["X-PCAI-Cache-Age-S"] = str(age)
+    ttl = meta.get("ttl_s")
+    if ttl is not None:
+        response.headers["X-PCAI-Cache-TTL-S"] = str(ttl)
+    if level:
+        response.headers["X-PCAI-Cache-Level"] = str(level)
+    cached_at = meta.get("cached_at")
+    if cached_at:
+        response.headers["X-PCAI-Cache-At"] = str(cached_at)
 
 
 @router.get("/traces")
 async def list_traces(
     _: AdminDep,
+    response: Response,
     user_id: uuid.UUID | None = None,
     key_id: uuid.UUID | None = None,
     since: str | None = None,
     limit: int = 50,
+    level: str | None = None,
+    refresh: bool = False,
 ) -> list[dict[str, Any]]:
     """Request-grouped agent traces: one entry per relay request with its
     steps (model iterations + tool calls in ts order), wall-clock totals,
@@ -5849,15 +6277,37 @@ async def list_traces(
     a returned conversation comes back with it, so a long conversation
     renders COMPLETE. Capped at 200 (default 50). Mirrors core.traces.recent's
     own contract ("limit bounds CONVERSATIONS, not requests").
+
+    Console cache (2026-12-16): with level=24h|7d|max (or a legacy since-only
+    window that lands on a main level) the list is served from / refreshed into
+    the shared Postgres console_cache (core/console_cache.py); refresh=1
+    bypasses the read and recomputes live. Non-level windows (custom since, e.g.
+    the default 30d feed) stay live. X-PCAI-Cache* response headers report
+    hit/miss/refresh/disabled/bypass; the response BODY is always the same JSON
+    list (no `cache` key is injected into it — unlike the usage endpoints).
     """
     from ..core import traces
 
-    return await traces.recent(
-        user_id=user_id,
-        key_id=key_id,
-        since=(_bounded_window(since, default_days=30))[0],  # audit P1-4: default 30d window, max 366
-        limit=max(1, min(limit, TRACE_LIMIT_CAP)),
-    )
+    resolved_level, since_dt, _until_dt = _resolve_console_window(level, since, None)
+    capped = max(1, min(limit, TRACE_LIMIT_CAP))
+    if resolved_level is not None:
+        key = console_cache.make_key(
+            "traces",
+            resolved_level,
+            limit=capped,
+            user_id=str(user_id or ""),
+            key_id=str(key_id or ""),
+        )
+        rows, meta = await console_cache.get_or_compute(
+            key,
+            lambda: traces.recent(user_id=user_id, key_id=key_id, since=since_dt, limit=capped),
+            refresh=refresh,
+            level=resolved_level,
+        )
+        _set_cache_headers(response, meta, resolved_level, refresh=refresh)
+        return rows
+    response.headers["X-PCAI-Cache"] = "bypass"
+    return await traces.recent(user_id=user_id, key_id=key_id, since=since_dt, limit=capped)
 
 
 @router.get("/traces/{request_id}")
@@ -5910,6 +6360,25 @@ async def offpeak_status(_: AdminDep) -> dict[str, Any]:
         "history": offpeak.state.history_json(),
         "default_fraction": settings.offpeak_fraction,
     }
+
+
+@router.get("/offpeak/history")
+async def offpeak_history(_: AdminDep, window: str = "24h") -> dict[str, Any]:
+    """On-demand 24h/7d utilization history for the Off-peak panel's chart.
+
+    Generated ONLY when the operator clicks (no background polling, no DB
+    writes): range-queries the global evaluator PromQL and every per-model
+    evaluator query through the registered prometheus MCP server's range tool
+    and returns chart-ready ``[[iso_ts, value], ...]`` points per evaluator.
+    A Prometheus/network failure is reported in-band as ``available=false``
+    with a named error, never as a 5xx; an unknown window is a 400.
+    """
+    from ..core import offpeak
+
+    try:
+        return await offpeak.history_snapshot(window)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 class OffpeakFraction(BaseModel):
@@ -6078,6 +6547,21 @@ class GuardrailModelsReplace(BaseModel):
     model_names: list[str] = Field(default_factory=list)
 
 
+def _webhook_key_env_allowed(name: str) -> bool:
+    """ADMIN-2: a webhook api_key_env may reference ONLY a process env var
+    carrying the dedicated guardrail-key prefix (PCAI_LLM_GUARDRAIL_KEY__*).
+    Anything else would let an admin-registered URL exfiltrate arbitrary
+    process secrets (master key, DB credentials) as a Bearer token.
+
+    core.guardrails.webhook_key_env_allowed() is the canonical check (the
+    relay zone is landing it); tolerate its absence with the identical
+    prefix rule inline until it arrives."""
+    allowed = getattr(_guardrails_mod, "webhook_key_env_allowed", None)
+    if callable(allowed):
+        return bool(allowed(name))
+    return name.startswith("PCAI_LLM_GUARDRAIL_KEY__")
+
+
 def _validate_guardrail_name(name: str) -> None:
     """400 with the exact broken rule — guardrail names are typed into a
     console form, and a specific message beats a generic validation dump."""
@@ -6143,8 +6627,15 @@ async def _validate_guardrail(mode: str, engine: str, config: Any) -> None:
         # metadata ranges hard-denied; private RFC1918 in-cluster allowed).
         await _check_url_async([url], "webhook url")
         api_key_env = config.get("api_key_env")
-        if api_key_env is not None and not isinstance(api_key_env, str):
-            raise HTTPException(400, "webhook 'api_key_env' must be a string")
+        if api_key_env is not None:
+            if not isinstance(api_key_env, str):
+                raise HTTPException(400, "webhook 'api_key_env' must be a string")
+            if not _webhook_key_env_allowed(api_key_env):
+                raise HTTPException(
+                    400,
+                    "webhook 'api_key_env' must reference an env var with the "
+                    "PCAI_LLM_GUARDRAIL_KEY__ prefix (never arbitrary process secrets)",
+                )
         timeout_s = config.get("timeout_s")
         if timeout_s is not None and (
             isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0
@@ -7827,3 +8318,102 @@ async def preview_model_group(name: str, _: AdminDep) -> dict[str, Any]:
         "member": model_groups_mod.pick_member(group, None, load_snapshot.member_score),
         "candidates": candidates,
     }
+
+
+# ---------------------------------------------------------------------------
+# console read cache: prefetch registration (2026-12-16)
+#
+# The admin Usage/Traces main-window reads are the expensive console queries
+# (core/console_cache.py caches them in Postgres). Register one zero-arg loader
+# per cached key so the background prefetch loop keeps the shared table warm
+# for every replica — a console load then answers from one indexed row.
+#
+# CRITICAL: the key shapes here MUST match the ones the routes build
+# (console_cache.make_key argument-for-argument), or the prefetcher would warm
+# a key no request ever reads. The loaders capture ONLY the level and recompute
+# the (since, until) window AT CALL TIME: a prefetch tick ten minutes into the
+# TTL must cover the CURRENT last-24h, not the window that was current at
+# import. Filters/limits registered here are the console's DEFAULT view (the
+# page load the cache exists to accelerate); other filter combinations are
+# cached by their own request path on first use and age out via housekeeping
+# if nothing re-reads them.
+# ---------------------------------------------------------------------------
+
+
+def _register_console_prefetch() -> None:
+    """Register the main-level prefetch loaders (called at import; idempotent)."""
+
+    def _usage_summary_loader(lvl: str):
+        async def load() -> dict[str, Any]:
+            since_dt, until_dt = console_cache.level_window(lvl)
+            return await _usage_summary_payload(since_dt, until_dt)
+
+        return load
+
+    def _usage_timeseries_loader(lvl: str):
+        async def load() -> dict[str, Any]:
+            since_dt, until_dt = console_cache.level_window(lvl)
+            # Same effective limit a default request resolves:
+            # max(1, min(50, _TS_MAX_USERS)) == 50.
+            return await _usage_timeseries_payload(since_dt, until_dt, "auto", "user", 50)
+
+        return load
+
+    def _usage_ledger_loader(lvl: str):
+        async def load() -> list[dict[str, Any]]:
+            since_dt, until_dt = console_cache.level_window(lvl)
+            # Unfiltered default view: limit=100, no key/user/model/status.
+            return await _usage_ledger_payload(since_dt, until_dt, capped=100)
+
+        return load
+
+    def _traces_loader(lvl: str):
+        async def load() -> list[dict[str, Any]]:
+            from ..core import traces
+
+            since_dt, _until_dt = console_cache.level_window(lvl)
+            # Unfiltered default view: limit=50, no user/key filter.
+            return await traces.recent(user_id=None, key_id=None, since=since_dt, limit=50)
+
+        return load
+
+    for level in console_cache.LEVELS:
+        console_cache.register_prefetch(
+            console_cache.make_key("usage_summary", level),
+            _usage_summary_loader(level),
+        )
+        console_cache.register_prefetch(
+            console_cache.make_key(
+                "usage_timeseries",
+                level,
+                bucket="auto",
+                dimension="user",
+                limit=50,
+            ),
+            _usage_timeseries_loader(level),
+        )
+        console_cache.register_prefetch(
+            console_cache.make_key(
+                "usage_ledger",
+                level,
+                limit=100,
+                user_id="",
+                key_id="",
+                model="",
+                status="",
+            ),
+            _usage_ledger_loader(level),
+        )
+        console_cache.register_prefetch(
+            console_cache.make_key(
+                "traces",
+                level,
+                limit=50,
+                user_id="",
+                key_id="",
+            ),
+            _traces_loader(level),
+        )
+
+
+_register_console_prefetch()

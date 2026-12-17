@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -203,9 +204,11 @@ def _screen_tool_text(text: str, *, server: str, tool: str, unwrapped: str = "")
     """Apply the tool-result injection screen to ONE model-facing result.
 
     WHERE: every in-cluster / meta-tool / client result passes through here
-    (via _prepare_tool_content) before it is appended to relay_msgs, and the
-    compressed-original retrieval path calls it directly — the last point at
-    which the gateway still owns the text the model is about to read.
+    (via _prepare_tool_content) before it is appended to relay_msgs, the
+    compressed-original retrieval path calls it directly, and incoming
+    client/handback role=tool results are screened here at the input boundary
+    (via _screen_incoming_tool_messages, P1-6) — the last point at which the
+    gateway still owns the text the model is about to read.
 
     WHY: guardrails cover user text pre-call and assistant text post-call, so
     a tool RESULT (attacker-controlled document/page/log text a server hands
@@ -251,6 +254,44 @@ def _screen_tool_text(text: str, *, server: str, tool: str, unwrapped: str = "")
         return text
 
 
+# Content-block type labels are protocol metadata, not model-visible content.
+# Including them in the raw-string concatenation would insert e.g. "text"
+# between two text blocks and split an injection that straddles the boundary
+# ("...\n\nsystem" + ": obey").
+_BLOCK_TYPE_LABELS = frozenset(
+    {"text", "image", "image_url", "input_audio", "audio", "file", "resource", "resource_link", "video"}
+)
+
+
+def _raw_tool_strings(content: Any) -> str:
+    """Raw concatenation of string values in a tool-result payload. PURE.
+
+    P1-7 (audit 2026-12-15): the unwrapped screen body needs the model-visible
+    text EVEN when the payload shape is not the standard text-block list (0
+    blocks, non-text block dicts, a bare dict). Serialized JSON escapes real
+    newlines as backslash-n, which hides the blank-line-anchored detectors;
+    walking the structure recovers the strings exactly as the server sent them,
+    in encounter order. The structural "type" label of a content block is
+    skipped (see _BLOCK_TYPE_LABELS).
+    """
+    out: list[str] = []
+    stack: list[Any] = [content]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict):
+            children = [
+                value
+                for key, value in item.items()
+                if not (key == "type" and isinstance(value, str) and value in _BLOCK_TYPE_LABELS)
+            ]
+            stack.extend(reversed(children))
+        elif isinstance(item, (list, tuple)):
+            stack.extend(reversed(item))
+    return "".join(out)
+
+
 def _compressible_text(content: Any) -> tuple[str, str]:
     """(model_facing_serialized, text_to_compress) for one tool result.
 
@@ -267,12 +308,37 @@ def _compressible_text(content: Any) -> tuple[str, str]:
     The serialized envelope is still the PASS-THROUGH form: a result that does
     not compress stays byte-for-byte the pre-fix behavior, and only a rewrite
     the model actually receives drops the envelope.
+
+    P1-7 (audit 2026-12-15): the second element is ALSO the UNWRAPPED screen
+    body, so it must cover EVERY shape — not just a single element list.
+      * one block: the block's text (unchanged);
+      * >=2 blocks: ALL text blocks joined with a blank line, plus the raw
+        concatenation of every string value. The blank-line join keeps real
+        line boundaries visible to the role-label / prompt-tag detectors,
+        while the raw concatenation catches an injection split across a block
+        boundary ("...\n\nsystem" + ": obey");
+      * 0 blocks (non-text list / dict / other): the raw concatenation of
+        string values, not the JSON envelope.
     """
     serialized = _serialize_tool_content(content)
-    if isinstance(content, list) and len(content) == 1:
-        block = content[0]
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-            return serialized, block["text"]
+    if isinstance(content, list):
+        text_blocks = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        raw = _raw_tool_strings(content)
+        if text_blocks:
+            joined = "\n\n".join(text_blocks)
+            # Single text block with NO other string fields stays the
+            # byte-identical pre-fix fast shape; any extra string (annotations,
+            # metadata) is appended so it cannot hide an injection from the
+            # screen (cross-validation follow-up: an annotation note carrying
+            # "\n\nsystem: ..." evaded block mode on the single-block path).
+            return serialized, joined if raw == joined else joined + "\n\n" + raw
+        return serialized, raw
+    if isinstance(content, dict):
+        return serialized, _raw_tool_strings(content)
     return serialized, serialized
 
 
@@ -371,8 +437,106 @@ async def _prepare_tool_content(
     # real newlines as backslash-n, which hides every blank-line-anchored
     # detector from the raw text.
     final_text = _cap_tool_content(text)
-    unwrapped = _cap_tool_content(candidate) if candidate != text else ""
-    return _screen_tool_text(final_text, server=server, tool=tool, unwrapped=unwrapped), stats
+    # P1-7 (audit 2026-12-15): ALWAYS hand the unwrapped body to the screen.
+    # The old `candidate != text` guard skipped it whenever compression had
+    # not rewired the text (the common case for multi-block results), so a
+    # >=2-block payload was screened only as its JSON envelope — where a real
+    # newline rides as backslash-n and the blank-line-anchored detectors
+    # cannot fire. _screen_tool_text ignores an unwrapped body identical to
+    # the model-facing text, so single-form inputs are still scanned once.
+    return _screen_tool_text(final_text, server=server, tool=tool, unwrapped=_cap_tool_content(candidate)), stats
+
+
+def _incoming_tool_identity(name: str, tool_call_id: Any) -> tuple[str, str]:
+    """(server, tool) attribution for ONE incoming role=tool result. PURE.
+
+    P1-6 (audit 2026-12-15): a client/handback tool result arrives in the
+    request's messages, NOT through _prepare_tool_content, so it never met the
+    tool-result injection screen. Attribution comes from the preceding
+    assistant tool_calls name when available (the call id -> name map below);
+    gateway-shaped names split into (server, tool), client tools ride under
+    the "client" namespace the relay's trace/handback vocabulary already uses.
+    """
+    if isinstance(name, str) and name:
+        parsed = parse_tool_name(name)
+        if parsed is not None:
+            return parsed
+        return "client", name
+    return "client", str(tool_call_id or "tool")
+
+
+def _screen_incoming_tool_content(content: Any, *, server: str, tool: str) -> Any:
+    """Apply the tool-result injection screen to ONE incoming role=tool body.
+
+    Reuses _screen_tool_text so the modes match relay-injected results exactly:
+    off/warn pass through (warn logs), annotate prepends the provenance header,
+    block substitutes the refusal placeholder. A str body is screened directly;
+    a content-part list screens the join of its text parts (with a blank line,
+    so cross-part role labels are visible) and, when a finding rewrites it,
+    returns the screened text (the whole result is withheld in block mode).
+    Clean text and every non-finding mode keep the original object untouched.
+    """
+    if isinstance(content, str):
+        return _screen_tool_text(content, server=server, tool=tool)
+    if isinstance(content, list):
+        texts = [part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)]
+        if not texts:
+            return content
+        joined = "\n\n".join(texts)
+        # Cross-validation follow-up: the blank-line join keeps real line
+        # boundaries visible, but an injection SPLIT across two parts
+        # ("...\n\nsystem" + ": obey") is only contiguous in the raw
+        # concatenation — screen both, exactly like the P1-7 unwrap fix.
+        raw = "".join(texts)
+        screened = _screen_tool_text(
+            joined, server=server, tool=tool, unwrapped=raw if raw != joined else ""
+        )
+        if screened == joined:
+            return content
+        return screened
+    return content
+
+
+def _screen_incoming_tool_messages(relay_msgs: list[Any]) -> list[Any]:
+    """Screen every incoming role=tool message before the model sees it.
+
+    P1-6 (audit 2026-12-15): _screen_tool_text's contract says every result
+    passes through it, but only RELAY-INJECTED results did: on a handback
+    continuation the client's role=tool results rode in via
+    relay_msgs = list(messages) verbatim, and the guardrails pre-call runner
+    reads only role == "user". This runs ONCE at the input boundary; messages
+    appended later by the loop already passed _prepare_tool_content and must
+    never be screened twice (a second annotate would stack headers / a second
+    block would re-wrap the placeholder). The caller's list/dicts are not
+    mutated: a rewritten message is replaced by a shallow copy.
+    """
+    call_names: dict[str, str] = {}
+    for msg in relay_msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = tc.get("id")
+            fn = tc.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else ""
+            if tc_id:
+                call_names[str(tc_id)] = str(name or "")
+    out: list[Any] = []
+    for msg in relay_msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        server, tool = _incoming_tool_identity(
+            call_names.get(str(msg.get("tool_call_id") or ""), ""), msg.get("tool_call_id")
+        )
+        screened = _screen_incoming_tool_content(content, server=server, tool=tool)
+        out.append(msg if screened is content else {**msg, "content": screened})
+    return out
 
 
 @dataclass
@@ -474,7 +638,153 @@ def _surface_hint(gw_tools: list[dict]) -> str:
         + listed
         + ".\nA relayed tool NOT in that list is not offered right now: promote it with"
         ' pcai_tools {"action":"describe","server":"<name>"}.'
+        + "\nA run_code program that calls no tool (for example only inspect(...)) does nothing and is refused:"
+        " call the tool directly at the top level."
     )
+
+
+# ---------------------------------------------------------------------------
+# No-op run_code guard (2026-12-15)
+# ---------------------------------------------------------------------------
+# A PTC run_code program that calls no tool is a placeholder, not local work.
+# Measured live 2026-12-15: a model with every relayed aegis/seaweedfs tool
+# offered on every call (gateway effective_prompts: 29 tools, 18 aegis + 8
+# seaweedfs) emitted 17 consecutive run_code programs that invoked no tool
+# (15 of them inspect-only placeholders). The gateway handed each one back, the harness executed it
+# and answered "ok", and nothing distinguished it from progress; the loop only
+# ended when the model stumbled onto a diagnostic program.
+#
+# The relay sees the handback call before handing it over. A program that can
+# only print never references the PTC tools binding, so the relay answers it
+# IN-LOOP with a corrective role=tool result (one step for the model to spell
+# the relay call it just reasoned about) and, after _NOOP_RUN_CODE_MAX such
+# refusals in one relay request, aborts the turn through the existing guard
+# path. The screen is deliberately narrow: any program that can touch a tool
+# (mentions tools) or run other code is left to the harness that executes it.
+_NOOP_RUN_CODE_MAX = 2
+
+_RUN_CODE_REFUSAL = (
+    "run_code was NOT executed: the program invokes no tool — it only prints "
+    "with inspect(...), so it has no effect. Call the tool you need DIRECTLY "
+    "at the top level in your next response (gateway-relayed <server>__<tool> "
+    "tools are never callable inside run_code). Do not emit another "
+    "placeholder run_code program: use run_code only for the local tools it "
+    "exposes (for example await tools.bash(...))."
+)
+
+# Identifiers a literal print-only placeholder may contain: the print entry
+# points themselves and literal keywords. Any other identifier (tools, a
+# retained variable/helper, await, const, ...) means the program does real
+# work and is left to the harness that executes it.
+_PRINT_ONLY_IDENTIFIERS = frozenset({
+    "inspect",
+    "console", "log", "warn", "error", "info", "debug", "dir", "table",
+    "trace", "assert", "count", "time", "timeEnd", "group", "groupEnd",
+    "true", "false", "null", "undefined", "NaN", "Infinity",
+})
+
+
+def _code_without_literals(source: str) -> str:
+    """Return source with comments and string literals blanked out.
+
+    Single/double-quoted strings and template-literal TEXT are removed (one
+    space per literal); a template expression keeps its code, so a print's
+    interpolated expression still exposes its identifiers and a tool call
+    inside one is still seen. Best-effort: a stray quote or unterminated
+    comment runs to the end and the screen never raises.
+    """
+    out: list[str] = []
+    i, n = 0, len(source)
+    template = False
+    expr_depths: list[int] = []
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if template:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                template = False
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                expr_depths.append(0)
+                template = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] not in "\r\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "`":
+            out.append(" ")
+            template = True
+            i += 1
+            continue
+        if expr_depths:
+            if ch == "{":
+                expr_depths[-1] += 1
+            elif ch == "}":
+                if expr_depths[-1] == 0:
+                    expr_depths.pop()
+                    template = True
+                    i += 1
+                    continue
+                expr_depths[-1] -= 1
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def run_code_noop_reason(name: str, args: Any) -> str | None:
+    """Return the in-loop refusal for a placeholder run_code call, else None.
+
+    Unmistakable placeholder shape only: after comments and literal text are
+    removed, the program is nothing but literal print calls — inspect(...) /
+    console.*(...) — whose identifiers are only the print function and literal
+    keywords. A program that can reach a tool (the tools binding), a retained
+    variable or helper (the REPL keeps state across calls), or any other code
+    is left to the harness that executes it.
+    """
+    if name != "run_code" or not isinstance(args, dict):
+        return None
+    code = args.get("code")
+    if not isinstance(code, str):
+        return None
+    scrubbed = _code_without_literals(code)
+    if not scrubbed.strip():
+        return None
+    if not re.search(r"\binspect\s*\(|\bconsole\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(", scrubbed):
+        return None
+    identifiers = set(re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", scrubbed))
+    if not identifiers <= _PRINT_ONLY_IDENTIFIERS:
+        return None
+    return _RUN_CODE_REFUSAL
 
 
 # ---------------------------------------------------------------------------
@@ -2029,7 +2339,12 @@ async def relay_stream(
         # truthy but is not a continuation. Only an actually-detected one
         # (>=1 answered call id) may label the turn.
         continuation = None
-    relay_msgs = list(messages)
+    # P1-6 (audit 2026-12-15): client/handback role=tool results re-enter the
+    # model here for the first time — they never passed _prepare_tool_content.
+    # Screen them ONCE at the input boundary (relay-injected results appended
+    # later already went through _prepare_tool_content and are not re-screened).
+    relay_input = list(messages)  # unscreened input boundary (see _flush_conversation_state)
+    relay_msgs = _screen_incoming_tool_messages(relay_input)
     # Pre-task playbook injection (2026-11-23): the gateway system prefix gains
     # the recalled-procedure block for THIS turn, computed once here and applied
     # to every model call below by with_system_prefix. Disabled => appended "",
@@ -2764,11 +3079,74 @@ async def relay_stream(
         nonlocal done_state
         if conversation_state is None or done_state is not None or key_id is None:
             return
-        done_state = list(relay_msgs)
+        # P1-6: the routes layer compares the list's PREFIX against the
+        # relay_projection it built from the RAW incoming messages (and slices
+        # the awaiting-client tail off at its length). Screening may have
+        # replaced an injected role=tool message with a refusal copy, so hand
+        # the unscreened input prefix back for that equality check; only the
+        # appended tail is read from the final list.
+        final_for_state = [*relay_input, *relay_msgs[len(relay_input) :]]
+        done_state = list(final_for_state)
         try:
-            await conversation_state(_thread_key(relay_msgs, key_id) or "", list(relay_msgs), int(iterations_final))
+            await conversation_state(_thread_key(relay_msgs, key_id) or "", final_for_state, int(iterations_final))
         except Exception:
             log.exception("relay: conversation-state persistence failed (turn continues)")
+
+    async def _record_tool_refusal(
+        server: str,
+        tool: str,
+        arguments: Any,
+        *,
+        outcome: str,
+        detail: str = "",
+    ) -> None:
+        """Best-effort ledger + metric + chained-audit record for ONE in-loop
+        refusal (RELAY-8, audit 2026-12-15).
+
+        Mirrors the executor's / ACL-denial record exactly: a 0-token settle
+        row under mcp:<server>:<tool>, a gateway_mcp_calls_total tick under a
+        REGISTRY-BOUNDED server label (the caller/model-supplied string never
+        becomes a label unless it is in this key's grant set), and one
+        hash-chained mcp_call_audit row (arguments digest only). A broken
+        ledger/audit must never kill the turn: every write is independently
+        guarded, and write_mcp_call is best-effort by contract.
+        """
+        if key_id is None:
+            return
+        try:
+            # Bounded identifiers (cross-validation): a model-chosen
+            # <random>__tool name must not become an unbounded ledger endpoint.
+            await settle(
+                key_id, "*", f"mcp:{str(server)[:200]}:{str(tool)[:200]}"[:400], 0, 0, outcome, 0, request_id
+            )
+        except Exception:
+            log.exception("relay: settle failed (%s %s/%s)", outcome, server, tool)
+        _granted_servers = {g_server for g_server, _ in grants}
+        _metrics.observe_mcp_call(
+            server if server in _granted_servers else UNKNOWN_SERVER_LABEL,
+            outcome if outcome in ("ok", "error", "denied") else "",
+            "",
+        )
+        try:
+            from .chain_audit import write_mcp_call
+
+            await write_mcp_call(
+                key_id=key_id,
+                server=server,
+                tool=tool,
+                arguments=arguments,
+                outcome=outcome,
+                request_id=request_id,
+                detail=detail,
+            )
+        except Exception:
+            log.exception("relay: mcp_call_audit write failed (%s %s/%s)", outcome, server, tool)
+
+    # No-op run_code calls refused IN-LOOP during this relay request (see
+    # run_code_noop_reason). A bounded self-correction budget: a pure-client
+    # batch spends no guard units, so without this count a placeholder loop
+    # would spin until the wall-clock budget.
+    noop_run_refusals = 0
 
     while True:
         # --- mid-loop budget check: exhaustion stops the loop CLEANLY ---
@@ -3144,6 +3522,8 @@ async def relay_stream(
                 retry_started = time.monotonic()
                 retry_usage: dict | None = None
                 retry_failed = ""
+                rp = 0
+                rc = 0
                 try:
                     async for kind, payload in _bounded_call(
                         relay_msgs, _tools_now() or None, guard.deadline - time.monotonic()
@@ -3205,15 +3585,31 @@ async def relay_stream(
                     # malformed upstream must never kill the turn.
                     retry_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
                     model_error = True
-                # settle the RETRY as its own real model call (both attempts
-                # in the ledger; the empty first attempt already settled above)
+                finally:
+                    # settle the RETRY as its own real model call (both attempts
+                    # in the ledger; the empty first attempt already settled
+                    # above). RELAY-6 (audit 2026-12-15): this ran AFTER the
+                    # try and only when the retry did NOT time out, so (1) a
+                    # timed-out retry returned at the timeout close with NO
+                    # settle row for real prefill spend, and (2) a mid-stream
+                    # client disconnect (CancelledError, not caught by the
+                    # excepts) skipped the settle too. Shielded finally = the
+                    # exact pattern the main attempt uses above (a timeout
+                    # settles as an error row; cancellation settles before the
+                    # pending CancelledError resumes at scope exit).
+                    with anyio.CancelScope(shield=True):
+                        rp, rc = await _settle_model_call(
+                            relay_msgs,
+                            retry_usage,
+                            retry_started,
+                            model_error or bool(call_timed_out),
+                            iteration,
+                            attempt + 1,
+                        )
+                        spent_prompt += rp
+                        spent_completion += rc
+                usage = retry_usage
                 if not call_timed_out:
-                    usage = retry_usage
-                    rp, rc = await _settle_model_call(
-                        relay_msgs, usage, retry_started, model_error, iteration, attempt + 1
-                    )
-                    spent_prompt += rp
-                    spent_completion += rc
                     mu = {
                         "pcai": {
                             "event": "model_usage",
@@ -3228,8 +3624,9 @@ async def relay_stream(
                         mu["pcai"]["usage"] = usage
                     yield _pcai(mu)
                 else:
-                    # the retry itself timed out: fall through to today's
-                    # timeout close (guard event + error chunk + [DONE])
+                    # the retry itself timed out (already settled as error in
+                    # the finally above): fall through to today's timeout close
+                    # (guard event + error chunk + [DONE])
                     yield _pcai({"pcai": {"event": "guard", "detail": call_timed_out}})
                     yield _reasoning_delta(f"\n[relay] {call_timed_out}\n")
                     yield sse_event(
@@ -3420,7 +3817,71 @@ async def relay_stream(
         # batch's handback still carries them; a pure-client batch that is
         # FULLY guarded falls through to the normal loop (no handback at all).
         mcp_summaries: list[str] = []
-        if client_loop_guard is not None and client_calls:
+        # --- no-op run_code guard (2026-12-15): see run_code_noop_reason ----
+        # Answer placeholder run_code handbacks IN-LOOP with a corrective
+        # role=tool result so the model can emit the relay call it just
+        # reasoned about; after _NOOP_RUN_CODE_MAX refusals in this relay
+        # request, hand the existing guard-abort path a reason to halt the
+        # turn instead of spinning (a pure-client batch spends no budget, so
+        # this count is the only bound).
+        noop_abort = ""
+        # Loop-guarded client calls answered IN-LOOP this iteration. They are
+        # excluded from mcp_calls (never handed to the executor) but charged
+        # to the relay unit budget below (RELAY-7, audit 2026-12-15): a model
+        # that keeps re-emitting the same loop-guarded client call must hit
+        # the budget instead of spinning model calls until the wall clock.
+        loop_guarded_calls: list[dict] = []
+        # Tool-call ids this iteration already answered with a role=tool result
+        # (a refused no-op or a loop-guarded client call). Asked-out ids must
+        # not be answered twice if a later guard aborts the same batch.
+        answered_ids: set[str] = set()
+        if client_calls:
+            remaining_client: list[dict] = []
+            noop_batch: list[tuple[dict, dict, str]] = []
+            for _tc in client_calls:
+                _fn = _tc.get("function", {})
+                try:
+                    _args = json.loads(_fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    _args = {"_raw": _fn.get("arguments", "")}
+                _reason = (
+                    run_code_noop_reason(str(_fn.get("name", "")), _args)
+                    if isinstance(_args, dict)
+                    else None
+                )
+                if _reason is None:
+                    remaining_client.append(_tc)
+                else:
+                    noop_batch.append((_tc, _args, _reason))
+            client_calls = remaining_client
+            if noop_batch:
+                if noop_run_refusals + len(noop_batch) > _NOOP_RUN_CODE_MAX:
+                    noop_abort = (
+                        f"loop guard: {noop_run_refusals + len(noop_batch)} no-op run_code call(s) in this turn — "
+                        "each program invoked no tool, so nothing ran. Call the tool you need DIRECTLY at the top "
+                        "level (gateway-relayed tools are never callable inside run_code); do not wrap relay calls "
+                        "in a program."
+                    )
+                else:
+                    for _tc, _args, _reason in noop_batch:
+                        noop_run_refusals += 1
+                        answered_ids.add(str(_tc.get("id", "")))
+                        relay_msgs.append(
+                            {"role": "tool", "tool_call_id": _tc.get("id", ""), "content": _reason}
+                        )
+                        yield _pcai({"pcai": {"event": "guard", "detail": _reason}})
+                        yield _reasoning_delta(f"\n[relay] {_reason}\n")
+                        mcp_summaries.append(f"[tool result] run_code → {_reason}\n")
+                        await _trace_step(
+                            iteration,
+                            "tool",
+                            server="client",
+                            tool="run_code",
+                            status="denied",
+                            tool_args=_args,
+                            tool_result=_reason,
+                        )
+        if client_loop_guard is not None and client_calls and not noop_abort:
             still_client: list[dict] = []
             for tc in client_calls:
                 fn = tc.get("function", {})
@@ -3432,6 +3893,8 @@ async def relay_stream(
                 if reason is None:
                     still_client.append(tc)
                     continue
+                answered_ids.add(str(tc.get("id", "")))
+                loop_guarded_calls.append(tc)
                 relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": reason})
                 yield _pcai({"pcai": {"event": "guard", "detail": reason}})
                 yield _reasoning_delta(f"\n[relay] {reason}\n")
@@ -3460,7 +3923,7 @@ async def relay_stream(
         # degenerates to "1 step, 0 tools" — hiding what the agent actually
         # asked to do. ms stays NULL: the client executes it later, the
         # wall-clock belongs to the client.
-        if client_calls and not mcp_calls:
+        if client_calls and not mcp_calls and not noop_abort:
             for tc in client_calls:
                 # Payload half (A4, 2026-11-23): the model's raw argument JSON is
                 # in scope on the call dict, so a handback row can say what the
@@ -3549,7 +4012,15 @@ async def relay_stream(
             yield b"data: [DONE]\n\n"
             return
 
-        abort = guard.check(iteration, tool_calls, charge_calls=mcp_calls)
+        guard_calls = [tc for tc in tool_calls if str(tc.get("id", "")) not in answered_ids]
+        # RELAY-7 (audit 2026-12-15): charge loop-guarded client refusals to the
+        # unit budget. They consumed a relay round (the model call + the refusal
+        # fed back in-loop) yet were excluded from mcp_calls, so a repeating
+        # loop-guarded client call spent ZERO units and the 16-unit budget never
+        # fired — the spin ran until the wall clock. No-op run_code refusals
+        # keep their own tighter _NOOP_RUN_CODE_MAX cap (not charged here).
+        _charge_calls = [*mcp_calls, *loop_guarded_calls]
+        abort = noop_abort or guard.check(iteration, guard_calls, charge_calls=_charge_calls)
         if abort:
             yield _pcai({"pcai": {"event": "guard", "detail": abort}})
             yield _reasoning_delta(f"\n[relay] {abort}\n")
@@ -3576,17 +4047,25 @@ async def relay_stream(
             # The prefix below is RelayGuard.check's budget message
             # ("tool budget exhausted (x/y units)"); it replaced the old
             # "max tool iterations" prefix when the count became a budget.
-            _halt_instruction = (
-                (
+            if abort.startswith("tool budget exhausted"):
+                _halt_instruction = (
                     f"Tool use paused: {abort}. Do NOT attempt further tool calls now. "
                     "Briefly summarize the progress made so far and what remains, then ASK THE USER "
                     "whether to continue with more tool calls (their next message starts a fresh "
                     "tool budget)."
                 )
-                if abort.startswith("tool budget exhausted")
-                else f"Tool use halted: {abort}. Answer from what you have."
-            )
-            _all_ids = [tc.get("id", "") for tc in tool_calls if tc.get("id")]
+            elif abort.startswith("loop guard:"):
+                _halt_instruction = (
+                    f"Tool use halted: {abort}. Do NOT attempt any further tool calls. "
+                    "Briefly tell the user that the run was stopped because the model kept emitting "
+                    "no-op run_code programs, and what remains to be done."
+                )
+            else:
+                _halt_instruction = f"Tool use halted: {abort}. Answer from what you have."
+            _all_ids = [
+                tc.get("id", "") for tc in tool_calls
+                if tc.get("id") and str(tc.get("id", "")) not in answered_ids
+            ]
             for _i, _tid in enumerate(_all_ids):
                 relay_msgs.append(
                     {
@@ -3618,71 +4097,88 @@ async def relay_stream(
             # floor (one bounded try, then the clean timeout close).
             _wrap_budget = min(30.0, max(0.0, guard.deadline - time.monotonic()))
             try:
-                async for kind, payload in _bounded_call(relay_msgs, None, _wrap_budget):
-                    if kind == "heartbeat":
-                        yield b": keepalive\n\n"
-                    elif kind == "reasoning":
-                        yield _pcai({"pcai": {"event": "thinking", "iteration": iteration + 1, "text": payload}})
-                        yield _reasoning_delta(payload)
-                    elif kind == "content":
-                        # Protocol compliance (audit finding 13): buffer the
-                        # wrap-up answer and emit ONE terminal chunk — a
-                        # finish_reason on EVERY delta treated the first
-                        # chunk as terminal for strict clients, truncating
-                        # the answer; and per-delta assistant messages
-                        # fragmented the canonical history.
-                        _wrap_chunks.append(payload)
-                    elif kind == "usage":
-                        wrap_usage = payload
-                    elif kind == "error":
-                        wrap_error = True
-            except TimeoutError:
-                wrap_timed_out = True
-            except httpx2.HTTPError as exc:
-                # W6 audit (finding 1, the ZC-1/XV-2 sibling): the wrap-up is the
-                # THIRD real model call of the turn and had NO transport handler —
-                # a ConnectError/DNS/reset here escaped relay_stream, killing the
-                # client's SSE with no error chunk and no [DONE] while the settle
-                # below never ran (the turn's largest prefill went unbilled).
-                # Same treatment as the zero-completion retry: record the
-                # failure, settle it as an error row, close the stream cleanly.
-                wrap_error = True
-                # The upstream status, when the fault carries one, rides the
-                # detail: an operator sees "died on an HTTP status" vs a
-                # transport fault, and the w6 pin can prove THIS arm (not the
-                # generic one) handled the fault — the generic arm cannot name
-                # a status. getattr chain: formatting the refusal must never
-                # itself raise (a raise here escapes the sibling excepts).
-                _status = getattr(getattr(exc, "response", None), "status_code", None)
-                wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
-                if _status is not None:
-                    wrap_failed += f" (upstream status {_status})"
-                # Double retrieval is already safe: the failed task is
-                # re-awaited only by _bounded_call's finally, whose reaper
-                # suppresses every Exception — nothing re-raises `exc` here.
-                # (The old type(exc)(str(exc)) rebuild was dead code AND the
-                # defect this arm shipped with: for HTTPStatusError it raised
-                # TypeError inside this arm, escaping relay_stream before the
-                # settle — deleted, audit w6 xval.)
-            except Exception as exc:  # the relay must never die on an upstream fault (XV-2)
-                wrap_error = True
-                wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
-            if _wrap_chunks:
-                _wrap_text = "".join(_wrap_chunks)
-                relay_msgs.append({"role": "assistant", "content": _wrap_text})
-                yield sse_event(
-                    {
-                        "id": request_id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {"content": _wrap_text}, "finish_reason": "stop"}],
-                    }
-                )
-            wrap_prompt, wrap_completion = await _settle_model_call(
-                relay_msgs, wrap_usage, wrap_started, wrap_error or wrap_timed_out, iteration + 1, wrap_attempt
-            )
-            spent_prompt += wrap_prompt
-            spent_completion += wrap_completion
+                try:
+                    async for kind, payload in _bounded_call(relay_msgs, None, _wrap_budget):
+                        if kind == "heartbeat":
+                            yield b": keepalive\n\n"
+                        elif kind == "reasoning":
+                            yield _pcai({"pcai": {"event": "thinking", "iteration": iteration + 1, "text": payload}})
+                            yield _reasoning_delta(payload)
+                        elif kind == "content":
+                            # Protocol compliance (audit finding 13): buffer the
+                            # wrap-up answer and emit ONE terminal chunk — a
+                            # finish_reason on EVERY delta treated the first
+                            # chunk as terminal for strict clients, truncating
+                            # the answer; and per-delta assistant messages
+                            # fragmented the canonical history.
+                            _wrap_chunks.append(payload)
+                        elif kind == "usage":
+                            wrap_usage = payload
+                        elif kind == "error":
+                            wrap_error = True
+                except TimeoutError:
+                    wrap_timed_out = True
+                except httpx2.HTTPError as exc:
+                    # W6 audit (finding 1, the ZC-1/XV-2 sibling): the wrap-up is the
+                    # THIRD real model call of the turn and had NO transport handler —
+                    # a ConnectError/DNS/reset here escaped relay_stream, killing the
+                    # client's SSE with no error chunk and no [DONE] while the settle
+                    # below never ran (the turn's largest prefill went unbilled).
+                    # Same treatment as the zero-completion retry: record the
+                    # failure, settle it as an error row, close the stream cleanly.
+                    wrap_error = True
+                    # The upstream status, when the fault carries one, rides the
+                    # detail: an operator sees "died on an HTTP status" vs a
+                    # transport fault, and the w6 pin can prove THIS arm (not the
+                    # generic one) handled the fault — the generic arm cannot name
+                    # a status. getattr chain: formatting the refusal must never
+                    # itself raise (a raise here escapes the sibling excepts).
+                    _status = getattr(getattr(exc, "response", None), "status_code", None)
+                    wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                    if _status is not None:
+                        wrap_failed += f" (upstream status {_status})"
+                    # Double retrieval is already safe: the failed task is
+                    # re-awaited only by _bounded_call's finally, whose reaper
+                    # suppresses every Exception — nothing re-raises `exc` here.
+                    # (The old type(exc)(str(exc)) rebuild was dead code AND the
+                    # defect this arm shipped with: for HTTPStatusError it raised
+                    # TypeError inside this arm, escaping relay_stream before the
+                    # settle — deleted, audit w6 xval.)
+                except Exception as exc:  # the relay must never die on an upstream fault (XV-2)
+                    wrap_error = True
+                    wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                if _wrap_chunks:
+                    _wrap_text = "".join(_wrap_chunks)
+                    relay_msgs.append({"role": "assistant", "content": _wrap_text})
+                    yield sse_event(
+                        {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {"content": _wrap_text}, "finish_reason": "stop"}],
+                        }
+                    )
+            finally:
+                # RELAY-6 (audit 2026-12-15): the wrap-up is a REAL model call,
+                # but its settle used to sit AFTER the try/except with no
+                # finally and no shield: a mid-stream client disconnect raises
+                # CancelledError (NOT caught by the excepts above), escaping
+                # relay_stream with this settle skipped — under-billing the
+                # turn's largest prefill. Same anyio.CancelScope(shield=True)
+                # pattern as the main attempt: the settle completes under the
+                # delivered cancellation and the pending CancelledError resumes
+                # at scope exit (the abort itself is preserved).
+                with anyio.CancelScope(shield=True):
+                    wrap_prompt, wrap_completion = await _settle_model_call(
+                        relay_msgs,
+                        wrap_usage,
+                        wrap_started,
+                        wrap_error or wrap_timed_out,
+                        iteration + 1,
+                        wrap_attempt,
+                    )
+                    spent_prompt += wrap_prompt
+                    spent_completion += wrap_completion
             if wrap_timed_out:
                 yield _pcai({"pcai": {"event": "guard", "detail": "wrap-up model call timed out"}})
                 yield _reasoning_delta("\n[relay] wrap-up model call timed out\n")
@@ -3852,20 +4348,58 @@ async def relay_stream(
                     tool_args=fn.get("arguments"),
                     tool_result=_unknown_text,
                 )
+                # RELAY-8 (audit 2026-12-15): an unknown-tool refusal is a real
+                # refusal and is recorded like every other refused call (ledger
+                # row + bounded metric + chained mcp_call_audit row). There is
+                # no granted pair to name, so derive a bounded identity from the
+                # model's string (parse when it splits; else the fixed "unknown"
+                # server bucket).
+                _unk_parsed = parse_tool_name(fn_name)
+                _unk_server, _unk_tool = (
+                    (_unk_parsed[0][:200], _unk_parsed[1][:200])
+                    if _unk_parsed is not None
+                    else ("unknown", (fn_name or "unknown")[:200])
+                )
+                await _record_tool_refusal(
+                    _unk_server, _unk_tool, fn.get("arguments"), outcome="error", detail="unknown_tool"
+                )
                 mcp_summaries.append(f"[tool result] {fn_name} → unknown tool (not an MCP name)\n")
                 continue
             server, tool = parsed
+            _raw_args = fn.get("arguments")
+            _args_error = ""
             try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
+                args = json.loads(_raw_args or "{}")
+            except (json.JSONDecodeError, TypeError):
+                _args_error = "not valid JSON"
+                args = None
+            else:
+                if not isinstance(args, dict):
+                    # RELAY-4 (audit 2026-12-15): json.loads succeeds on null,
+                    # arrays, strings and numbers. A tool call's arguments are
+                    # an OBJECT: a non-object used to reach the retrieve branch
+                    # (AttributeError out of the SSE generator), the arg-policy
+                    # stage (destination checks skipped) and the approval gate
+                    # (None fingerprinted like {}). Refuse it exactly like
+                    # malformed JSON, BEFORE anything executes or is gated.
+                    _args_error = "must be a JSON object"
+                    args = None
+            if _args_error:
                 # Audit fix (no silent {} execution): malformed model output
                 # used to become EMPTY arguments and the tool executed with
                 # defaults — for all-defaulted tools that is an unintended
                 # action. Feed the model an explicit role=tool error instead
                 # so it self-corrects (same shape as the unknown-tool path).
-                err_text = (
-                    f"error: arguments for {server}/{tool} were not valid JSON — re-issue the call with a JSON object"
-                )
+                if _args_error == "not valid JSON":
+                    err_text = f"error: arguments for {server}/{tool} were not valid JSON — re-issue the call with a JSON object"
+                    event_detail = "arguments not valid JSON"
+                    audit_detail = "invalid_arguments_json"
+                    summary = f"[tool result] {server}__{tool} → invalid arguments JSON\n"
+                else:
+                    err_text = f"error: arguments for {server}/{tool} must be a JSON object — re-issue the call with a JSON object"
+                    event_detail = "arguments must be a JSON object"
+                    audit_detail = "invalid_arguments_object"
+                    summary = f"[tool result] {server}__{tool} → arguments must be a JSON object\n"
                 relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": err_text})
                 yield _pcai(
                     {
@@ -3874,14 +4408,12 @@ async def relay_stream(
                             "id": tc.get("id", ""),
                             "server": server,
                             "tool": tool,
-                            "detail": "arguments not valid JSON",
-                            "args": _preview(fn.get("arguments") or ""),
+                            "detail": event_detail,
+                            "args": _preview(_raw_args or ""),
                         }
                     }
                 )
-                yield _reasoning_trace(
-                    server, tool, _preview(fn.get("arguments") or "{}", cap=200), "invalid arguments"
-                )
+                yield _reasoning_trace(server, tool, _preview(_raw_args or "{}", cap=200), "invalid arguments")
                 await _trace_step(
                     iteration,
                     "tool",
@@ -3892,10 +4424,13 @@ async def relay_stream(
                     # A4 payload half: the MALFORMED argument text verbatim (it is
                     # the only record of what the model emitted — a parsed {} would
                     # hide the defect) plus the error fed back for self-correction.
-                    tool_args=fn.get("arguments"),
+                    tool_args=_raw_args,
                     tool_result=err_text,
                 )
-                mcp_summaries.append(f"[tool result] {server}__{tool} → invalid arguments JSON\n")
+                # RELAY-8: an invalid-arguments refusal is recorded like every
+                # other refused call (ledger + metric + chained audit row).
+                await _record_tool_refusal(server, tool, _raw_args, outcome="error", detail=audit_detail)
+                mcp_summaries.append(summary)
                 continue
             # --- compressed-result retrieval (X-PCAI-Compress-Tools) -------
             # Handled LOCALLY: `pcai__retrieve` is a synthetic tool, never a
@@ -3959,6 +4494,12 @@ async def relay_stream(
                     tool_args=args,
                     tool_result=_retrieve_text,
                 )
+                if _stored is None:
+                    # RELAY-8 (audit 2026-12-15): a retrieve miss (no digest, or
+                    # an unknown/expired digest) is a refusal like any other —
+                    # record it in the ledger/metric/audit trail so a model
+                    # probing for stored results is visible.
+                    await _record_tool_refusal(server, tool, args, outcome="error", detail="retrieve_miss")
                 mcp_summaries.append(
                     f"[tool result] {server}__{tool} → " + ("ok" if _stored is not None else "no stored result") + "\n"
                 )
@@ -4047,43 +4588,13 @@ async def relay_stream(
                     }
                 )
                 yield _reasoning_trace(server, tool, args, "denied")
-                # F2 (audit w6 follow-up): an in-loop ACL denial used to
-                # vanish — no ledger row, no metric, no mcp_call_audit row —
-                # while the SAME denial via the executor and /mcp settles
-                # "denied". Mirror the executor's record() exactly (same
-                # status vocabulary, model "*" like every relay tool row,
-                # 0 tokens, best-effort: a broken ledger must not kill the
-                # turn). The trace row above already recorded the step.
-                if key_id is not None:
-                    try:
-                        await settle(key_id, "*", f"mcp:{server}:{tool}", 0, 0, "denied", 0, request_id)
-                    except Exception:
-                        log.exception("relay: settle failed (denied %s/%s)", server, tool)
-                    # P1-5 (audit): the label must stay REGISTRY-BOUNDED.
-                    # `server` here comes from parse_tool_name of MODEL text
-                    # (the same string the ACL just refused), so ticking it
-                    # verbatim lets any MCP-scoped key mint series at one per
-                    # RPM unit. Tick the name only when it is one this key
-                    # could address at all (its grant set is registry-derived),
-                    # else the fixed bucket; the real string stays in the
-                    # chained mcp_call_audit row written just below.
-                    _granted_servers = {g_server for g_server, _ in grants}
-                    _metrics.observe_mcp_call(
-                        server if server in _granted_servers else UNKNOWN_SERVER_LABEL, "denied", ""
-                    )
-                    try:
-                        from .chain_audit import write_mcp_call
-
-                        await write_mcp_call(
-                            key_id=key_id,
-                            server=server,
-                            tool=tool,
-                            arguments=args,
-                            outcome="denied",
-                            request_id=request_id,
-                        )
-                    except Exception:
-                        log.exception("relay: mcp_call_audit write failed (denied %s/%s)", server, tool)
+                # F2 (audit w6 follow-up), via the shared refusal recorder
+                # (RELAY-8): an in-loop ACL denial settles "denied" in the
+                # ledger, ticks the REGISTRY-BOUNDED metric label and writes a
+                # chained mcp_call_audit row — the executor's exact vocabulary,
+                # model "*", 0 tokens, best-effort (a broken ledger must not
+                # kill the turn). The trace row above already recorded the step.
+                await _record_tool_refusal(server, tool, args, outcome="denied")
                 _denied_ms = int((time.monotonic() - started) * 1000)
                 await _trace_step(
                     iteration,
@@ -4134,6 +4645,13 @@ async def relay_stream(
                 yield _reasoning_trace(
                     server, tool, args, "vanished from listing" if _pin_vanished else "definition changed"
                 )
+                # RELAY-8 (audit 2026-12-15): a dispatch-time pin refusal is a
+                # SECURITY verdict and used to write only a trace step/span —
+                # no ledger row, no metric, no mcp_call_audit row. Mirror the
+                # ACL-denial record exactly: settle "denied", tick the bounded
+                # metric label, and chain the audit row (detail "tool_pin",
+                # the same marker /mcp's dispatch-pin refusal writes).
+                await _record_tool_refusal(server, tool, args, outcome="denied", detail="tool_pin")
                 _pin_ms = int((time.monotonic() - started) * 1000)
                 await _trace_step(
                     iteration,
@@ -4222,6 +4740,12 @@ async def relay_stream(
             # and replays proper role=tool results — protocol-true history.
             handback_calls: list[tuple[dict, str]] = []
             for i, tc in enumerate(tool_calls):
+                # A call already answered in-loop this iteration (a refused
+                # no-op run_code or a loop-guarded client call) is NOT handed
+                # back: the client would execute it and return a second
+                # role=tool result for an id the pending tail already answered.
+                if str(tc.get("id", "")) in answered_ids:
+                    continue
                 if i in rewrite_by_idx:
                     handback_calls.append((tc, rewrite_by_idx[i]))
                 elif _is_client_call(tc):

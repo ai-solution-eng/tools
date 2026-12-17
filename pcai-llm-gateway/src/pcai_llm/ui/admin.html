@@ -22,7 +22,7 @@
   :root {
     color-scheme: dark;
     --bg: #0f1117; --panel: #1a1d27; --border: #2a2e3d;
-    --text: #e6e8ee; --dim: #8b90a3;
+    --text: #e6e8ee; --dim: #8b90a3; --muted: var(--dim);
     --accent: #01a982; --accent-contrast: #04110d;
     --accent2: #4b8bbe; --user-bubble: #23364a;
     --err: #e05252; --err-bg: rgba(224,82,82,.08);
@@ -567,6 +567,16 @@
   .u-chart-sw i.dash { border-top-style: dashed; }
   .u-chart-key.off { opacity: .45; }
   .u-chart-key input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--ok); }
+
+  /* ---- off-peak utilization history (2026-12-16) ----------------------
+     On-demand 24h/7d range chart on the Off-peak tab. Fetched ONLY when a
+     history button is clicked — never on tab load or by the 30s status poll.
+     Hand-rolled inline SVG (offline pod, no chart library), same discipline
+     as the usage chart above; thresholds reuse the ok/warn theme tokens. */
+  .op-hist-plot { position: relative; width: 100%; min-height: 44px; }
+  .op-hist-plot svg { display: block; width: 100%; height: auto; }
+  .op-hist-btn.active { color: var(--accent); border-color: var(--accent); }
+  .op-hist-legend { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
 
   /* ---- MCP server inspector (2026-11-30) -----------------------------
      The tab could test a server and edit its allowlist, but nothing let an
@@ -1187,6 +1197,10 @@
     <table id="usage-by-key"><thead>
       <tr><th style="width:1.4em"></th><th data-sort="key_name">Key</th><th data-sort="user_name">User</th><th data-sort="requests">Requests</th><th data-sort="input_tokens">Input</th><th data-sort="output_tokens">Output</th><th data-sort="cached_tokens">Cached</th><th data-sort="cache_hit_rate_pct" title="cached input ÷ input tokens (token-weighted) — per KEY, so a key that leans on a cacheable model shows its own rate">Cache rate</th><th data-sort="cost_usd">Cost (USD)</th><th data-sort="billable_tokens" title="tokens charged against period budgets: (total − cached × exemption) × off-peak fraction — the SAME number the team envelope&#39;s Spent counts">Billable</th><th data-sort="billed_cost_usd">Billed cost</th></tr>
     </thead><tbody></tbody></table>
+    <!-- Pricing editors: each configuration card sits directly above the table
+         it writes to — per-model card -> #costs-table, per-type default card ->
+         #costs-defaults — so paired controls/tables never read as two floating
+         forms over one merged table. -->
     <h2 style="margin-top:18px">Pricing (USD per 1M units) <span class="muted">— unpriced models ledger no cost; costs are stored per request at request time. Unit (P10): what a “1M” of the rates is — voice models bill per second, others per token; a unit that cannot match the model's route is refused (ledger NULL) and reported, never billed at the wrong rate</span></h2>
     <div class="card">
       <div class="row">
@@ -1208,6 +1222,12 @@
         <button class="btn" id="c-save">Save price</button>
       </div>
     </div>
+    <p id="costs-unpriced" style="margin:8px 0 2px;font-size:12.5px;color:var(--warn,#e6aa28)" hidden></p>
+    <!-- UI-1: unit-mismatched price rows bill $0 silently — rendered beside the unpriced warning -->
+    <p id="costs-unit-mismatch" style="margin:4px 0 2px;font-size:12.5px;color:var(--warn,#e6aa28)" hidden></p>
+    <table id="costs-table"><thead>
+      <tr><th>Model</th><th>Unit</th><th>Input $/1M</th><th>Output $/1M</th><th>Cached $/1M</th><th>Updated</th><th></th></tr>
+    </thead><tbody></tbody></table>
     <h2 style="margin-top:18px">Default prices by model type <span class="muted">— what a model with NO price row bills at (opt-in)</span></h2>
     <p class="muted" id="cost-defaults-note" style="margin:0 0 6px"></p>
     <div class="card">
@@ -1239,16 +1259,13 @@
     <table id="costs-defaults"><thead>
       <tr><th>Model type</th><th>Unit</th><th>Input $/1M</th><th>Output $/1M</th><th>Cached $/1M</th><th>Source</th><th></th></tr>
     </thead><tbody></tbody></table>
-    <p id="costs-unpriced" style="margin:8px 0 2px;font-size:12.5px;color:var(--warn,#e6aa28)" hidden></p>
-    <table id="costs-table"><thead>
-      <tr><th>Model</th><th>Unit</th><th>Input $/1M</th><th>Output $/1M</th><th>Cached $/1M</th><th>Updated</th><th></th></tr>
-    </thead><tbody></tbody></table>
     <h2 style="margin-top:18px">Recent usage (ledger)</h2>
     <div class="row" style="margin-bottom:8px">
       <label>User
         <select id="u-user" style="min-width:170px"><option value="">all users</option></select>
       </label>
       <span class="muted">pick a user to scope the ledger — rows are tinted per user so callers stay trackable</span>
+      <a class="ghost" id="u-csv" href="#" style="padding:6px 12px;border:1px solid var(--border);border-radius:7px;font-size:13px;color:var(--text);text-decoration:none" title="Download the same filtered ledger as CSV">export CSV</a>
     </div>
     <table id="usage-table"><thead>
       <tr><th>Time</th><th>User</th><th>Key</th><th>Subject</th><th>Model</th><th>Endpoint</th><th>Input</th><th>Output</th><th>Cached</th><th>Total</th><th>Cost</th><th>Status</th><th>ms</th></tr>
@@ -1267,7 +1284,18 @@
         <label>Key
           <select id="t-key" style="min-width:150px"><option value="">all keys</option></select>
         </label>
-        <label>Since
+        <!-- Window (2026-12-16): 24h/7d/max are the cached tiers (the server
+             normalizes the span); Custom keeps the legacy since= input and is
+             never cached. The since input only shows for Custom. -->
+        <label>Window
+          <select id="t-window">
+            <option value="24h" selected>Last 24 hours</option>
+            <option value="7d">Last 7 days</option>
+            <option value="max">Max (366d)</option>
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+        <label id="t-since-wrap" style="display:none">Since
           <input id="t-since" type="datetime-local">
         </label>
         <label>Limit <input id="t-limit" type="number" value="50" min="1" max="200" style="width:80px"></label>
@@ -1419,6 +1447,21 @@
       <h2>Cache utilization <span class="muted">— all models</span></h2>
       <p class="hint" style="margin:0 0 8px">POD MEMORY is the pod's working set against its memory limit; RAM (cached) is the HiCache host prefix-cache pool (tokens); DISK is the L3 volume occupancy (or activity when only counters exist). Aggregated over the cache-bearing endpoints. GPU stays on the per-model cards.</p>
       <div id="op-cache" class="muted">—</div>
+    </div>
+    <!-- Utilization history (2026-12-16): ON DEMAND only. The range query is
+         a Prometheus range read and is NEVER fetched on tab load or by the
+         30s status poll — only when 24 hours / 7 days is clicked (click the
+         active button again to refresh). Hand-rolled inline SVG below. -->
+    <div class="card">
+      <h2>Utilization history <span class="muted">— on demand</span></h2>
+      <p class="hint" style="margin:0 0 8px">Plot the global and per-model GPU utilization over the last 24 hours or 7 days, against the enter/exit thresholds. Fetched only when you pick a window — never on tab load or by the 30s status refresh.</p>
+      <div class="row" style="align-items:center;margin-bottom:8px">
+        <button class="ghost mini op-hist-btn" type="button" id="op-hist-24h" title="Plot the last 24 hours of utilization samples (click again to refresh)">24 hours</button>
+        <button class="ghost mini op-hist-btn" type="button" id="op-hist-7d" title="Plot the last 7 days of utilization samples (click again to refresh)">7 days</button>
+        <span class="muted" id="op-hist-meta"></span>
+      </div>
+      <div id="op-hist-plot" class="op-hist-plot"><p class="muted" style="margin:0">pick 24 hours or 7 days to plot utilization history</p></div>
+      <div id="op-hist-legend" class="op-hist-legend"></div>
     </div>
     <div class="card">
       <h2>Per-model utilization</h2>
@@ -2269,7 +2312,7 @@ async function loadKeys() {
       <td class="mono" title="The full key was shown exactly once — at creation or rotation. It cannot be recovered or re-displayed afterwards; rotate the key to get a new secret.">${esc(k.key_prefix)}…</td>
       <td>${subjectCell(k)}</td>
       <td>${profileCell(k)}</td>
-      <td>${(k.scopes || []).map(s => `<span class="pill">${esc(s)}</span>`).join('')}${k.relay_default ? ' <span class="pill on" title="tool relay engages WITHOUT the client header; a 0 header value still opts out per request">relay</span>' : ''}${k.stream_pcai_events === false ? ' <span class="pill" title="in-stream {"pcai": …} telemetry events SUPPRESSED — strict OpenAI-validating clients (opencode, clearwing) need this; X-PCAI-Stream-Events overrides per request">no-events</span>' : ''}</td>
+      <td>${(k.scopes || []).map(s => `<span class="pill">${esc(s)}</span>`).join('')}${k.relay_default ? ' <span class="pill on" title="tool relay engages WITHOUT the client header; a 0 header value still opts out per request">relay</span>' : ''}${k.stream_pcai_events === false ? ' <span class="pill" title="in-stream {&quot;pcai&quot;: …} telemetry events SUPPRESSED — strict OpenAI-validating clients (opencode, clearwing) need this; X-PCAI-Stream-Events overrides per request">no-events</span>' : ''}</td>
       <td class="muted">${(k.rate_limit_rpm ?? 0)}/min · ${(k.rate_limit_tpm ?? 0).toLocaleString()}/min tokens</td>
       <td>${budgetCell(k)}</td>
       <td>${status}</td>
@@ -3294,8 +3337,8 @@ async function showUsage(id) {
   const u = await api(`/keys/${id}/usage`);
   const rows = (u.recent || []).map(r2 =>
     `<tr><td>${new Date(r2.ts).toLocaleString()}</td><td>${esc(r2.model)}</td><td class="mono">${esc(r2.endpoint)}</td>
-     <td>${r2.prompt_tokens}</td><td>${r2.completion_tokens}</td><td>${r2.total_tokens}</td>
-     <td>${esc(r2.status)}</td><td>${r2.latency_ms}</td></tr>`).join('');
+     <td>${fmtInt(r2.prompt_tokens)}</td><td>${fmtInt(r2.completion_tokens)}</td><td>${fmtInt(r2.total_tokens)}</td>
+     <td>${esc(r2.status)}</td><td>${esc(String(r2.latency_ms ?? '—'))}</td></tr>`).join('');
   dlg(`<h2>Usage — ${esc(name)}</h2>
     <p class="muted">${(u.this_minute?.requests ?? 0)} req this minute · ${(u.this_minute?.tokens ?? 0).toLocaleString()} tokens this minute</p>
     <table><thead><tr><th>Time</th><th>Model</th><th>Endpoint</th><th>P</th><th>C</th><th>Total</th><th>Status</th><th>ms</th></tr></thead>
@@ -4652,11 +4695,29 @@ function paintUnpricedModels(cresp) {
   const el = $('costs-unpriced');
   if (!el) return;
   const unpriced = cresp && Array.isArray(cresp.unpriced) ? cresp.unpriced : [];
-  if (!unpriced.length) { el.hidden = true; el.innerHTML = ''; return; }
+  if (!unpriced.length) { el.hidden = true; el.innerHTML = ''; } else {
+    el.hidden = false;
+    // esc() EVERY model name before innerHTML (the page's esc-everything
+    // discipline) — a hostile name cannot inject markup.
+    el.innerHTML = 'unpriced — ledger no cost, consume no USD budget: ' + unpriced.map(esc).join(', ');
+  }
+  paintUnitMismatches(cresp);
+}
+// UI-1 (audit 2026-12-15): GET /admin/costs reports unit_mismatch — a PRICED
+// model whose model_costs.unit cannot match what its route bills (tokens vs
+// seconds/chars/images/requests). Its rows bill $0 silently, and the console
+// used to render only the unpriced half of the story. Rendered beside the
+// unpriced warning; the header above promises exactly this.
+function paintUnitMismatches(cresp) {
+  const el = $('costs-unit-mismatch');
+  if (!el) return;
+  const mismatch = cresp && Array.isArray(cresp.unit_mismatch) ? cresp.unit_mismatch : [];
+  if (!mismatch.length) { el.hidden = true; el.innerHTML = ''; return; }
   el.hidden = false;
-  // esc() EVERY model name before innerHTML (the page's esc-everything
-  // discipline) — a hostile name cannot inject markup.
-  el.innerHTML = 'unpriced — ledger no cost, consume no USD budget: ' + unpriced.map(esc).join(', ');
+  // esc() EVERY interpolated field — the rows are server-derived but the
+  // page's esc-everything discipline applies regardless.
+  el.innerHTML = 'unit mismatch — ledger $0 at the wrong rate: ' + mismatch.map(m =>
+    esc(m.model || '?') + ' bills ' + esc(m.unit || '?') + ' (expected ' + esc(m.expected || '?') + ')').join(', ');
 }
 function renderCostsTable(costs, empty) {
   return (costs || []).map(c =>
@@ -4873,11 +4934,32 @@ function usageWindowArgs() {
           '&until=' + encodeURIComponent(new Date(ev).toISOString()),
       customMs: new Date(ev).getTime() - new Date(sv).getTime() };
   }
+  // Cached tiers (2026-12-16): the three MAIN windows are sent as a level and
+  // the SERVER normalizes the span (and caches the result). Never mix level
+  // with since/until — the API 400s that. The max option's value can be
+  // rewritten to the real retention cap, so match it dynamically.
+  const maxOpt = $('usage-window-max');
+  const maxVal = maxOpt && maxOpt.value ? String(maxOpt.value) : '366';
+  const level = winDays === '1' ? '24h'
+    : winDays === '7' ? '7d'
+    : (winDays === maxVal || winDays === '366' || winDays === 'max') ? 'max'
+    : '';
+  if (level) {
+    return { ok: true, isCustom: false, winDays: winDays, level: level, qs: '?level=' + level };
+  }
+  // 30/90/365 keep the since/until wire shape and are NOT cached.
   const winSince = new Date(Date.now() - Number(winDays) * 86400000).toISOString();
   return { ok: true, isCustom: false, winDays: winDays, qs: '?since=' + encodeURIComponent(winSince) };
 }
 
+// Set by the Usage tab's ↻ refresh button: the next loadUsage() sends
+// refresh=1 (bypassing the server console cache) and captures-and-clears the
+// flag at entry, so a forced read never leaks into a later window/filter change.
+let usageForceRefresh = false;
+
 async function loadUsage() {
+  const force = usageForceRefresh;
+  usageForceRefresh = false;
   // WINDOW (2026-10-26): the endpoint is bounded to the last 30 days by
   // default, which made a growing lifetime total look like it was DROPPING --
   // old rows rolled out of the window as new ones rolled in, so the figure
@@ -4903,11 +4985,11 @@ async function loadUsage() {
     } catch (_e) { /* junk in the store: treat as no saved range */ }
     winSel.addEventListener('change', () => {
       sessionStore.set('pcai-admin-usage-window', winSel.value);
-      loadUsage();
+      loadUsage().catch(e => banner(e.message, 'error', 5000));
     });
     const persistCustom = () => {
       sessionStore.set('pcai-admin-usage-custom', JSON.stringify({ s: cStart ? cStart.value : '', e: cEnd ? cEnd.value : '' }));
-      if (winSel.value === 'custom') loadUsage();
+      if (winSel.value === 'custom') loadUsage().catch(e => banner(e.message, 'error', 5000));
     };
     if (cStart) cStart.addEventListener('change', persistCustom);
     if (cEnd) cEnd.addEventListener('change', persistCustom);
@@ -4923,7 +5005,7 @@ async function loadUsage() {
     if (note0) note0.textContent = 'custom range: pick both a start and an end';
     return;
   }
-  const sumUrl = '/usage/summary' + win.qs;
+  const sumUrl = '/usage/summary' + win.qs + (force ? '&refresh=1' : '');
   const customMs = win.customMs || null;
   const sum = await api(sumUrl);
   const winNote = $('usage-window-note');
@@ -4965,6 +5047,19 @@ async function loadUsage() {
       winNote.textContent = '';
     }
   }
+  // Cache status (2026-12-16): only main-level responses carry `cache`; a
+  // hit says how old the snapshot is and that ↻ refresh is live, a miss says
+  // the read was live. Composed with textContent (never HTML) so the note
+  // stays inert regardless of what the server sends.
+  if (winNote && sum.cache && sum.cache.enabled) {
+    if (sum.cache.hit) {
+      const cachedAt = sum.cache.cached_at ? new Date(sum.cache.cached_at).toLocaleTimeString() : 'recently';
+      winNote.textContent += ' · cached ' + cachedAt +
+        ' (≤' + Math.round(Number(sum.cache.ttl_s) || 0) + 's old; ↻ refresh for live)';
+    } else {
+      winNote.textContent += ' · live';
+    }
+  }
   const t = sum.totals || {};
   $('usage-summary').querySelector('tbody').innerHTML =
     `<tr><td>${fmtInt(t.requests)}</td><td>${fmtInt(t.input_tokens)}</td>
@@ -4999,7 +5094,15 @@ async function loadUsage() {
     if (savedUser) uu.dataset.pendingUser = savedUser;
   }
   const uid = uu ? (uu.value || uu.dataset.pendingUser || '') : '';
-  const j = await api('/usage?limit=100' + (uid ? '&user_id=' + encodeURIComponent(uid) : ''));
+  // UI-2: the CSV export button rides the SAME filters — rebuilt per load so
+  // the link never lags the visible state.
+  // Main levels carry level= (the cached tier); 30/90/365/custom keep the
+  // old no-since ledger shape. refresh=1 rides along on a live ↻ so the
+  // ledger rows match the refreshed summary instead of a cached neighbour.
+  const ledgerQs = 'limit=100' + (win.level ? '&level=' + encodeURIComponent(win.level) : '') +
+    (uid ? '&user_id=' + encodeURIComponent(uid) : '') + (force ? '&refresh=1' : '');
+  $('u-csv').dataset.qs = ledgerQs + '&format=csv';
+  const j = await api('/usage?' + ledgerQs);
   $('usage-table').querySelector('tbody').innerHTML = (j || []).map(r2 =>
     `<tr style="background:${shadeFor(r2.user_name)}">
       <td>${new Date(r2.ts).toLocaleString()}</td>
@@ -5012,12 +5115,12 @@ async function loadUsage() {
         // P10: the row billed in a non-token unit — say WHICH and how much
         // (billable_units), esc()ed like everything else on this page.
         ? ` <span class="muted" title="billed in a non-token unit">(${esc(String(r2.billable_units))} ${esc(r2.unit_kind)})</span>` : ''}</td>
-      <td>${fmtUSD(r2.cost_usd)}</td><td>${esc(r2.status)}</td><td>${r2.latency_ms}</td></tr>`).join('')
+      <td>${fmtUSD(r2.cost_usd)}</td><td>${esc(r2.status)}</td><td>${esc(String(r2.latency_ms ?? '—'))}</td></tr>`).join('')
     || '<tr><td colspan="13" class="muted">no requests recorded yet</td></tr>';
   refreshFilterSelects();
   // A chart for a different window than the table above it is a lie the
   // operator cannot see, so an open chart follows every reload of the tab.
-  if (uChartState.open) uChartLoad().catch(e => banner(e.message, 'error', 5000));
+  if (uChartState.open) uChartLoad(force).catch(e => banner(e.message, 'error', 5000));
 }
 async function loadCostsEditor() {
   await loadModels();
@@ -5373,6 +5476,13 @@ function uChartCaption(d) {
   }
   parts.push('solid = cache-free input tokens · dashed = output tokens');
   parts.push('buckets are UTC');
+  // Cache status (2026-12-16): a cached series says how old the snapshot is,
+  // so a flat line is not mistaken for live data. ↻ render forces refresh=1;
+  // this note only appears when the server answered from its cache.
+  if (d.cache && d.cache.hit) {
+    const at = d.cache.cached_at ? new Date(d.cache.cached_at).toLocaleTimeString() : 'recently';
+    parts.push('cached ' + at);
+  }
   const shown = Number(d.users_shown);
   const total = Number(d.users_total);
   if (isFinite(total) && isFinite(shown) && total > shown) {
@@ -5463,7 +5573,7 @@ function uChartRender() {
   }
 }
 
-async function uChartLoad() {
+async function uChartLoad(force) {
   const box = $('u-chart-plot');
   const cap = $('u-chart-caption');
   const leg = $('u-chart-legend');
@@ -5481,8 +5591,12 @@ async function uChartLoad() {
   if (box) box.innerHTML = '<p class="muted">loading the series…</p>';
   // 'auto' is the SERVER's bucket choice — sending it would be a second guess
   // at the same thing, and the response echoes whichever bucket it picked.
+  // force=true comes from the ↻ render button (and the Usage page refresh):
+  // it appends refresh=1 so the server bypasses its console cache. Bucket and
+  // dimension changes are cache-eligible reads (no force).
   const url = '/usage/timeseries' + win.qs + '&dimension=' + encodeURIComponent(dim) +
-    (bucket === 'auto' ? '' : '&bucket=' + encodeURIComponent(bucket));
+    (bucket === 'auto' ? '' : '&bucket=' + encodeURIComponent(bucket)) +
+    (force ? '&refresh=1' : '');
   try {
     const d = await api(url);
     uChartState.data = d || {};
@@ -5557,7 +5671,7 @@ function uChartShow(on) {
 }
 $('u-chart-btn').addEventListener('click', () => uChartShow(!uChartState.open));
 $('u-chart-close').addEventListener('click', () => uChartShow(false));
-$('u-chart-render').addEventListener('click', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
+$('u-chart-render').addEventListener('click', () => { uChartLoad(true).catch(e => banner(e.message, 'error', 5000)); });
 $('u-chart-bucket').addEventListener('change', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
 $('u-chart-dim').addEventListener('change', () => { uChartLoad().catch(e => banner(e.message, 'error', 5000)); });
 $('u-chart-legend').addEventListener('change', ev => {
@@ -5706,20 +5820,40 @@ function traceCard(tr) {
   return `<table class="trace-steps"><thead>${TRACE_HEAD}</thead>
     <tbody>${traceTurnHead(tr, tot, steps, shadeFor(tr.user_name))}${traceTableBody(tr, false)}</tbody></table>`;
 }
-async function loadTraces() {
+// Traces window selector (2026-12-16): 24h/7d/max are the cached levels the
+// server normalizes; Custom reveals the legacy since input (never cached).
+function syncTraceWindowInput() {
+  const winSel = $('t-window');
+  const wrap = $('t-since-wrap');
+  if (!winSel || !wrap) return;
+  wrap.style.display = winSel.value === 'custom' ? '' : 'none';
+}
+async function loadTraces(force = false) {
   const list = $('traces-list');
   if (!list) return;
   list.innerHTML = '<p class="muted">loading…</p>';
   const params = new URLSearchParams();
   if ($('t-user') && $('t-user').value) params.set('user_id', $('t-user').value);
   if ($('t-key') && $('t-key').value) params.set('key_id', $('t-key').value);
+  // Window level (2026-12-16): 24h/7d/max go over as level= and the SERVER
+  // normalizes the span (and caches it). Custom keeps the legacy since= input
+  // and is never cached; a page without #t-window falls back to since=.
+  const winSel = $('t-window');
+  const win = winSel ? winSel.value : '';
   const sinceRaw = $('t-since') ? $('t-since').value : '';
-  if (sinceRaw) {
-    const d = new Date(sinceRaw);
-    if (!isNaN(d)) params.set('since', d.toISOString());   // backend wants ISO-8601
+  if (win === '24h' || win === '7d' || win === 'max') {
+    params.set('level', win);
+  } else if (win === 'custom' || !winSel) {
+    if (sinceRaw) {
+      const d = new Date(sinceRaw);
+      if (!isNaN(d)) params.set('since', d.toISOString());   // backend wants ISO-8601
+    }
   }
   const lim = Math.min(Math.max(+($('t-limit') ? $('t-limit').value : 50) || 50, 1), 200);
   params.set('limit', String(lim));
+  // force=true comes from the ↻ Reload button: refresh=1 bypasses the console
+  // cache and updates it with a live read. Filter/window changes stay cached.
+  if (force) params.set('refresh', '1');
   let rows;
   try {
     rows = await api('/traces' + (params.toString() ? '?' + params.toString() : ''));
@@ -5772,7 +5906,14 @@ async function loadTraces() {
     }
   }
   const display = coalesced.reverse();   // newest conversation first
-  $('t-meta').textContent = rows.length + ' request(s) · ' + display.length + ' conversation(s)';
+  // Window label + counts. Traces responses carry cache state in headers
+  // only, so the note is generic: cached main windows may be up to 5 minutes
+  // old and Reload is the live read (custom windows are never cached).
+  const winLabel = (win === '24h' || win === '7d' || win === 'max' || win === 'custom') ? win
+    : (sinceRaw ? 'since' : 'all');
+  const cacheNote = (win === '24h' || win === '7d' || win === 'max')
+    ? ' · cached views may be up to 5 min old — Reload is live' : '';
+  $('t-meta').textContent = winLabel + ' · ' + rows.length + ' request(s) · ' + display.length + ' conversation(s)' + cacheNote;
   list.innerHTML = display.map(g => g.reqs.length > 1 ? traceThread(g) : traceCard(g.reqs[0])).join('')
     || '<p class="muted">no traces yet</p>';
 }
@@ -5792,6 +5933,18 @@ const AUDIT_ACTIONS = [
   'offpeak.set', 'distiller.config', 'routing.config',
   'enroll.code.mint', 'enroll.code.revoke', 'enroll.redeem', 'enroll.sso_mint',
   'enroll.envelope.patch', 'enroll.delete',
+  // Team tier + SSO bindings + cost defaults + propagates + probe/detect/
+  // refresh emitters (audit UI-13 / P1-12): every action the trail writes
+  // must be selectable here or in the CSV export.
+  'key.self_mint_eligibility', 'costs.defaults.set', 'costs.defaults.delete',
+  'agent.upsert', 'agent.delete',
+  'tenant.sso_users.bind', 'tenant.sso_default_profile.set',
+  'team.key.create', 'team.key.patch', 'team.key.revoke', 'team.key.rotate',
+  'team.budget.set', 'team.settings.set', 'team.topup.request',
+  'enroll.topup.approve', 'enroll.topup.deny',
+  'profile.grants.propagate', 'mcp.acl.server.set', 'mcp.invoke',
+  'model.probe', 'model.detect', 'registry.refresh',
+  'model_group.create', 'model_group.update', 'model_group.delete',
 ];
 // 'system' (routing wave): system-scoped config PUTs (routing.config) audit
 // with resource_type='system', resource_id='routing'.
@@ -7176,6 +7329,324 @@ function startOffpeakAuto() {
   opTimer = setInterval(() => loadOffpeak().catch(() => {}), 30000);
 }
 
+// ---- off-peak utilization history (on demand: 24h / 7d) ------------------
+// The range query is a Prometheus range read: it is NEVER fetched on tab load
+// or by the 30s status poll. Only the two window buttons call loadOpHistory,
+// and clicking the active window again is its own refresh. The plot is a
+// hand-rolled inline SVG (the console runs offline from the pod); thresholds
+// reuse the --ok / --warn theme tokens and everything server-provided is esc()d.
+let opHistWindow = null;    // '24h' | '7d' | null — nothing requested yet
+let opHistBusy = false;     // one range query in flight at a time
+let opHistData = null;      // last payload (kept for reference/debugging)
+
+function opHistErrorText(d) {
+  if (!d || typeof d !== 'object') return 'malformed history payload';
+  if (d.error != null && d.error !== '') return String(d.error);
+  if (d.available === false) {
+    const ge = d.global && typeof d.global === 'object' && d.global.error ? String(d.global.error) : '';
+    return ge || 'Prometheus range query unavailable';
+  }
+  return '';
+}
+
+function opHistPointTotal(d) {
+  const count = s => {
+    const pts = s && Array.isArray(s.points) ? s.points : [];
+    let n = 0;
+    for (const p of pts) {
+      if (!p || p.length < 2) continue;
+      if (isFinite(new Date(p[0]).getTime()) && isFinite(Number(p[1]))) n++;
+    }
+    return n;
+  };
+  let n = 0;
+  if (d && d.global && typeof d.global === 'object') n += count(d.global);
+  const models = d && d.models && typeof d.models === 'object' && !Array.isArray(d.models) ? d.models : {};
+  for (const name of Object.keys(models)) n += count(models[name]);
+  return n;
+}
+
+// Axis + outlier policy shared by opHistSvg and opHistMetaHtml. Off-peak
+// queries are defined to return a 0-100 load percentage, so ONE bad Prometheus
+// sample (observed live: a single 7.272e6 DCGM outlier) must not flatten the
+// whole plot onto a 1000% axis. If ANY sample is in 0-100 the axis stays
+// 0-100 (out-of-range samples are clamped to the edge and counted in the meta
+// line); only when EVERY sample is outside 0-100 (a custom query in other
+// units) does it fall back to a rounded ceiling (clamped at 1000%). A
+// configured threshold above 100 still widens the axis so it stays visible.
+function opHistStats(d) {
+  const vals = [];
+  const collect = s => {
+    const pts = s && Array.isArray(s.points) ? s.points : [];
+    for (const p of pts) {
+      if (!p || p.length < 2) continue;
+      if (!isFinite(new Date(p[0]).getTime())) continue;
+      const v = Number(p[1]);
+      if (isFinite(v)) vals.push(v);
+    }
+  };
+  if (d && d.global && typeof d.global === 'object') collect(d.global);
+  const models = d && d.models && typeof d.models === 'object' && !Array.isArray(d.models) ? d.models : {};
+  for (const name of Object.keys(models)) {
+    if (models[name] && typeof models[name] === 'object') collect(models[name]);
+  }
+  const enter = d && d.enter_pct != null ? Number(d.enter_pct) : NaN;
+  const exit = d && d.exit_pct != null ? Number(d.exit_pct) : NaN;
+  const thresholds = [enter, exit].filter(v => isFinite(v));
+  let ymax = 100;
+  const inRange = vals.some(v => v >= 0 && v <= 100);
+  if (!inRange && vals.length) {
+    let peak = 100;
+    for (const v of vals) if (v > peak) peak = v;
+    for (const t of thresholds) if (t > peak) peak = t;
+    if (peak > 1000) peak = 1000;
+    ymax = Math.max(100, Math.ceil(peak / 25) * 25);
+  } else {
+    for (const t of thresholds) if (t > ymax) ymax = Math.min(1000, Math.ceil(t / 25) * 25);
+  }
+  let above = 0, aboveMax = NaN, below = 0, belowMin = NaN;
+  for (const v of vals) {
+    if (v > ymax) { above++; if (!isFinite(aboveMax) || v > aboveMax) aboveMax = v; }
+    else if (v < 0) { below++; if (!isFinite(belowMin) || v < belowMin) belowMin = v; }
+  }
+  return { ymax: ymax, above: above, aboveMax: aboveMax, below: below, belowMin: belowMin };
+}
+
+// Compact display for a pathological outlier value (7.272e6 -> '7.27M').
+function opHistAbbrev(v) {
+  const n = Number(v);
+  if (!isFinite(n)) return '—';
+  const a = Math.abs(n);
+  if (a >= 1e6) return (n / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (a >= 1e4) return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return String(Math.round(n * 10) / 10);
+}
+
+// Pure string builder: payload in, inline SVG out. One polyline per series
+// (global first, then each model), a y axis 0..100 (0-100% is the evaluator
+// contract; outliers clamp at the edge — see opHistStats), ~6 UTC x labels
+// from since..until, and dashed enter (--ok) / exit (--warn) threshold lines.
+// Series labels are escaped, and a single sample also gets a dot so it is not
+// invisible.
+function opHistSvg(d) {
+  const W = 760, H = 230;
+  const pad = { l: 42, r: 14, t: 14, b: 28 };
+  const plotW = W - pad.l - pad.r;
+  const plotH = H - pad.t - pad.b;
+  // Keep this palette in step with opHistLegendHtml (same order/colours).
+  const cols = ['var(--accent)', 'var(--accent2)', 'var(--warn)', 'var(--err)', 'var(--ok)', 'var(--dim)'];
+  const series = [];
+  if (d && d.global && typeof d.global === 'object') {
+    series.push({ key: 'global', s: d.global });
+  }
+  const models = d && d.models && typeof d.models === 'object' && !Array.isArray(d.models) ? d.models : {};
+  for (const name of Object.keys(models)) {
+    series.push({ key: name, s: models[name] && typeof models[name] === 'object' ? models[name] : {} });
+  }
+  const parsed = series.map(item => {
+    const raw = item.s && Array.isArray(item.s.points) ? item.s.points : [];
+    const pts = [];
+    for (const p of raw) {
+      if (!p || p.length < 2) continue;
+      const t = new Date(p[0]).getTime();
+      const v = Number(p[1]);
+      if (isFinite(t) && isFinite(v)) pts.push([t, v]);
+    }
+    pts.sort((a, b) => a[0] - b[0]);
+    return { key: item.key, pts: pts };
+  });
+  // Domain: the server's since/until when valid, else the points' own span.
+  let since = d && d.since != null ? new Date(d.since).getTime() : NaN;
+  let until = d && d.until != null ? new Date(d.until).getTime() : NaN;
+  if (!isFinite(since) || !isFinite(until)) {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of parsed) for (const q of p.pts) { if (q[0] < lo) lo = q[0]; if (q[0] > hi) hi = q[0]; }
+    if (!isFinite(since)) since = isFinite(lo) ? lo : Date.now() - 86400000;
+    if (!isFinite(until)) until = isFinite(hi) ? hi : since + 86400000;
+  }
+  if (until < since) until = since;
+  const span = until - since;
+  const enter = d && d.enter_pct != null ? Number(d.enter_pct) : NaN;
+  const exit = d && d.exit_pct != null ? Number(d.exit_pct) : NaN;
+  // A 0-100% load chart stays at 0-100 whenever any sample is in range; a
+  // single pathological scrape is clamped to the top and named in the meta
+  // line instead of blowing the axis out to 1000%.
+  const ymax = opHistStats(d).ymax;
+  const yAt = v => pad.t + (1 - Math.min(Math.max(Number(v) || 0, 0), ymax) / ymax) * plotH;
+  const xAt = ms => {
+    if (span > 0) return pad.l + Math.min(1, Math.max(0, (ms - since) / span)) * plotW;
+    return pad.l + plotW / 2;   // zero-width window: centre the single bucket
+  };
+  let svg = '<svg class="op-hist-svg" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" role="img" aria-label="off-peak utilization history" style="display:block;max-width:100%;height:auto">';
+  // Horizontal grid + y labels (0..ymax in 4 steps).
+  for (let i = 0; i <= 4; i++) {
+    const v = (ymax * i) / 4;
+    const y = yAt(v).toFixed(1);
+    svg += '<line x1="' + pad.l + '" y1="' + y + '" x2="' + (W - pad.r) + '" y2="' + y + '" stroke="var(--border)" stroke-width="1"/>';
+    svg += '<text x="' + (pad.l - 6) + '" y="' + (Number(y) + 3).toFixed(1) + '" text-anchor="end" font-size="10" fill="var(--muted)">' + Math.round(v) + '%</text>';
+  }
+  // X labels: ~6 evenly spaced instants from since..until (UTC, like the page).
+  const p2 = n => String(n).padStart(2, '0');
+  for (let i = 0; i < 6; i++) {
+    const dd = new Date(since + (span * i) / 5);
+    const lbl = span <= 36 * 3600 * 1000
+      ? p2(dd.getUTCHours()) + ':' + p2(dd.getUTCMinutes())
+      : p2(dd.getUTCMonth() + 1) + '-' + p2(dd.getUTCDate()) + ' ' + p2(dd.getUTCHours()) + ':' + p2(dd.getUTCMinutes());
+    const x = pad.l + (plotW * i) / 5;
+    const anchor = i === 0 ? 'start' : i === 5 ? 'end' : 'middle';
+    svg += '<text x="' + x.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="' + anchor + '" font-size="10" fill="var(--muted)">' + lbl + '</text>';
+  }
+  // Enter (ok) / exit (warn) threshold lines, dashed and labelled at the right.
+  for (const thr of [
+    { v: enter, label: 'enter', color: 'var(--ok)' },
+    { v: exit, label: 'exit', color: 'var(--warn)' },
+  ]) {
+    if (!isFinite(thr.v)) continue;
+    const y = yAt(thr.v);
+    const ty = y < pad.t + 12 ? y + 12 : y - 4;
+    svg += '<line class="op-hist-thr" x1="' + pad.l + '" y1="' + y.toFixed(1) + '" x2="' + (W - pad.r) + '" y2="' + y.toFixed(1) + '" stroke="' + thr.color + '" stroke-width="1" stroke-dasharray="5 4"/>';
+    svg += '<text x="' + (W - pad.r - 2) + '" y="' + ty.toFixed(1) + '" text-anchor="end" font-size="10" fill="' + thr.color + '">' + thr.label + ' ' + esc(String(thr.v)) + '%</text>';
+  }
+  // One polyline per series (global first, then each model).
+  parsed.forEach((p, i) => {
+    const col = cols[i % cols.length];
+    const xy = p.pts.map(q => xAt(q[0]).toFixed(1) + ',' + yAt(q[1]).toFixed(1)).join(' ');
+    svg += '<polyline class="op-hist-line" data-op-series="' + esc(p.key) + '" points="' + xy + '" fill="none" stroke="' + col + '" stroke-width="' + (i === 0 ? 2.2 : 1.6) + '" stroke-linejoin="round" stroke-linecap="round"/>';
+    if (p.pts.length === 1) {
+      svg += '<circle cx="' + xAt(p.pts[0][0]).toFixed(1) + '" cy="' + yAt(p.pts[0][1]).toFixed(1) + '" r="3" fill="' + col + '"/>';
+    }
+  });
+  svg += '</svg>';
+  return svg;
+}
+
+// Legend: colour swatch, esc()d label (promql in the tooltip), last value %,
+// state pill (ACTIVE / error / normal) and per-series error text when present.
+function opHistLegendHtml(d) {
+  const cols = ['var(--accent)', 'var(--accent2)', 'var(--warn)', 'var(--err)', 'var(--ok)', 'var(--dim)'];
+  const rows = [];
+  if (d && d.global && typeof d.global === 'object') rows.push({ key: 'global', s: d.global });
+  const models = d && d.models && typeof d.models === 'object' && !Array.isArray(d.models) ? d.models : {};
+  for (const name of Object.keys(models)) rows.push({ key: name, s: models[name] && typeof models[name] === 'object' ? models[name] : {} });
+  if (!rows.length) return '';
+  return rows.map((r, i) => {
+    const col = cols[i % cols.length];
+    const s = r.s || {};
+    const label = s.label != null && s.label !== '' ? String(s.label) : (r.key === 'global' ? 'global (all models)' : String(r.key));
+    const lastN = Number(s.last_value_pct);
+    const last = s.last_value_pct == null || !isFinite(lastN)
+      ? '—' : esc(String(Math.round(lastN * 10) / 10)) + ' %';
+    const errTxt = s.error != null && String(s.error) !== '' ? String(s.error) : '';
+    const pill = errTxt
+      ? '<span class="pill off" title="this series failed to load">error</span>'
+      : (s.active === true ? '<span class="pill on">ACTIVE</span>' : '<span class="pill">normal</span>');
+    const frac = s.active === true && s.fraction != null && isFinite(Number(s.fraction))
+      ? '<span class="muted">bills at ' + esc(String(s.fraction)) + '×</span>' : '';
+    const promql = s.promql != null && String(s.promql) !== ''
+      ? ' title="' + esc(String(s.promql)) + '"' : '';
+    return '<div class="op-hist-key" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0">' +
+      '<span class="op-hist-sw" style="display:inline-block;width:18px;height:0;border-top:2.5px solid ' + col + '"></span>' +
+      '<b class="mono" style="font-size:12.5px"' + promql + '>' + esc(label) + '</b>' +
+      '<span class="muted">last ' + last + '</span>' + pill + frac +
+      (errTxt ? '<span class="st-err mono" style="font-size:11.5px">' + esc(errTxt) + '</span>' : '') +
+      '</div>';
+  }).join('');
+}
+
+// Meta line: window, source (mcp_server/tool, esc()d), thresholds, enabled
+// state. The server sends no cache metadata for this on-demand read.
+function opHistMetaHtml(d) {
+  const parts = [];
+  if (d && d.window != null && d.window !== '') parts.push('window ' + esc(String(d.window)));
+  parts.push('live · not cached');
+  if (d && d.enabled === false) parts.push('off-peak disabled');
+  const src = d && d.source && typeof d.source === 'object' ? d.source : null;
+  if (src && ((src.mcp_server != null && src.mcp_server !== '') || (src.tool != null && src.tool !== ''))) {
+    const where = [src.mcp_server, src.tool]
+      .filter(v => v != null && v !== '')
+      .map(v => esc(String(v))).join('/');
+    parts.push('prometheus ' + where);
+  }
+  if (d && d.enter_pct != null && d.exit_pct != null) {
+    parts.push('enter < ' + esc(String(d.enter_pct)) + '% · exit > ' + esc(String(d.exit_pct)) + '%');
+  }
+  // Outlier disclosure: a clamped sample is never silently hidden. The axis
+  // stays 0-100% for the load contract; a pathological value (e.g. one bad
+  // DCGM scrape at 7.2e6) is called out here with its real magnitude.
+  const st = opHistStats(d);
+  if (st.above > 0) {
+    parts.push(st.above + ' sample' + (st.above === 1 ? '' : 's') + ' above ' + st.ymax + '% clamped (max ' + opHistAbbrev(st.aboveMax) + '%)');
+  }
+  if (st.below > 0) {
+    parts.push(st.below + ' sample' + (st.below === 1 ? '' : 's') + ' below 0% clamped (min ' + opHistAbbrev(st.belowMin) + '%)');
+  }
+  return parts.join(' · ');
+}
+
+// Active-window styling + disable both buttons while a range query is in
+// flight (a second click must not race a stale response onto the plot).
+function opHistButtons(win, busy) {
+  for (const w of ['24h', '7d']) {
+    const b = $('op-hist-' + w);
+    if (!b) continue;
+    if (b.classList) b.classList.toggle('active', w === win);
+    b.disabled = busy === true;
+  }
+}
+
+async function loadOpHistory(win) {
+  win = win === '7d' ? '7d' : '24h';   // only the two known windows are ever requested
+  const w = win;
+  if (opHistBusy) return;
+  opHistBusy = true;
+  opHistWindow = w;
+  opHistButtons(w, true);
+  const plot = $('op-hist-plot');
+  const meta = $('op-hist-meta');
+  const legend = $('op-hist-legend');
+  if (meta) meta.innerHTML = 'loading ' + (w === '7d' ? '7 days' : '24 hours') + '…';
+  if (plot) plot.innerHTML = '<p class="muted" style="margin:0">loading utilization history…</p>';
+  if (legend) legend.innerHTML = '';
+  let d;
+  try {
+    d = await api('/offpeak/history?window=' + encodeURIComponent(win));
+  } catch (e) {
+    opHistBusy = false;
+    opHistData = null;
+    opHistButtons(w, false);
+    const msg = e && e.message ? e.message : 'unknown error';
+    if (plot) plot.innerHTML = '<p class="st-err" style="margin:0">utilization history could not be loaded — ' + esc(msg) + '</p>';
+    if (meta) meta.innerHTML = 'history request failed — ' + esc(msg);
+    return;
+  }
+  opHistBusy = false;
+  opHistData = d && typeof d === 'object' && !Array.isArray(d) ? d : null;
+  opHistButtons(w, false);
+  const dd = opHistData;
+  // Top-level unavailable/error: name the failure in the plot AND the meta
+  // line (never a blank card); per-series errors ride the legend below.
+  const err = opHistErrorText(dd);
+  if (err) {
+    if (plot) plot.innerHTML = '<p class="st-err" style="margin:0">utilization history unavailable — ' + esc(err) + '</p>';
+    if (legend) legend.innerHTML = '';
+    if (meta) {
+      const src = dd && dd.source && typeof dd.source === 'object' ? dd.source : null;
+      const where = src && ((src.mcp_server != null && src.mcp_server !== '') || (src.tool != null && src.tool !== ''))
+        ? ' · ' + [src.mcp_server, src.tool].filter(v => v != null && v !== '').map(v => esc(String(v))).join('/')
+        : '';
+      meta.innerHTML = 'unavailable — ' + esc(err) + where;
+    }
+    return;
+  }
+  if (plot) {
+    plot.innerHTML = opHistPointTotal(dd) > 0
+      ? opHistSvg(dd)
+      : '<p class="muted" style="margin:0">no samples in this window</p>';
+  }
+  if (legend) legend.innerHTML = opHistLegendHtml(dd);
+  if (meta) meta.innerHTML = opHistMetaHtml(dd);
+}
+
 // ---- model routing panel (decision-model CONFIG — not a live router) -----
 // The routes (GET/PUT /admin/routing/config, POST /admin/routing/prompt-
 // preview) are being built by impl-backend in this same wave: on a backend
@@ -8204,14 +8675,16 @@ async function loadGroups() {
           <td><span class="pill" title="load = power-of-two choices over live queue depth">${esc(g.policy || 'load')}</span></td>
           <td class="muted">${esc(g.description || '')}</td>
           <td class="muted">${g.created_at ? new Date(g.created_at).toLocaleString() : '—'}</td>
-          <td><button class="ghost mini" onclick="mgEdit(this,'${esc(g.name)}')" title="Load this group into the form above — Save replaces it whole">edit</button> <button class="ghost mini danger" onclick="mgDelete(this,'${esc(g.name)}')" title="Delete the group — requests naming it stop resolving; the members themselves are untouched">delete</button></td>
+          <td><button class="ghost mini" data-name="${esc(g.name)}" onclick="mgEdit(this)" title="Load this group into the form above — Save replaces it whole">edit</button> <button class="ghost mini danger" data-name="${esc(g.name)}" onclick="mgDelete(this)" title="Delete the group — requests naming it stop resolving; the members themselves are untouched">delete</button></td>
         </tr>`;
       }).join('')
     : '<tr><td colspan="7" class="muted">no model groups yet — create one below</td></tr>';
 }
 // Row actions — window globals for the inline onclick registry (the console
 // rule: an inline handler may only call a window-level function).
-window.mgEdit = (btn, name) => withBtn(btn, async () => {
+window.mgEdit = (btn) => {
+  const name = btn.dataset.name || '';
+  return withBtn(btn, async () => {
   const g = (state.modelGroups || []).find(x => x.name === name);
   if (!g) return banner('group not found — reload the tab first', 'error', 4000);
   $('mg-name').value = g.name;
@@ -8222,15 +8695,19 @@ window.mgEdit = (btn, name) => withBtn(btn, async () => {
   for (const o of [...sel.options]) o.selected = members.includes(o.value);
   $('mg-form-title').textContent = 'Edit model group — ' + g.name;
   banner('editing <b>' + esc(name) + '</b> — adjust, then Save (replaces the group whole)', '', 4500, true);
-});
-window.mgDelete = (btn, name) => withBtn(btn, async () => {
+  });
+};
+window.mgDelete = (btn) => {
+  const name = btn.dataset.name || '';
+  return withBtn(btn, async () => {
   if (!confirm('Delete model group "' + name + '"? Requests naming it stop resolving (the members themselves are untouched).')) return;
   try {
     await api('/model-groups/' + encodeURIComponent(name), { method: 'DELETE' });
     banner('model group <b>' + esc(name) + '</b> deleted', '', 3500, true);
     await loadGroups();
   } catch (e) { banner(e.message, 'error', 7000); }
-});
+  });
+};
 $('mg-save').onclick = guarded('mg-save', async () => {
   const name = $('mg-name').value.trim();
   if (!name) return banner('the group needs a name — it becomes the model id clients request', 'error', 4500);
@@ -8479,13 +8956,48 @@ $('u-user').addEventListener('change', () => {
 });
 // ↻ refresh: PAGE-WIDE on the Usage tab — the same set activateTab('usage')
 // lazy-loads (pricing editor included), not just the ledger it used to sit
-// above. Errors surface per-loader like tab activation does.
-$('u-reload').addEventListener('click', () =>
+// above. A manual ↻ is a LIVE read: flag the next loadUsage() to send
+// refresh=1 (bypassing the server console cache), and clear the flag on
+// failure so a later tab switch cannot inherit a stale force.
+$('u-reload').addEventListener('click', () => {
+  usageForceRefresh = true;
   loadCostsEditor().then(() => loadUsage())
-    .catch(e => banner(e.message, 'error', 5000)));
+    .catch(e => { usageForceRefresh = false; banner(e.message, 'error', 5000); });
+});
+// Authenticated CSV download: fetch with the Bearer header, stream to a
+// blob, click a transient anchor (a bare navigation would lose the key).
+// Same two-envelope rule as api(): the SSO chain overwrites Authorization.
+$('u-csv').addEventListener('click', async ev => {
+  ev.preventDefault();
+  const qs = $('u-csv').dataset.qs;
+  if (!qs) return;
+  try {
+    if (!key()) throw new Error('enter the admin key first');
+    const r = await fetch('/admin/usage?' + qs, {
+      headers: { 'Authorization': 'Bearer ' + key(), 'X-API-Key': key() } });
+    if (!r.ok) throw new Error(r.status + ' — CSV export refused');
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'admin-usage.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) { banner(e.message, 'error', 6000); }
+});
 $('t-user').addEventListener('change', () => loadTraces().catch(e => banner(e.message, 'error', 5000)));
 $('t-key').addEventListener('change', () => loadTraces().catch(e => banner(e.message, 'error', 5000)));
-$('t-reload').addEventListener('click', () => loadTraces().catch(e => banner(e.message, 'error', 5000)));
+// Window select (2026-12-16): main windows re-query from the console cache;
+// Custom reveals the since input and re-queries on a bound change. Reload is
+// the live read (loadTraces(true) sends refresh=1).
+syncTraceWindowInput();
+$('t-window').addEventListener('change', () => {
+  syncTraceWindowInput();
+  loadTraces().catch(e => banner(e.message, 'error', 5000));
+});
+$('t-since').addEventListener('change', () => {
+  if ($('t-window') && $('t-window').value === 'custom') loadTraces().catch(e => banner(e.message, 'error', 5000));
+});
+$('t-reload').addEventListener('click', () => loadTraces(true).catch(e => banner(e.message, 'error', 5000)));
 // Audit tab: filters re-query on change; Refresh re-queries with current state.
 $('a-action').addEventListener('change', () => loadAudit().catch(e => banner(e.message, 'error', 5000)));
 $('a-type').addEventListener('change', () => loadAudit().catch(e => banner(e.message, 'error', 5000)));
@@ -8534,6 +9046,11 @@ $('a-csv').addEventListener('click', async ev => {
   } catch (e) { banner(e.message, 'error', 6000); }
 });
 $('op-reload').addEventListener('click', () => loadOffpeak(true).catch(() => {}));   // a manual ↻ forces past the 15s shared cache
+// On-demand utilization history: ONLY these clicks fetch the range history —
+// never tab activation and never the 30s status poll above. Clicking the
+// active window again re-runs the query (its refresh).
+$('op-hist-24h').addEventListener('click', () => loadOpHistory('24h'));
+$('op-hist-7d').addEventListener('click', () => loadOpHistory('7d'));
 async function refreshAll() {
   await loadTenants(); await loadProfiles(); await loadModels(); await loadMcpServers(); await loadKeys();
 }

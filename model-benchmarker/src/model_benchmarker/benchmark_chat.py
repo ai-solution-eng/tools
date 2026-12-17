@@ -628,13 +628,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--resume-from",
         default="",
-        help="Resume a timed-out/interrupted sweep: FILE is a previous "
+        help="Resume a timed-out/interrupted/extended sweep: FILE is a "
         "--output artifact whose completed (ctx, users, task) tests are "
         "skipped, and its measurements are copied into this run's --output "
         "so the final file is the union. Refuses loudly on model/url/"
-        "run-shape mismatch with FILE's header (or a 'Status: complete' "
-        "FILE); --resume-force overrides and re-runs everything. The "
-        "atomize.py decomposition of FILE decides what counts as done.",
+        "run-shape mismatch with FILE's header; --resume-force overrides "
+        "and re-runs everything. What counts as done is the (ctx, users, "
+        "task) atom set from atomize.py — NOT FILE's 'Status: complete' "
+        "line, which only ever described the roster of the run that wrote "
+        "it (adding a 128-user level to a completed 64-max sweep resumes "
+        "just that level).",
     )
     parser.add_argument(
         "--resume",
@@ -684,22 +687,113 @@ def _resume_atoms(text: str) -> list[dict]:
     return atomize.latest_occurrences(atomize.atomize_chat_report(text, source="--output", meta={}))
 
 
-def _load_resume_state(path: str, *, force: bool) -> dict[tuple, set[str]]:
+# ---------------------------------------------------------------------------
+# Completeness (MB-E): "done" is a set of (ctx, users, task) atoms
+#
+# Status: complete is a claim ABOUT ATOMS, so it is always derived from them,
+# never from control flow. The same helpers decide two things:
+#   * what the --output artifact's Status line may say, and
+#   * whether a resume source already covers the tests THIS run would take.
+# A file's "Status: complete" only ever described the roster of the run that
+# wrote it: adding a level (64 -> 64,128 users) makes it incomplete for the
+# new run without invalidating a single measurement.
+# ---------------------------------------------------------------------------
+
+
+def _parse_sweep_levels(args: argparse.Namespace) -> tuple[list[int], list[int]]:
+    """--context_length / --number_users -> (ctx_levels, user_levels).
+
+    The sole parser for both the sweep loop and the expected-atom set, so the
+    completeness math can never disagree with what the loop actually runs.
+    """
+    try:
+        user_levels = [int(x) for x in args.number_users.split(",") if x.strip()]
+    except ValueError:
+        raise SystemExit("--number_users must be a comma-separated list of ints (e.g. 1,2,4,8)") from None
+    if not user_levels:
+        raise SystemExit("--number_users must contain at least one integer")
+    try:
+        ctx_levels = [int(x) for x in args.context_length.split(",") if x.strip()]
+    except ValueError:
+        raise SystemExit("--context_length must be a comma-separated list of ints (e.g. 8192,32768,65536)") from None
+    if not ctx_levels or any(c < 0 for c in ctx_levels):
+        raise SystemExit("--context_length must be a comma-separated list of non-negative ints")
+    return ctx_levels, user_levels
+
+
+def _expected_tests(args: argparse.Namespace) -> list[tuple[int, int, str]]:
+    """Every (ctx, users, task) measurement these flags ASK FOR, in sweep
+    order — the atom set a "complete" claim has to justify (one table row per
+    entry, atomize.py's own unit)."""
+    ctx_levels, user_levels = _parse_sweep_levels(args)
+    return [(ctx, users, task.name) for ctx in ctx_levels for users in user_levels for task in resolve_tasks(args)]
+
+
+def _rows_tests(rows: list[LevelRow]) -> set[tuple[int, int, str]]:
+    """The atoms a result table actually carries."""
+    return {(r.ctx, r.users, r.task) for r in rows}
+
+
+def _tests_desc(tests: list[tuple[int, int, str]]) -> str:
+    """Group tests as 'ctx=0 users=128 coding, creative; ...' in sweep order."""
+    grouped: dict[tuple[int, int], list[str]] = {}
+    for ctx, users, task in tests:
+        grouped.setdefault((ctx, users), []).append(str(task))
+    return "; ".join(f"ctx={c} users={u} {', '.join(ts)}" for (c, u), ts in grouped.items())
+
+
+def _missing_tests(
+    expected: list[tuple[int, int, str]], present: set[tuple[int, int, str]]
+) -> list[tuple[int, int, str]]:
+    """The expected tests the table does NOT carry, sweep order."""
+    return [t for t in expected if t not in present]
+
+
+def _missing_suffix(expected, present) -> str:
+    """'; missing: <desc>' when atoms are absent, '' when the run is complete."""
+    missing = _missing_tests(expected, present)
+    return f"; missing: {_tests_desc(missing)}" if missing else ""
+
+
+def _completion_status(expected, present) -> str:
+    """The artifact's Status line. "complete" ONLY when every expected atom is
+    present — otherwise the line names exactly what is missing.
+
+    The count is the tests THIS RUN asks for ("requested"), not the table's row
+    count: a resume-union artifact also carries the source's rows, which may
+    include tests outside the current roster (e.g. resuming only ctx=0 from a
+    two-context source). Saying "requested" keeps the line true in that shape.
+    """
+    missing = _missing_tests(expected, present)
+    if not missing:
+        return f"complete — all {len(expected)} requested tests completed"
+    return (
+        f"incomplete — {len(expected) - len(missing)}/{len(expected)} requested tests completed"
+        f"; missing: {_tests_desc(missing)}"
+    )
+
+
+def _progress_status(expected, present) -> str:
+    """Mid-sweep count. Never claims completeness (a level can still fail)."""
+    return f"in progress — {len(expected) - len(_missing_tests(expected, present))}/{len(expected)} requested tests completed"
+
+
+def _load_resume_state(path: str) -> dict[tuple, set[str]]:
     """Existing atoms from the --output file, keyed (ctx, users) -> tasks.
 
     Refuses (SystemExit) instead of guessing when the file cannot be trusted:
-    unreadable, status "complete" without --resume-force, or empty after
-    parsing (nothing to resume from; a fresh run is the honest behavior).
+    unreadable, or empty after parsing (nothing to resume from; a fresh run is
+    the honest behavior).
+
+    Deliberately does NOT refuse a "Status: complete" file: that line is the
+    writing run's claim about ITS OWN roster, not evidence that the tests now
+    being requested are present. Whether there is anything left to resume is
+    decided by _resume_check from the atom sets.
     """
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
         raise SystemExit(f"--resume: cannot read {path!r}: {exc}") from None
-    if not force and re.search(r"^Status: complete", text, re.MULTILINE):
-        raise SystemExit(
-            f"--resume: {path!r} is marked complete — nothing to resume. "
-            "Use --resume-force to re-run every level into a fresh file."
-        )
     atoms = _resume_atoms(text)
     if not atoms:
         raise SystemExit(f"--resume: no completed test rows in {path!r} — run without --resume (nothing to skip).")
@@ -817,11 +911,21 @@ def _resume_seed_rows(text: str) -> list[LevelRow]:
 
 
 def _resume_check(args: argparse.Namespace, src_path: str | None = None) -> dict[tuple, set[str]]:
-    """Full resume gate on ``src_path`` (the artifact whose completed levels
-    to skip; defaults to --output): load its atoms and refuse mismatches
-    loudly. Returns the skip map for the sweep loop."""
+    """Full resume gate on src_path (the artifact whose completed tests to
+    skip; defaults to --output): load its atoms and refuse mismatches loudly.
+    Returns the skip map for the sweep loop.
+
+    "Is there anything left to do?" is answered by TEST COVERAGE against the
+    atoms in the file, never by the file's own Status line: a
+    "Status: complete" line is scoped to the roster of the run that wrote it
+    (add a 128-user level to a completed 64-max sweep and the file is complete
+    AND missing every 128-user atom). Missing tests are resumed, and the
+    mismatch is reported loudly so a stale completion claim can never pass for
+    a finished sweep. Only a source that already holds every requested test is
+    a no-op.
+    """
     src_path = src_path or args.output
-    state = _load_resume_state(src_path, force=args.resume_force)
+    state = _load_resume_state(src_path)
     text = Path(src_path).read_text(encoding="utf-8")
     header = _resume_header_values(text)
     if header.get("model"):
@@ -843,6 +947,36 @@ def _resume_check(args: argparse.Namespace, src_path: str | None = None) -> dict
             f"[{header['config']}], the requested run is [{_resume_config_fingerprint(args)}]. "
             "Use --resume-force to override."
         )
+    if args.resume_force:
+        return state
+    expected = _expected_tests(args)
+    have = {(ctx, users, task) for (ctx, users), tasks in state.items() for task in tasks}
+    missing = _missing_tests(expected, have)
+    if not missing:
+        message = (
+            f"--resume: {src_path!r} already holds all {len(expected)} tests this run would take "
+            f"({_tests_desc(expected)}) — nothing to resume. "
+            "Use --resume-force to re-run every level into a fresh file."
+        )
+        out_path = getattr(args, "output", "") or ""
+        in_place = bool(out_path) and Path(out_path).expanduser().resolve() == Path(src_path).expanduser().resolve()
+        if in_place:
+            # continuing the file in place: every requested test is already in
+            # it, so a rewrite could only re-emit rows that were just re-read
+            # (and degrade the aggregates the atoms do not carry) — refuse.
+            raise SystemExit(message)
+        # a DIFFERENT --output (the webapp's --resume-from shape) still wants
+        # the union artifact: let the sweep copy the source's rows across.
+        print(f"RESUME: {message}")
+        return state
+    if re.search(r"^Status: complete", text, re.MULTILINE):
+        print(
+            f"WARNING: --resume: {src_path!r} says 'Status: complete', but it is missing "
+            f"{len(missing)} of the {len(expected)} tests this run takes: {_tests_desc(missing)}. "
+            "Measuring them now — that claim covered the writing run's roster, not this one."
+        )
+    else:
+        print(f"RESUME: {len(missing)} of {len(expected)} tests still missing: {_tests_desc(missing)}")
     return state
 
 
@@ -2060,10 +2194,17 @@ def write_results_file(
     summary_head: str,
     summary_note: str,
     multiturn: bool = False,
-    status: str = "complete",
+    status: str,  # required: a completeness claim is never a default
     extended: bool = True,
 ) -> None:
     """Atomically write the current results to ``path`` as a Markdown file.
+
+    ``status`` is a REQUIRED keyword on purpose: this function cannot know
+    whether the sweep is complete, so it must never pick that word itself (it
+    used to default to "complete" — the exact shape of the bug the atom-derived
+    Status line now prevents). Callers pass _completion_status /
+    _progress_status, or an explicit failure/interrupt line, never a bare
+    assertion that the run finished.
 
     Called after every completed sweep level and once more at the end (or when
     the run dies), so a benchmark that crashes, times out or is Ctrl-C'd
@@ -2110,7 +2251,7 @@ async def _run_level(
     request_rate: float | None = None,
     achieved_rate: float | None = None,
     slo: list[tuple[str, str, float]] | None = None,
-) -> None:
+) -> bool:
     """Run one (ctx, users) level: concurrency of ``n_users``, each doing
     ``requests_per_user`` requests over the given ``tasks``, then append the
     per-task summary rows to ``rows``.
@@ -2119,6 +2260,12 @@ async def _run_level(
     ``closed`` | ``open``); open-loop levels carry the configured
     ``request_rate`` and the measured ``achieved_rate``. When ``slo`` is
     given (MB-D), each row also carries its goodput fractions.
+
+    Returns True when at least one (ctx, users, task) row was appended. A level
+    where every request failed returns False and appends NOTHING: the caller
+    must count that level's tests as still missing, never as completed — a
+    silent skip here is exactly how a sweep ends up claiming
+    "Status: complete" without the atoms to back it.
     """
     mode_desc = (
         f"requests_per_user={args.requests_per_user}"
@@ -2161,7 +2308,7 @@ async def _run_level(
     if not successes:
         print(f"  all {len(results)} requests failed — skipping level.")
         print(f"  first error: {results[0].error if results else 'n/a'}")
-        return
+        return False
     level_rows: list[LevelRow] = []
     for task in tasks:
         group = [r for r in successes if r.task == task.name]
@@ -2192,6 +2339,7 @@ async def _run_level(
                 print(f"  goodput[{r.task}] = {goodput_cell(r)}")
         print()
     rows.extend(level_rows)
+    return bool(level_rows)
 
 
 def validate_args(args: argparse.Namespace) -> None:
@@ -2232,20 +2380,13 @@ async def main() -> None:
     validate_args(args)
     open_loop = args.arrival_mode == "open"
     slo = parse_goodput_spec(args.goodput) if args.goodput else None
-    try:
-        user_levels = [int(x) for x in args.number_users.split(",") if x.strip()]
-    except ValueError:
-        raise SystemExit("--number_users must be a comma-separated list of ints (e.g. 1,2,4,8)")
-    if not user_levels:
-        raise SystemExit("--number_users must contain at least one integer")
-    try:
-        ctx_levels = [int(x) for x in args.context_length.split(",") if x.strip()]
-    except ValueError:
-        raise SystemExit("--context_length must be a comma-separated list of ints (e.g. 8192,32768,65536)")
-    if not ctx_levels or any(c < 0 for c in ctx_levels):
-        raise SystemExit("--context_length must be a comma-separated list of non-negative ints")
+    ctx_levels, user_levels = _parse_sweep_levels(args)
 
     tasks = resolve_tasks(args)
+    # The atom set this run's flags ask for: the ONLY thing a
+    # "Status: complete" line may ever be derived from.
+    expected = _expected_tests(args)
+    total_tests = len(expected)
     model = build_model(args)
     # Warn when the requested concurrency exceeds the client connection pool:
     # excess requests queue INSIDE the measured TTFT window, so the top level
@@ -2407,12 +2548,11 @@ async def main() -> None:
         skipped_desc = ", ".join(f"ctx={c} N={u}: {sorted(ts)}" for (c, u), ts in sorted(resume_state.items()))
         print(f"RESUME: skipping completed tests from {resume_src}: {skipped_desc}")
 
-    if open_loop:
-        total_levels = len(ctx_levels) * len(user_levels) * (len(tasks) if args.separate_tasks else 1)
-    else:
-        total_levels = len(ctx_levels) * len(user_levels) * (len(tasks) if args.separate_tasks else 1)
-    completed_levels = 0
-    status = f"complete — all {total_levels} levels completed"
+    completed_passes = 0
+    # status stays empty on the happy path: the finally block derives the
+    # Status line from the atoms actually in `rows`, so a claim can never
+    # outrun a measurement (a level whose requests all failed appends nothing).
+    status = ""
     try:
         for ctx in ctx_levels:
             if args.prewarm:
@@ -2432,7 +2572,7 @@ async def main() -> None:
                                 "(already in --output; --resume-force to re-run)"
                             )
                             continue
-                        await _run_level(
+                        produced = await _run_level(
                             model,
                             [task],
                             n_users,
@@ -2443,8 +2583,13 @@ async def main() -> None:
                             request_rate=args.request_rate if open_loop else None,
                             slo=slo,
                         )
-                        completed_levels += 1
-                        update_output(f"in progress — {completed_levels}/{total_levels} levels completed")
+                        completed_passes += 1
+                        if not produced:
+                            print(
+                                f"  WARNING: ctx={ctx} N={n_users} {task.name} produced NO measurements — "
+                                "it stays missing from the results file."
+                            )
+                        update_output(_progress_status(expected, _rows_tests(rows)))
                 else:
                     done = resume_state.get((ctx, n_users), set())
                     skipped = [t.name for t in tasks if t.name in done]
@@ -2463,7 +2608,7 @@ async def main() -> None:
                         )
                     if not live_tasks:
                         continue
-                    await _run_level(
+                    produced = await _run_level(
                         model,
                         live_tasks,
                         n_users,
@@ -2474,16 +2619,38 @@ async def main() -> None:
                         request_rate=args.request_rate if open_loop else None,
                         slo=slo,
                     )
-                    completed_levels += 1
-                    update_output(f"in progress — {completed_levels}/{total_levels} levels completed")
+                    completed_passes += 1
+                    if not produced:
+                        print(
+                            f"  WARNING: ctx={ctx} N={n_users} "
+                            f"{', '.join(t.name for t in live_tasks)} produced NO measurements — "
+                            "those tests stay missing from the results file."
+                        )
+                    update_output(_progress_status(expected, _rows_tests(rows)))
 
         if not rows:
-            # every configured level was already done — the resume is a no-op
+            # Nothing was measured AND nothing could be re-read from the resume
+            # source: an empty table would claim a sweep that never ran.
             if resumed_skipped and not args.resume_force:
-                status = f"complete — all {total_levels} levels were already in --output (nothing to run)"
-                print(f"RESUME: {status}")
-                return
+                raise SystemExit(
+                    f"RESUME: {resumed_skipped} test(s) came from the resume source but none of its rows "
+                    "could be re-read (no percentile blocks) — refusing to write an empty report."
+                )
             raise SystemExit("No successful requests; nothing to report.")
+
+        # The verdict is derived from the atoms, never assumed: this is the line
+        # that a later --resume reads to decide whether anything is left to do.
+        present = _rows_tests(rows)
+        status = _completion_status(expected, present)
+        if resumed_skipped and not completed_passes:
+            print(f"RESUME: nothing to run — the resume source already holds all {total_tests} requested tests.")
+        if _missing_tests(expected, present):
+            print(f"\nWARNING: {status}")
+            print(
+                "  Missing tests were not measured (those levels errored out, or the roster"
+                " grew since the resume source was written). Re-run with --resume /"
+                " --resume-from to measure ONLY the missing ones, or --resume-force for all."
+            )
 
         print(summary_head)
         print(summary_note)
@@ -2504,16 +2671,22 @@ async def main() -> None:
             else:
                 print("Max goodput-satisfying load: no level reached goodput ≥ 90%.")
     except KeyboardInterrupt:
+        present = _rows_tests(rows)
         status = (
-            f"INTERRUPTED (KeyboardInterrupt) after {completed_levels}/{total_levels} levels — table below is partial"
+            f"INTERRUPTED (KeyboardInterrupt) after "
+            f"{len(expected) - len(_missing_tests(expected, present))}/{total_tests} tests"
+            f"{_missing_suffix(expected, present)}; table below is partial"
         )
         raise
     except SystemExit:
         status = "failed — no successful requests"
         raise
     except Exception as exc:
+        present = _rows_tests(rows)
         status = (
-            f"CRASHED ({type(exc).__name__}) after {completed_levels}/{total_levels} levels — table below is partial"
+            f"CRASHED ({type(exc).__name__}) after "
+            f"{len(expected) - len(_missing_tests(expected, present))}/{total_tests} tests"
+            f"{_missing_suffix(expected, present)}; table below is partial"
         )
         raise
     finally:
@@ -2525,8 +2698,9 @@ async def main() -> None:
             note = _cache_note(rows, cache_possible=_cache_reuse_possible(args))
             if note and note not in summary_note:
                 summary_note += note
-            update_output(status)
-            print(f"Table written to {args.output} (status: {status})")
+            final_status = status or _completion_status(expected, _rows_tests(rows))
+            update_output(final_status)
+            print(f"Table written to {args.output} (status: {final_status})")
 
 
 if __name__ == "__main__":

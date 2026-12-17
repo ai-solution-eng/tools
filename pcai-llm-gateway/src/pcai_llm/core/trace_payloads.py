@@ -106,6 +106,25 @@ _BEARER = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9\-._~+/]{8,}=*)")
 # DEFAULT auth of half the tool ecosystem and was passing through untouched.
 _BASIC = re.compile(r"(?i)\b(basic)(\s+)([A-Za-z0-9+/]{8,}={0,2})")
 
+# Authorization: <scheme> <credential> — scheme-agnostic tail (audit
+# 2026-12-15 CORE-12): "token <PAT>" and every other scheme+value shape the
+# Bearer/Basic rules above do not carry. Bearer/Basic are excluded by the
+# lookahead (their own rules fire first, with class markers). Group 2 is the
+# scheme word — REQUIRED, and kept in the output (the payload still says which
+# scheme it was); group 3 is the credential run: same 8-char floor and value
+# charset as the other rules, so an existing marker is never re-matched
+# (idempotence — the mandatory scheme word is what keeps the second pass from
+# eating a first-pass result). The anchor's quote slots tolerate escaped-JSON
+# delimiters (a backslash-quoted "Authorization": "token ..."), the same fix
+# the KV rules carry. Prose after an "authorization:" mention survives unless
+# it carries a scheme word plus an 8+ char credential-shaped run.
+_AUTH_SCHEME_TAIL = re.compile(
+    r"(?i)(\bauthorization\b(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?\s*)"
+    r"(?!(?:bearer|basic)\b)"
+    r"([A-Za-z][A-Za-z0-9+._~-]{0,30}\s+)"
+    r"([A-Za-z0-9][A-Za-z0-9._~+/=-]{7,}=*)"
+)
+
 # scheme://user:pass@host. The userinfo is replaced wholesale: a username in a
 # DSN is a credential-shaped identifier too, and a marker that keeps the
 # username invites "half the secret is still there". The username may be empty
@@ -132,23 +151,36 @@ _SK_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_\-]{10,}")
 # ate it. "password" deliberately keeps no guard: a numeric password is real.
 _COUNT_NOT_CREDENTIAL = r"(?!\d+(?:[\s\"',;&}\[\]]|$))"
 _API_KEY_KV = re.compile(
-    r"(?i)((?:api[_-]?key|apikey)[\"']?\s*[:=]\s*[\"']?)" + _COUNT_NOT_CREDENTIAL + r"([^\s\"',;&}\[\]]+)"
+    r"(?i)((?:api[_-]?key|apikey)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)"
+    + _COUNT_NOT_CREDENTIAL
+    + r"([^\s\"',;&}\[\]\\]+)"
 )
 
 # token / access_token / refresh_token / client_secret as a key-value pair.
 _SECRET_KV = re.compile(
-    r"(?i)((?:client[_-]?secret|secret|refresh[_-]?token|access[_-]?token|token)[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)((?:client[_-]?secret|secret|refresh[_-]?token|access[_-]?token|token)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)"
     + _COUNT_NOT_CREDENTIAL
-    + r"([^\s\"',;&}\[\]]+)"
+    + r"([^\s\"',;&}\[\]\\]+)"
 )
 
 # AWS secret access keys (2026-11-23). The generic _SECRET_KV cannot see these:
 # "secret" is followed by "_access_key=" so the ["']?\s*[:=] anchor never fires.
 _AWS_SECRET = re.compile(
-    r"(?i)((?:aws[_-]?)?secret[_-]?access[_-]?key[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)((?:aws[_-]?)?secret[_-]?access[_-]?key(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)"
     + _COUNT_NOT_CREDENTIAL
-    + r"([^\s\"',;&}\[\]]+)"
+    + r"([^\s\"',;&}\[\]\\]+)"
 )
+
+# AWS SigV4 credential parts (audit 2026-12-15 CORE-12): the Credential
+# (access-key id + scope) and the Signature of an AWS4-HMAC-SHA256
+# Authorization header, and the same two parts of a presigned URL
+# (X-Amz-Credential / X-Amz-Signature). A per-part rule is REQUIRED: the
+# scheme-tail rule above stops at the first comma of a SigV4 header and would
+# leave Signature= behind — and Signature IS the secret. The part name is
+# kept; the value is the credential. The charset covers hex signatures,
+# percent-encoded values and the '/'-scoped credential string; the 8-char
+# floor spares prose fragments ("credential=you must ...").
+_AWS_SIG_PART = re.compile(r"(?i)\b(credential|signature)=([A-Za-z0-9/._%:+-]{8,})")
 
 # Session cookies (2026-11-23): the credential class most often echoed by an HTTP
 # tool result. Anchored on the cookie header AND a session-ish name, so an ordinary
@@ -159,7 +191,7 @@ _COOKIE = re.compile(
 
 # password / passwd / pwd as a key-value pair. Short values are redacted too:
 # "pw=abc" is a credential, not a word.
-_PASSWORD_KV = re.compile(r"(?i)((?:password|passwd|pwd)[\"']?\s*[:=]\s*[\"']?)([^\s\"',;&}\[\]]+)")
+_PASSWORD_KV = re.compile(r"(?i)((?:password|passwd|pwd)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)([^\s\"',;&}\[\]\\]+)")
 
 # ORDER MATTERS: bearer before the generic key/value rules (a bearer token is
 # never also a "token=" value), and the DSN rule before the generic ones (a
@@ -167,12 +199,14 @@ _PASSWORD_KV = re.compile(r"(?i)((?:password|passwd|pwd)[\"']?\s*[:=]\s*[\"']?)(
 _REDACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (_BEARER, r"\1\2" + REDACT_MARKER.format(kind="bearer")),
     (_BASIC, r"\1\2" + REDACT_MARKER.format(kind="basic")),
+    (_AUTH_SCHEME_TAIL, r"\1\2" + REDACT_MARKER.format(kind="auth")),
     (_DSN_USERPASS, r"\1" + REDACT_MARKER.format(kind="dsn") + "@"),
     (_DSN_TOKEN, r"\1" + REDACT_MARKER.format(kind="dsn") + "@"),
     (_SK_TOKEN, REDACT_MARKER.format(kind="api_key")),
     (_API_KEY_KV, r"\1" + REDACT_MARKER.format(kind="api_key")),
     (_SECRET_KV, r"\1" + REDACT_MARKER.format(kind="secret")),
     (_AWS_SECRET, r"\1" + REDACT_MARKER.format(kind="aws_secret")),
+    (_AWS_SIG_PART, r"\1=" + REDACT_MARKER.format(kind="aws_sig")),
     (_COOKIE, r"\1" + REDACT_MARKER.format(kind="cookie")),
     (_PASSWORD_KV, r"\1" + REDACT_MARKER.format(kind="password")),
 )
@@ -396,11 +430,15 @@ def redact(text: str) -> str:
     """Scrub credential-shaped substrings from `text`. PURE, best-effort.
 
     Recognised: `Authorization: Bearer <token>`, `Authorization: Basic <b64>`,
+    any other `Authorization: <scheme> <value>` (token, digest, SigV4, ...),
+    AWS SigV4 `Credential=`/`Signature=` parts (headers and presigned URLs),
     bare `sk-...` api keys, `api_key`/`x-api-key` pairs, `token`/`secret` pairs,
     `aws_secret_access_key`, session cookies (`set-cookie: session=...`),
-    `password`/`pwd` pairs, and DSN userinfo (`scheme://user:pass@host`). Each
-    becomes a TYPED marker (`[REDACTED:bearer]`, `[REDACTED:api_key]`, ...) so a
-    reader can see what class of secret was removed.
+    `password`/`pwd` pairs, and DSN userinfo (`scheme://user:pass@host`) — each
+    also in its ESCAPED-JSON shape (`\"password\": \"...\"`, the nested
+    MCP-result form; audit 2026-12-15 CORE-12). Each becomes a TYPED marker
+    (`[REDACTED:bearer]`, `[REDACTED:api_key]`, ...) so a reader can see what
+    class of secret was removed.
 
     HARD-WRAPPED CREDENTIALS (B9, 2026-11-23): a credential broken across a
     line break is now caught in its SHORT-HEAD shape. A terminal or log that
