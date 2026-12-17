@@ -1,0 +1,42 @@
+{
+  "name": "@local/dsh-active-sessions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Adds an Active Sessions folder above workspace groups, ordered by running, waiting, failed, and unread sessions.",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "SETUP.md",
+    "ui-workspace-virtual-sections.patch",
+    "apply-and-build.sh",
+    "locale/*.json",
+    "icon.svg",
+    "test/*.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}

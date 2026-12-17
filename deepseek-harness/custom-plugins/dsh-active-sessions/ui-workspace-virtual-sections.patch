@@ -1,0 +1,932 @@
+diff --git a/packages/client/ui-workspace/README.i18n.yaml b/packages/client/ui-workspace/README.i18n.yaml
+index e301e5efcc..6393588033 100644
+--- a/packages/client/ui-workspace/README.i18n.yaml
++++ b/packages/client/ui-workspace/README.i18n.yaml
+@@ -9,8 +9,8 @@
+   en: b286adf3aca51710
+   zh: 6122f6e7c8015197
+ /deepseek-ai-dsh-client-ui-workspace/summary:
+-  en: 4da23e0757d7d72f
+-  zh: c33c49723a16c411
++  en: 6427cea4b5c47e1c
++  zh: 2b92600a0144f7b7
+ /deepseek-ai-dsh-client-ui-workspace/table-of-contents:
+   en: d152484eb41ac6b4
+   zh: 09388d293f9be9cb
+@@ -33,8 +33,11 @@
+   en: 27089341ac2cbcc4
+   zh: 63d818a53a7c20e9
+ /deepseek-ai-dsh-client-ui-workspace/use-this-package/active-schedule-markers:
+-  en: 525140f677235ede
+-  zh: 07fbe0fbcce1463c
++  en: 43a28b0077d42599
++  zh: e3031eb0344d769a
++/deepseek-ai-dsh-client-ui-workspace/use-this-package/virtual-sections:
++  en: 67896201629f7292
++  zh: 50fa7b99db14da68
+ /deepseek-ai-dsh-client-ui-workspace/understand-the-implementation:
+   en: ff42a8a572df70c0
+   zh: 03002e560b958f6a
+diff --git a/packages/client/ui-workspace/README.md b/packages/client/ui-workspace/README.md
+index 7b74128b7f..b0c708e6ed 100644
+--- a/packages/client/ui-workspace/README.md
++++ b/packages/client/ui-workspace/README.md
+@@ -11,7 +11,7 @@ Desktop product events use the optional [product analytics service](../product-a
+ 
+ ## Summary
+ 
+-This package lets users browse grouped or flat Session lists, choose a Workspace for a new Session, and manage Workspaces and Sessions through add, rename, reorder, search, fork, archive, and Workspace deletion; the Session row menu and its hover buttons are slot lists that client plugins extend. Pending interactions appear as warning dots, and subagent- and side-origin Sessions remain hidden. An idle, unarchived Session row with active scheduled tasks shows a clock mark, and its hover card lists those tasks. Canonically distinct folder paths remain separate Workspaces. Adding a Workspace requires a composed directory picker; without one, adding is unavailable.
++This package lets users browse grouped or flat Session lists, choose a Workspace for a new Session, and manage Workspaces and Sessions through add, rename, reorder, search, fork, archive, and Workspace deletion; Session row menus and hover buttons are plugin-extensible slot lists. Plugins can add computed section folders above Workspace groups. Pending interactions appear as warning dots, and subagent- and side-origin Sessions remain hidden. An idle, unarchived Session row with active scheduled tasks shows a clock mark, listed on its hover card. Adding a Workspace requires a composed directory picker; without one, adding is unavailable.
+ 
+ ## Table of Contents
+ 
+@@ -107,6 +107,12 @@ The first-use directory name and its stored title are fixed, so neither follows
+ 
+ The package injects the Client `remoteAccess` service and provides the root standard Hook `useWorkspaceAccess(workspaceId, action)`, which answers whether the current Peer may call `action` on one Workspace resource, and `ctx.uiWorkspace.whenAccess(workspaceId, action, callback)`, which keeps the callback's effects installed while that answer is true, with the semantics of `ctx.remoteAccess.whenAccess`; snapshot semantics belong to [`dsh-api-remote-access`](../../api/remote-access/README.md#client-face).
+ 
++### Virtual sections
++
++A client plugin with the `uiWorkspace` service registers a virtual section folder with `ctx.uiWorkspace.registerSection(section)`; the returned disposer removes it. Each `WorkspaceSection` supplies an `id`, a `label` (string or locale-aware function), an optional `order`, and a pure `select(context)` that returns Session ids in display order. The browser places registered sections above the Workspace groups in grouped views, renders the selected rows with its normal Session rows and actions, and omits an empty section. Sections are hidden in the flat list, while search is active, and in the archived-only view. The candidate context contains only visible, unarchived, non-blank top-level Sessions; unknown and duplicate selected ids are ignored. Registering a second live section with the same id throws.
++
++Virtual sections are computed views, not moves: a selected Session stays in its Workspace group and appears in the section as a second row with its own section-scoped row key. Its computed order is not drag-reorderable, while opening, renaming, forking, archiving, marking read/unread, hover cards, and the row menu remain the normal row behavior. Sections default to expanded; the saved `groupExpansion` entry keyed by `section:<id>` overrides that, and the browser retains those keys while the section stays registered. A selector or label that throws is reported on the console and the section is skipped or falls back to its id rather than taking the sidebar down. The contribution types live in `src/client/sections.ts`.
++
+ <a id="understand-the-implementation"></a>
+ ## Understand the implementation
+ 
+diff --git a/packages/client/ui-workspace/README.zh.md b/packages/client/ui-workspace/README.zh.md
+index 445b43e0bb..4fe072f88c 100644
+--- a/packages/client/ui-workspace/README.zh.md
++++ b/packages/client/ui-workspace/README.zh.md
+@@ -11,7 +11,7 @@ kind: "package-reference"
+ 
+ ## 概述
+ 
+-本包让用户浏览分组或扁平的 Session 列表、为新 Session 选择 Workspace，并通过添加、重命名、重排序、搜索、fork、归档和删除 Workspace 来管理 Workspace 与 Session；Session 行菜单及其悬停按钮是可由客户端插件扩展的 slot 列表。待处理交互显示为警告点，subagent 与 side 来源的 Session 则保持隐藏。处于空闲状态且未归档、其 Session 有活动定时任务的 Session 行会显示时钟标记，其悬浮卡片会列出这些任务。规范化后仍有差异的文件夹路径会保留为独立 Workspace。添加 Workspace 需要组合目录选择器；没有目录选择器时，添加操作不可用。
++本包让用户浏览分组或扁平的 Session 列表、为新 Session 选择 Workspace，并通过添加、重命名、重排序、搜索、fork、归档和删除 Workspace 来管理 Workspace 与 Session；Session 行菜单和悬停按钮是可由插件扩展的 slot 列表。插件可以在 Workspace 组上方添加计算生成的分区文件夹。待处理交互显示为警告点，subagent 与 side 来源的 Session 则保持隐藏。处于空闲状态且未归档、其 Session 有活动定时任务的 Session 行会显示时钟标记，悬浮卡片会列出这些任务。添加 Workspace 需要组合目录选择器；没有目录选择器时，添加操作不可用。
+ 
+ ## 目录
+ 
+@@ -107,6 +107,12 @@ Workspace 和 Session 的启动基线均就绪后，空安装环境调用 `works
+ 
+ 本包注入 Client `remoteAccess` 服务，并提供根作用域标准 Hook `useWorkspaceAccess(workspaceId, action)`，回答当前 Peer 能否在某个 Workspace 资源上调用 `action`，以及 `ctx.uiWorkspace.whenAccess(workspaceId, action, callback)`，在该答案为 true 期间保持回调的效果，语义同 `ctx.remoteAccess.whenAccess`；快照语义归 [`dsh-api-remote-access`](../../api/remote-access/README.zh.md#client-face)。
+ 
++### 虚拟分区
++
++拥有 `uiWorkspace` 服务的客户端插件通过 `ctx.uiWorkspace.registerSection(section)` 注册虚拟分区文件夹；返回的 disposer 用于移除它。每个 `WorkspaceSection` 提供 `id`、`label`（字符串或跟随语言的函数）、可选的 `order`，以及返回按显示顺序排列的 Session id 的纯函数 `select(context)`。浏览器在分组视图中把已注册分区放在工作区组上方，使用普通的 Session 行和操作渲染选中的行，并省略空分区。平铺列表、搜索期间以及“仅显示已归档”视图中不显示分区。候选上下文仅包含可见、未归档、非空白的顶层 Session；未知和重复的选中 id 会被忽略。用相同 id 注册第二个活动分区会抛错。
++
++虚拟分区是计算视图，而不是搬移：选中的 Session 仍保留在其工作区组中，并以分区作用域的行 key 在分区中再显示一行。其计算顺序不可拖拽重排，而打开、重命名、分叉、归档、标记已读/未读、悬浮卡片和行菜单仍保持普通行行为。分区默认展开；以 `section:<id>` 为键保存的 `groupExpansion` 值可覆盖该默认值，浏览器会在分区保持注册期间保留这些键。选择器或标签抛出异常时会在控制台报告，并跳过该分区或以 id 作为回退，而不会让侧栏崩溃。贡献类型位于 `src/client/sections.ts`。
++
+ <a id="understand-the-implementation"></a>
+ ## 理解实现
+ 
+diff --git a/packages/client/ui-workspace/src/client/contract/slots.ts b/packages/client/ui-workspace/src/client/contract/slots.ts
+index 7cba1a7697..77826ddf5f 100644
+--- a/packages/client/ui-workspace/src/client/contract/slots.ts
++++ b/packages/client/ui-workspace/src/client/contract/slots.ts
+@@ -54,6 +54,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
+ import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
+ import type { WorkspaceShortcutState } from '../shortcuts.ts'
+ import type { StartSessionOptions } from '../navigation.ts'
++import type { WorkspaceSection } from '../sections.ts'
+ import type {} from './toast.ts'
+ import type { createWorkspaceViewStore } from '../stores.ts'
+ 
+@@ -292,6 +293,8 @@ export type WorkspaceBrowserInjected = {
+     hostInfo: HostObservable<RemoteHostFacts>
+     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
+     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
++    /** Registered virtual section folders, in display order. */
++    sections: HostObservable<readonly WorkspaceSection[]>
+   }
+   /** Open the browser search and focus its input. */
+   requestSearch: () => void
+diff --git a/packages/client/ui-workspace/src/client/index.ts b/packages/client/ui-workspace/src/client/index.ts
+index dabb0b872b..39525c2b74 100644
+--- a/packages/client/ui-workspace/src/client/index.ts
++++ b/packages/client/ui-workspace/src/client/index.ts
+@@ -65,6 +65,7 @@ import { WorkspacePicker, WorkspacePickerFactory } from './WorkspacePicker.tsx'
+ import { en, ja, es, fr, de, ru, pt, zh, type WorkspaceKey } from './locales.ts'
+ 
+ export type { StartSessionOptions, UiWorkspace } from './navigation.ts'
++export type { WorkspaceSection, WorkspaceSectionContext } from './sections.ts'
+ export type {
+   DirectoryFlowOwnerProps, DirectoryFlowSlotName, DirectoryPickingHooks, DirectoryPickingInjected,
+   MenuOpenState, RowToast, SessionDragType, SessionRenameTarget, SessionRowOwnerProps, UseMenuOpenState, WorkspaceBrowserInjected,
+@@ -408,7 +409,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
+     closeAddWorkspace: shortcutControls.closeAdd,
+     setDirectoryBusy: shortcutControls.directoryBusy,
+     hooks: { workspaceActionRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
+-      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
++      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog, sections: uiWorkspace.sections },
+   })
+   const pickerInjected = (directoryFlow: HostObservable<boolean>) => (): WorkspacePickerInjected => ({
+     createWorkspace: input => workspaces.create(input),
+diff --git a/packages/client/ui-workspace/src/client/navigation.ts b/packages/client/ui-workspace/src/client/navigation.ts
+index 4a7051e1ce..c82b8870c3 100644
+--- a/packages/client/ui-workspace/src/client/navigation.ts
++++ b/packages/client/ui-workspace/src/client/navigation.ts
+@@ -25,6 +25,7 @@ import type { DraftInitializationOptions } from '@deepseek-ai/dsh-client-ui-conv
+ import type { RowToast } from './contract/slots.ts'
+ import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
+ import { RecentSessionViews } from './recent-views.ts'
++import type { WorkspaceSection } from './sections.ts'
+ import type { WorkspaceViewStoreActions } from './stores.ts'
+ 
+ interface MainSelection {
+@@ -152,6 +153,16 @@ export interface UiWorkspace {
+    * @returns idempotent disposer owned by the caller's Cordis fiber.
+    */
+   whenAccess(workspaceId: WorkspaceId, action: RemoteEndpoint, callback: () => AccessEffect): () => void
++  /**
++   * Register a virtual section folder above the Workspace groups. The browser
++   * renders the rows the section selects with its normal Session rows and
++   * actions; an empty selection renders no folder. Sections appear only in
++   * grouped browsing, never in the flat list, search, or archived-only view.
++   * @param section - section identity, label, placement, and row selection.
++   * @returns idempotent disposer removing the section.
++   * @throws when a live section already uses the same id.
++   */
++  registerSection(section: WorkspaceSection): () => void
+ }
+ 
+ declare module '@deepseek-ai/cordis' {
+@@ -182,6 +193,13 @@ class UiWorkspaceService extends Service implements UiWorkspace {
+   private readonly selection = createSnapshotStore<MainSelection>(
+     {}, { persist: { name: 'dsh.sessions.current' } },
+   )
++  private readonly sectionStore = createSnapshotStore<readonly WorkspaceSection[]>([])
++  private readonly sectionEntries: {
++    readonly section: WorkspaceSection
++    readonly order: number
++    readonly sequence: number
++  }[] = []
++  private sectionSequence = 0
+   private mainReference: SessionReference | undefined
+   private readonly recentViews: RecentSessionViews
+   private restorationNavigation: AbortSignal | undefined
+@@ -221,6 +239,35 @@ class UiWorkspaceService extends Service implements UiWorkspace {
+     }, 'ui-workspace: Workspace navigation policy')
+   }
+ 
++  /** Live registered virtual sections in display order, for the browser's injected hook. */
++  get sections(): ObservableSnapshot<readonly WorkspaceSection[]> {
++    return this.sectionStore
++  }
++
++  registerSection(section: WorkspaceSection): () => void {
++    if (this.sectionEntries.some(entry => entry.section.id === section.id)) {
++      throw new Error(`uiWorkspace.registerSection: section "${section.id}" is already registered`)
++    }
++    const entry = { section, order: section.order ?? 0, sequence: this.sectionSequence++ }
++    this.sectionEntries.push(entry)
++    this.publishSections()
++    let disposed = false
++    return () => {
++      if (disposed) return
++      disposed = true
++      const index = this.sectionEntries.indexOf(entry)
++      if (index === -1) return
++      this.sectionEntries.splice(index, 1)
++      this.publishSections()
++    }
++  }
++
++  private publishSections(): void {
++    this.sectionStore.set([...this.sectionEntries]
++      .sort((left, right) => left.order - right.order || left.sequence - right.sequence)
++      .map(entry => entry.section))
++  }
++
+   connectWorkspace(workspaceId: WorkspaceId, options: Pick<StartSessionOptions, 'agentPreset'> = {}): Promise<SessionId> {
+     return this.connectBlank(workspaceId, options)
+   }
+diff --git a/packages/client/ui-workspace/src/client/rows/Rows.tsx b/packages/client/ui-workspace/src/client/rows/Rows.tsx
+index a040d1b547..677f5ce3c0 100644
+--- a/packages/client/ui-workspace/src/client/rows/Rows.tsx
++++ b/packages/client/ui-workspace/src/client/rows/Rows.tsx
+@@ -134,6 +134,8 @@ function rowHalf(e: { clientY: number; currentTarget: HTMLElement }): 'before' |
+ /** Owner props of one Workspace header row; the access Hooks are the browser root's own standard seats. */
+ type ProjectRowItemProps = {
+   group: GroupNode
++  /** DOM/animation row key; computed sections pass their section key. */
++  rowKey?: string | undefined
+   newShortcut?: ShortcutCatalogEntry | undefined
+   containsCurrentDescendant?: boolean
+   onToggle: () => void
+@@ -192,7 +194,7 @@ function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & {
+ }
+ 
+ function ProjectRow({
+-  group, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, t, actions,
++  group, rowKey, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, t, actions,
+   renderFactorySlot, useContextMenuOpener, useContextMenu,
+ }: Omit<ProjectRowItemProps, 'onCreate'> & { actions: ProjectRowActions }) {
+   const { getTriggerProps } = useContextMenu()
+@@ -200,7 +202,8 @@ function ProjectRow({
+   const create = actions.create
+   const row = group
+   // The ungrouped bucket has no workspace title: its label is dictionary copy.
+-  const label = row.workspaceId === undefined ? t('group.ungrouped') : row.label
++  // A virtual section carries its own label and is not the ungrouped bucket.
++  const label = row.sectionId !== undefined ? row.label : row.workspaceId === undefined ? t('group.ungrouped') : row.label
+   const active = containsCurrentDescendant || (group.expanded && group.containsCurrent)
+   // The row's gesture and its button share one opener id, so a menu for the
+   // same Workspace opened elsewhere leaves this row unchanged.
+@@ -212,7 +215,7 @@ function ProjectRow({
+   const ownRow = (
+     <div
+       className={clsx(css.projectRow, menuOpen && css.menuOpen)}
+-      data-row-key={`workspace:${group.key}`}
++      data-row-key={rowKey ?? `workspace:${group.key}`}
+       role="treeitem"
+       aria-expanded={row.expanded}
+       onClick={onToggle}
+@@ -518,7 +521,7 @@ export function SearchResultItem({
+  */
+ export function SessionNodeItem({
+   node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
+-  useContextMenu, onReveal, drag, home, useSessionAccess, t,
++  useContextMenu, onReveal, drag, dragEnabled = true, rowKey, home, useSessionAccess, t,
+ }: {
+   useContextMenu: WorkspaceBrowserProps['useContextMenu']
+   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
+@@ -533,6 +536,10 @@ export function SessionNodeItem({
+   onReveal?: ((node: SessionNode) => void) | undefined
+   /** Present on reorderable-list rows so every row can remain a drop target. */
+   drag?: RowDragProps | undefined
++  /** Set false to suppress dragging entirely (rows inside a computed section); defaults to true. */
++  dragEnabled?: boolean | undefined
++  /** DOM/animation row key; defaults to `session:<id>`. Computed sections use a section-scoped key. */
++  rowKey?: string | undefined
+   /** Host account home; POSIX home-rooted hover paths display as `~`. */
+   home?: string | undefined
+   t: RowTranslate
+@@ -554,7 +561,7 @@ export function SessionNodeItem({
+   // their drop targets to fellow pinned rows.
+   const renamable = useSessionAccess(node.id, 'session/rename')
+   const reorderable = useSessionAccess(node.id, 'workspace/insertSessionBefore')
+-  const draggable = !row.blank && !row.archived
++  const draggable = dragEnabled && !row.blank && !row.archived
+   const reorderDraggable = draggable && drag !== undefined && reorderable
+   // The row's gesture and its button share one opener id, so the conversation
+   // title's menu for the same Session leaves this row unchanged.
+@@ -589,7 +596,7 @@ export function SessionNodeItem({
+   const ownRow = (
+     <div
+       ref={rowRef}
+-      data-row-key={`session:${node.id}`}
++      data-row-key={rowKey ?? `session:${node.id}`}
+       className={clsx(
+         css.sessionRow, selected && css.selected, menuOpen && css.menuOpen,
+         row.archived && css.archived,
+diff --git a/packages/client/ui-workspace/src/client/rows/WorkspaceBrowser.tsx b/packages/client/ui-workspace/src/client/rows/WorkspaceBrowser.tsx
+index c71974933a..0734ed4906 100644
+--- a/packages/client/ui-workspace/src/client/rows/WorkspaceBrowser.tsx
++++ b/packages/client/ui-workspace/src/client/rows/WorkspaceBrowser.tsx
+@@ -34,10 +34,12 @@ import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller
+ import type { SessionId } from '@deepseek-ai/dsh-session/types'
+ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
+ import type { DirectoryFlowOwnerProps, WorkspaceBrowserProps } from '../contract/slots.ts'
++import type { WorkspaceSection } from '../sections.ts'
+ import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
+ import {
+   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
+-  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
++  deriveSectionCandidates, deriveSectionGroups, owningParentFolder, pinCurrentBlank, reconcileManualOrder, sectionKey,
++  sessionMemberIds, UNGROUPED_KEY,
+ } from '../tree.ts'
+ import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+ import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
+@@ -288,6 +290,8 @@ type SessionTreeProps = Pick<
+   setSessionOrder: (accountKey: string, order: readonly string[]) => void
+   /** Registry-global pin and archive sets plus the archived-visibility choice. */
+   rowState: SessionRowState
++  /** Client-contributed virtual section folders, in display order. */
++  sections: readonly WorkspaceSection[]
+   /** Switch the archived filter back to the default hide-archived view. */
+   onLeaveArchivedOnly: () => void
+   /** Open the rename dialog from a row title double-click. */
+@@ -351,7 +355,7 @@ Omit<ComponentProps<typeof ProjectRowItem>, 'group' | 'onToggle' | 'onCreate'> &
+ /** The scrolling session tree; unmounting drops the sessions subscription and the session watermarks. */
+ function SessionTree({
+   list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
+-  rowState, onLeaveArchivedOnly,
++  rowState, sections, onLeaveArchivedOnly,
+   workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
+   onSessionRenameRequest,
+   renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu,
+@@ -415,6 +419,17 @@ function SessionTree({
+     }),
+     [list, workspaces, rowState, statuses, expandedGroups, ungroupedSessionIds],
+   )
++  const sectionGroups = useMemo(
++    () => sections.length === 0 || rowState.archivedFilter === 'only'
++      ? []
++      : deriveSectionGroups(
++        sections,
++        deriveSectionCandidates(list, rowState, statuses),
++        current,
++        groupExpansion,
++      ),
++    [sections, list, rowState, statuses, current, groupExpansion],
++  )
+   useEffect(() => {
+     for (let key = revealGroup; key !== undefined; key = parents.get(key)) {
+       if (groupExpansion[key] === false || (key === revealGroup && groupExpansion[key] !== true)) {
+@@ -497,11 +512,12 @@ function SessionTree({
+     return children
+   }, [groups, parents])
+   const rootGroups = childrenByParent.get(undefined) ?? []
+-  const workspaceDropAtListStart = rootGroups[0]?.workspaceId !== undefined
++  const workspaceDropAtListStart = sectionGroups.length === 0
++    && rootGroups[0]?.workspaceId !== undefined
+     && workspaceDrag?.over?.id === rootGroups[0].workspaceId
+     && workspaceDrag.over.half === 'before'
+ 
+-  const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
++  const rowKeys: string[] = groups.length === 0 && sectionGroups.length === 0 ? ['empty'] : []
+   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
+     const workspaceId = group.workspaceId
+     const children = childrenByParent.get(group.key) ?? []
+@@ -680,6 +696,52 @@ function SessionTree({
+     )
+   }
+ 
++  const renderSection = (group: GroupNode): ReactNode => {
++    rowKeys.push(group.key)
++    return (
++      <div key={group.key} className={css.groupSection}>
++        <GroupProjectRow
++          group={group}
++          rowKey={group.key}
++          renderFactorySlot={renderFactorySlot}
++          useContextMenu={useContextMenu}
++          useContextMenuOpener={useContextMenuOpener}
++          useWorkspaceAccess={useWorkspaceAccess}
++          containsCurrentDescendant={false}
++          home={home}
++          t={t}
++          parents={parents}
++          dropWatermarks={dropWatermarks}
++          setGroupExpanded={setGroupExpanded}
++          startSession={startSession}
++        />
++        {group.sessions.map((node) => {
++          const rowKey = `${group.key}:${node.id}`
++          rowKeys.push(rowKey)
++          return (
++            <SessionNodeItem
++              key={node.id}
++              rowKey={rowKey}
++              node={node}
++              currentId={current}
++              now={now}
++              onOpen={open}
++              onRenameRequest={onSessionRenameRequest}
++              renderSlot={renderSlot}
++              renderFactorySlot={renderFactorySlot}
++              useContextMenu={useContextMenu}
++              useContextMenuOpener={useContextMenuOpener}
++              dragEnabled={false}
++              home={home}
++              useSessionAccess={useSessionAccess}
++              t={t}
++            />
++          )
++        })}
++      </div>
++    )
++  }
++  const sectionRows = sectionGroups.map(renderSection)
+   const groupRows = rootGroups.map(group => renderGroup(group, 0))
+   return (
+     <HoverCardGroup className={clsx(css.treeBody, css.wide)}>
+@@ -692,9 +754,10 @@ function SessionTree({
+         ready={list.phase === 'ready' && workspaceReady && !nativeDragActive}
+         resetKey={JSON.stringify([animationResetKey, watermarkMotionKey])}
+       >
+-        {groups.length === 0 && (
++        {groups.length === 0 && sectionGroups.length === 0 && (
+           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
+         )}
++        {sectionRows}
+         {groupRows}
+       </AnimatedRows>
+     </HoverCardGroup>
+@@ -956,6 +1019,7 @@ export function WorkspaceBrowser({
+   useHostInfo,
+   useShortcuts,
+   useWorkspaceShortcuts,
++  useSections,
+   requestSearch,
+   requestAddWorkspace,
+   closeAddWorkspace,
+@@ -965,6 +1029,7 @@ export function WorkspaceBrowser({
+ }: WorkspaceBrowserProps) {
+   const home = useHostInfo(info => info.home)
+   const shortcuts = useShortcuts(rows => rows)
++  const sections = useSections(rows => rows)
+   const searchShortcut = shortcuts.find(row => row.id === 'session.search')
+   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
+   const shortcutState = useWorkspaceShortcuts(state => state)
+@@ -1063,8 +1128,8 @@ export function WorkspaceBrowser({
+       UNGROUPED_KEY,
+       FLAT_SESSION_ORDER_KEY,
+       ...workspaces.map(workspace => workspace.workspaceId),
+-    ])
+-  }, [actions.retainAccountKeys, workspacePhase, workspaces])
++    ], sections.map(section => sectionKey(section.id)))
++  }, [actions.retainAccountKeys, sections, workspacePhase, workspaces])
+   useEffect(() => {
+     if (list.phase !== 'ready' || workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
+     // A first prompt can end blank pinning before the Workspace baseline arrives.
+@@ -1460,6 +1525,7 @@ export function WorkspaceBrowser({
+                 setGroupExpanded={actions.setGroupExpanded}
+                 setSessionOrder={saveSessionOrder}
+                 rowState={rowState}
++                sections={sections}
+                 onLeaveArchivedOnly={leaveArchivedOnly}
+                 startSession={startSession}
+                 open={guardedOpen}
+diff --git a/packages/client/ui-workspace/src/client/sections.ts b/packages/client/ui-workspace/src/client/sections.ts
+new file mode 100644
+index 0000000000..baa6b8394b
+--- /dev/null
++++ b/packages/client/ui-workspace/src/client/sections.ts
+@@ -0,0 +1,41 @@
++/**
++ * Virtual-section contribution API. A client plugin registers a section with
++ * `ctx.uiWorkspace.registerSection()`; the Workspace browser renders it as a
++ * computed folder above the real Workspace groups, reusing its own Session
++ * rows and actions.
++ */
++import type { SessionId } from '@deepseek-ai/dsh-session/types'
++import type { SessionNode } from './tree.ts'
++
++/** Candidate rows a virtual section selects from. */
++export interface WorkspaceSectionContext {
++  /**
++   * Visible, unarchived, non-blank top-level Session rows. Subagent and
++   * side-origin Sessions, archived Sessions, and the provisional blank
++   * New Session are absent. The browser supplies fresh nodes on every render.
++   */
++  readonly sessions: readonly SessionNode[]
++}
++
++/**
++ * One plugin-contributed virtual folder above the Workspace groups.
++ *
++ * The browser owns display, selection, row actions, and expansion; the
++ * section owns only which rows it contains and in what order. A section with
++ * no selected rows contributes no folder. The browser hides all sections in
++ * the flat list, during search, and in the archived-only view.
++ */
++export interface WorkspaceSection {
++  /** Stable identity; a second live registration of the same id is refused. */
++  readonly id: string
++  /** Folder label; a function is called on render, so it can follow the active locale. */
++  readonly label: string | (() => string)
++  /** Placement among sections, ascending; default 0. Ties keep registration order. */
++  readonly order?: number
++  /**
++   * Select and order the folder's rows from the current candidates. Must be
++   * pure and synchronous. Unknown or duplicate ids are ignored; the returned
++   * order is the row order inside the folder.
++   */
++  readonly select: (context: WorkspaceSectionContext) => readonly SessionId[]
++}
+diff --git a/packages/client/ui-workspace/src/client/stores.ts b/packages/client/ui-workspace/src/client/stores.ts
+index de6d41a178..b478198960 100644
+--- a/packages/client/ui-workspace/src/client/stores.ts
++++ b/packages/client/ui-workspace/src/client/stores.ts
+@@ -48,7 +48,11 @@ type WorkspaceViewActions = {
+     initialOrders: Readonly<Record<string, readonly string[]>>,
+   ) => void
+   setGroupExpanded: (draft: WorkspaceViewState, key: string, expanded: boolean) => void
+-  retainAccountKeys: (draft: WorkspaceViewState, workspaceKeys: readonly string[]) => void
++  retainAccountKeys: (
++    draft: WorkspaceViewState,
++    workspaceKeys: readonly string[],
++    sectionKeys?: readonly string[],
++  ) => void
+   syncSessionOrders: (
+     draft: WorkspaceViewState,
+     orders: Readonly<Record<string, readonly string[]>>,
+@@ -104,8 +108,8 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
+         d.orderBy = mode
+       },
+       setGroupExpanded: (d, key: string, expanded: boolean) => { d.groupExpansion[key] = expanded },
+-      retainAccountKeys: (d, workspaceKeys: readonly string[]) => {
+-        const retained = new Set(workspaceKeys)
++      retainAccountKeys: (d, workspaceKeys: readonly string[], sectionKeys: readonly string[] = []) => {
++        const retained = new Set([...workspaceKeys, ...sectionKeys])
+         d.groupExpansion = Object.fromEntries(
+           Object.entries(d.groupExpansion).filter(([key]) => retained.has(key)),
+         )
+diff --git a/packages/client/ui-workspace/src/client/tree.ts b/packages/client/ui-workspace/src/client/tree.ts
+index 6c97fc4a4c..5d22f3417c 100644
+--- a/packages/client/ui-workspace/src/client/tree.ts
++++ b/packages/client/ui-workspace/src/client/tree.ts
+@@ -15,10 +15,23 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
+ import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+ import { assertNever } from '@deepseek-ai/dsh-util-values'
+ import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
++import type { WorkspaceSection } from './sections.ts'
+ 
+ /** Group key for Sessions outside every Workspace. */
+ export const UNGROUPED_KEY = ''
+ 
++/** Prefix for a virtual section's expansion key, keeping it apart from Workspace ids. */
++export const SECTION_KEY_PREFIX = 'section:'
++
++/**
++ * Expansion key for one virtual section.
++ * @param sectionId - registered section id.
++ * @returns the key stored in the browser's group-expansion record.
++ */
++export function sectionKey(sectionId: string): string {
++  return `${SECTION_KEY_PREFIX}${sectionId}`
++}
++
+ /**
+  * Resolve the Workspace browser group that owns one Session.
+  * @param workspaces - authoritative Workspace membership.
+@@ -85,9 +98,11 @@ export type SessionOrderBy = 'manual' | 'updated'
+ 
+ /** One workspace group section: header row facts + visible top-level session rows. */
+ export interface GroupNode {
+-  /** Group key: the workspace id or {@link UNGROUPED_KEY}. */
++  /** Group key: the workspace id, {@link UNGROUPED_KEY}, or a section key. */
+   key: string
+-  /** Backing Workspace id; absent only for the ungrouped bucket. */
++  /** Registered virtual-section id; present only for a section folder. */
++  sectionId?: string
++  /** Backing Workspace id; absent for the ungrouped bucket and virtual sections. */
+   workspaceId: WorkspaceId | undefined
+   cwd: string | undefined
+   /** Workspace creation time (epoch ms); absent only for the ungrouped bucket. */
+@@ -483,6 +498,97 @@ export function deriveGroups(
+   return groups
+ }
+ 
++/**
++ * Derive the candidate rows a virtual section may select from: visible,
++ * unarchived, non-blank top-level Sessions. Archived rows, subagent and
++ * side-origin rows, and the provisional blank New Session are excluded here,
++ * regardless of the browser's archived filter.
++ * @param list - sessions list snapshot.
++ * @param rowState - registry-global pin and archive sets.
++ * @param statuses - unified UI status by Session.
++ * @returns presentation-ready candidate rows in list order.
++ */
++export function deriveSectionCandidates(
++  list: SessionListState,
++  rowState: SessionRowState,
++  statuses: SessionStatuses,
++): SessionNode[] {
++  const archived = new Set(rowState.archivedSessionIds)
++  const pinned = new Set(rowState.pinnedSessionIds)
++  const current = currentRowSessionId(list)
++  const nodes: SessionNode[] = []
++  for (const id of list.ids) {
++    const summary = list.byId[id]
++    if (summary === undefined || summary.blank) continue
++    if (!sessionVisible(summary, current, archived, 'default')) continue
++    nodes.push(sessionNode(summary, list, statuses, pinned, archived))
++  }
++  return nodes
++}
++
++/**
++ * Derive the virtual section folders above the Workspace groups. Empty
++ * selections are omitted; a section whose selector throws is skipped with a
++ * diagnostic rather than taking the sidebar down. Sections default to
++ * expanded; the browser's persisted expansion key overrides that.
++ * @param sections - registered sections in display order.
++ * @param candidates - rows from {@link deriveSectionCandidates}.
++ * @param current - selected row identity, for folder highlighting.
++ * @param groupExpansion - persisted expansion flags, including section keys.
++ * @returns section folders in display order, each with its rows in selector order.
++ */
++export function deriveSectionGroups(
++  sections: readonly WorkspaceSection[],
++  candidates: readonly SessionNode[],
++  current: SessionId | undefined,
++  groupExpansion: Readonly<Record<string, boolean>>,
++): GroupNode[] {
++  if (sections.length === 0) return []
++  const byId = new Map(candidates.map(node => [node.id, node]))
++  const groups: GroupNode[] = []
++  for (const section of sections) {
++    let selected: readonly SessionId[]
++    try {
++      selected = section.select({ sessions: candidates })
++    } catch (error: unknown) {
++      console.warn(`ui-workspace: virtual section "${section.id}" selector failed:`, error)
++      continue
++    }
++    const nodes: SessionNode[] = []
++    const seen = new Set<SessionId>()
++    for (const id of selected) {
++      if (seen.has(id)) continue
++      const node = byId.get(id)
++      if (node === undefined) continue
++      seen.add(id)
++      nodes.push(node)
++    }
++    if (nodes.length === 0) continue
++    let label: string
++    try {
++      label = typeof section.label === 'function' ? section.label() : section.label
++    } catch (error: unknown) {
++      console.warn(`ui-workspace: virtual section "${section.id}" label failed:`, error)
++      label = section.id
++    }
++    const key = sectionKey(section.id)
++    const expanded = groupExpansion[key] ?? true
++    groups.push({
++      key,
++      sectionId: section.id,
++      workspaceId: undefined,
++      cwd: undefined,
++      createdAt: undefined,
++      label,
++      sessionCount: nodes.length,
++      expanded,
++      containsCurrent: current !== undefined && nodes.some(node => node.id === current),
++      sessions: expanded ? nodes : [],
++    })
++  }
++  return groups
++}
++
+ /**
+  * Select complete flat-list membership, independently of archive visibility.
+  * @param list - sessions list snapshot.
+diff --git a/packages/client/ui-workspace/tests/tree.client.spec.ts b/packages/client/ui-workspace/tests/tree.client.spec.ts
+index cc5a34b4f5..45b93021c9 100644
+--- a/packages/client/ui-workspace/tests/tree.client.spec.ts
++++ b/packages/client/ui-workspace/tests/tree.client.spec.ts
+@@ -1,4 +1,4 @@
+-import { describe, expect, it } from 'vitest'
++import { describe, expect, it, vi } from 'vitest'
+ import type {
+   SessionListState, SessionProjectionMap, SessionSummary,
+ } from '@deepseek-ai/dsh-api-session-controller/client'
+@@ -10,9 +10,11 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+ import type { SessionProjectionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+ import {
+   type ArchivedFilter,
+-  currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
+-  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
++  currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, deriveSectionCandidates, deriveSectionGroups,
++  orderByRecency, sectionKey, sessionSearchIndex, owningGroupKey, owningParentFolder, pinCurrentBlank, reconcileManualOrder,
++  sessionMemberIds, visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
+ } from '../src/client/tree.ts'
++import type { WorkspaceSection } from '../src/client/sections.ts'
+ import { createWorkspaceViewStore } from '../src/client/stores.ts'
+ 
+ type SearchArgs = Parameters<typeof deriveSearchResults>
+@@ -1049,3 +1051,61 @@ it('leaves unnamed history titles empty for locale-owned row labels', () => {
+   const sessions = list(item)
+   expect(deriveFlat(sessions, [item.id], noRows, noAttention)[0]?.title).toBe('')
+ })
++
++describe('virtual sections', () => {
++  const section = (
++    id: string,
++    select: WorkspaceSection['select'],
++    label: WorkspaceSection['label'] = id,
++  ): WorkspaceSection => ({ id, label, select })
++
++  it('offers only visible, unarchived, non-blank top-level rows as candidates', () => {
++    const sessions = withMain(list(
++      summary('running', 5),
++      summary('archived', 4),
++      { ...summary('blank', 3), blank: true },
++      { ...summary('sub', 2), origin: 'subagent', parentId: sid('running') },
++      { ...summary('side', 1), origin: 'side', parentId: sid('running') },
++    ), sid('blank'))
++    const statuses: SessionStatusSnapshot = new Map([[sid('running'), status(undefined, { running: true })]])
++    const candidates = deriveSectionCandidates(
++      sessions,
++      rowState({ archived: ['archived'], pinned: ['running'] }),
++      statuses,
++    )
++    expect(candidates.map(node => node.id)).toEqual(['running'])
++    expect(candidates[0]).toMatchObject({ running: true, pinned: true, archived: false })
++  })
++
++  it('derives folders in supplied order, ignores unknown and duplicate ids, and omits empty selections', () => {
++    const sessions = list(summary('a', 3), summary('b', 2), summary('c', 1))
++    const candidates = deriveSectionCandidates(sessions, rowState(), noAttention)
++    const groups = deriveSectionGroups([
++      section('late', () => [sid('c'), sid('missing'), sid('c'), sid('a')], 'Late'),
++      section('empty', () => []),
++      section('early', () => [sid('b')], () => 'Early'),
++    ], candidates, sid('a'), { [sectionKey('late')]: false })
++    expect(groups.map(group => [
++      group.key, group.label, group.sessionCount, group.expanded, group.containsCurrent,
++      group.sessions.map(node => node.id),
++    ])).toEqual([
++      [sectionKey('late'), 'Late', 2, false, true, []],
++      [sectionKey('early'), 'Early', 1, true, false, ['b']],
++    ])
++  })
++
++  it('skips a throwing selector and falls back to the id when a label throws', () => {
++    const candidates = deriveSectionCandidates(list(summary('a', 1)), rowState(), noAttention)
++    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
++    try {
++      const groups = deriveSectionGroups([
++        section('bad', () => { throw new Error('selector failed') }),
++        section('label', () => [sid('a')], () => { throw new Error('label failed') }),
++      ], candidates, undefined, {})
++      expect(groups.map(group => [group.sectionId, group.label])).toEqual([['label', 'label']])
++      expect(warn).toHaveBeenCalledTimes(2)
++    } finally {
++      warn.mockRestore()
++    }
++  })
++})
+diff --git a/packages/client/ui-workspace/tests/workspace-browser.client.spec.tsx b/packages/client/ui-workspace/tests/workspace-browser.client.spec.tsx
+index 85366a4432..9a74454e2b 100644
+--- a/packages/client/ui-workspace/tests/workspace-browser.client.spec.tsx
++++ b/packages/client/ui-workspace/tests/workspace-browser.client.spec.tsx
+@@ -16,6 +16,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
+ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
+ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
+ import type { DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps } from '../src/client/contract/slots.ts'
++import type { WorkspaceSection } from '../src/client/sections.ts'
+ import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
+ import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
+ import { UNGROUPED_KEY } from '../src/client/tree.ts'
+@@ -125,6 +126,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
+     useContextMenuOpener: selector => selector(null),
+     useShortcuts: select => select([]),
+     useWorkspaceShortcuts: bindSnapshotSelector(controls.state),
++    useSections: hook([] as readonly WorkspaceSection[]),
+     requestSearch: controls.search,
+     requestAddWorkspace: controls.add,
+     closeAddWorkspace: controls.closeAdd,
+@@ -2883,3 +2885,118 @@ describe('Workspace tree grouping', () => {
+     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledWith(wid('alpha'), wid('gamma'))
+   })
+ })
++
++describe('virtual sections', () => {
++  const active = (select: WorkspaceSection['select']): WorkspaceSection => ({
++    id: 'active',
++    label: 'Active Sessions',
++    order: -100,
++    select,
++  })
++  const activeItems = [
++    summary('s-running', 100),
++    summary('s-pending', 90),
++    summary('s-done', 80),
++    summary('s-idle', 70),
++  ]
++  const alpha = workspace('alpha', ['s-running', 's-pending', 's-done', 's-idle'])
++  const statuses: SessionStatusSnapshot = new Map([
++    [sid('s-running'), { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
++    [sid('s-pending'), {
++      running: true,
++      pendingInteraction: { key: 'approval:1', kind: 'approval', sessionId: sid('s-pending') } as SessionPendingInteraction,
++      completionUnread: false,
++      completionFailed: false,
++    }],
++    [sid('s-done'), { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
++  ])
++  const selectActive: WorkspaceSection['select'] = ({ sessions }) => ['s-running', 's-pending', 's-done']
++    .map(sid)
++    .filter(id => sessions.some(node => node.id === id))
++
++  it('renders above Workspace groups, mirrors rows with unique keys, and keeps the section read-only for drag', () => {
++    const b = mount({
++      useSessions: hook(sessionState(activeItems, { main: sid('s-running') })),
++      useSessionStatus: hook(statuses),
++      useWorkspaces: hook(workspaceState([alpha])),
++      useSections: hook([active(selectActive)]),
++    })
++    const keys = [...b.view.container.querySelectorAll<HTMLElement>('[data-row-key]')]
++      .map(row => row.dataset.rowKey)
++    expect(keys.slice(0, 5)).toEqual([
++      'section:active',
++      'section:active:s-running',
++      'section:active:s-pending',
++      'section:active:s-done',
++      'workspace:alpha',
++    ])
++    // The same Sessions stay in their Workspace group under their normal keys.
++    expect(keys).toEqual(expect.arrayContaining([
++      'session:s-running', 'session:s-pending', 'session:s-done', 'session:s-idle',
++    ]))
++    const header = b.view.container.querySelector<HTMLElement>('[data-row-key="section:active"]')!
++    expect(header.textContent).toContain('Active Sessions')
++    expect(header.getAttribute('aria-expanded')).toBe('true')
++    expect(within(header).queryByRole('button')).toBeNull()
++    const sectionRow = b.view.container.querySelector<HTMLElement>('[data-row-key="section:active:s-running"]')!
++    const workspaceRow = b.view.container.querySelector<HTMLElement>('[data-row-key="session:s-running"]')!
++    expect(sectionRow.getAttribute('draggable')).toBe('false')
++    expect(workspaceRow.getAttribute('draggable')).toBe('true')
++    expect(sectionRow.getAttribute('aria-selected')).toBe('true')
++    expect(workspaceRow.getAttribute('aria-selected')).toBe('true')
++    fireEvent.click(sectionRow)
++    expect(b.props.open).toHaveBeenCalledExactlyOnceWith(sid('s-running'))
++  })
++
++  it('omits empty sections and hides sections in flat, search, and archived-only views', () => {
++    const empty = mount({
++      useSessions: hook(sessionState(activeItems, { main: sid('s-running') })),
++      useSessionStatus: hook(statuses),
++      useWorkspaces: hook(workspaceState([alpha])),
++      useSections: hook([active(() => [])]),
++    })
++    expect(screen.queryByText('Active Sessions')).toBeNull()
++    empty.view.unmount()
++
++    const b = mount({
++      useSessions: hook(sessionState(activeItems, { main: sid('s-running') })),
++      useSessionStatus: hook(statuses),
++      useWorkspaces: hook(workspaceState([alpha])),
++      useSections: hook([active(selectActive)]),
++    })
++    expect(screen.getByText('Active Sessions')).toBeTruthy()
++    act(() => { b.store.actions.setGroupBy('flat') })
++    expect(screen.queryByText('Active Sessions')).toBeNull()
++    act(() => { b.store.actions.setGroupBy('workspace') })
++    expect(screen.getByText('Active Sessions')).toBeTruthy()
++    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 's-running' } })
++    expect(screen.queryByText('Active Sessions')).toBeNull()
++    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: '' } })
++    act(() => { b.store.actions.setArchivedFilter('only') })
++    expect(screen.queryByText('Active Sessions')).toBeNull()
++  })
++
++  it('collapses a section, persists the flag, and keeps it through Workspace retention', () => {
++    const props = {
++      useSessions: hook(sessionState(activeItems, { main: sid('s-running') })),
++      useSessionStatus: hook(statuses),
++      useWorkspaces: hook(workspaceState([alpha])),
++      useSections: hook([active(selectActive)]),
++    }
++    const b = mount(props)
++    const header = b.view.container.querySelector<HTMLElement>('[data-row-key="section:active"]')!
++    fireEvent.click(header)
++    expect(header.getAttribute('aria-expanded')).toBe('false')
++    expect(b.view.container.querySelector('[data-row-key="section:active:s-running"]')).toBeNull()
++    expect(b.store.getSnapshot().groupExpansion['section:active']).toBe(false)
++    rerender(b, { useWorkspaces: hook(workspaceState([alpha])) })
++    expect(b.store.getSnapshot().groupExpansion['section:active']).toBe(false)
++    b.view.unmount()
++    const restored = mount(props)
++    const restoredHeader = restored.view.container.querySelector<HTMLElement>('[data-row-key="section:active"]')!
++    expect(restoredHeader.getAttribute('aria-expanded')).toBe('false')
++    fireEvent.click(restoredHeader)
++    expect(restoredHeader.getAttribute('aria-expanded')).toBe('true')
++    expect(restored.view.container.querySelector('[data-row-key="section:active:s-running"]')).not.toBeNull()
++  })
++})
+diff --git a/packages/client/ui-workspace/tests/workspaces-service.client.spec.ts b/packages/client/ui-workspace/tests/workspaces-service.client.spec.ts
+index c39ebfc4e4..08154de541 100644
+--- a/packages/client/ui-workspace/tests/workspaces-service.client.spec.ts
++++ b/packages/client/ui-workspace/tests/workspaces-service.client.spec.ts
+@@ -21,6 +21,7 @@ import type { DraftInitializationOptions, SessionInputResolver } from '@deepseek
+ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
+ import type { RowToast } from '../src/client/contract/slots.ts'
+ import { DirectoryBrowseError, UiWorkspaceService } from '../src/client/navigation.ts'
++import type { WorkspaceSection } from '../src/client/sections.ts'
+ import { en, zh } from '../src/client/locales.ts'
+ import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
+ import { UNGROUPED_KEY } from '../src/client/tree.ts'
+@@ -1812,4 +1813,29 @@ describe('UiWorkspaceService', () => {
+       rpcError: { code: 'directory-picker/exists' },
+     })
+   })
++
++  it('publishes virtual sections in order and removes them on disposal', () => {
++    const b = bench()
++    const changes: (readonly WorkspaceSection[])[] = []
++    const stop = b.uiWorkspace.sections.subscribe(() => { changes.push(b.uiWorkspace.sections.getSnapshot()) })
++    const make = (id: string, order?: number): WorkspaceSection => ({
++      id,
++      label: id,
++      ...(order === undefined ? {} : { order }),
++      select: () => [],
++    })
++    const disposeEarly = b.uiWorkspace.registerSection(make('early', -5))
++    const disposeLate = b.uiWorkspace.registerSection(make('late', 10))
++    const disposeTie = b.uiWorkspace.registerSection(make('tie'))
++    expect(b.uiWorkspace.sections.getSnapshot().map(section => section.id)).toEqual(['early', 'tie', 'late'])
++    expect(() => b.uiWorkspace.registerSection(make('early'))).toThrow(/already registered/)
++    disposeTie()
++    disposeTie()
++    expect(b.uiWorkspace.sections.getSnapshot().map(section => section.id)).toEqual(['early', 'late'])
++    disposeLate()
++    disposeEarly()
++    expect(b.uiWorkspace.sections.getSnapshot()).toEqual([])
++    expect(changes.length).toBeGreaterThan(0)
++    stop()
++  })
+ })
