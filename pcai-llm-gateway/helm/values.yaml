@@ -39,7 +39,7 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.9.0
+  tag: v4.10.0
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -250,6 +250,21 @@ settings:
     # (measured 2026-12-02: four wasted steps in one turn). false = byte-for-byte
     # the pre-change prompt.
     surfaceHint: true
+    # Frozen relay prompt prefix (2026-12-17). The gateway-authored prefix -
+    # agent prompt + recalled-playbook block + relay surface hint - plus the
+    # offered gateway tool set is rendered ONCE on a conversation's first turn
+    # and reused byte-for-byte for every later turn (Postgres prefix_freezes,
+    # key+thread; the first turn wins). WHY: the upstream prefix cache matches
+    # from token 0, so one changed byte before the conversation tail
+    # re-prefills the entire 100k-400k-token history; re-rendered evidence
+    # counters, a changing hint or a mid-conversation promotion were all
+    # per-turn prefix mutators. Discoveries made mid-conversation still
+    # dispatch (the ACL gate reads grants, not the offer) and are remembered
+    # for the NEXT conversation. enabled=false restores per-request rendering;
+    # ttlS reclaims idle rows (0 = never prune).
+    prefixFreeze:
+      enabled: true
+      ttlS: 604800
     grantMode: explicit
     # Cap on the `search` action of the pcai_tools discovery tool (BM25 over the
     # in-memory catalogue). Discovery, not enforcement: the default is a sane
@@ -531,7 +546,24 @@ settings:
       tool: "record_playbook_outcome"  # mm-rag tool that increments the playbook counters
       timeoutMs: 3000        # per scoring MCP session; past it the score is skipped (fail open)
       maxIds: 3              # cap on ids scored per turn (the rendered block can carry more)
+      # Require tool evidence before a clean turn counts as SUCCESS (2026-12-18): a
+      # final-answer-only terminal request is clean with tool_calls=0 and proves
+      # nothing about an injected procedure, so it is skipped (not scored). false
+      # restores the old clean -> success rule exactly.
+      requireToolEvidence: true
       dedupeTtlS: 3600       # in-process dedupe window; approximate across replicas
+
+    # Playbook evidence TAIL updates for frozen relay prefixes (2026-12-18). The
+    # frozen prefix keeps the recalled block at its first-turn counters
+    # (re-rendering it would invalidate the upstream prefix cache). When the
+    # evidence loop records an outcome for a frozen block, the outcome is queued
+    # (playbook_evidence_updates) and the conversation's NEXT turn delivers it as
+    # a compact trailing user-role note AFTER the conversation - cache intact,
+    # fresh evidence still reaches the model. true = queue + deliver; false = the
+    # snapshot-only behaviour (the block keeps its first-turn counters and the
+    # store still updates for future recalls).
+    playbookTailUpdates:
+      enabled: true
 
   # --- Off-peak billing ----------------------------------------------------
   # Needs a registered Prometheus MCP server: GPU util under enterPct scales budget

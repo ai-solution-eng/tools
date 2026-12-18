@@ -44,7 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config import settings
 from ..core import agents as agents_mod
-from ..core import console_cache, costs, mcp_weights, registry, secretbox, teams, url_guard
+from ..core import console_cache, costs, mcp_weights, registry, secretbox, teams, tool_pin, url_guard
 from ..core import guardrails as _guardrails_mod
 from ..core import metrics as _metrics
 from ..core.audit import audit_action, stable_actor_label
@@ -251,7 +251,7 @@ AUDIT_ACTIONS_DOC = (
     "model.upsert model.delete model.fallbacks.set "
     "model_group.create model_group.update model_group.delete "
     "mcp.server.upsert mcp.server.patch mcp.acl.set mcp.acl.server.set mcp.acl.copy "
-    "mcp.creds.set mcp.creds.delete mcp.invoke "
+    "mcp.creds.set mcp.creds.delete mcp.invoke tool_pin.clear "
     "profile.upsert profile.delete profile.limits.propagate profile.grants.propagate "
     "user.profile.set tenant.create tenant.sso_default_profile.set tenant.sso_users.bind "
     "user.create agent.upsert agent.delete "
@@ -930,6 +930,8 @@ async def admin_index(_: AdminDep) -> dict[str, Any]:
             "GET    /admin/mcp-servers",
             "PATCH  /admin/mcp-servers/{name}",
             "GET    /admin/mcp-servers/{name}/tools",
+            "GET    /admin/tool-pins",
+            "POST   /admin/tool-pins/clear",
             "POST   /admin/costs",
             "GET    /admin/costs",
             "DELETE /admin/costs/{model_name}",
@@ -4378,6 +4380,403 @@ async def invoke_server_tool(
         "admitted": target.get("tool_policy") == "all" or tool in (target.get("allowed_tools") or []),
         "content": [block.model_dump(mode="json", exclude_none=True) for block in result.content],
         "structured": structured,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool-definition pins (operator re-approval from the console)
+# ---------------------------------------------------------------------------
+# WHY (2026-12-18): tool_pin_mode=block is durable by design, and so is the
+# trap: a server that legitimately ships a new description keeps its tool
+# withheld until an operator re-approves it. The CLI (scripts/tool_pin_admin.py)
+# is not in the gateway image and needs a Postgres DSN, so it is the wrong
+# lever for "the console says 12 tools are withheld". These routes are that
+# lever from the admin panel: LIST what is pinned (durable rows merged with the
+# live in-process store, optionally checked against the live tool listings),
+# and RE-APPROVE one pin or all of them.
+#
+# RE-APPROVAL SEMANTICS: clear = delete the durable row AND forget the
+# in-memory pin. The next observation of the tool is FIRST_SEEN and records the
+# definition being served as the new approval. Nothing here ever re-approves a
+# definition on its own: only an authenticated operator action removes the pin.
+# Sibling replicas still hold the retired digest in memory; core.tool_pin's
+# refusal-path re-read (PinStore._refresh_approvals) drops it on their next
+# changed-definition observation, so no restart is required.
+#
+# The store is the relay's process-wide singleton (core.toolrelay._PIN_STORE),
+# the same one routes_mcp pins with; importing it lazily here avoids an
+# import-cycle and keeps one source of truth.
+
+
+class ToolPinClearBody(BaseModel):
+    """The two shapes one clear can take (mirrors the CLI's target rules)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: str | None = None
+    tool: str | None = None
+    all: bool = False
+    confirm: bool = False
+
+
+def _iso_ts(value: Any) -> str | None:
+    """A TIMESTAMPTZ as a readable ISO-8601 string (None when null)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        try:
+            return value.isoformat(timespec="seconds")
+        except (ValueError, OverflowError):  # pragma: no cover - a hostile datetime
+            return str(value)
+    return str(value)
+
+
+def _tool_pin_state(*, in_db: bool, in_memory: bool, db_fp: str | None, mem_fp: str | None) -> str:
+    """One pin's cross-source state label (pure; see list_tool_pins)."""
+    if in_db and in_memory:
+        return "synced" if db_fp == mem_fp else "diverged"
+    return "db_only" if in_db else "memory_only"
+
+
+def _pin_clear_target(body: ToolPinClearBody) -> tuple[bool, str, str]:
+    """Validate a clear ask: (all, server, tool), or 400.
+
+    Names are matched EXACTLY as pinned (only empty/whitespace-only is refused):
+    a server or tool name may legitimately carry surrounding padding, and
+    stripping before the DELETE would make that pin impossible to clear from the
+    console. There is deliberately NO length cap either: the table stores
+    whatever the server declared (tool names are not bounded by the gateway's
+    schema; server rows have a 200-char create cap but legacy rows may predate
+    it), so the clear must be able to address every pinned key. NUL is refused
+    because PostgreSQL text cannot contain it, so it can never be a pinned name.
+    """
+    server = body.server or ""
+    tool = body.tool or ""
+    if body.all:
+        if body.server is not None or body.tool is not None:
+            raise HTTPException(400, "all clears every pin; do not also pass server/tool")
+        if not body.confirm:
+            raise HTTPException(
+                400,
+                "all deletes EVERY tool-definition pin, so the whole fleet re-approves on its "
+                "next observation; pass confirm=true if that is what you mean",
+            )
+        return True, "", ""
+    if not server.strip() or not tool.strip():
+        raise HTTPException(
+            400,
+            "clear needs a target: server + tool for one pin, or all=true with confirm=true for every pin",
+        )
+    if "\x00" in server or "\x00" in tool:
+        raise HTTPException(400, "server and tool names cannot contain NUL characters")
+    return False, server, tool
+
+
+# Overall budget for the optional live-definition check (GET ?check_live=1).
+# Per-server: 10 s fetch (metadata bound); at most 6 servers in flight; the
+# whole fan-out is capped at 45 s so the console's 60 s request budget holds.
+_CHECK_LIVE_TIMEOUT_S = 10.0
+_CHECK_LIVE_CONCURRENCY = 6
+_CHECK_LIVE_DEADLINE_S = 45.0
+
+
+async def _live_pin_fingerprints(
+    servers: set[str],
+) -> dict[str, tuple[dict[str, str] | None, str | None, str | None]]:
+    """Live tool definitions for the servers that have pins: server -> (fps, state, error).
+
+    fps maps tool -> current fingerprint; state is None when fps is present, else
+    "unregistered" or "unavailable". One bounded list_tools per server (10 s
+    per-server timeout, at most 6 in flight, 45 s overall deadline); a dead or
+    slow server never breaks the pin list -- it reads unavailable and the rest
+    of the servers still report. The overall deadline keeps the call inside the
+    console's 60 s request budget even with more pinned servers than one wave.
+    """
+    from .routes_mcp import _fetch_tools, build_mcp_headers
+
+    out: dict[str, tuple[dict[str, str] | None, str | None, str | None]] = {}
+    if not servers:
+        return out
+    await registry.ensure_fresh()
+    registered = {sv["name"]: sv for sv in await registry.mcp_servers()}
+    sem = asyncio.Semaphore(_CHECK_LIVE_CONCURRENCY)
+
+    async def one(name: str) -> tuple[str, dict[str, str] | None, str | None, str | None]:
+        target = registered.get(name)
+        if target is None:
+            return name, None, "unregistered", None
+        try:
+            async with sem:
+                tools = await _fetch_tools(
+                    target["url"],
+                    build_mcp_headers(
+                        target.get("headers", {}),
+                        target.get("auth_secret"),
+                        target.get("auth_token_enc"),
+                    ),
+                    timeout_s=_CHECK_LIVE_TIMEOUT_S,
+                )
+        except Exception as exc:
+            return name, None, "unavailable", f"list_tools failed: {type(exc).__name__}"
+        fps: dict[str, str] = {}
+        for entry in tools:
+            tool_name = str(entry.get("tool") or "")
+            if not tool_name:
+                continue
+            fps[tool_name] = tool_pin.fingerprint(
+                tool_name, entry.get("description"), entry.get("inputSchema"), entry.get("annotations")
+            )
+        return name, fps, None, None
+
+    tasks = {asyncio.create_task(one(name)): name for name in sorted(servers)}
+    done, pending = await asyncio.wait(tasks, timeout=_CHECK_LIVE_DEADLINE_S)
+    for task in pending:
+        task.cancel()
+    if pending:
+        # Let cancellation unwind before returning; cancelled fetches never
+        # publish anything (and their results are discarded here).
+        await asyncio.gather(*pending, return_exceptions=True)
+    for task in done:
+        try:
+            name, fps, state, error = task.result()
+        except Exception:
+            out[tasks[task]] = (None, "unavailable", "live check failed")
+            continue
+        out[name] = (fps, state, error)
+    for task in pending:
+        out[tasks[task]] = (None, "unavailable", "live check deadline exceeded")
+    return out
+
+
+@router.get("/tool-pins")
+async def list_tool_pins(_: AdminDep, check_live: bool = False) -> dict[str, Any]:
+    """List tool-definition pins: durable rows merged with this process's live store.
+
+    Read-only. check_live=1 additionally fetches each pinned server's live tool
+    listing and reports whether the currently served definition matches the
+    approved digest (current_state: match | changed | vanished | unavailable |
+    unregistered). One dead MCP server never fails the list.
+
+    state per pin: synced | memory_only | db_only | diverged. durable /
+    persistence_ok expose whether the store is DB-backed / degraded. A DB read
+    fault is reported as db_ok=false plus db_error instead of hiding whatever
+    the live store still holds.
+    """
+    from ..core import toolrelay
+
+    store = toolrelay._PIN_STORE
+    mode = tool_pin.resolve_mode(getattr(settings, "tool_pin_mode", tool_pin.DEFAULT_MODE))
+    ttl_s = float(getattr(settings, "tool_pin_ttl_s", 0.0) or 0.0)
+    store.ttl_s = ttl_s
+
+    db_rows: list[Any] = []
+    db_ok = True
+    db_error: str | None = None
+    try:
+        db_rows = await db.fetch(tool_pin._LIST_SQL)
+    except asyncpg.UndefinedTableError:
+        db_ok = False
+        db_error = "the tool_pins table does not exist (this database never created the schema)"
+    except Exception as exc:
+        db_ok = False
+        db_error = f"the database rejected the listing query: {exc}"
+
+    memory = store.live_pins()
+    rows_by_key = {(str(row["server"]), str(row["tool"])): row for row in db_rows}
+    keys = sorted(set(rows_by_key) | set(memory))
+    live: dict[str, tuple[dict[str, str] | None, str | None, str | None]] = {}
+    if check_live:
+        try:
+            live = await _live_pin_fingerprints({server for server, _ in keys})
+        except Exception:
+            # A registry/refresh fault must not take the list down; every
+            # pinned server simply reads as unavailable below.
+            log.warning("tool pins: live definition check failed", exc_info=True)
+            live = {}
+
+    pins: list[dict[str, Any]] = []
+    for server, tool in keys:
+        row = rows_by_key.get((server, tool))
+        db_fp = str(row["fingerprint"]) if row is not None else None
+        mem_fp = memory.get((server, tool))
+        approved = db_fp if db_fp is not None else (mem_fp or "")
+        item: dict[str, Any] = {
+            "server": server,
+            "tool": tool,
+            "approved_fingerprint": approved,
+            "first_seen": _iso_ts(row["first_seen"]) if row is not None else None,
+            "last_seen": _iso_ts(row["last_seen"]) if row is not None else None,
+            "in_db": row is not None,
+            "db_fingerprint": db_fp,
+            "in_memory": mem_fp is not None,
+            "memory_fingerprint": mem_fp,
+            "state": _tool_pin_state(
+                in_db=row is not None,
+                in_memory=mem_fp is not None,
+                db_fp=db_fp,
+                mem_fp=mem_fp,
+            ),
+            "current_fingerprint": None,
+            "current_state": None,
+            "current_error": None,
+        }
+        if check_live:
+            fps, state, error = live.get(server, (None, "unavailable", "live check did not run"))
+            if state is not None:
+                item["current_state"] = state
+                item["current_error"] = error
+            elif fps is None:
+                item["current_state"] = "unavailable"
+            elif tool not in fps:
+                item["current_state"] = "vanished"
+            else:
+                current_fp = fps[tool]
+                item["current_fingerprint"] = current_fp
+                item["current_state"] = "match" if current_fp == approved else "changed"
+        pins.append(item)
+
+    return {
+        "mode": mode,
+        "ttl_s": ttl_s,
+        "count": len(pins),
+        "pins": pins,
+        "durable": store.durable,
+        "persistence_ok": store.persistence_ok,
+        "db_ok": db_ok,
+        "db_error": db_error,
+    }
+
+
+def _tool_pin_caches_clear() -> None:
+    """Drop this replica's cached upstream listings after a pin clear.
+
+    WHY: clear forgets the in-memory pin. If this replica's TTL catalog cache
+    still holds the OLD definition, the very next offer can re-record the old
+    digest as FIRST_SEEN, and the fresh (changed) definition is then CHANGED and
+    withheld again -- the operator would have to clear twice. Dropping the
+    caches makes the next observation read the definition actually served.
+    Sibling replicas keep their in-memory pin until their own CHANGED refusal
+    triggers the DB re-read, where a stale cached OLD definition is a MATCH (not
+    a re-pin); invalidation is only needed on the replica whose memory was
+    cleared. Best-effort: a cache fault must never fail the clear.
+    """
+    try:
+        from .routes_proxy import catalog_cache_clear
+
+        catalog_cache_clear()
+    except Exception:
+        log.debug("tool pins: relay catalog cache clear failed", exc_info=True)
+    try:
+        from .routes_mcp import listing_cache_clear
+
+        listing_cache_clear()
+    except Exception:
+        log.debug("tool pins: /mcp listing cache clear failed", exc_info=True)
+
+
+@router.post("/tool-pins/clear")
+async def clear_tool_pins(body: ToolPinClearBody, request: Request, _: AdminDep) -> dict[str, Any]:
+    """Re-approve one tool definition (or every pin) by clearing its durable pin.
+
+    Deletes the tool_pins row(s) on the gateway's own pool, then forgets the
+    matching key(s) in the live store. The next observation of each cleared
+    tool is FIRST_SEEN, so the definition being served is recorded as the new
+    approval; sibling replicas drop the retired digest on their next
+    changed-definition observation via the store's refusal-path re-read. No
+    restart. all=true requires confirm=true (the CLI's --all --yes).
+
+    An absent pin is not an error (cleared=false): re-approving something
+    already cleared is idempotent. A DB fault (other than a missing table) is
+    a 503 and the live store is NOT touched, so memory and durable state cannot
+    disagree in the failure direction.
+    """
+    from ..core import toolrelay
+
+    all_pins, server, tool = _pin_clear_target(body)
+    target = "all" if all_pins else f"{server}__{tool}"
+    store = toolrelay._PIN_STORE
+    mode = tool_pin.resolve_mode(getattr(settings, "tool_pin_mode", tool_pin.DEFAULT_MODE))
+
+    db_error: str | None = None
+    db_rows_deleted = 0
+    try:
+        if all_pins:
+            tag = await db.execute(tool_pin._CLEAR_SQL)
+        else:
+            tag = await db.execute(tool_pin._DELETE_ONE_SQL, server, tool)
+        db_rows_deleted = tool_pin.rows_affected(tag)
+    except asyncpg.UndefinedTableError:
+        db_error = "the tool_pins table does not exist; only in-memory pins were cleared"
+    except Exception as exc:
+        # A failed durable delete is an operator-visible outcome too: leave a
+        # trail row BEFORE returning 503 (memory was not touched, so nothing
+        # half-cleared). The exception detail is redacted/bounded at the writer.
+        fail_detail = f"the database rejected the clear: {exc}"
+        await _audit(
+            request,
+            action="tool_pin.clear",
+            resource_type="tool_pin",
+            resource_id=target,
+            details={
+                "server": server or None,
+                "tool": tool or None,
+                "all": all_pins,
+                "mode": mode,
+                "ok": False,
+                "db_rows_deleted": 0,
+                "memory_removed": 0,
+                "db_error": fail_detail,
+            },
+        )
+        raise HTTPException(503, fail_detail) from None
+
+    if all_pins:
+        memory_removed = store.forget_all()
+    else:
+        memory_removed = 1 if store.forget(server, tool) else 0
+    cleared = bool(db_rows_deleted or memory_removed)
+    if cleared:
+        # The serving replica's memory is now empty for the cleared key(s): drop
+        # its cached listings so the next observation cannot re-pin a stale OLD
+        # definition as FIRST_SEEN (which would leave the fresh definition CHANGED).
+        _tool_pin_caches_clear()
+
+    await _audit(
+        request,
+        action="tool_pin.clear",
+        resource_type="tool_pin",
+        resource_id=target,
+        details={
+            "server": server or None,
+            "tool": tool or None,
+            "all": all_pins,
+            "mode": mode,
+            "ok": True,
+            "db_rows_deleted": db_rows_deleted,
+            "memory_removed": memory_removed,
+            "db_error": db_error,
+        },
+    )
+
+    if cleared:
+        note = (
+            f"cleared {db_rows_deleted} durable pin(s) and {memory_removed} in-memory pin(s) "
+            f"for {target}; the next observation records the served definition as approved "
+            "(no restart needed on current builds; restart an older replica that lacks the "
+            "refusal-path re-read)"
+        )
+    elif all_pins:
+        note = "no pins recorded: nothing was deleted"
+    else:
+        note = f"no pin matched {target}: nothing was deleted; its next observation is already FIRST_SEEN"
+    return {
+        "ok": True,
+        "cleared": cleared,
+        "target": target,
+        "db_rows_deleted": db_rows_deleted,
+        "memory_removed": memory_removed,
+        "db_error": db_error,
+        "note": note,
     }
 
 

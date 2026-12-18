@@ -62,32 +62,44 @@ long doc (§2 master table, §6, §8). ✔ ships · ◐ partial/config-dependent
 
 The current [`architecture.dot`](images/architecture.dot) (rendered as
 [`architecture.png`](images/architecture.png)) shows one request path from the harness
-through the gateway, with the two ways a model gets picked — each maps to the
+through the gateway, with the ways a model gets picked — the routing plane (blue),
+the fallback cascade (green), and the demand-aware head (orange) — each maps to the
 rows above:
 
 - **Blue — routing (row 4).** The gateway asks **d3-turbo** (vLLM-SR System One,
-  `decision_mode: shadow | active`), which picks exactly ONE model: DeepSeek for
-  hard code, Inkling for review / lowest hallucination, a Qwen for lighter
-  work. It sees a SUMMARY of the request — estimated tokens, message/tool
-  counts, per-candidate cost and live GPU load — never the message content, and
-  a confidence under 0.60 leaves the heuristics standing rather than downgrading
-  on a guess ([FEATURES.md § Routing](FEATURES.md#routing)).
+  `decision_mode: shadow | active`), which picks exactly ONE model: DeepSeek
+  V4.1 for hard code / builder work, Inkling-2-Small for review / accuracy, and
+  Qwen3.8-27B for lighter, cheaper work. It sees a SUMMARY of the request —
+  estimated tokens, message/tool counts, per-candidate cost and live GPU load —
+  never the message content, and a confidence under 0.60 leaves the heuristics
+  standing rather than downgrading on a guess
+  ([FEATURES.md § Routing](FEATURES.md#routing)). The blue plane also holds the
+  deterministic complexity router (`routing` / `routing__X`) and load-balanced
+  **model groups**; every blue path into the gate means "one model chosen"
+  ([FEATURES.md § Model groups](FEATURES.md#model-groups)).
 - **Green — fallback (row 5).** With no routing decision the gateway walks the
-  cascade **DeepSeek → Inkling → Qwen**, promoting on budget exhaustion or a dead /
-  5xx primary. Every hop is re-gated at walk time — registered, inside the key's
+  cascade **DeepSeek V4.1 → Inkling-2-Small → Qwen3.8-27B** (the green arrows in
+  the model panel), promoting on budget exhaustion or a dead / 5xx primary.
+  Every hop is re-gated at walk time — registered, inside the key's
   `allowed_models`, a healthy chat pool, fresh budget headroom — so failover can
   never become a budget bypass, and each attempt settles under the model that
   actually served ([FEATURES.md § Routing](FEATURES.md#routing)).
 - **Orange — the demand-aware path (row 6, opt-in).** The load-aware head picks
   the cascade's ENTRY point once per conversation from the per-model off-peak
   state and stays sticky for the thread; the *same* evaluator that picks the
-  head sets the billing fraction, so the prompt and the price cannot disagree
+  head also switches the off-peak discount the billing fraction applies, so the
+  head pick and the price cannot disagree (the decision prompt's live GPU-load
+  injection reads the same evaluator)
   ([FEATURES.md § Routing](FEATURES.md#routing), [FEATURES.md § Off-peak billing](FEATURES.md#off-peak-billing)).
-- **The MCP fleet panel (bottom) — rows 2-3.** Broken out by task group — data
-  handling, visualization, research (searxng web search + page fetch), cluster
-  admin, and **workbench** (scratch write + execution env) — every server is reached only through the gateway's in-cluster
-  relay (③ tool call, ④ result back to the model), gated per tool by the key's
-  default-DENY ACLs ([FEATURES.md § MCP federation](FEATURES.md#mcp-federation)).
+- **The MCP fleet panel (bottom) — rows 2-3.** Broken out by task group —
+  **data** (memory, knowledge, SQL), **viz** (charting), **research** (searxng
+  web search + page fetch), **cluster ops** (read-only + gated deploy), and
+  **workbench** (scratch write + execution env) — client tool calls reach every
+  server only through the gateway's in-cluster relay (③ tool call, ④ result back
+  to the model), gated per tool by the key's default-DENY ACLs
+  ([FEATURES.md § MCP federation](FEATURES.md#mcp-federation)). The memory
+  pipeline's own `add_memory` write reaches mm-rag in-cluster as well (the teal
+  branch into the data group), because it is not a client tool call.
 
 ## Where LiteLLM / Bifrost are genuinely better
 
@@ -155,10 +167,11 @@ private model+tool fleet safely *shareable* (long doc §7).
   [MEMORY.md](MEMORY.md) · [DEPLOYMENT.md](DEPLOYMENT.md) · [Audits/](Audits/) (the
   self-audit trail row 11 above references; the v1.5.1 pair is archived under
   [history/audits-2026-09/](history/audits-2026-09/)).
-- Diagrams: [architecture](images/architecture.svg) · [memory progression](images/memory-progression.svg) · [tenancy](images/tenancy.svg) — each with its `.dot` source beside it; re-render with
-  `dot -Tpng -Gdpi=150 documentation/images/<name>.dot -o documentation/images/<name>.png`.
-- Version note: the long doc documents gateway v2.3.1; this repo is at 4.2.1
-  (`helm/Chart.yaml`). The structural rows above (ledger budgets, per-tool
+- Diagrams: [architecture](images/architecture.svg) · [memory progression](images/memory-progression.svg) · [tenancy](images/tenancy.svg) — each with its `.dot` source beside it; re-render BOTH formats from the repo root:
+  `dot -Tpng -Gdpi=150 documentation/images/<name>.dot -o documentation/images/<name>.png` and
+  `dot -Tsvg documentation/images/<name>.dot -o documentation/images/<name>.svg`.
+- Version note: the long doc documents gateway v2.3.1; this repo is at 4.9.2
+  (`helm/Chart.yaml`, `pyproject.toml`). The structural rows above (ledger budgets, per-tool
   ACLs, relay, SSO self-mint, distiller) are design properties, not release
   snapshots; competitor claims were verified against September 2026 public
   documentation as recorded in the long doc — re-verify there before quoting

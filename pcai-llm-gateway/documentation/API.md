@@ -900,7 +900,41 @@ All routes AdminDep-gated.
 | PATCH | `/admin/mcp-servers/{name}` | any of `{enabled, tool_policy, allowed_tools, priority}` — omitted fields PRESERVE the current value (`enabled` so a policy-only edit must not resurrect a killed server; `priority` so an inline edit cannot silently reset it — an explicit 0 is honored) | updated row |
 | GET | `/admin/mcp-servers/{name}/tools` | — | `{server, policy, allowed_tools, tools: [{..., allowed}]}` — LIVE `list_tools` (full admin view, 15 s bound); also the MCP "test" button |
 | POST | `/admin/mcp-servers/{name}/tools/{tool}/invoke` | `{arguments?: object}` (default `{}`; a non-object is a 422) — the console's MCP **inspector** executes ONE tool with operator-supplied arguments and returns the raw result. Admin-only and audited (`mcp.invoke`, arguments truncated to 2000 chars). Deliberately NO key-grant check and NO injection screening: the caller is the operator, and the result goes to a browser that escapes it, never back into a model (screening would corrupt the bytes being debugged). The tool must be in the server's LIVE catalog (404 otherwise), so the endpoint cannot fire arbitrary names at an upstream. Bounded at 120 s — interactive, well under the 600 s model-paced upstream timeout. | `{ok, is_error, server, tool, elapsed_ms, admitted, content: [<MCP content blocks>], structured}` — an upstream tool ERROR is a **200 with `ok:false`** (the tool ran and refused; that is an answer, not a transport fault). `admitted` is false when the server's allowlist does not include the tool — the call still runs, because an inspector must be able to test a tool BEFORE admitting it. |
+| GET | `/admin/tool-pins` | `?check_live=0\|1` (default 0) — the read side of `block`-mode pinning. Returns the UNION of durable `tool_pins` rows and the live in-process pin store, sorted by server, tool; `state` says whether the two agree: `synced` (both, same digest) \| `memory_only` (no durable row) \| `db_only` (durable row, not in this process) \| `diverged` (both, different digests; `approved_fingerprint` prefers the DB). With `check_live=1`, each pinned server's LIVE `list_tools` is fetched (10 s per-server timeout, at most 6 in flight, 45 s overall deadline; servers unfinished at the deadline read `unavailable`) and each pinned tool is fingerprinted: `current_state` is `match` (served == approved) \| `changed` (served != approved) \| `vanished` (server answered, tool absent) \| `unavailable` (listing failed; `current_error` set) \| `unregistered` (server not in the enabled registry). One unreachable server never 500s the list; a DB read failure reports `db_ok:false` + `db_error` and still lists any memory pins (a missing `tool_pins` table is a `db_ok:false` case). No DB writes or audit rows on GET (it may sync the store's `ttl_s` and trigger its one-time pin load) | `{mode, ttl_s, count, pins: [{server, tool, approved_fingerprint, first_seen, last_seen, in_db, db_fingerprint, in_memory, memory_fingerprint, state, current_fingerprint, current_state, current_error}], durable, persistence_ok, db_ok, db_error}` — `first_seen`/`last_seen` are ISO-8601 or null (DB row only); `current_fingerprint`/`current_state` are populated only with `check_live=1` |
+| POST | `/admin/tool-pins/clear` | body (`extra=forbid`) either `{server, tool}` or `{all: true, confirm: true}` — the operator re-approval lever. 400 on: neither target nor all; a half target; `all` combined with `server`/`tool`; `all` without `confirm: true`; empty/whitespace-only target; NUL in a name. Names are matched EXACTLY as pinned (padding included; no length cap). Deletes the durable row(s) FIRST on the gateway's pool, then forgets the same key(s) in the live store (`PinStore.forget` / `forget_all`); a DB delete fault other than a missing table is a **503** with memory untouched (an audit row with `ok:false` and `db_error` is written before the 503), while a missing `tool_pins` table counts as 0 rows deleted, sets `db_error`, and still clears memory. Audit AFTER the writes (or before the 503 on a DB delete fault): action `tool_pin.clear`, resource_type `tool_pin`, resource_id `<server>__<tool>` or `all`, details `{server, tool, all, mode, ok, db_rows_deleted, memory_removed, db_error}`. A successful clear also drops the serving replica's relay and `/mcp` listing caches. Nothing matched is 200 with `cleared:false` (idempotent, not 404) | `{ok: true, cleared: bool, target: "<server>__<tool>\|all", db_rows_deleted: int, memory_removed: int, note: str, db_error: str or null}` — `cleared` = `db_rows_deleted > 0 or memory_removed > 0` |
 | POST | `/admin/registry/refresh` | — | `{models, mcp_servers}` — resync caches after out-of-band changes (breaker state survives) |
+
+**Tool-definition pin re-approval (2026-12-18).** `GET /admin/tool-pins` is
+the read side of `block`-mode pinning; `POST /admin/tool-pins/clear` is the
+operator lever (the admin console's MCP servers → Tool-definition pins card
+drives both). Clearing a pin means "the next observation is a first
+observation": the definition being served is recorded as FIRST_SEEN and becomes
+the approved digest. There is NO automatic re-approval — the server cannot
+approve its own rewrite; only an operator clear (via the console, the CLI, or a
+durable row an operator deleted/changed) turns a changed definition into an
+approval. **No restart is needed on builds with this change; the deployed v4.9.2
+predates it and needs a restart, as does a boot-degraded replica. The clear
+converges across replicas:** before any pin refusal — and before trusting a
+memory miss as FIRST_SEEN — each replica re-reads the durable approval record
+through a rate-limited full reconcile (`REFRESH_MIN_INTERVAL_S = 2.0`): DB row
+gone → FIRST_SEEN; DB digest equals the served definition → MATCH; DB still
+holds a different digest → refused against the DB digest. A memory miss whose
+row a sibling created after this replica loaded is therefore adopted, not
+overwritten; FIRST_SEEN's write is unconfirmed until it lands (a pending/failed
+save is never a clear); a refresh FAULT — or a COOLDOWN / lock-busy skip — keeps
+CHANGED refusing and records no miss: the miss is offered for that observation
+only, and the next observation past the cooldown retries the read and adopts the
+durable row (OLD → CHANGED) instead of overwriting it; a degraded store keeps
+the current in-memory verdict (fail-safe on the refusal side). Reconcile
+replaces memory pins with DB truth, so a clear-all propagates as well.
+`tool_pin_ttl_s > 0` is an opt-in auto-expiry (an expired pin re-records the
+next observed definition as FIRST_SEEN); G2 keeps it 0. `check_live` is a
+snapshot (fresh listing; the next relay observation may use a listing cached for
+up to ~2 min) — clearing also drops the serving replica's caches. **Frozen relay prefixes:** a
+conversation whose offered-tool array was rendered while a tool was withheld
+keeps that frozen array for the prefix-freeze TTL, so the re-approved tool
+reappears in the offer on a NEW conversation; dispatch by name is gated only by
+the pin and ACL (cleared, so allowed).
 
 ### 4.5 Costs, profiles, usage, traces, off-peak
 

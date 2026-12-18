@@ -1041,6 +1041,84 @@ def _log_request(
     )
 
 
+def _observe_relay_turn(
+    model: str,
+    request_id: str,
+    key_prefix: str,
+    started: float,
+    turn_started: float,
+    telemetry: dict[str, Any],
+    iterations: int,
+    outcome: str,
+) -> None:
+    """Metrics + ONE structured INFO access line for a relay turn (2026-12-17).
+
+    Reads the telemetry_out dict filled by toolrelay.relay_stream:
+    first_call_monotonic, first_token_monotonic, prompt_tokens, cached_tokens,
+    prefix_sha256, prefix_frozen, prefix_outcome, offered_tools_sha256,
+    offered_tool_count. Monotonic clocks are compared with each other; started
+    is the request's monotonic start (the same clock the settle latency uses).
+    This is the read that separates gateway pre-work (pre_upstream_ms),
+    user-visible first-token latency (ttft_ms), turn wall time, and upstream
+    prefix-cache reuse (cache_reuse_pct) - none of which the relay path
+    exposed before. NEVER logs prompt text and never raises: telemetry must
+    never break a turn. The prefix is named only by its sha256.
+    """
+    now = time.monotonic()
+    try:
+        first_call = telemetry.get("first_call_monotonic")
+        first_token = telemetry.get("first_token_monotonic")
+        if isinstance(first_call, (int, float)):
+            _metrics.observe_relay_pre_upstream(model, float(first_call) - started)
+        if isinstance(first_token, (int, float)):
+            _metrics.observe_relay_ttft(model, float(first_token) - started)
+        _metrics.observe_relay_turn(model, now - turn_started)
+        usage_raw = telemetry.get("usage_seen")
+        usage_calls = int(usage_raw) if isinstance(usage_raw, (int, float)) else 0
+        prompt_raw = telemetry.get("prompt_tokens")
+        cached_raw = telemetry.get("cached_tokens")
+        prompt = int(prompt_raw) if usage_calls and isinstance(prompt_raw, (int, float)) else 0
+        cached = int(cached_raw) if usage_calls and isinstance(cached_raw, (int, float)) else 0
+        # No upstream usage reported => the cache-reuse ratio is UNKNOWN, not
+        # zero: skip the observation (a 0 would read as a cache miss) and log
+        # "-" with usage_calls=0 so the gap is explicit, never a false miss.
+        if prompt > 0:
+            _metrics.observe_relay_cache(model, prompt, cached)
+
+        def _ms(key: str) -> int:
+            value = telemetry.get(key)
+            return int((float(value) - started) * 1000) if isinstance(value, (int, float)) else -1
+
+        reuse_pct = round(100.0 * min(cached, prompt) / prompt) if prompt > 0 else -1
+        prefix_sha = str(telemetry.get("prefix_sha256") or "-")
+        offered_sha = str(telemetry.get("offered_tools_sha256") or "-")
+        log.info(
+            "relay turn request_id=%s key_prefix=%s model=%s status=%s iterations=%d"
+            " usage_calls=%d pre_upstream_ms=%d ttft_ms=%d turn_ms=%d"
+            " prompt_tokens=%s cached_tokens=%s cache_reuse_pct=%d prefix_sha=%s"
+            " prefix_frozen=%s prefix_outcome=%s offered_tools=%s offered_sha=%s",
+            request_id,
+            key_prefix,
+            model,
+            outcome,
+            int(iterations or 0),
+            usage_calls,
+            _ms("first_call_monotonic"),
+            _ms("first_token_monotonic"),
+            int((now - turn_started) * 1000),
+            prompt if usage_calls else "-",
+            cached if usage_calls else "-",
+            reuse_pct,
+            prefix_sha[:16],
+            telemetry.get("prefix_frozen", "-"),
+            telemetry.get("prefix_outcome", "-"),
+            telemetry.get("offered_tool_count", "-"),
+            offered_sha[:16],
+        )
+    except Exception:
+        log.debug("relay telemetry failed (request_id=%s)", request_id, exc_info=True)
+
+
 def _is_2xx(status_code: int) -> bool:
     return 200 <= status_code < 300
 
@@ -6254,6 +6332,12 @@ async def chat_completions(
             async def relay_gen():
                 iteration_depth = 0  # observed in finally — see below
                 relay_iterations: list[int] = []  # C-8 out-param (see below)
+                # Relay telemetry (2026-12-17): filled by relay_stream, emitted
+                # in the finally below as TTFT / pre-upstream / turn / cache-
+                # reuse metrics plus ONE INFO access line per turn.
+                relay_telemetry: dict[str, Any] = {}
+                relay_turn_started = time.monotonic()
+                relay_turn_outcome = "ok"
                 # Playbook EVIDENCE-loop out-params (2026-12-12), beside the other
                 # out-params above: the memory ids of the playbooks RENDERED into
                 # this request's block (never the parsed candidates — the char cap
@@ -6363,6 +6447,7 @@ async def chat_completions(
                         playbook_ids_out=injected_playbooks,
                         thread_id_out=relay_thread,
                         handback_out=handback_seen,
+                        telemetry_out=relay_telemetry,
                     ):
                         # C-8 (audit 2026-10-29): the depth now comes from the
                         # relay's own counter (iterations_out, above), so this
@@ -6444,6 +6529,9 @@ async def chat_completions(
                                 client_factory=lambda: _playbook_score_client(key.id if key else None),
                                 request_id=request_id,
                                 thread_id=relay_thread[0] if relay_thread else "",
+                                # scopes the playbook_evidence_updates queue that
+                                # feeds the NEXT turn's tail note (2026-12-18)
+                                key_id=key.id if key else None,
                             )
                         except Exception:
                             log.warning(
@@ -6461,6 +6549,9 @@ async def chat_completions(
                             "playbook scoring skipped (request_id=%s): no verdicts / no traced steps",
                             request_id,
                         )
+                except BaseException:
+                    relay_turn_outcome = "error"
+                    raise
                 finally:
                     # Every exit path (done, guard, disconnect) observes the
                     # depth reached; histogram in [0..max_iterations]. The
@@ -6469,6 +6560,19 @@ async def chat_completions(
                     if relay_iterations:
                         iteration_depth = relay_iterations[0]
                     _metrics.observe_relay_iterations(model, iteration_depth)
+                    # Telemetry runs on every exit path too: a client disconnect
+                    # still measured a TTFT and a turn duration, and a turn that
+                    # never got a first token is itself the signal (ttft_ms=-1).
+                    _observe_relay_turn(
+                        model,
+                        request_id,
+                        key.key_prefix,
+                        started,
+                        relay_turn_started,
+                        relay_telemetry,
+                        iteration_depth,
+                        "handback" if handback_seen else relay_turn_outcome,
+                    )
                     if compress_stats:
                         # Honest accounting: only entries that actually
                         # REWROTE the text count as savings. A store failure

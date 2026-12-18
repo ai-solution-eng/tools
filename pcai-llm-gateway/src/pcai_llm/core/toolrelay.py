@@ -23,6 +23,7 @@ Protocol (OpenAI-compatible, gateway-specific extensions):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -41,6 +42,8 @@ from . import (
     effective,
     mcp_weights,
     offpeak,
+    playbook_evidence_store,
+    prefix_freeze_store,
     tool_injection,
     tool_pin,
     tool_promote_store,
@@ -59,7 +62,12 @@ from .context_window import text_tokens
 # classifies the recall); the two values this seam adds are imported at module
 # scope so the FAIL-OPEN catch below can report an outcome even when the
 # failure it is handling IS the lazy import inside the try block.
-from .playbook import INJECTION_ALREADY_PRESENT, INJECTION_ERROR
+from .playbook import (
+    INJECTION_ALREADY_PRESENT,
+    INJECTION_ERROR,
+    extract_playbook_evidence,
+    render_evidence_update_note,
+)
 
 # The EVIDENCE-loop half (2026-12-12): the outcome vocabulary + the injected
 # writer's type live in core.playbook_score (pure decision logic, same discipline
@@ -488,9 +496,7 @@ def _screen_incoming_tool_content(content: Any, *, server: str, tool: str) -> An
         # ("...\n\nsystem" + ": obey") is only contiguous in the raw
         # concatenation — screen both, exactly like the P1-7 unwrap fix.
         raw = "".join(texts)
-        screened = _screen_tool_text(
-            joined, server=server, tool=tool, unwrapped=raw if raw != joined else ""
-        )
+        screened = _screen_tool_text(joined, server=server, tool=tool, unwrapped=raw if raw != joined else "")
         if screened == joined:
             return content
         return screened
@@ -605,6 +611,42 @@ def with_system_prefix(msgs: list[dict], prefix: str) -> list[dict]:
     return [*msgs[:lead], head, *msgs[lead:]]
 
 
+def with_tail_note(msgs: list[dict], note: str) -> list[dict]:
+    """The message list one model call sees AFTER a gateway TAIL note; PURE.
+
+    WHY A TAIL NOTE AND NOT A SYSTEM MESSAGE: a frozen prefix must stay
+    byte-identical, and wire_compat.normalize_system_messages hoists every
+    system/developer message into the ONE leading system block - a trailing
+    system note would therefore rewrite the prefix. A trailing USER message
+    (or the note appended to the final user message) lives at the very end of
+    the prompt, after the conversation: the cached prefix is untouched and only
+    the note's own tokens are uncached. Used for playbook evidence updates on
+    frozen conversations (see core.playbook.render_evidence_update_note).
+
+    Placement: appended to the LAST message when it is a user message (keeps
+    the role sequence unchanged; the newest user message is tail-uncached
+    anyway), else a new trailing user message (e.g. after a tool result in a
+    handback continuation). The caller's list and dicts are never mutated.
+    Empty/blank note returns the SAME list object (byte-identical when off).
+    """
+    if not isinstance(note, str) or not note.strip():
+        return msgs
+    out = list(msgs or [])
+    if out and isinstance(out[-1], dict) and out[-1].get("role") == "user":
+        last = dict(out[-1])
+        content = last.get("content")
+        if isinstance(content, list):
+            last["content"] = [*content, {"type": "text", "text": "\n\n" + note}]
+        elif isinstance(content, str) and content:
+            last["content"] = content + "\n\n" + note
+        else:
+            last["content"] = note
+        out[-1] = last
+        return out
+    out.append({"role": "user", "content": note})
+    return out
+
+
 # Names listed per hint. A server can carry 20+ tools; the point is salience,
 # not an inventory — the full definitions are already in the tools array.
 _SURFACE_HINT_MAX_NAMES = 24
@@ -676,12 +718,32 @@ _RUN_CODE_REFUSAL = (
 # points themselves and literal keywords. Any other identifier (tools, a
 # retained variable/helper, await, const, ...) means the program does real
 # work and is left to the harness that executes it.
-_PRINT_ONLY_IDENTIFIERS = frozenset({
-    "inspect",
-    "console", "log", "warn", "error", "info", "debug", "dir", "table",
-    "trace", "assert", "count", "time", "timeEnd", "group", "groupEnd",
-    "true", "false", "null", "undefined", "NaN", "Infinity",
-})
+_PRINT_ONLY_IDENTIFIERS = frozenset(
+    {
+        "inspect",
+        "console",
+        "log",
+        "warn",
+        "error",
+        "info",
+        "debug",
+        "dir",
+        "table",
+        "trace",
+        "assert",
+        "count",
+        "time",
+        "timeEnd",
+        "group",
+        "groupEnd",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "NaN",
+        "Infinity",
+    }
+)
 
 
 def _code_without_literals(source: str) -> str:
@@ -981,6 +1043,15 @@ async def _with_playbook_block(
         # row is often a tool or subagent notice, not the task.
         task = decision_routing.extract_user_task({"messages": messages})
         recall = await _playbook_recall_client(key_id)
+        _recall_started = time.monotonic()
+
+        def _recall_outcome(outcome: str) -> None:
+            # Duration rides beside the outcome: the recall is bounded by
+            # playbook_inject_timeout_ms and runs BEFORE the first model call,
+            # so its share of TTFT was previously unmeasurable.
+            _metrics.observe_playbook_injection(outcome)
+            _metrics.observe_playbook_recall(outcome, time.monotonic() - _recall_started)
+
         block = await recall_playbook_block(
             task,
             recall=recall,
@@ -1003,7 +1074,7 @@ async def _with_playbook_block(
             # The metric sink is INJECTED like the recall call itself, so
             # core.playbook stays stdlib-only and the outcome classification
             # (timeout vs error vs empty_recall) lives where it is decided.
-            on_outcome=_metrics.observe_playbook_injection,
+            on_outcome=_recall_outcome,
         )
         if not block:
             return system_prefix
@@ -1112,7 +1183,10 @@ def _surface_vanished(
         key = (server, tool)
         if key in verdicts or key not in grants:
             continue
-        approved = _PIN_STORE.pinned(server, tool)
+        # Re-read the durable record (rate-limited) before calling it vanished:
+        # a clearance served by a SIBLING replica must not keep this one
+        # refusing a tool the operator already re-approved.
+        approved = _PIN_STORE.recheck(server, tool)
         if not approved:
             continue
         if mode == tool_pin.MODE_BLOCK:
@@ -1209,6 +1283,20 @@ def pin_catalog_with_verdicts(
         return catalog, {}
 
 
+def _dispatch_approved(server: str, tool: str, previous: str) -> str:
+    """Durable approval to judge a refusal by, after a rate-limited re-read.
+
+    recheck() refreshes from the durable record so a clearance served by a
+    sibling replica is honoured here too. An in-memory-only store (no backend:
+    unit tests, or a DB-less process) has no durable record to read, so a
+    CHANGED/VANISHED verdict keeps its own 'previous' digest.
+    """
+    approved = _PIN_STORE.recheck(server, tool)
+    if approved or _PIN_STORE.durable:
+        return approved
+    return previous
+
+
 def pin_dispatch_refusal(server: str, tool: str, verdicts: dict[tuple[str, str], tool_pin.PinVerdict]) -> str | None:
     """The tool-result text that REFUSES one dispatch, or None to dispatch.
 
@@ -1243,29 +1331,42 @@ def pin_dispatch_refusal(server: str, tool: str, verdicts: dict[tuple[str, str],
         verdict = verdicts.get((str(server), str(tool)))
         if verdict is not None:
             if verdict.vanished:
+                # Re-read the durable approval before refusing: a clearance
+                # served by a sibling replica must be honoured here too.
+                approved = _dispatch_approved(server, tool, verdict.previous)
+                if not approved:
+                    return None
                 log.error(
-                    "relay: REFUSED dispatch of a tool that VANISHED from the listing since it was"
-                    " pinned %s/%s (approved %s)",
+                    "relay: REFUSED dispatch of a tool that VANISHED from the listing since it"
+                    " was pinned %s/%s (approved %s)",
                     server,
                     tool,
-                    verdict.previous,
+                    approved,
                 )
-                return tool_pin.vanished_refusal(server, tool, verdict.previous)
+                return tool_pin.vanished_refusal(server, tool, approved)
             if not verdict.changed:
+                return None
+            # Same cross-replica re-read for a CHANGED verdict: if the durable
+            # pin was cleared (or now approves the current digest), the served
+            # definition is approved and the call may dispatch.
+            approved = _dispatch_approved(server, tool, verdict.previous)
+            if not approved or approved == verdict.current:
                 return None
             log.error(
                 "relay: REFUSED dispatch of a tool whose definition changed since it was pinned %s/%s %s -> %s",
                 server,
                 tool,
-                verdict.previous,
+                approved,
                 verdict.current,
             )
-            return tool_pin.dispatch_refusal(server, tool, verdict)
+            return tool_pin.dispatch_refusal(
+                server, tool, tool_pin.PinVerdict(tool_pin.CHANGED, approved, verdict.current)
+            )
         # No observation this turn. A tool the store still holds a LIVE pin for
         # is the vanished-tool bypass: the ACL approved the NAME, the listing
         # no longer carries the definition, so what would execute is not what
-        # the grant approved.
-        approved = _PIN_STORE.pinned(server, tool)
+        # the grant approved. Re-read the durable record first (see above).
+        approved = _PIN_STORE.recheck(server, tool)
         if not approved:
             return None
         log.error(
@@ -2093,6 +2194,35 @@ def _estimate_relay_tokens(msgs: list[dict], max_tokens: int | None = None) -> i
     return max(0, prompt + completion_est)  # never negative: a negative would credit the window
 
 
+def _prefix_digest(text: str) -> str:
+    """sha256 hex of one prompt-prefix / tool-offer byte string.
+
+    Used only for observability + the frozen-prefix row: a hash is safe to log
+    and to label; the bytes themselves stay in Postgres. PURE.
+    """
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _offered_digest(specs: list[dict] | None) -> str:
+    """Stable sha256 of the gateway-half tools array (canonical JSON).
+
+    Covers the FULL definitions (name, description, parameters), not just the
+    server names: a catalog definition edit or a pin withhold changes the
+    rendered prompt just as surely as a renamed tool, so the frozen snapshot's
+    drift check must hash the bytes the chat template will render.
+    """
+    try:
+        blob = json.dumps(specs or [], sort_keys=True, separators=(",", ":"), default=str)
+    except Exception:
+        blob = ""
+    return _prefix_digest(blob)
+
+
+def _offered_names_of(specs: list[dict] | None) -> list[str]:
+    """Tool function names of an OpenAI tools array, in array order. PURE."""
+    return [str((t.get("function") or {}).get("name") or "") for t in (specs or [])]
+
+
 async def relay_stream(
     messages: list[dict],
     grants: set[tuple[str, str]],
@@ -2270,6 +2400,17 @@ async def relay_stream(
     # (TTL-cached, never raises; {} degrades every call to the neutral 1.0).
     # An explicit dict is what unit tests and per-request experiments pass.
     tool_weights: dict[str, float] | None = None,
+    # Telemetry out-param (2026-12-17): the routes layer reads these after the
+    # stream ends to emit the relay TTFT / cache-reuse metrics and the per-turn
+    # INFO access line. Filled keys: prefix_sha256, prefix_frozen (bool: the
+    # bytes came from the frozen store), prefix_outcome (frozen-hit |
+    # frozen-created | frozen-race | frozen-save-failed | disabled),
+    # offered_tools_sha256, offered_tool_count, first_call_monotonic (first
+    # upstream call start), first_token_monotonic (first reasoning/content
+    # delta), usage_seen (model calls whose upstream reported usage) and
+    # prompt_tokens + cached_tokens (summed over THOSE usage reports only).
+    # None = the caller does not want telemetry and nothing is recorded.
+    telemetry_out: dict[str, Any] | None = None,
 ):
     """The streaming relay loop — yields SSE bytes for the client.
 
@@ -2345,13 +2486,6 @@ async def relay_stream(
     # later already went through _prepare_tool_content and are not re-screened).
     relay_input = list(messages)  # unscreened input boundary (see _flush_conversation_state)
     relay_msgs = _screen_incoming_tool_messages(relay_input)
-    # Pre-task playbook injection (2026-11-23): the gateway system prefix gains
-    # the recalled-procedure block for THIS turn, computed once here and applied
-    # to every model call below by with_system_prefix. Disabled => appended "",
-    # i.e. the caller's prefix stays byte-for-byte what it was.
-    system_prefix = await _with_playbook_block(
-        system_prefix, relay_msgs, request_id=request_id, key_id=key_id, ids_out=playbook_ids_out
-    )
     # Conversation fingerprint for trace grouping — one long multi-turn
     # harness session = one trace thread (see _thread_key).
     thread_id = _thread_key(relay_msgs, key_id)
@@ -2359,8 +2493,63 @@ async def relay_stream(
         # Published for the evidence loop's dedupe key: the SAME fingerprint the
         # traces use, so a scored playbook is suppressed per conversation rather
         # than per request. No fingerprint -> nothing published (the caller
-        # dedupes by request id instead); a bare None must never reach the list.
+        # dedupes per request id instead); a bare None must never reach the list.
         thread_id_out.append(thread_id)
+    # --- frozen prompt prefix: resolve the scope FIRST (2026-12-17) ---------
+    # A relay conversation gets ONE gateway-authored prefix, rendered on its
+    # first turn and reused byte-for-byte forever after: agent prompt +
+    # recalled-playbook block + relay-surface hint (plus the offered gateway
+    # tool set, see _offer_promoted below). The bytes live in prefix_freezes
+    # keyed by (key, thread). WHY: upstream prefix caching matches from token
+    # 0, so a single changed byte before the conversation tail re-prefills the
+    # whole 100k-400k-token history; the playbook block is re-rendered from a
+    # live store (evidence counters and record order move after every scored
+    # turn) and the hint names the current offered set, so without this freeze
+    # the gateway itself was a per-turn prefix mutator. First turn wins; a lost
+    # first-turn race adopts the winner's bytes. Fail-open: a DB fault degrades
+    # to a per-request render (logged + counted) and never fails the turn.
+    _freeze_enabled = (
+        bool(getattr(settings, "tool_prefix_freeze_enabled", True)) and key_id is not None and bool(thread_id)
+    )
+    _frozen: dict[str, Any] | None = None
+    _frozen_prefix = ""
+    _prefix_outcome = "disabled"
+    _pb_ids: list[str] = []
+    if _freeze_enabled:
+        try:
+            _frozen = await prefix_freeze_store.load(key_id, thread_id)
+        except Exception:
+            _frozen = None
+            log.warning(
+                "relay: prefix freeze load failed (request=%s) - rendering per request",
+                request_id,
+                exc_info=True,
+            )
+    if _frozen is not None:
+        # FROZEN HIT: the stored bytes ARE the prefix. No playbook recall, no
+        # hint recompute, no offer change - the first turn already paid for all
+        # of that and its render is what the upstream cache holds. The rendered
+        # playbook ids ride along so the evidence loop still scores exactly the
+        # procedures the model saw.
+        _frozen_prefix = str(_frozen.get("prefix_text") or "")
+        _prefix_outcome = "frozen-hit"
+        _pb_ids = [str(x) for x in (_frozen.get("playbook_ids") or [])]
+        _metrics.observe_prefix_freeze("hit")
+        if bool(getattr(settings, "playbook_inject_enabled", False)):
+            # One tick per relay turn with the feature enabled: a frozen turn
+            # did not re-run recall, it carried the block the first turn
+            # rendered (possibly none).
+            _metrics.observe_playbook_injection("frozen")
+    else:
+        # Pre-task playbook injection (2026-11-23): the gateway system prefix
+        # gains the recalled-procedure block, computed ONCE here and applied to
+        # every model call below by with_system_prefix. On the freeze path this
+        # runs on the conversation's FIRST turn only; later turns read the
+        # frozen text. Disabled => appended "", i.e. the caller's prefix stays
+        # byte-for-byte what it was.
+        system_prefix = await _with_playbook_block(
+            system_prefix, relay_msgs, request_id=request_id, key_id=key_id, ids_out=_pb_ids
+        )
     if continuation:
         # §7 phase 2A linkage: this request continues a handback loop, it is
         # not a fresh conversation. Log-only here (the trace dimension needs
@@ -2432,15 +2621,42 @@ async def relay_stream(
     # handback restarted at meta-tools-only). Mutated by the meta-tool handler
     # in the dispatch loop; read by _tools_now() on the next iteration.
     _promote_scope = _promote_scope_key(key_id, thread_id)
-    _promoted: set[str] = await _promoted_load(_promote_scope)
+    _promoted: set[str]
+    if _frozen is not None:
+        # Frozen scope: the offered gateway tools are the snapshot's set. The
+        # chat template renders tool definitions into the prompt, so letting a
+        # mid-conversation promotion change the offer would re-prefill the
+        # conversation just like a changed system prefix would.
+        _promoted = {str(_s) for _s in (_frozen.get("promoted") or [])}
+    else:
+        _promoted = await _promoted_load(_promote_scope)
+    # The set the OFFER is built from. Frozen for the whole conversation when
+    # the prefix freeze is on; None = live (pre-2026-12-17 behaviour). A
+    # promotion discovered mid-conversation still DISPATCHES (the ACL gate
+    # reads grants, not the offer), still updates _promoted + the key-level
+    # promotion memory for the NEXT conversation, and is announced inline -
+    # it just does not rewrite this conversation's tools array or hint.
+    _offer_promoted: set[str] | None = set(_promoted) if _freeze_enabled else None
+    # The frozen gateway tool specs (exact OpenAI function specs first rendered
+    # for this conversation), from the snapshot's meta. None = build live from
+    # catalog + promoted (pre-freeze behaviour, or the first turn before the
+    # snapshot is resolved). Freezing the SPECS rather than only the server set
+    # keeps the tools-array bytes stable when a catalog definition changes, a
+    # pin withholds a tool, or the compress-mode retrieve tool appears; the
+    # dispatch gate still re-checks ACL + pin verdicts on every call, so a
+    # stale offer can never execute a de-granted or rug-pulled tool.
+    _frozen_offer: list[dict] | None = None
 
-    def _gw_tools_now() -> list[dict]:
-        """The GATEWAY half of the offer, recomputed per iteration.
+    def _gw_tools_live() -> list[dict]:
+        """Build the gateway half of the offer from the CURRENT catalog.
 
-        Split out of _tools_now so the surface HINT (below) names only the
-        relayed tools — the client's own entries are not relay surface.
+        Separate from _gw_tools_now so the frozen-prefix drift check can see
+        what a live offer would be WITHOUT disturbing the frozen bytes it is
+        comparing against. Callers outside _gw_tools_now: none (the drift
+        check is inside the freeze block).
         """
-        gw = tool_surface.build_tools(catalog, mode=_surface_mode, promoted=_promoted, sep=TOOLSEP) if grants else []
+        _offer_set = _offer_promoted if _offer_promoted is not None else _promoted
+        gw = tool_surface.build_tools(catalog, mode=_surface_mode, promoted=_offer_set, sep=TOOLSEP) if grants else []
         # COLLISION: if the client offers its own tool named META_TOOL, our
         # discovery tool can never be called (client_names wins the partition),
         # and two same-named entries would make the offer ambiguous. Drop OURS:
@@ -2458,6 +2674,19 @@ async def relay_stream(
             gw = [*gw, *tools_payload([toolcompress.retrieve_catalog_entry()])]
         return gw
 
+    def _gw_tools_now() -> list[dict]:
+        """The GATEWAY half of the offer, per model call.
+
+        FROZEN when this conversation has a snapshot: the exact first-turn
+        specs are returned verbatim so the tools array (which the chat template
+        renders into the prompt) never changes mid-conversation. Otherwise the
+        live offer is rebuilt per iteration so a server promoted mid-turn is
+        callable on the next model call (pre-2026-12-17 behaviour).
+        """
+        if _frozen_offer is not None:
+            return _frozen_offer
+        return _gw_tools_live()
+
     def _tools_now() -> list[dict]:
         """The tools to offer RIGHT NOW (gateway surface + client tools).
 
@@ -2466,6 +2695,14 @@ async def relay_stream(
         """
         return _gw_tools_now() + offered_client
 
+    # The frozen prefix text. None until resolved below (before the first model
+    # call); once non-None _prefix_now() returns exactly these bytes forever.
+    _frozen_now: str | None = None
+    # The gateway evidence TAIL note for this turn ("" = none). Claimed from
+    # playbook_evidence_updates on a frozen hit and appended AFTER the
+    # conversation by _model_msgs; it never enters relay_msgs or the prefix.
+    _tail_note: str = ""
+
     def _prefix_now() -> str:
         """system_prefix + the live relay-surface hint, per model call.
 
@@ -2473,7 +2710,14 @@ async def relay_stream(
         the hint on the very next model call, exactly like the offer itself.
         Off for `full` (every definition is already inline, so a name list adds
         nothing) and for settings.tool_relay_surface_hint=False.
+
+        FROZEN (2026-12-17): once the conversation's prefix is resolved,
+        _frozen_now holds the exact bytes and is returned unchanged; the
+        per-iteration recomputation is skipped so a promotion or a playbook
+        counter change can never rewrite the prefix mid-conversation.
         """
+        if _frozen_now is not None:
+            return _frozen_now
         if _surface_mode != tool_surface.MODE_HYBRID:
             return system_prefix
         if not getattr(settings, "tool_relay_surface_hint", True):
@@ -2482,6 +2726,13 @@ async def relay_stream(
         if not hint:
             return system_prefix
         return system_prefix + hint if system_prefix else hint.lstrip("\n")
+
+    def _model_msgs(msgs: list[dict]) -> list[dict]:
+        """The exact message list ONE model call sees: frozen prefix in front,
+        evidence tail note (if any) at the very end. PURE (copies). Both the
+        wire call and the settle/estimate/capture path go through this ONE
+        helper, so what is sent and what is measured cannot drift."""
+        return with_tail_note(with_system_prefix(msgs, _prefix_now()), _tail_note)
 
     # mixed-mode: the caller's OWN tools ride along under the MCP catalog —
     # a model call that names one hands back to the client (partition below).
@@ -2515,6 +2766,160 @@ async def relay_stream(
             " client tool, or run this key with tool_relay_surface=full.",
             tool_surface.META_TOOL,
         )
+    # --- resolve + persist the frozen prefix (2026-12-17) -------------------
+    # Runs ONCE per relay turn, before the first model call. A frozen hit takes
+    # the store's bytes (and offered tools) verbatim; a miss renders the prefix
+    # (agent prompt + playbook block + hint) and the gateway tools array,
+    # persists both (INSERT ... ON CONFLICT DO NOTHING), and uses those exact
+    # bytes for every call of this turn. A lost first-turn race adopts the
+    # winner's row; a failed save fails open on this turn's own render (nothing
+    # persisted, so the next turn retries). Only the sha256 digests are ever
+    # logged or labelled - never the prefix or tool bytes.
+    _prefix_sha = ""
+    _offered_specs: list[dict] = []
+    _offered_names: list[str] = []
+    _offered_sha = ""
+    if _freeze_enabled:
+        if _frozen is not None:
+            _frozen_now = _frozen_prefix
+            _prefix_sha = str(_frozen.get("prefix_sha256") or _prefix_digest(_frozen_now))
+            _fmeta_raw = _frozen.get("meta")
+            _fmeta: dict[str, Any] = _fmeta_raw if isinstance(_fmeta_raw, dict) else {}
+            _raw_offer = _fmeta.get("offered_tools")
+            if isinstance(_raw_offer, list) and all(isinstance(t, dict) for t in _raw_offer):
+                _frozen_offer = _raw_offer
+            _offered_specs = _gw_tools_now()
+            _offered_names = _offered_names_of(_offered_specs)
+            _offered_sha = _offered_digest(_offered_specs)
+            # --- postpend: playbook evidence updates for the FROZEN block -----
+            # The block keeps its first-turn counters (re-rendering it would
+            # bust the prefix); outcomes the evidence loop recorded since are
+            # claimed HERE and delivered as a TAIL note on this turn. The claim
+            # is atomic (UPDATE ... RETURNING), so each outcome reaches at most
+            # one turn across replicas; fail-open -> no note.
+            if _pb_ids and bool(getattr(settings, "playbook_tail_updates_enabled", True)):
+                try:
+                    _pending_updates = await playbook_evidence_store.claim(key_id, thread_id)
+                except Exception:
+                    _pending_updates = []
+                if _pending_updates:
+                    _tail_note = render_evidence_update_note(_fmeta.get("playbook_evidence"), _pending_updates)
+                    if _tail_note:
+                        log.info(
+                            "relay: playbook evidence tail note (%d update(s), request=%s)",
+                            len(_pending_updates),
+                            request_id,
+                        )
+            # Drift visibility: the frozen tool specs are what ships (byte
+            # stability); the live set is only compared so a catalog edit or a
+            # pin withhold while a conversation is frozen is attributable.
+            try:
+                _live_specs = _gw_tools_live()
+                _live_sha = _offered_digest(_live_specs)
+                if _live_sha != _offered_sha:
+                    log.warning(
+                        "relay: frozen offer differs from the live offer (request=%s; frozen_sha=%s live_sha=%s) - serving the frozen bytes; live=%s",
+                        request_id,
+                        _offered_sha[:16],
+                        _live_sha[:16],
+                        ",".join(_offered_names_of(_live_specs)) or "-",
+                    )
+                    _metrics.observe_prefix_freeze("offer_drift")
+            except Exception:
+                pass
+        else:
+            _candidate_prefix = _prefix_now()  # _frozen_now is None -> full render
+            _candidate_sha = _prefix_digest(_candidate_prefix)
+            _offered_specs = _gw_tools_now()
+            _offered_names = _offered_names_of(_offered_specs)
+            _offered_sha = _offered_digest(_offered_specs)
+            _created = False
+            try:
+                _created = await prefix_freeze_store.save(
+                    key_id,
+                    thread_id,
+                    prefix_text=_candidate_prefix,
+                    prefix_sha256=_candidate_sha,
+                    promoted=sorted(_offer_promoted or set()),
+                    playbook_ids=_pb_ids,
+                    meta={
+                        "request_id": request_id,
+                        "surface_mode": _surface_mode,
+                        "offered_tool_count": len(_offered_names),
+                        "offered_tools_sha256": _offered_sha,
+                        "offered_tools": _offered_specs,
+                        "playbook_ids": _pb_ids,
+                        "playbook_evidence": {
+                            str(_ev_id): [int(_ev_pair[0]), int(_ev_pair[1])]
+                            for _ev_id, _ev_pair in extract_playbook_evidence(_candidate_prefix).items()
+                        },
+                        "has_agent_prompt": bool(system_prefix),
+                    },
+                )
+            except Exception:
+                log.warning(
+                    "relay: prefix freeze save failed (request=%s) - rendering per request",
+                    request_id,
+                    exc_info=True,
+                )
+                _created = False
+            if _created:
+                _frozen_now = _candidate_prefix
+                _frozen_offer = _offered_specs
+                _prefix_sha = _candidate_sha
+                _prefix_outcome = "frozen-created"
+                _metrics.observe_prefix_freeze("created")
+            else:
+                # Either a first-turn race was lost (another replica froze the
+                # scope first) or the save failed. Adopt the stored row when
+                # there is one; otherwise fail open on this turn's own render.
+                _winner: dict[str, Any] | None = None
+                try:
+                    _winner = await prefix_freeze_store.load(key_id, thread_id)
+                except Exception:
+                    _winner = None
+                if _winner is not None:
+                    _frozen = _winner
+                    _frozen_now = str(_winner.get("prefix_text") or "")
+                    _prefix_sha = str(_winner.get("prefix_sha256") or _prefix_digest(_frozen_now))
+                    _pb_ids = [str(x) for x in (_winner.get("playbook_ids") or [])]
+                    _offer_promoted = {str(_s) for _s in (_winner.get("promoted") or [])}
+                    _wmeta_raw = _winner.get("meta")
+                    _wmeta: dict[str, Any] = _wmeta_raw if isinstance(_wmeta_raw, dict) else {}
+                    _wraw = _wmeta.get("offered_tools")
+                    _frozen_offer = (
+                        _wraw if isinstance(_wraw, list) and all(isinstance(t, dict) for t in _wraw) else None
+                    )
+                    _offered_specs = []
+                    _offered_names = []
+                    _prefix_outcome = "frozen-race"
+                    _metrics.observe_prefix_freeze("hit")
+                else:
+                    _frozen_now = _candidate_prefix
+                    _frozen_offer = _offered_specs
+                    _prefix_sha = _candidate_sha
+                    _prefix_outcome = "frozen-save-failed"
+                    _metrics.observe_prefix_freeze("error")
+            if not _offered_specs:
+                _offered_specs = _gw_tools_now()
+                _offered_names = _offered_names_of(_offered_specs)
+                _offered_sha = _offered_digest(_offered_specs)
+    else:
+        _prefix_sha = _prefix_digest(_prefix_now())
+        _offered_specs = _gw_tools_now()
+        _offered_names = _offered_names_of(_offered_specs)
+        _offered_sha = _offered_digest(_offered_specs)
+    # Publish the rendered ids for the EVIDENCE loop (exactly what the model
+    # saw, frozen or freshly rendered).
+    if playbook_ids_out is not None and _pb_ids:
+        playbook_ids_out.extend(_pb_ids)
+    if telemetry_out is not None:
+        telemetry_out["prefix_sha256"] = _prefix_sha
+        telemetry_out["prefix_frozen"] = _prefix_outcome in ("frozen-hit", "frozen-race")
+        telemetry_out["prefix_outcome"] = _prefix_outcome
+        telemetry_out["offered_tools_sha256"] = _offered_sha
+        telemetry_out["offered_tool_count"] = len(_offered_names)
+
     # Per-turn baseline (2026-09-25): a handback continuation resumes the
     # TURN's budget (not its request-scoped state — traces, retries stay per
     # request); a fresh user turn arrives with iterations_prior=0 (the
@@ -2689,7 +3094,7 @@ async def relay_stream(
         effective-prompt capture must describe the request that was actually
         sent, not the client list without the gateway own prefix.
         """
-        msgs = with_system_prefix(msgs, _prefix_now())
+        msgs = _model_msgs(msgs)
         u = usage or {}
         prompt = int(u.get("prompt_tokens") or 0)
         completion = int(u.get("completion_tokens") or 0)
@@ -2817,7 +3222,7 @@ async def relay_stream(
         # THE one place a model call is assembled: the agent prompt (if any) is
         # prepended HERE, so what goes upstream and what the capture records are
         # the same list by construction.
-        ait = stream_once(with_system_prefix(msgs, _prefix_now()), tools_arg).__aiter__()
+        ait = stream_once(_model_msgs(msgs), tools_arg).__aiter__()
         pending = asyncio.ensure_future(anext(ait))
         try:
             while True:
@@ -3116,9 +3521,7 @@ async def relay_stream(
         try:
             # Bounded identifiers (cross-validation): a model-chosen
             # <random>__tool name must not become an unbounded ledger endpoint.
-            await settle(
-                key_id, "*", f"mcp:{str(server)[:200]}:{str(tool)[:200]}"[:400], 0, 0, outcome, 0, request_id
-            )
+            await settle(key_id, "*", f"mcp:{str(server)[:200]}:{str(tool)[:200]}"[:400], 0, 0, outcome, 0, request_id)
         except Exception:
             log.exception("relay: settle failed (%s %s/%s)", outcome, server, tool)
         _granted_servers = {g_server for g_server, _ in grants}
@@ -3233,6 +3636,8 @@ async def relay_stream(
             usage = None
             model_error = False
             call_started = time.monotonic()
+            if telemetry_out is not None:
+                telemetry_out.setdefault("first_call_monotonic", call_started)
             call_timed_out = ""
             call_failed = ""
             settled = False
@@ -3264,10 +3669,14 @@ async def relay_stream(
                     if kind == "heartbeat":
                         yield b": keepalive\n\n"
                     elif kind == "reasoning":
+                        if telemetry_out is not None and "first_token_monotonic" not in telemetry_out:
+                            telemetry_out["first_token_monotonic"] = time.monotonic()
                         reasoning_acc.append(payload)
                         yield _pcai({"pcai": {"event": "thinking", "iteration": iteration, "text": payload}})
                         yield _reasoning_delta(payload)
                     elif kind == "content":
+                        if telemetry_out is not None and "first_token_monotonic" not in telemetry_out:
+                            telemetry_out["first_token_monotonic"] = time.monotonic()
                         content_acc.append(payload)
                         # STREAM LIVE: the client reads as the model writes. These
                         # pieces are between-tool narration on intermediate
@@ -3336,6 +3745,20 @@ async def relay_stream(
                         spent_prompt += attempt_prompt
                         spent_completion += attempt_completion
             prompt, completion = attempt_prompt, attempt_completion
+            # Cache-reuse telemetry is USAGE-BASED ONLY: a call whose upstream
+            # omitted the usage object must not read as "zero cached" (a false
+            # miss). The estimate fallback still settles the ledger; usage_seen
+            # lets the caller skip the cache observation and say so in the
+            # access line (usage_calls=N).
+            if telemetry_out is not None and isinstance(usage, dict):
+                telemetry_out["usage_seen"] = int(telemetry_out.get("usage_seen", 0)) + 1
+                _up_raw = usage.get("prompt_tokens")
+                try:
+                    _up = int(_up_raw) if _up_raw is not None else 0
+                except (TypeError, ValueError):
+                    _up = 0
+                telemetry_out["prompt_tokens"] = int(telemetry_out.get("prompt_tokens", 0)) + max(0, _up)
+                telemetry_out["cached_tokens"] = int(telemetry_out.get("cached_tokens", 0)) + _cached_tokens(usage)
             # model_usage event with the usage-detail passthrough: cached
             # tokens (upstream prompt-cache hits) surface next to the two
             # ints, and the full upstream usage dict rides VERBATIM when the
@@ -3844,11 +4267,7 @@ async def relay_stream(
                     _args = json.loads(_fn.get("arguments") or "{}")
                 except json.JSONDecodeError:
                     _args = {"_raw": _fn.get("arguments", "")}
-                _reason = (
-                    run_code_noop_reason(str(_fn.get("name", "")), _args)
-                    if isinstance(_args, dict)
-                    else None
-                )
+                _reason = run_code_noop_reason(str(_fn.get("name", "")), _args) if isinstance(_args, dict) else None
                 if _reason is None:
                     remaining_client.append(_tc)
                 else:
@@ -3866,9 +4285,7 @@ async def relay_stream(
                     for _tc, _args, _reason in noop_batch:
                         noop_run_refusals += 1
                         answered_ids.add(str(_tc.get("id", "")))
-                        relay_msgs.append(
-                            {"role": "tool", "tool_call_id": _tc.get("id", ""), "content": _reason}
-                        )
+                        relay_msgs.append({"role": "tool", "tool_call_id": _tc.get("id", ""), "content": _reason})
                         yield _pcai({"pcai": {"event": "guard", "detail": _reason}})
                         yield _reasoning_delta(f"\n[relay] {_reason}\n")
                         mcp_summaries.append(f"[tool result] run_code → {_reason}\n")
@@ -4063,8 +4480,7 @@ async def relay_stream(
             else:
                 _halt_instruction = f"Tool use halted: {abort}. Answer from what you have."
             _all_ids = [
-                tc.get("id", "") for tc in tool_calls
-                if tc.get("id") and str(tc.get("id", "")) not in answered_ids
+                tc.get("id", "") for tc in tool_calls if tc.get("id") and str(tc.get("id", "")) not in answered_ids
             ]
             for _i, _tid in enumerate(_all_ids):
                 relay_msgs.append(

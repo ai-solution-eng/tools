@@ -29,6 +29,8 @@ from ..routing.router import router as model_router
 from . import (
     context_window,
     embedcache,
+    playbook_evidence_store,
+    prefix_freeze_store,
     response_cache,
     tool_promote_store,
     toolcompress_store,
@@ -122,6 +124,34 @@ async def _sweep_once() -> None:
                 log.info("housekeeping: pruned %d relay promotion rows", reclaimed)
     except Exception:
         log.debug("housekeeping: tool_promote_store prune skipped", exc_info=True)
+
+    # 1d-2b) frozen relay prompt prefix (2026-12-17): one row per (key,
+    #        conversation) holding the first turn's rendered system prefix and
+    #        offered gateway tool set, so later turns reuse it byte-for-byte
+    #        and the upstream prefix cache is not invalidated. The LOOKUP
+    #        never filters by age (a frozen prefix stays correct for as long
+    #        as its row lives), so this is pure reclamation of scopes idle
+    #        for the whole tool_prefix_freeze_ttl_s window; 0 = keep forever
+    #        (the operator contract shared with every other retention knob).
+    try:
+        if settings.tool_prefix_freeze_ttl_s > 0:
+            reclaimed = await prefix_freeze_store.prune(settings.tool_prefix_freeze_ttl_s)
+            if reclaimed:
+                log.info("housekeeping: pruned %d frozen relay prefix rows", reclaimed)
+    except Exception:
+        log.debug("housekeeping: prefix_freeze_store prune skipped", exc_info=True)
+
+    # 1d-2c) playbook evidence updates (2026-12-18): queued score outcomes for
+    #        frozen prefixes, delivered once as tail notes. Same retention
+    #        window as the frozen rows they annotate: an update outlives its
+    #        prefix only by the frozen-prefix TTL.
+    try:
+        if settings.tool_prefix_freeze_ttl_s > 0:
+            reclaimed = await playbook_evidence_store.prune(settings.tool_prefix_freeze_ttl_s)
+            if reclaimed:
+                log.info("housekeeping: pruned %d playbook evidence update rows", reclaimed)
+    except Exception:
+        log.debug("housekeeping: playbook_evidence_store prune skipped", exc_info=True)
 
     # 1d-3) console read cache (2026-12-16): the Postgres-backed cache behind
     #       the admin Usage/Traces main-window reads (core/console_cache.py).

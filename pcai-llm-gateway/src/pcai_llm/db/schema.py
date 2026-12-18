@@ -878,6 +878,58 @@ CREATE TABLE IF NOT EXISTS tool_promotions (
 CREATE INDEX IF NOT EXISTS tool_promotions_updated_at
     ON tool_promotions (updated_at);
 
+-- Frozen relay prompt prefix (2026-12-17).
+-- The gateway authors the leading system prefix (agent profile prompt +
+-- recalled-playbook block + relay-surface hint) and the offered gateway tool
+-- set. Upstream prefix caching matches from token 0, so a per-turn rerender
+-- (fresh playbook recall, drifted evidence counters, changed hint/tool set)
+-- re-prefills the whole conversation; the FIRST turn of a (key, thread) scope
+-- freezes the rendered bytes here and later turns reuse them verbatim. FIRST
+-- WRITER WINS (ON CONFLICT DO NOTHING): concurrent first turns converge on
+-- one prefix, and a frozen scope never re-renders. load() refreshes
+-- updated_at on every hit, so housekeeping reclaims only scopes idle for the
+-- whole tool_prefix_freeze_ttl_s window (0 = keep forever, the shared
+-- retention-knob contract); expiry is reclamation only — a frozen prefix is
+-- still correct for a live conversation until its row is pruned.
+CREATE TABLE IF NOT EXISTS prefix_freezes (
+    key_id        UUID NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+    thread        TEXT NOT NULL,
+    prefix_text   TEXT NOT NULL,
+    prefix_sha256 TEXT NOT NULL,
+    promoted      TEXT[] NOT NULL DEFAULT '{}',
+    playbook_ids  TEXT[] NOT NULL DEFAULT '{}',
+    meta          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (key_id, thread)
+);
+CREATE INDEX IF NOT EXISTS prefix_freezes_updated_at
+    ON prefix_freezes (updated_at);
+
+-- Playbook EVIDENCE UPDATES for frozen relay prefixes (2026-12-18).
+-- A frozen prefix keeps the recalled-playbook block at its FIRST-turn evidence
+-- counters (re-rendering it would invalidate the upstream prefix cache). The
+-- evidence loop still scores the frozen ids at turn completion; the recorded
+-- outcome is queued HERE keyed by (key, thread), and the conversation's NEXT
+-- turn claims the pending rows and delivers them as a compact TAIL note - a
+-- trailing user-role message AFTER the conversation, never in the prefix.
+-- delivered_at IS NULL = pending; a claim stamps it in the same UPDATE that
+-- returns the rows, so a row is delivered at most once across replicas.
+-- Reclamation is housekeeping's job with the frozen-prefix TTL.
+CREATE TABLE IF NOT EXISTS playbook_evidence_updates (
+    id           BIGSERIAL PRIMARY KEY,
+    key_id       UUID NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+    thread       TEXT NOT NULL,
+    memory_id    TEXT NOT NULL,
+    outcome      TEXT NOT NULL,             -- success | fail (closed writer vocabulary)
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivered_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS playbook_evidence_updates_scope
+    ON playbook_evidence_updates (key_id, thread);
+CREATE INDEX IF NOT EXISTS playbook_evidence_updates_created_at
+    ON playbook_evidence_updates (created_at);
+
 -- Self-service key enrollment (invite codes): the admin mints a code bound
 -- to tenant+profile; anyone holding it redeems at POST /v1/enroll for a
 -- personal key with the profile's budgets/cascade/grants applied. Codes are

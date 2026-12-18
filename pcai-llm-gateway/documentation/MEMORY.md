@@ -339,7 +339,10 @@ matching prompt guidance (reusable task class, observable preconditions,
 concrete commands, named traps, omit one-off/personal sessions, no secrets).
 Shared-playbook recall fields (`playbook_dataset`, `scopes`, per-record
 `scope`/`dataset`) are ignored by the gateway parser; the evidence loop still
-scores the bare `memory_id`.
+scores the bare `memory_id`. From 2026-12-18 the parser also carries the store's
+`matched` (bool), `relevance` (0..1), `confidence` and optional `project` as
+bounded fields - none are rendered, so the block bytes are unchanged - and
+`requireMatch` uses the store's `matched` decision (next subsection).
 
 **Inherited-evidence marker (2026-12-17, P1-2).** A superseding playbook (same
 `playbook_key` + steps fingerprint) inherits the prior record's counters; RAG
@@ -350,6 +353,66 @@ TASK line between the evidence counters and the `| id:` handle - normal
 records are byte-identical, so an operator can spot inherited evidence in the
 preamble while the scoring handle stays the last field on a fresh line (stale
 withheld records show the marker and remain unscored).
+
+### Playbook recall, matched-only injection, and tool-evidence-gated scoring (2026-12-18)
+
+The 2026-12-18 wave changes recall matching, evidence scoring and ranking across both
+repos. The RAG store side (hybrid content-token + semantic relevance, Wilson/relevance
+ranking, `proven`/`failed`/`unproven`, project provenance, the paginated scan window,
+curation) is documented in `MultimodalRAG/documentation/MEMORY.md` § 3; this section
+covers the gateway half.
+
+- **The recall query is the whole opening ask.** `derive_task_signature` keeps the 8-char
+  minimum and whitespace collapse, and caps at `RECALL_TASK_MAX_CHARS = 2000` (was 200)
+  so the opening ask reaches `recall_playbooks` intact. The 8-200 bound belongs to a
+  stored `task_signature`, not the recall query.
+- **`requireMatch` follows the store's decision.** `parse_recall_records` carries `matched`
+  (tri-state bool; absent/non-bool -> None), `relevance`, `confidence` and `project` as
+  bounded fields; none are rendered, so the `## Recalled playbooks` block stays
+  byte-identical. `records_matching` keeps only records whose `matched` is `True` when
+  any record carries a boolean flag (the store speaks for all records; unflagged records
+  are dropped). For an older store that omits `matched`, it falls back to the same
+  content-token rule (stopword set + `content_tokens` mirrored from RAG): keep a record
+  when the share of the ask's content tokens found in its `task_signature` +
+  `applies_when` is >= 0.34 or at least two distinct content tokens are shared (plain
+  token counts, not IDF; the store's `matched` is authoritative). A stopword-only overlap
+  ("fix", "the", "in") is not injected either way.
+- **Auto-scoring requires gateway tool evidence for success.** At turn completion
+  `core.playbook_score` still maps any of `tool_error`, `not_granted`, `loop`,
+  `step_budget` to `fail` (fail wins). `clean` now maps to `success` ONLY when the clean
+  verdict's detail reports `tool_calls >= 1` (at least one gateway-executed tool call in
+  the turn; detail accepted as JSON text or dict, and only a finite non-bool numeric
+  counts). A clean final-answer-only turn (`tool_calls == 0` - the usual DSH terminal
+  request, whose client tool calls are `handed_back` and ended earlier requests) is
+  `skipped`: it proves nothing about the procedure. No usable verdict still skips.
+  Knob: Helm `settings.memory.playbookScore.requireToolEvidence` ->
+  `PCAI_LLM_PLAYBOOK_SCORE_REQUIRE_TOOL_EVIDENCE` -> `settings.playbook_score_require_tool_evidence`
+  (default **true**; `false` restores the previous `clean -> success` rule exactly).
+  Tracked chart default `true`; G2 values set `true` with a rollback/FAILURE note. Fail-open and the 1 h per-thread dedupe are
+  unchanged; the frozen-prefix tail-note delivery of queued outcomes is unchanged (a
+  tool-call-free clean turn queues nothing).
+- **Project provenance on emission.** `memory_write._overlay_emit_playbook` extracts the
+  project slug from the summary's first non-blank line when it starts `[MEMORY INDEX` and
+  names a `project:` field: lowercased, truncated to 64 chars, accepted only when it
+  full-matches `[a-z0-9-]+`, and set as `metadata["project"]` only when non-empty; an
+  absent or malformed header never fails the write. RAG carries `project` through recall;
+  it is optional provenance, not a filter.
+- **Overlay and patcher synced.** `MultimodalRAG/integrations/pcai_llm_playbook/playbook.py`
+  is byte-identical to `src/pcai_llm/core/playbook.py` after the 2026-12-18 changes
+  (sha256 `46a64b6f…`; it includes the content-token fallback, evidence helpers and the
+  ranking-docstring pass) — keep the two byte-identical on every change. The patcher's
+  embedded `_overlay_emit_playbook` block was resynced 2026-12-18 and now includes the
+  project extraction, so `apply_playbook_patch.py --check --root <gateway>` on this tree
+  reports `already applied - nothing to do (1 informational skip)` and exits 0. `--apply`
+  remains the upgrade path for older checkouts (stock `dsh-2026-10-09` / overlay
+  `dsh-2026-11-10` -> prompt `dsh-2026-12-17`), and a pre-project sentinel block is
+  refreshed to the current one; run it only against a writable copy.
+- **Tests.** Focused gateway playbook suites: **239 passed** in G after the in-place sync
+  (`test_playbook_injection.py`, `test_playbook_score.py`, `test_playbook_evidence.py`,
+  `test_playbook_shared_compat.py`, `test_playbook_quality.py`,
+  `test_playbook_tail_updates.py`); **266 passed** with `test_agent_eval.py`; overlay suite
+  **111 passed**. The wider gateway suite passes (421 per the Lead's run; see the task-6
+  report for commands).
 
 ### Verify end to end
 

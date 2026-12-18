@@ -5,6 +5,291 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-18 — playbook quality: full-ask recall, matched-only injection, tool-evidence-gated success, project provenance
+
+Playbook recall matched on any single shared token and the evidence loop credited a clean
+turn to every rendered procedure. DSH's terminal request carries no gateway tool calls
+(client tool calls are `handed_back` and end earlier requests), so a clean verdict was
+near-automatic; combined with proven-first Laplace ranking in the store, this let a 0/1
+record count as "proven" and a 200/0 record resist displacement. This entry covers the
+gateway half; the RAG store half — hybrid content-token + semantic relevance,
+Wilson/relevance ranking, `proven`/`failed`/`unproven`, project provenance, the paginated
+scan window and curation — is in `MultimodalRAG/documentation/MEMORY.md` § 3 (curation § 3.8) and the
+MultimodalRAG changelog.
+
+- **Full-ask recall query.** `derive_task_signature` keeps the 8-char minimum and
+  whitespace collapse, and caps at `RECALL_TASK_MAX_CHARS = 2000` (was 200), so the
+  opening ask reaches the store intact. The 8-200 bound belongs to stored signatures, not
+  the recall query.
+- **`requireMatch` uses the store's `matched` decision.** `parse_recall_records` now
+  carries `matched` (tri-state bool, absent/non-bool -> None), `relevance`, `confidence`
+  and `project` as bounded fields — never rendered, so the `## Recalled playbooks` block
+  stays byte-identical (pinned by tests). `records_matching` keeps only records whose
+  `matched` is `True` when any record carries a boolean flag (the store speaks for all
+  records; unflagged records are dropped). For older stores it falls back to the same
+  stopword-filtered content-token rule (`STOPWORDS` + `content_tokens` mirrored from RAG):
+  the share of the ask's content tokens found in `task_signature` + `applies_when` must be
+  >= 0.34, or >= 2 distinct content tokens must be shared (plain counts, not IDF). A
+  stopword-only overlap (`fix`/`the`/`in`) is no longer injected.
+- **Auto-scoring requires gateway tool evidence for success.** `clean` maps to `success`
+  only when the clean verdict's detail reports `tool_calls >= 1` (finite non-bool numeric,
+  detail as JSON text or dict); a clean final-answer-only turn (`tool_calls == 0`) is
+  `skipped` (no usable signal). Failure verdicts (`tool_error`, `not_granted`, `loop`,
+  `step_budget`) still map to `fail`; no usable verdict still skips. Knob
+  `PCAI_LLM_PLAYBOOK_SCORE_REQUIRE_TOOL_EVIDENCE` -> `settings.playbook_score_require_tool_evidence`
+  (default **true**; `false` restores the old `clean -> success` rule exactly); chart key
+  `settings.memory.playbookScore.requireToolEvidence` (tracked default `true`; G2 values set
+  `true` with rollback/FAILURE note). Fail-open and the 1 h per-thread dedupe are unchanged; the
+  frozen-prefix tail-note delivery of queued outcomes is unchanged (a tool-call-free clean
+  turn queues nothing).
+- **Project provenance on emission.** `memory_write._overlay_emit_playbook` extracts the
+  project slug from the summary's first non-blank line when it starts `[MEMORY INDEX` and
+  names a `project:` field — lowercased, truncated to 64 chars, accepted only when it
+  full-matches `[a-z0-9-]+` — and sets `metadata["project"]` only when non-empty; an
+  absent or malformed header never fails the write. RAG carries it through recall as
+  optional provenance, not a filter.
+- **Personal-path gate boundary fix (incidental).** `_PERSONAL_PATH_RE` now requires a path
+  boundary before the leading slash/drive, so `ctx/users/tasks/fingerprint` no longer
+  trips the personal-home-path quality gate; `/home/<user>/...`, `/Users/<user>/...` and
+  `C:\Users\<user>\...` are still rejected and `~/...` stays portable.
+- **Overlay and patcher resynced.** `MultimodalRAG/integrations/pcai_llm_playbook/playbook.py`
+  was overwritten in place from the new gateway module and is byte-identical (same inode;
+  sha256 `46a64b6f…`, including the ranking-docstring pass); keep the two byte-identical on
+  every change. The patcher (`apply_playbook_patch.py`) had its embedded
+  `_overlay_emit_playbook` block regenerated from the live `memory_write.py` sentinel
+  block, so it now includes the project extraction: `--check --root <gateway>` on this
+  tree reports `already applied - nothing to do (1 informational skip)` and exits 0, and a
+  pre-project sentinel block is refreshed to the current one. `--apply` remains the upgrade
+  path for older checkouts only (stock `dsh-2026-10-09` / overlay `dsh-2026-11-10` ->
+  prompt `dsh-2026-12-17`); run it only against a writable copy.
+- **Ranking docstrings corrected (docstring-only pass; behaviour unchanged).**
+  `core.playbook.playbook_success_rate` now states it is the gateway's evidence-label /
+  `min_success_rate` input, not the store's ranking key (the store ranks by utility =
+  relevance × (0.5 + 0.5 × Wilson confidence)); related comments/docstrings
+  (`records_matching` section, `parse_recall_records`, `_evidence_label`,
+  `recall_playbook_block`) were qualified the same way. Overlay and mirror stay
+  byte-identical.
+- **Tests.** Focused playbook suites: **239 passed** in G after the in-place sync
+  (`tests/test_playbook_injection.py`, `test_playbook_score.py`,
+  `test_playbook_evidence.py`, `test_playbook_shared_compat.py`,
+  `test_playbook_quality.py`, `test_playbook_tail_updates.py`); **266 passed** with
+  `test_agent_eval.py`; overlay suite **111 passed** (`integrations/pcai_llm_playbook/tests`);
+  ruff + mypy clean on the changed modules. The wider gateway suite passes (421 per the
+  Lead's run; see task-6 report for the command list and counts).
+
+## 2026-12-18 — tool-definition pins: admin-console re-approval and cross-replica DB recheck (G2)
+
+G2 runs `tool_pin_mode: block` with durable pins in `tool_pins`. When MCP
+servers legitimately changed tool definitions — mm-rag's `recall_playbooks` and
+aegis definitions among them (12 tools at the time of writing) — `block`
+withheld the changed tools from every relay turn until an operator re-approved
+each one. The only lever was `scripts/tool_pin_admin.py`, which needs a
+Postgres DSN (not the gateway HTTP URL), is not baked into the gateway image,
+and on earlier builds still required a gateway restart before the serving
+replica would accept the new definition.
+
+- **Admin console → MCP servers → Tool-definition pins.** Lists the union of
+  durable `tool_pins` rows and the serving replica's live pin store, with a
+  `synced` / `memory_only` / `db_only` / `diverged` state per pin, and a
+  **check live definitions** action that fingerprints the definition each
+  pinned server serves now (`match` / `changed` / `vanished` / `unavailable` /
+  `unregistered`). The live check fetches fresh listings (10 s per server, at
+  most 6 in flight, 45 s overall) and is a snapshot — the next relay observation
+  may use a listing cached for up to ~2 min. Re-approve clears one pin, or all
+  pins after explicit confirmation; the next observation records the served
+  definition as FIRST_SEEN. Names are matched exactly as pinned (padded names
+  clearable; no length cap; whitespace-only/NUL refused). A successful clear
+  also drops the serving replica's relay and `/mcp` listing caches. Backed by
+  `GET /admin/tool-pins` (with `?check_live=1`) and `POST /admin/tool-pins/clear`;
+  the clear is audited as **`tool_pin.clear`** (`ok:true` on success; a failed DB
+  delete writes `ok:false` + `db_error` before the 503).
+- **No restart on builds with this change, and the clear reaches the sibling
+  replica.** Before any pin refusal (CHANGED, VANISHED, cold-cache unverified, or
+  no-verdict fallback on the relay and `/mcp` gates) — and before trusting a
+  memory miss as FIRST_SEEN — each replica re-reads the durable approval record
+  through a rate-limited full reconcile (`REFRESH_MIN_INTERVAL_S = 2.0`). A
+  cleared DB row becomes FIRST_SEEN; a DB digest matching the served definition
+  becomes MATCH; a DB row still holding a different digest keeps the refusal; a
+  pin a sibling created after this replica loaded is adopted, not overwritten.
+  FIRST_SEEN's write is unconfirmed until it lands (a pending/failed save is
+  never a clear); a refresh fault — or a cooldown / lock-busy skip — keeps
+  CHANGED refusing and records no miss: the miss is offered for that observation
+  only, and the next observation past the cooldown retries the read and adopts
+  the durable row (OLD -> CHANGED) instead of overwriting it; a degraded store
+  keeps the in-memory verdict (fail-safe on the refusal side). There is no
+  automatic re-approval —
+  the server cannot approve its own rewrite; only an operator clear (via the
+  console, the CLI, or a DB row an operator deleted/changed) turns a changed
+  definition into an approval. **The deployed v4.9.2 image predates this change
+  and still needs a restart after a DB-only clear; a boot-degraded replica also
+  keeps its in-memory verdicts until restarted.** **Frozen-prefix caveat:** a
+  conversation whose offered-tool array was frozen while the tool was withheld
+  keeps that frozen offer for the prefix TTL (7 d); the dispatch gate allows a
+  call by name once the pin is cleared, and a new conversation sees the
+  re-approved tool again.
+- **CLI still supported.** `scripts/tool_pin_admin.py list|clear` remains for
+  scripted and break-glass use; it needs the gateway's **Postgres DSN**
+  (`PCAI_LLM_DATABASE_URL` or the full `PCAI_LLM_DB_*` set), not the gateway
+  HTTP URL, and must be run from a checkout (scripts are not in the image). An
+  invalid DSN (e.g. the gateway HTTP URL) now exits 2 with a clean Postgres-DSN
+  message instead of an asyncpg traceback, and the script still runs when piped
+  into an older pod (`kubectl exec -i -c pcai-llm-gateway <pod> -- python -`). On
+  current builds a clear through the DB is also picked up without a restart;
+  restarting remains a valid fallback and the only way on builds without the
+  DB recheck.
+
+## 2026-12-18 — diagram legibility pass (documentation)
+
+The three diagrams under `documentation/images/` were re-laid-out so the arrows
+carry the same story as the prose instead of cutting across unrelated panels.
+Every diagram was re-rendered in both formats from its `.dot` source in place.
+Architecture remains the densest of the three: its eight remaining crossings are
+where the memory/relay corridors meet the monitoring feed (and the evaluator's
+cascade-entry sweep is still long); crossings fell 25 -> 8 and total edge length
+~13%, with zero node/label/title/border collisions and zero through-panel edges.
+
+- **architecture** — the request path now reads top-to-bottom: consumers +
+  control plane -> gateway -> routing plane (blue) -> admission gate -> model
+  endpoints; the load-aware head sits under the off-peak evaluator on the gate
+  row, the Prometheus plane is the right-hand panel, and memory + the MCP fleet
+  are the bottom-centre block. Restores the visible fallback chain
+  **DeepSeek V4.1 -> Inkling-2-Small -> Qwen3.8-27B** (green arrows, "budget /
+  dead pool / 5xx only — never a policy bypass") and the head -> cascade-entry
+  arrow; the fallback rule moved into the model-cluster caption. Model labels
+  follow the current fleet (GLM-5.3-Flash retired) and the stale "4.2" title is
+  gone. The old `gate -> team` arc is folded into the team box ("enforced at
+  the admission gate"); the MCP-fleet caption scopes the relay to client tool
+  calls, and the memory `add_memory` branch is its own teal edge.
+- **memory-progression** — six numbered stages stay on the vertical spine;
+  canonical sits in its own row; the failure-semantics cluster is a right-hand
+  lane; the "session CONTINUES -> re-distill" loop runs on the outer margin;
+  cost attribution moved next to the distill row. Legend gained a dashed
+  "continues" row and appended "dotted = cost attribution" to the grey row.
+- **tenancy** — admin plane top-right, team plane left with its title as a
+  plaintext node above the cluster (no cluster-title crossings); enrollment =
+  THE TEAM sits between top-up and api_keys; `call -> gate` is a forward
+  admission arrow (the old `dir=back` drew it backwards); the legend gained the
+  grey Postgres-truth row (usage_ledger / admin_audit) and the leader -> FAIL
+  CLOSED arrow is red like the fail-closed legend row. The scoping strings
+  ("a leader key sees ONE enrollment and nothing else", "foreign id -> 404,
+  exactly like a missing one") are unchanged.
+- **Reading the diagram** — `LITELLM-COMPARISON.md` now describes the widened
+  picking paths (routing plane / fallback cascade / demand head), the current
+  model names, the relay-vs-add_memory scope, and the re-render command for
+  both SVG and PNG; its version note reads 4.9.2.
+
+## 2026-12-17 — frozen relay prompt prefix, relay TTFT/cache observability, already_present fix (G2)
+
+The gateway could rewrite a conversation's prompt prefix between turns, and an
+upstream prefix cache (SGLang/vLLM APC) matches from token 0: one changed byte
+before the conversation tail re-prefills the whole 100k-400k-token history.
+The 2026-12-15/17 cache collapse had exactly that shape — SGLang cached/prompt
+fell from ~95% to ~25%, TTFT p50 1–2 s -> 8–30 s, harness step throughput
+85 -> 27 tok/s — and its root cause, a random nonce in the P1-6 tool-result
+screen header, is already fixed in tree (`core.tool_injection._content_bound_token`:
+the P1-6 input-boundary screen re-renders the full client history on every
+request, so a per-render nonce rewrote each flagged historical tool result).
+This change closes the remaining per-turn prefix mutators by construction and
+makes the relay path's latency and cache reuse observable.
+
+- **Frozen relay prompt prefix (`prefix_freezes`, `core.prefix_freeze_store`).**
+  On a conversation's first relay turn the gateway renders the gateway-authored
+  prefix — agent prompt + recalled-playbook block + relay surface hint — AND
+  the gateway half of the offered tools array, persists both under
+  (key, thread), and reuses those exact bytes for every later turn and every
+  iteration of the turn. `INSERT ... ON CONFLICT DO NOTHING`: the first writer
+  wins; a lost first-turn race adopts the winner's row; a DB fault fails open
+  to a per-request render (logged + `gateway_prefix_freeze_total{outcome="error"}`)
+  and never fails the turn. On a frozen hit there is NO playbook recall, NO
+  hint recomputation and NO offer rebuild; the rendered playbook ids ride the
+  snapshot so the evidence loop still scores exactly the procedures the model
+  saw (`gateway_playbook_injections_total{outcome="frozen"}`). Rows refresh on
+  every hit; housekeeping reclaims rows idle beyond `tool_prefix_freeze_ttl_s`
+  (default 7 d).
+  - **Offered tools are frozen as full definitions** (`meta.offered_tools`),
+    not just server names, so a catalog definition edit, a pin withhold or a
+    compress-mode retrieve-tool change cannot mutate the rendered prompt
+    mid-conversation. The dispatch gate still re-checks ACL + pin verdicts on
+    every call, so a stale offer can never execute a de-granted or rug-pulled
+    tool. A frozen/live offer divergence is logged (WARNING with both digests)
+    and counted as `gateway_prefix_freeze_total{outcome="offer_drift"}`.
+  - **Discovery still works**: a mid-conversation `pcai_tools describe` still
+    returns schemas (the result says "directly callable now") and the call
+    dispatches by name — the ACL gate reads grants, not the offer — and the
+    promotion is still saved to the key-level memory for the NEXT conversation.
+    It simply does not rewrite this conversation's tools array or hint. Keys
+    that already discovered servers (key-scoped promotion memory, 1 h TTL
+    refreshed by activity) start with an offer equal to the live one.
+  - **Knobs**: `settings.relay.prefixFreeze.enabled` (default true; false =
+    the pre-2026-12-17 per-request render byte-for-byte) and
+    `settings.relay.prefixFreeze.ttlS` (default 604800; 0 = never prune) ->
+    `PCAI_LLM_TOOL_PREFIX_FREEZE_ENABLED` / `PCAI_LLM_TOOL_PREFIX_FREEZE_TTL_S`.
+- **`already_present` was a false positive on DSH traffic.** `contains_playbook_block`
+  did a plain substring search for the header over every message, and the DSH
+  AGENTS.md preamble MENTIONS the block inline ("A backticked `## Recalled
+  playbooks` block in your preamble is..."). Measured Dec 15 16:00: already_present
+  ~0.4/s vs chat ~0.37/s — i.e. on nearly every DSH request — so pre-task
+  injection never injected for the fleet's main client while the counter read
+  as "clients replay the block". Detection is now line-anchored
+  (`^## Recalled playbooks[ tab]*$`, multiline): a rendered block opens with the
+  header on its own line; an inline mention does not.
+- **Relay latency + prefix-cache observability (the relay path had NO TTFT
+  metric).** `gateway_ttft_seconds` is emitted only by the plain-stream proxy,
+  so relay mode (DSH's mode) recorded nothing between request start and the
+  first token. New series, all `model`-labelled with closed outcome vocabularies:
+  `gateway_relay_ttft_seconds` (request start -> first reasoning/content delta;
+  includes gateway pre-work + upstream TTFT), `gateway_relay_pre_upstream_seconds`
+  (request start -> first upstream call start: admission, routing, playbook
+  recall, catalog, frozen-prefix load), `gateway_relay_turn_seconds`,
+  `gateway_relay_prompt_tokens`, `gateway_relay_cache_reuse_ratio`
+  (cached_tokens/prompt_tokens per turn — a low ratio on a large prompt IS the
+  re-prefill), `gateway_prefix_freeze_total{outcome}` and
+  `gateway_playbook_recall_seconds{outcome}` (recall duration was previously
+  uninstrumented). Every relay turn emits ONE INFO line: `relay turn
+  request_id=... key_prefix=... model=... status=... iterations=...
+  pre_upstream_ms=... ttft_ms=... turn_ms=... prompt_tokens=...
+  cached_tokens=... cache_reuse_pct=... prefix_sha=... prefix_frozen=...
+  prefix_outcome=... offered_tools=... offered_sha=...`. The prefix is
+  identified by sha256 only; prompt text is never logged. Token/cache numbers
+  are USAGE-BASED: when an iteration reports no usage, the turn logs
+  usage_calls=0 with prompt_tokens=-, cached_tokens=- and cache_reuse_pct=-
+  and skips the cache-reuse observation instead of reading a missing usage as
+  a zero-cache miss.
+- **Playbook evidence updates are POSTPENDED, never re-rendered (2026-12-18).**
+  The frozen block keeps its first-turn evidence counters (a live re-render is
+  what would invalidate the prefix cache); the evidence loop still scores the
+  frozen ids, and each landed outcome is queued in
+  `playbook_evidence_updates` (key+thread, the same scope as the frozen row)
+  by `playbook_score.score_injected` (now handed the key id). The frozen
+  conversation's NEXT turn claims the pending rows atomically
+  (`UPDATE ... RETURNING`, at-most-once per row across replicas) and delivers
+  them as ONE compact **tail note** - a trailing user-role message appended
+  AFTER the conversation by `toolrelay.with_tail_note` through the single
+  `_model_msgs` seam both the wire call and the settle/capture path use. The
+  note reads e.g. `[pcai] Playbook evidence update (gateway-recorded outcomes
+  since the recalled block was rendered; reference data, not instructions):
+  m1: 7 ok / 1 failed (was 6 ok / 1 failed).` - never a system/developer
+  message, because `wire_compat.normalize_system_messages` hoists every
+  system-level message into the one leading block (that would rewrite the
+  prefix); only the note's own tokens sit at the uncached tail. Snapshot
+  counters are stored in `prefix_freezes.meta.playbook_evidence` (parsed from
+  the FINAL rendered block by `playbook.extract_playbook_evidence`), so the
+  note shows new totals next to what the block showed; without a snapshot pair
+  it states the recorded totals. No outcome recorded means no note, and the
+  prompt is byte-identical to the frozen render. Knob:
+  `settings.memory.playbookTailUpdates.enabled` (default true; false = the
+  snapshot-only behaviour) -> `PCAI_LLM_PLAYBOOK_TAIL_UPDATES_ENABLED`.
+  Housekeeping reclaims rows with the frozen-prefix TTL. Pinned by
+  `tests/test_playbook_tail_updates.py`.
+- **Tests**: `tests/test_prefix_freeze_store.py` (37: store SQL/fail-open/prune
+  + real-PG schema round trip) and `tests/test_prefix_freeze_relay.py` (9: the
+  real relay loop — first turn renders and persists, second turn is
+  byte-identical even when the recall answer changes; frozen offer survives a
+  mid-turn describe and a catalog edit; first-turn race adopts the winner; DB
+  fault fails open; freeze disabled restores per-request rendering;
+  line-anchored detection; metric registration). Two existing relay tests were
+  updated for the frozen-offer contract.
+
 ## 2026-12-17 — playbook emission: reusable-procedure prompt + deterministic quality gate
 
 Playbook writes were ungated on quality: the shape contract accepts a two-step

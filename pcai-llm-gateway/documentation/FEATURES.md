@@ -407,26 +407,110 @@ the OWASP MCP guidance.
   longer carries is refused at dispatch ("vanished from the listing since this
   grant approved it") and reported during the offer pass. A tool that was
   NEVER pinned still dispatches: the defence must not break a first run.
-- **Re-approving a changed definition** (`scripts/tool_pin_admin.py`,
-  2026-11-23): a DURABLE pin is also a trap — a server that legitimately ships a
-  new description stays refused until an operator re-approves it, and there is
-  deliberately no automatic re-approval (a rewritten definition must never be
-  able to approve itself). The supported lever is a small operator CLI, not a
-  hand-edited row:
-  `python scripts/tool_pin_admin.py list` prints every pin — server, tool,
-  fingerprint, first_seen, last_seen — so the digest being retired is READ
-  before it is retired; `... clear --server S --tool T` deletes ONE row, so the
-  next observation of that tool is FIRST_SEEN and the definition being served is
-  approved; `... clear --all --yes` is the fleet-wide version (irreversible, so
-  it needs the explicit `--yes`). It reuses the store's own SQL constants and
-  refuses to guess a target (a half target or a mixed `--all --server` ask is a
-  usage error), and it FAILS LOUDLY: exit 2 when the database is not
-  configured, exit 1 when it is unreachable or `tool_pins` is missing — never an
-  empty list that reads as "no pins". **Restart the gateway after a clear**: the
-  running process still holds the retired digest in memory, so `block` mode
-  keeps refusing until it reloads.
+- **Re-approving a changed definition — the admin console is the primary lever**
+  (2026-12-18). A DURABLE pin is also a trap — a server that legitimately ships a
+  new description stays refused until an operator re-approves it. Open the
+  **admin console → MCP servers → Tool-definition pins**:
+  - **List pins** shows the union of the durable rows (`tool_pins`) and the live
+    in-process pin store, so the operator can see whether the two agree:
+    `synced` (both sources, same digest), `memory_only` (no durable row),
+    `db_only` (durable row, not held by this process — e.g. a sibling replica's
+    pin) or `diverged` (both, different digests; the DB row is the durable
+    approval, so `approved_fingerprint` prefers it). Each row shows the approved
+    fingerprint, first/last seen and, when **check live definitions** is on, the
+    digest of the definition being served right now plus its verdict: `match`,
+    `changed`, `vanished`, `unavailable` or `unregistered`. The check re-fetches
+    each pinned server's live listing (10 s per-server timeout, at most 6 in
+    flight, 45 s overall deadline), read-only; one unreachable or slow server
+    marks only its own rows `unavailable` and never fails the rest of the list.
+    It is a snapshot: the next relay observation may use a listing cached for up
+    to ~2 min, and clearing a pin also drops the serving replica's cached
+    listings. The API also reports `durable` /
+    `persistence_ok` / `db_ok`, so a degraded boot (in-memory only) is visible
+    rather than silently looking durable.
+  - **Re-approve** (`re-approve` on one row, or `Re-approve all…`) deletes the
+    durable row(s) AND forgets the same key(s) in the serving replica's live
+    store (durable first: if the DB delete fails the request returns 503 and
+    memory is left untouched, so a failed durable delete cannot leave memory
+    cleared while the DB row survives). Re-approve-all is irreversible and
+    requires an explicit confirmation on top of the button. Both forms are
+    audited as `tool_pin.clear` (target or `all`, rows deleted, memory entries
+    removed, mode, `ok`; a failed DB delete is audited with `ok:false` and
+    `db_error` before the 503). A successful clear also drops the serving
+    replica's relay and `/mcp` listing caches so the next observation reads the
+    definition actually served instead of re-pinning a stale cached one.
+  - **No restart is needed on this build, and the clear converges across replicas.**
+    G2 runs two replicas; clearing DB + memory on the replica that served the
+    request must not leave its sibling refusing from a stale in-memory pin. (The
+    deployed v4.9.2 image predates this change and still needs a restart after a
+    DB-only clear; a replica whose pin store degraded at boot also keeps its
+    in-memory verdicts until restarted.) Before any pin
+    REFUSAL is issued — a `CHANGED` verdict, a `VANISHED` tool, a cold-cache
+    unverified pin, or a no-verdict fallback in the relay and `/mcp` gates —
+    each replica re-reads the durable approval record through a rate-limited
+    full reconcile (`REFRESH_MIN_INTERVAL_S = 2.0`). If the durable pin is gone,
+    the recheck drops the refusal: a CHANGED observation becomes FIRST_SEEN and
+    saves the served digest, and a vanished/cold-cache call is allowed to
+    dispatch. If the DB digest equals the served definition the observation is
+    MATCH; if the DB row still holds a different digest the refusal stands
+    against the DB digest. A degraded store (boot load failed / no durable
+    backend) or the cooldown keeps the current in-memory verdict — fail-safe on
+    the refusal side. Reconcile replaces memory pins with DB truth, so a
+    clear-all propagates too. The same rate-limited durable read also runs
+    before trusting a MEMORY MISS as FIRST_SEEN: a pin a sibling created after
+    this replica loaded is adopted (MATCH if it holds the served digest, CHANGED
+    against it if not) instead of being overwritten. FIRST_SEEN's durable write
+    is tracked as unconfirmed until it lands, so a pending or failed save is
+    never mistaken for an operator clear. A refresh FAULT — or a COOLDOWN /
+    lock-busy skip — leaves CHANGED refusing and records/persists NO memory
+    miss: the miss is offered for that observation only (fail-open-on-fault),
+    and the next observation past the cooldown retries the read and adopts a
+    sibling's durable row (an OLD row turns it into CHANGED) instead of
+    overwriting it. The next observation records the served definition as
+    FIRST_SEEN on current builds. (`tool_pin_ttl_s > 0` is an opt-in auto-expiry:
+    an expired pin re-records the next observed definition as FIRST_SEEN; G2
+    keeps it 0.)
+  - **Frozen prefixes keep their frozen offer.** A conversation whose
+    offered-tool array was rendered while the tool was withheld keeps that
+    frozen array for the prefix-freeze TTL (7 d by default). The dispatch gate
+    still allows the call by name once the pin is cleared; a new conversation
+    sees the re-approved tool in its offer again.
+  - **No automatic re-approval.** The server cannot approve its own rewrite:
+    ONLY an operator clear — via the console, the CLI, or a durable row an
+    operator deleted/changed — turns a changed definition into an approval
+    (absent row → FIRST_SEEN; row updated to the served digest → MATCH). A
+    pending/failed FIRST_SEEN save and a refresh fault cannot overwrite the
+    durable approval (above); while the durable read is not succeeding (fault or
+    cooldown skip), a memory miss is offered for that observation only and the
+    next read adopts a sibling's durable row instead of overwriting it. In
+    `warn` mode a `changed` definition is logged and still offered; `off` does
+    not observe or enforce pins at all.
+  - **The CLI is still supported** (`scripts/tool_pin_admin.py`), for scripted
+    or break-glass use: `python scripts/tool_pin_admin.py list` prints every
+    durable pin — server, tool, fingerprint, first_seen, last_seen — so the
+    digest being retired is READ before it is retired; `... clear --server S
+    --tool T` deletes ONE row, so the next observation of that tool is
+    FIRST_SEEN and the definition being served is approved; `... clear --all
+    --yes` is the fleet-wide version (irreversible, so it needs the explicit
+    `--yes`). It reuses the store's own SQL constants and refuses to guess a
+    target (a half target or a mixed `--all --server` ask is a usage error), and
+    it FAILS LOUDLY: exit 2 when the database is not configured or the DSN is
+    invalid (the gateway HTTP URL is not a Postgres DSN), exit 1 when it is
+    unreachable or `tool_pins` is missing — never an empty list that reads as
+    "no pins". It needs a **Postgres DSN** — `PCAI_LLM_DATABASE_URL` (e.g.
+    `postgresql://…`) or the full `PCAI_LLM_DB_*` set, the gateway's own
+    database config — NOT the gateway HTTP URL, and `scripts/` is not baked into
+    the gateway image, so run it from a checkout that can reach the database (or
+    copy it into the pod yourself). On current builds a clear through the DB
+    (including any row an operator deletes or changes out of band) is picked up
+    by the same refresh-on-refusal reconcile, so a restart is no longer
+    required; restarting remains a valid fallback, and the only way to pick up a
+    clear on a build without the DB recheck.
 - **Fail-open on fault**: a fingerprint error or a missing verdict for an
-  unpinned tool dispatches the call. A pinning bug must never break a turn.
+  unpinned tool dispatches the call. A DB read fault during a pin re-read follows
+  the same rule for a memory miss — the observation is offered, but nothing is
+  recorded or persisted until a durable read succeeds (so a fault cannot
+  overwrite an approval it could not read). A pinning bug must never break a turn.
 
 ## Tool-result injection screening
 
@@ -490,12 +574,22 @@ can cause in a comment beside it.
   not prevention. `block` (G2) drops the changed tool from the OFFERED
   surface AND refuses the call at dispatch. **Pins are PERSISTENT**
   (2026-11-23): the approval outlives the pod, so `block` is a durable control,
-  not a per-process tripwire. The one lever is an operator re-approval, and it
-  has a supported path: `python scripts/tool_pin_admin.py clear` (list first,
-  then restart the gateway) — see
-  [Tool-definition pinning](#tool-definition-pinning-rug-pull-defence). There is
-  deliberately NO automatic re-approval: a rewritten definition must not be able
-  to approve itself. A pod that could not READ the table at boot falls back to
+  not a per-process tripwire. The one lever is an operator re-approval; the
+  primary path is the admin console: **MCP servers → Tool-definition pins**
+  lists durable and in-memory pins, checks the live definitions against the
+  approved digests, and re-approves one pin or all (all requires explicit
+  confirmation) — no restart needed on current builds, because before any pin
+  refusal (and any memory miss) each replica re-reads the durable approval record
+  (rate-limited reconcile), so the next observation records the served definition
+  as FIRST_SEEN; an older build (including the deployed v4.9.2) or a boot-degraded
+  replica still needs a restart; see
+  [Tool-definition pinning](#tool-definition-pinning-rug-pull-defence). The CLI
+  (`python scripts/tool_pin_admin.py clear`, list first) remains supported but
+  needs a Postgres DSN (not the gateway HTTP URL; `scripts/` is not baked into
+  the image). There is deliberately NO automatic re-approval: a rewritten
+  definition must not be able to approve itself — only an operator clear (via
+  the console, the CLI, or a DB row an operator cleared/changed) turns it into a
+  FIRST_SEEN approval. A pod that could not READ the table at boot falls back to
   **in-memory** pinning for its lifetime and disables writes, so it can never
   overwrite an approval it never saw — the trade is that its own pins do not
   survive that restart.
@@ -509,8 +603,10 @@ can cause in a comment beside it.
   an ACL change. Failure mode of `block`: a server that legitimately ships a
   new description loses that one tool from every relay turn until an operator
   re-approves it — a RESTART does not help (the pin is durable; restarting only
-  reloads the same digest), so the lever is
-  `scripts/tool_pin_admin.py clear` followed by a restart. That is a
+  reloads the same digest), so the lever is an operator re-approval in the admin
+  console's MCP servers tab (or `python scripts/tool_pin_admin.py clear` from a
+  checkout with a Postgres DSN); no restart is needed on current builds because
+  each replica re-reads the durable approval before refusing. That is a
   self-inflicted one-tool outage, which is why the tracked default is `warn`.
 - **Tool-result injection screening** (`settings.relay.toolInjectionScreen` →
   `PCAI_LLM_TOOL_INJECTION_SCREEN`): `off` | `warn` | `annotate` | `block`,
@@ -1410,6 +1506,19 @@ stateless streamable-http).
   transport fault. Bounded at 120 s server-side, with a 125 s browser budget — the
   console's default 20 s would have aborted a legitimately slow tool while the
   upstream was still working.
+
+- **Tool-definition pin management (2026-12-18)**: the MCP tab's
+  **Tool-definition pins** card sits under the registered-servers table and is
+  the operator lever for `block`-mode pinning — it lists the durable
+  `tool_pins` rows beside this replica's live memory pins (`synced` /
+  `memory_only` / `db_only` / `diverged`), checks the definitions being served
+  against the approved digests (`match` / `changed` / `vanished` /
+  `unavailable` / `unregistered`), and re-approves one pin or all (all needs
+  explicit confirmation). Re-approval needs no restart and reaches the sibling
+  replica: before any pin refusal each replica re-reads the durable approval
+  record (rate-limited reconcile). Audit action `tool_pin.clear`. Full story:
+  [Tool-definition pinning](#tool-definition-pinning-rug-pull-defence);
+  endpoints: [`API.md`](API.md) § 4.4.
 
 ## Argument-level destination policy (arg_policy)
 
@@ -2585,7 +2694,7 @@ The full method/path/auth/body/response reference now lives in
 | Keys | `/admin/keys` (+ PATCH, rotate, budgets, usage, mcp-grants, mcp-creds) | admin key |
 | Models | `/admin/models` (+ DELETE, probe, fallbacks GET/PUT), `GET /admin/endpoints` | admin key |
 | Model groups | `/admin/model-groups` (+ DELETE, `POST /admin/model-groups/{name}/preview`) | admin key |
-| MCP admin | `/admin/mcp-servers` (+ PATCH, tools), `POST /admin/registry/refresh` | admin key |
+| MCP admin | `/admin/mcp-servers` (+ PATCH, tools), `GET /admin/tool-pins` (list; `?check_live=1` checks served definitions; `POST /admin/tool-pins/clear` re-approves one/all), `POST /admin/registry/refresh` | admin key |
 | Costs | `POST/GET /admin/costs` — returns an OBJECT `{costs, unpriced, unit_mismatch}` (4.0.0 breaking change; the console accepts both shapes during a rolling upgrade, API clients must read `.costs`) | admin key |
 | Profiles | `/admin/profiles` (+ DELETE), `PUT /admin/users/{id}/profile` | admin key |
 | Usage | `GET /admin/usage` (+ `/summary`, `/timeseries`; `level=24h\|7d\|max` cached — § Console read cache) | admin key |

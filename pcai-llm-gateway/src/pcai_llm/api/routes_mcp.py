@@ -938,10 +938,15 @@ def _live_pin_fingerprint(server: str, tool: str) -> str:
     the way pin_catalog_with_verdicts refreshes it, so an EXPIRED pin reads as
     never pinned here too — dispatch, exactly like a first run — instead of a
     refusal.
+
+    recheck() (not pinned()) because this is a REFUSAL path: it re-reads the
+    durable approval record (rate-limited) so a clearance served by a sibling
+    replica is honoured here without a restart. A cleared pin reads as "" and
+    the cold-cache refusal below turns into a normal dispatch.
     """
     store = toolrelay._PIN_STORE
     store.ttl_s = float(getattr(settings, "tool_pin_ttl_s", 0.0) or 0.0)
-    return store.pinned(server, tool)
+    return store.recheck(server, tool)
 
 
 def _unverified_pin_reason(tool: str, approved: str) -> str:

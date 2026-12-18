@@ -241,6 +241,17 @@ spec:
             # default treats 0 as empty.
             - name: PCAI_LLM_TOOL_PROMOTE_TTL_S
               value: {{ dig "relay" "promoteTtlS" 3600 .Values.settings | int | quote }}
+            # Frozen relay prompt prefix (2026-12-17): the gateway-authored
+            # prefix (agent prompt + recalled-playbook block + surface hint) AND
+            # the offered gateway tool set are rendered on a conversation's
+            # FIRST turn and reused byte-for-byte on every later turn
+            # (prefix_freezes, key+thread). One changed byte inside the prefix
+            # re-prefills the whole 100k-400k-token history upstream, so the
+            # freeze is the invariant; false = pre-2026-12-17 per-request render.
+            - name: PCAI_LLM_TOOL_PREFIX_FREEZE_ENABLED
+              value: {{ dig "relay" "prefixFreeze" "enabled" true .Values.settings | quote }}
+            - name: PCAI_LLM_TOOL_PREFIX_FREEZE_TTL_S
+              value: {{ dig "relay" "prefixFreeze" "ttlS" 604800 .Values.settings | int | quote }}
             # One prompt line naming the relayed tools callable right now.
             - name: PCAI_LLM_TOOL_RELAY_SURFACE_HINT
               value: {{ dig "relay" "surfaceHint" true .Values.settings | quote }}
@@ -612,8 +623,20 @@ spec:
               value: {{ dig "memory" "playbookScore" "timeoutMs" 3000 .Values.settings | int | quote }}
             - name: PCAI_LLM_PLAYBOOK_SCORE_MAX_IDS
               value: {{ dig "memory" "playbookScore" "maxIds" 3 .Values.settings | int | quote }}
+            # Require TOOL evidence before a clean turn scores SUCCESS
+            # (2026-12-18): a clean verdict with zero executed tool calls (the
+            # typical final-answer-only DSH terminal request) proves nothing
+            # about an injected procedure and is skipped. false = old rule.
+            - name: PCAI_LLM_PLAYBOOK_SCORE_REQUIRE_TOOL_EVIDENCE
+              value: {{ dig "memory" "playbookScore" "requireToolEvidence" true .Values.settings | quote }}
             - name: PCAI_LLM_PLAYBOOK_SCORE_DEDUPE_TTL_S
               value: {{ dig "memory" "playbookScore" "dedupeTtlS" 3600 .Values.settings | int | quote }}
+            # Playbook evidence TAIL updates for frozen prefixes (2026-12-18): a
+            # recorded score outcome is queued and delivered on the NEXT turn as
+            # a trailing user-role note AFTER the conversation - never by
+            # re-rendering the frozen prefix block. false = snapshot-only.
+            - name: PCAI_LLM_PLAYBOOK_TAIL_UPDATES_ENABLED
+              value: {{ dig "memory" "playbookTailUpdates" "enabled" true .Values.settings | quote }}
             # --- off-peak billing (optional; safe defaults, off by default) ---
             - name: PCAI_LLM_OFFPEAK_ENABLED
               value: {{ .Values.settings.offpeak.enabled | quote }}

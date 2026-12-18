@@ -1528,11 +1528,11 @@ def test_run_code_noop_reason_flags_only_the_placeholder_shape() -> None:
         '// placeholder removed\ninspect("x");\n',
         'inspect("call tools directly at top level")',
         'inspect("the aegis tools will answer next; return the result")',
-        'inspect(12345)',
+        "inspect(12345)",
         'console.log("next")',
-        'inspect(`waiting for approval`)',
-        'inspect(`I will call the aegis tools next and return`)',
-        'inspect(`see http://example.invalid/x`)',
+        "inspect(`waiting for approval`)",
+        "inspect(`I will call the aegis tools next and return`)",
+        "inspect(`see http://example.invalid/x`)",
     ):
         reason = toolrelay.run_code_noop_reason("run_code", {"code": code, "description": "x"})
         assert reason is not None, code
@@ -1541,22 +1541,22 @@ def test_run_code_noop_reason_flags_only_the_placeholder_shape() -> None:
         # can reach a tool
         'inspect(await tools.bash({description: "x", command: "ls"}))',
         'const { bash } = tools; await bash({description: "x", command: "ls"});',
-        'inspect(await tools.__schema())',
+        "inspect(await tools.__schema())",
         'const t = tools; await t.bash({description: "x", command: "ls"});',
         # retained REPL state / helpers / local variables
-        'await myHelper();',
-        'inspect(await myHelper())',
-        'inspect(myHelper())',
-        'inspect(retainedVar)',
-        'inspect(state.count)',
-        'state.count += 1; inspect(state.count)',
+        "await myHelper();",
+        "inspect(await myHelper())",
+        "inspect(myHelper())",
+        "inspect(retainedVar)",
+        "inspect(state.count)",
+        "state.count += 1; inspect(state.count)",
         'const text = fs.readFileSync(p, "utf8"); inspect(text)',
         'const msg = "next"; inspect(msg)',
-        'inspect(`${x} items`)',
+        "inspect(`${x} items`)",
         # a // inside a template literal must not swallow the real call after it
         'inspect(`see http://x`); inspect(await tools.bash({description: "x", command: "ls"}))',
-        'const f = () => 1; f();',
-        '',
+        "const f = () => 1; f();",
+        "",
     ):
         assert toolrelay.run_code_noop_reason("run_code", {"code": code}) is None, code
     # only a client tool named run_code with a code argument is screened
@@ -1776,9 +1776,7 @@ def test_noop_refusal_is_not_handed_back_in_a_mixed_batch() -> None:
     assert calls["exec"] == 1, "the MCP call runs in-cluster"
     assert '"handback"' in text
     events = [
-        json.loads(line[6:])
-        for line in text.splitlines()
-        if line.startswith("data: ") and line != "data: [DONE]"
+        json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"
     ]
     handbacks = [e["pcai"] for e in events if isinstance(e, dict) and e.get("pcai", {}).get("event") == "handback"]
     assert len(handbacks) == 1
@@ -3394,12 +3392,18 @@ def _names(offered: list, call: int) -> list[str]:
     return [t["function"]["name"] for t in offered[call]]
 
 
-def test_promotion_survives_the_next_request(monkeypatch) -> None:
-    """Request 2 (the next harness step) already offers the server's tools.
+def test_promotion_survives_to_the_next_conversation_not_the_frozen_offer(monkeypatch) -> None:
+    """FROZEN OFFER (2026-12-17): a mid-conversation describe is remembered for
+    the KEY (the next conversation inherits it) but does NOT rewrite THIS
+    conversation's tools array - the chat template renders tool definitions
+    into the prompt, so changing the offer mid-conversation would re-prefill
+    the whole history. The described tool still dispatches by name (the ACL
+    gate reads grants, not the offer) and the promotion is visible in the
+    reasoning stream.
 
-    This is the fix for the live loop: the model did the discovery once, and
-    the following step — a NEW HTTP request — must not restart at
-    meta-tools-only while the transcript still shows the tools working.
+    Before the freeze this asserted the NEXT request offered the new tools;
+    that per-turn offer change was itself a prefix mutator. Stickiness is now
+    key-scoped inheritance, which the sibling test pins across conversations.
     """
     import uuid
 
@@ -3413,12 +3417,21 @@ def test_promotion_survives_the_next_request(monkeypatch) -> None:
         _describe_model("logsearch"), [], grants=grants, offered=first, key_id=key, messages=messages
     )
     assert _names(first, 0) == ["pcai_tools"]
-    assert "logsearch__search_logs" in _names(first, 1)
-    # the ritual is now VISIBLE in the reasoning stream
+    assert _names(first, 1) == ["pcai_tools"], "the offer is frozen for the whole conversation"
+    # the ritual is still VISIBLE in the reasoning stream
     assert "[relay] promoted logsearch" in text
 
+    # A NEW conversation on the same key inherits the promotion and its frozen
+    # offer names the tools from the first call.
     second: list = []
-    _stream_relay([{"content": "done"}], [], grants=grants, offered=second, key_id=key, messages=messages)
+    _stream_relay(
+        [{"content": "done"}],
+        [],
+        grants=grants,
+        offered=second,
+        key_id=key,
+        messages=[{"role": "user", "content": "a new question"}],
+    )
     assert "logsearch__search_logs" in _names(second, 0)
 
 
@@ -3559,17 +3572,21 @@ def test_surface_hint_caps_the_name_list() -> None:
     assert "(+6 more)" in hint
 
 
-def test_surface_hint_reaches_the_model_prefix(monkeypatch) -> None:
-    """After a mid-request promotion the NEXT model call names the new tools."""
+def test_surface_hint_is_frozen_with_the_conversation_offer(monkeypatch) -> None:
+    """FROZEN PREFIX (2026-12-17): the hint lives in the frozen system prefix,
+    so a mid-conversation promotion cannot rewrite it; the NEXT conversation
+    (new first user message = new thread) renders a fresh prefix naming the
+    promoted tools."""
     import uuid
 
     _sticky_env(monkeypatch)
+    key = uuid.uuid4()
     seen: list = []
     _stream_relay(
         _describe_model("logsearch"),
         [],
         grants={("logsearch", "search_logs")},
-        key_id=uuid.uuid4(),
+        key_id=key,
         messages=[{"role": "user", "content": "go"}],
         msgs_seen=seen,
     )
@@ -3578,8 +3595,20 @@ def test_surface_hint_reaches_the_model_prefix(monkeypatch) -> None:
     assert "DIRECTLY CALLABLE IN THIS REQUEST" in first_prefix
     # call 1 runs BEFORE the describe, so only the discovery tool is named ...
     assert "logsearch__search_logs" not in first_prefix
-    # ... and call 2 (after the promotion) names the promoted tool.
-    assert "logsearch__search_logs" in later_prefix
+    # ... and the frozen prefix is byte-identical on the next iteration.
+    assert later_prefix == first_prefix
+    # A new conversation on the same key inherits the promotion: its first
+    # prefix names the promoted tool.
+    seen2: list = []
+    _stream_relay(
+        [{"content": "done"}],
+        [],
+        grants={("logsearch", "search_logs")},
+        key_id=key,
+        messages=[{"role": "user", "content": "a new question"}],
+        msgs_seen=seen2,
+    )
+    assert "logsearch__search_logs" in seen2[0][0]["content"]
 
 
 def test_surface_hint_can_be_disabled(monkeypatch) -> None:
@@ -4528,7 +4557,12 @@ def test_w6_f2_in_loop_acl_denial_settles_metrics_and_audits(monkeypatch) -> Non
     monkeypatch.setattr(
         toolrelay,
         "_metrics",
-        SimpleNamespace(observe_mcp_call=lambda *a: metric_rows.append(a)),
+        SimpleNamespace(
+            observe_mcp_call=lambda *a: metric_rows.append(a),
+            # prefix-freeze counters ride the same sink (2026-12-17)
+            observe_prefix_freeze=lambda *a: None,
+            observe_playbook_injection=lambda *a: None,
+        ),
         raising=False,
     )
 

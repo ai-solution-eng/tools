@@ -38,6 +38,7 @@ PCAI_LLM_METRICS_ENABLED in app.py; this module only defines the series.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ PLAYBOOK_INJECTION_OUTCOMES = (
     "no_client",  # no usable memory server (recall is None)
     "no_task",  # no usable task signature (nothing to recall for)
     "already_present",  # the turn already carried a block; never injected twice
+    "frozen",  # the conversation's prefix is frozen: reused, not re-recalled
 )
 
 
@@ -484,6 +486,72 @@ if _REAL:
         "label never carries a task signature, memory id, model or key.",
         ["outcome"],
     )
+    # --- relay latency + prefix-cache observability (2026-12-17) ------------
+    # WHY: gateway_ttft_seconds is only observed on the plain-stream proxy path
+    # (_relay_sse); the RELAY path (DSH's mode) had NO TTFT metric at all, and
+    # gateway_request_latency_seconds only measures one model call's stream
+    # wall-time. So "the gateway is slow" vs "the model is slow" vs "the prefix
+    # cache was missed" could not be separated from metrics: the 2026-12-15/17
+    # cache collapse had to be diagnosed from session logs. These series close
+    # that gap for the relay path:
+    #   RELAY_TTFT          user-visible first-token latency (request start ->
+    #                       first reasoning/content delta; includes gateway
+    #                       pre-work + upstream TTFT)
+    #   RELAY_PRE_UPSTREAM  gateway-added pre-stream cost (request start ->
+    #                       first upstream call start: admission, routing,
+    #                       playbook recall, catalog, frozen-prefix load)
+    #   RELAY_TURN          whole relay turn wall time, one per turn
+    #   RELAY_PROMPT_TOKENS prompt tokens of the turn (sum over iterations)
+    #   RELAY_CACHE_REUSE   cached_tokens / prompt_tokens of the turn: 1.0 =
+    #                       every prompt token served from the upstream prefix
+    #                       cache; a low ratio on a large prompt IS the
+    #                       re-prefill/cache wall, alertable below ~0.8
+    #   PREFIX_FREEZE       frozen-prefix outcomes: created | hit | error
+    #   PLAYBOOK_RECALL     pre-task recall wall time by outcome (the recall
+    #                       sits on the first-token path of a first turn)
+    # Labels are model (bounded by the endpoint registry) and the closed
+    # outcome vocabularies - never a key, prefix hash or task text.
+    RELAY_TTFT = Histogram(
+        "gateway_relay_ttft_seconds",
+        "Relay-mode time to the first streamed model token (reasoning or content delta) reaching the client, measured from request start (so it includes the gateway pre-work). The plain-stream gateway_ttft_seconds is not emitted on the relay path.",
+        ["model"],
+        buckets=(0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0),
+    )
+    RELAY_PRE_UPSTREAM = Histogram(
+        "gateway_relay_pre_upstream_seconds",
+        "Relay-mode time from request start until the first upstream model call starts: the gateway-added pre-stream cost (admission + decision routing + playbook recall + catalog + frozen-prefix load).",
+        ["model"],
+        buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0),
+    )
+    RELAY_TURN = Histogram(
+        "gateway_relay_turn_seconds",
+        "Whole relay turn wall time (request start -> stream closed), one sample per relay turn.",
+        ["model"],
+        buckets=(0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0),
+    )
+    RELAY_PROMPT_TOKENS = Histogram(
+        "gateway_relay_prompt_tokens",
+        "Prompt tokens per relay turn (summed over the turn's model iterations, from upstream usage). This is what a prefix-cache miss has to re-prefill.",
+        ["model"],
+        buckets=(1000, 4000, 16000, 64000, 128000, 256000, 512000, 768000, 1000000),
+    )
+    RELAY_CACHE_REUSE = Histogram(
+        "gateway_relay_cache_reuse_ratio",
+        "Upstream prompt-cache reuse per relay turn: cached_tokens / prompt_tokens summed over the turn's model calls. 1.0 = the whole prompt was served from the prefix cache; a low ratio on a large prompt is a re-prefill (the prefix was rewritten or evicted).",
+        ["model"],
+        buckets=(0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0),
+    )
+    PREFIX_FREEZE = Counter(
+        "gateway_prefix_freeze_total",
+        "Frozen relay prompt-prefix outcomes, one per relay turn. outcome: created (first turn rendered and persisted the prefix) | hit (the stored frozen prefix was reused byte-for-byte; a lost first-turn race counts here) | error (DB fault: failed open on a per-request render). The prefix bytes are never labelled or logged - only their sha256 in the relay access log.",
+        ["outcome"],
+    )
+    PLAYBOOK_RECALL = Histogram(
+        "gateway_playbook_recall_seconds",
+        "Pre-task playbook recall wall time per attempted recall, labelled by the same closed outcome vocabulary as gateway_playbook_injections_total. Runs before the first model call on a conversation's first (unfrozen) turn.",
+        ["outcome"],
+        buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0),
+    )
     # set_function, not a periodic set(): prometheus_client calls these at
     # scrape time, so the reading is always current and the steady-state cost
     # is one attribute read per scrape rather than a background task.
@@ -526,6 +594,13 @@ else:
     DECISION_CALLS: Any = _NoopMetric()  # type: ignore[no-redef]
     DECISION_LATENCY: Any = _NoopMetric()  # type: ignore[no-redef]
     ROUTE_SWITCHES: Any = _NoopMetric()  # type: ignore[no-redef]
+    RELAY_TTFT: Any = _NoopMetric()  # type: ignore[no-redef]
+    RELAY_PRE_UPSTREAM: Any = _NoopMetric()  # type: ignore[no-redef]
+    RELAY_TURN: Any = _NoopMetric()  # type: ignore[no-redef]
+    RELAY_PROMPT_TOKENS: Any = _NoopMetric()  # type: ignore[no-redef]
+    RELAY_CACHE_REUSE: Any = _NoopMetric()  # type: ignore[no-redef]
+    PREFIX_FREEZE: Any = _NoopMetric()  # type: ignore[no-redef]
+    PLAYBOOK_RECALL: Any = _NoopMetric()  # type: ignore[no-redef]
 
 
 def observe_relay_iterations(model: str, iterations: int) -> None:
@@ -703,6 +778,78 @@ def observe_ttft(model: str, seconds: float) -> None:
     caller from its own started-clock — monotonic vs wall differences
     stay in the caller)."""
     TTFT.labels(model=model).observe(seconds)
+
+
+def observe_relay_ttft(model: str, seconds: float) -> None:
+    """Relay mode: request start -> first streamed model token (see
+    RELAY_TTFT). Negative/NaN inputs are dropped (a clock fault must never
+    poison the histogram)."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if math.isnan(value) or value < 0.0:  # NaN or negative: ignore
+        return
+    RELAY_TTFT.labels(model=model).observe(value)
+
+
+def observe_relay_pre_upstream(model: str, seconds: float) -> None:
+    """Relay mode: request start -> first upstream call start (gateway-added
+    pre-stream cost; see RELAY_PRE_UPSTREAM)."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if math.isnan(value) or value < 0.0:
+        return
+    RELAY_PRE_UPSTREAM.labels(model=model).observe(value)
+
+
+def observe_relay_turn(model: str, seconds: float) -> None:
+    """Relay mode: whole turn wall time, one sample per turn."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if math.isnan(value) or value < 0.0:
+        return
+    RELAY_TURN.labels(model=model).observe(value)
+
+
+def observe_relay_cache(model: str, prompt_tokens: int, cached_tokens: int) -> None:
+    """Relay mode: prompt size + upstream prefix-cache reuse for one turn.
+
+    Both histograms are observed from the same sums so a dashboard can read
+    'how big was the prompt' next to 'how much of it was cached'. A turn with
+    no prompt tokens observes nothing (nothing to reuse). Cached is clamped
+    into [0, prompt] so a malformed upstream usage cannot yield a ratio > 1.
+    """
+    try:
+        prompt = max(0, int(prompt_tokens or 0))
+        cached = max(0, int(cached_tokens or 0))
+    except (TypeError, ValueError):
+        return
+    if prompt <= 0:
+        return
+    cached = min(cached, prompt)
+    RELAY_PROMPT_TOKENS.labels(model=model).observe(prompt)
+    RELAY_CACHE_REUSE.labels(model=model).observe(cached / prompt)
+
+
+def observe_prefix_freeze(outcome: str) -> None:
+    """One frozen-prefix outcome (created | hit | error)."""
+    PREFIX_FREEZE.labels(outcome=outcome).inc()
+
+
+def observe_playbook_recall(outcome: str, seconds: float) -> None:
+    """Pre-task playbook recall duration, labeled by its outcome."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if math.isnan(value) or value < 0.0:
+        return
+    PLAYBOOK_RECALL.labels(outcome=outcome).observe(value)
 
 
 def breaker_trip(endpoint: str) -> None:

@@ -836,7 +836,12 @@ def _audit_env(
     monkeypatch.setattr(
         toolrelay,
         "_metrics",
-        SimpleNamespace(observe_mcp_call=lambda *a: metric_rows.append(a)),
+        SimpleNamespace(
+            observe_mcp_call=lambda *a: metric_rows.append(a),
+            # prefix-freeze counters ride the same sink (2026-12-17)
+            observe_prefix_freeze=lambda *a: None,
+            observe_playbook_injection=lambda *a: None,
+        ),
         raising=False,
     )
     monkeypatch.setattr(settings, "tool_injection_screen", "off")
