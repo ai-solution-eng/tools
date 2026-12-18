@@ -4610,7 +4610,7 @@ data:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Data Manager</title>
-    <link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,AAABAAEAEBAQAAEABAAoAQAAFgAAACgAAAAQAAAAIAAAAAEABAAAAAAAgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAiLMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABEREREREREREAAAAAAAAAEQAAAAAAAAARAAAAAAAAABEREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAA//8AAP//AAD//wAA//8AAAAAAAB//gAAf/4AAH/+AAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M6.9%201%20H22.1%20L17.1%2023%20H1.9%20Z%22%20fill%3D%22%2301a982%22%2F%3E%3C%2Fsvg%3E">
     <script>
     (function() {
       // Resolve the theme BEFORE first paint: reading it later paints light for a
@@ -5173,7 +5173,7 @@ data:
         </div>
       </div>
       <a class="btn" href="/" target="_blank">To Login</a>
-      <a class="btn" href="__DSH_HOME__" target="_blank">DeepSeek Harness</a>
+      <a class="btn" href="__DSH_HOME__" target="_blank">AI Agent Harness</a>
       <a class="btn" href="/terminal" target="_blank">Terminal</a>
     </header>
 
@@ -10557,8 +10557,8 @@ data:
     <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DeepSeek Harness Terminals</title>
-    <link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,AAABAAEAEBAQAAEABAAoAQAAFgAAACgAAAAQAAAAIAAAAAEABAAAAAAAgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAiLMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABEREREREREREAAAAAAAAAEQAAAAAAAAARAAAAAAAAABEREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAA//8AAP//AAD//wAA//8AAAAAAAB//gAAf/4AAH/+AAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA">
+    <title>AI Agent Harness Terminals</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M6.9%201%20H22.1%20L17.1%2023%20H1.9%20Z%22%20fill%3D%22%2301a982%22%2F%3E%3C%2Fsvg%3E">
     <script>
     (function() {
       // Resolve the theme BEFORE first paint: reading it later paints light for a
@@ -10834,7 +10834,7 @@ data:
         </svg>
         <div class="hpe-brand">
           <div class="hpe-brand-name">Hewlett Packard Enterprise</div>
-          <div class="hpe-brand-title">DeepSeek Harness Terminals</div>
+          <div class="hpe-brand-title">AI Agent Harness Terminals</div>
           <div class="hpe-brand-sub">Multi-tab terminal sessions for your environment</div>
         </div>
       </div>
@@ -10847,7 +10847,7 @@ data:
         </div>
       </div>
       <a class="btn" href="/" target="_blank">To Login</a>
-      <a class="btn" href="__APP_HOME__" target="_blank">DeepSeek Harness</a>
+      <a class="btn" href="__APP_HOME__" target="_blank">AI Agent Harness</a>
       <a class="btn" href="/data-manager" target="_blank">Data Manager</a>
     </header>
 

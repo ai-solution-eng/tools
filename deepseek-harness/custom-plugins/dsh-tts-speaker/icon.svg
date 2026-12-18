@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Read-aloud speaker">
+  <!-- Speaker cone and two sound arcs: the same glyph the composer button draws,
+       scaled up for the plugin inventory. currentColor follows the theme. -->
+  <g fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 24 H17 L28 14 V50 L17 40 H8 Z" fill="currentColor"/>
+    <path d="M37 22 C41 26 43 29 43 32 C43 35 41 38 37 42"/>
+  </g>
+  <g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.65">
+    <path d="M44 15 C51 20.5 55 25.8 55 32 C55 38.2 51 43.5 44 49"/>
+  </g>
+</svg>

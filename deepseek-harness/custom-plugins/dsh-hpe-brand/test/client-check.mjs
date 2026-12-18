@@ -207,6 +207,93 @@ check('apply survives a context without the theme service', threw === null)
 check('the seats still register without a theme service', registrations.length === 3)
 check('no token layer is registered without a theme service', tokenLayers.length === 1)
 
+// --- favicon: with a DOM, the tab icon becomes the HPE element --------------
+registrations.length = 0
+const iconLink = {
+  attrs: { rel: 'icon', type: 'image/x-icon', href: 'data:image/x-icon;base64,AAAA' },
+  getAttribute(name) { return this.attrs[name] ?? null },
+  setAttribute(name, value) { this.attrs[name] = value },
+  removeAttribute(name) { delete this.attrs[name] },
+}
+globalThis.document = {
+  head: {
+    querySelectorAll(selector) { return selector.includes('icon') ? [iconLink] : [] },
+    appendChild() {},
+  },
+  createElement() { return { attrs: {}, setAttribute(k, v) { this.attrs[k] = v }, removeAttribute(k) { delete this.attrs[k] }, parentNode: null } },
+}
+let faviconEffect = null
+try {
+  plugin.apply(makeCtx(true))
+  faviconEffect = effects.find((e) => e.label === 'hpe-brand: favicon') || null
+} finally {
+  delete globalThis.document
+}
+check('a labelled favicon effect is installed when a DOM exists', faviconEffect !== null)
+const faviconHref = iconLink.getAttribute('href') || ''
+check('the favicon link is an svg data URI', String(iconLink.getAttribute('type')) === 'image/svg+xml' && faviconHref.startsWith('data:image/svg+xml,'))
+let faviconSvg = ''
+try { faviconSvg = decodeURIComponent(faviconHref.slice('data:image/svg+xml,'.length)) } catch {}
+check('the favicon draws the HPE element path', faviconSvg.includes('M6.9 1 H22.1 L17.1 23 H1.9 Z'))
+check('the favicon is HPE green', faviconSvg.includes('#01a982'))
+if (faviconEffect) {
+  faviconEffect.dispose()
+  check('disposing restores the shipped favicon', iconLink.getAttribute('href') === 'data:image/x-icon;base64,AAAA')
+}
+
+// --- tab title: the shipped product title becomes AI Agent Harness ----------
+registrations.length = 0
+let pageTitle = 'DeepSeek Harness'
+let observerCallback = null
+let observerTarget = null
+let observerDisconnected = 0
+class FakeMutationObserver {
+  constructor(callback) { observerCallback = callback }
+  observe(target) { observerTarget = target }
+  disconnect() { observerDisconnected++ }
+}
+const titleHead = {
+  querySelectorAll() { return [] },
+  appendChild() {},
+}
+globalThis.document = {
+  get title() { return pageTitle },
+  set title(value) { pageTitle = value },
+  head: titleHead,
+  createElement() { return { attrs: {}, setAttribute(k, v) { this.attrs[k] = v }, removeAttribute(k) { delete this.attrs[k] }, parentNode: null } },
+}
+globalThis.MutationObserver = FakeMutationObserver
+let titleEffect = null
+plugin.apply(makeCtx(true))
+titleEffect = effects.find((e) => e.label === 'hpe-brand: document title') || null
+check('a labelled title effect is installed when a document exists', titleEffect !== null)
+check('the shipped product title becomes AI Agent Harness', pageTitle === 'AI Agent Harness')
+check('the title observer watches the document head', observerTarget === titleHead)
+check('a session-prefixed title keeps its prefix', (() => {
+  pageTitle = 'Release planning — DeepSeek Harness'
+  if (typeof observerCallback === 'function') observerCallback()
+  return pageTitle === 'Release planning — AI Agent Harness'
+})())
+check('a later title render is re-branded', (() => {
+  pageTitle = 'DeepSeek Harness'
+  if (typeof observerCallback === 'function') observerCallback()
+  return pageTitle === 'AI Agent Harness'
+})())
+check('a title already naming AI Agent Harness is left alone', (() => {
+  pageTitle = 'Another session — AI Agent Harness'
+  if (typeof observerCallback === 'function') observerCallback()
+  return pageTitle === 'Another session — AI Agent Harness'
+})())
+if (titleEffect) {
+  pageTitle = 'DeepSeek Harness'
+  if (typeof observerCallback === 'function') observerCallback()
+  titleEffect.dispose()
+  check('disposing the title effect restores the last raw title', pageTitle === 'DeepSeek Harness')
+  check('disposing the title effect disconnects the observer', observerDisconnected === 1)
+}
+delete globalThis.document
+delete globalThis.MutationObserver
+
 // --- report ----------------------------------------------------------------
 let failed = 0
 for (const { name, ok } of checks) {

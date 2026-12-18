@@ -1,0 +1,105 @@
+# TTS speaker bundle.
+#
+# One Host row plus its browser half. The Host half registers the `ttsReply`
+# session projection (latest completed assistant reply), serves the
+# authenticated speak route (`POST /api/tts-speaker/speak`), the hands-free
+# stop-intent gate (`POST /api/tts-speaker/intent`) and the safe browser VAD
+# tuning read (`GET /api/tts-speaker/voice-config`), and calls the configured
+# OpenAI-compatible speech endpoint. The browser half renders two adjacent
+# controls in `conversation.input.right` (the additive composer toolbar list,
+# next to the other controls — the single-activity mic slot itself is owned by
+# the ASR bundle and is left untouched):
+#
+#   headset button  hands-free voice: continuous listening, pause-to-send,
+#                   spoken replies, and "stop listening" handled by the LLM
+#                   intent gate before an utterance is submitted.
+#   speaker button  per-session read-aloud of the latest completed reply.
+#
+# Hands-free reuses the existing ASR speech Remote (`ctx.remote.speech`); the
+# ASR bundle must be installed and active for the microphone transcription to
+# work. It also calls the in-cluster gateway chat model for the stop-intent
+# gate; that is a second, lightweight LLM request per utterance (not the TTS
+# model, and never the session's own agent turn).
+#
+# The row id is unique across the profile. The Host row config is replaced
+# wholesale when overridden in the profile's `cordis.patch.yml`: include every
+# key you still need there, or edit this file directly.
+- insert:
+    - id: tts-speaker
+      name: '@local/dsh-tts-speaker'
+      config:
+        # OpenAI-compatible speech endpoint. This deployment calls the MLIS
+        # Fish TTS predictor directly. (The in-cluster PCAI LLM gateway's
+        # `/v1/audio/speech` is NOT used by default: it forwards the JSON
+        # `model` field unchanged, so its `fish-s2-pro` alias reaches the Fish
+        # server, which is served as `fishaudio/s2-pro`, and the request 404s.
+        # If the gateway alias is fixed later, switch `endpoint` back to
+        # `http://pcai-llm-gateway-service.pcai-llm.svc.cluster.local:9200/v1/audio/speech`
+        # and set `model: fish-s2-pro`.)
+        endpoint: http://fish-s2-pro.project-user-andrew-bydlon.svc.cluster.local/v1/audio/speech
+
+        # Environment variable read at request time in the dsh process. The
+        # credential never enters the browser, a log line, or an error message.
+        # FISH_API_KEY lives in $DSH_HOME/.env; the supervisor watches that
+        # file and restarts dsh when a new key is added.
+        apiKeyEnv: FISH_API_KEY
+
+        # Served model id the Fish TTS server expects; the MLIS predictor is
+        # registered as `fishaudio/s2-pro` (not the gateway's `fish-s2-pro`).
+        model: fishaudio/s2-pro
+
+        # Voice id sent as the JSON `voice` field. REQUIRED at request time:
+        # the plugin returns a clear "voice is not configured" error if blank.
+        # `fran-english` is the voice configured for this deployment.
+        voice: 'fran-english'
+
+        # Sent as the JSON `language` field when non-empty. Set it to '' to
+        # omit the field for a server that rejects unknown speech parameters.
+        language: en
+
+        # Optional OpenAI speech knobs. Empty / omitted means "do not send".
+        # responseFormat: wav
+        # speed: 1.0
+
+        # How much of the reply to speak. The latest completed assistant reply
+        # is cleaned of common Markdown markers and capped at this many
+        # characters (0 disables the cap). Set cleanMarkdown: false to send the
+        # reply text unmodified apart from whitespace normalization.
+        maxSpeakChars: 6000
+        cleanMarkdown: true
+
+        # Hands-free browser VAD (energy-based, runs in the page). The user must
+        # stop speaking for `vadSilenceMs` before the utterance is sent to ASR;
+        # `vadPreRollMs` keeps the start of the first word, `vadMinSpeechMs`
+        # rejects clicks/coughs, and `vadMaxUtteranceMs` caps one utterance.
+        vadThreshold: 0.012
+        vadSilenceMs: 1400
+        vadMinSpeechMs: 350
+        vadPreRollMs: 300
+        vadMaxUtteranceMs: 30000
+
+        # LLM stop-intent gate for hands-free mode. Every transcript is checked
+        # before it is submitted; if the model decides the user is asking to
+        # stop/disable hands-free listening, the plugin disables the microphone
+        # and does not send that utterance to DSH. Uses the in-cluster gateway
+        # chat endpoint and PCAI_LLM_KEY; a conservative phrase fallback runs
+        # only if the gate is unavailable or unreadable.
+        intentEnabled: true
+        intentEndpoint: http://pcai-llm-gateway-service.pcai-llm.svc.cluster.local:9200/v1/chat/completions
+        intentModel: Qwen4-35B-A3B
+        intentApiKeyEnv: PCAI_LLM_KEY
+        # intentTimeoutMs: 8000
+
+        # Per-request deadline for the TTS call and the largest audio response
+        # buffered from upstream.
+        # requestTimeoutMs: 120000
+        # maxResponseBytes: 33554432
+
+        # Extra headers and extra JSON body fields, merged into the request.
+        # headers: {}
+        # extraFields: {}
+
+        # The key is sent as `<authScheme><key>` in `authHeader`.
+        # apiKey: ''                  # literal key (discouraged; prefer apiKeyEnv)
+        # authHeader: Authorization
+        # authScheme: 'Bearer '

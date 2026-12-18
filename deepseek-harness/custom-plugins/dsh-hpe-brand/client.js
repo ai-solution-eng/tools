@@ -33,12 +33,26 @@
  *      so unmounting the occupant removes them; colours come from
  *      `--dsw-alias-*` tokens, so light/dark and theme changes follow.
  *
+ * The tab icon and tab title are two small, disposable document-head effects:
+ *
+ *   favicon       every `<link rel="icon">` is pointed at the HPE element.
+ *   tab title     DSH bakes its product title into the client bundle at build
+ *                 time (`process.env.DSH_CLIENT_TITLE`, compiled to
+ *                 `DeepSeek Harness` here); this deployed image is immutable,
+ *                 so the plugin rewrites the trailing product title in
+ *                 `document.title` at runtime and observes `<head>` so a later
+ *                 DocumentTitle render is branded too. Session titles keep
+ *                 their prefix (`<session> — AI Agent Harness`). If a future
+ *                 build sets `DSH_CLIENT_TITLE=AI Agent Harness`, the rewrite
+ *                 is a no-op. The compile-time setting is the durable upstream
+ *                 route; this is the no-rebuild/no-restamp route.
+ *
  * The wordmark words are proper nouns and stay untranslated in every locale,
  * which is why this module registers no locale dictionary — the Plugin Manager
  * metadata in `locale/*.json` is separate from runtime text.
  *
- * Nothing here touches the DOM outside the component, the app root, or another
- * plugin's markup.
+ * Outside the component, the only DOM writes are the document's favicon link
+ * and its title; no app root or another plugin's markup is touched.
  */
 window.__ModuleLoader__.load({
   id: '@local/dsh-hpe-brand',
@@ -119,6 +133,107 @@ window.__ModuleLoader__.load({
       'overflow:hidden;text-overflow:ellipsis}',
     ].join('')
 
+    /* --- the tab icon ----------------------------------------------------
+       The browser fetches the favicon from the page's own <link rel="icon">;
+       a client plugin can swap it because it runs in the document. The icon
+       is the same HPE element the sidebar mark draws (same geometry, same
+       HPE green), as an inline SVG data URI so it needs no asset route. */
+    const FAVICON_MARK = 'M6.9 1 H22.1 L17.1 23 H1.9 Z'
+    const FAVICON_HREF = 'data:image/svg+xml,' + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+      '<path d="' + FAVICON_MARK + '" fill="' + GREEN + '"/></svg>')
+
+    /**
+     * Point every <link rel="icon"> at the HPE element, returning a disposer
+     * that puts the shipped favicons back. If the page has no icon link yet,
+     * one is created and removed again on dispose.
+     */
+    function installFavicon() {
+      if (typeof document === 'undefined' || !document.head) return () => {}
+      const links = Array.from(document.head.querySelectorAll('link[rel~="icon"]'))
+      const saved = links.map((link) => link.getAttribute('href'))
+      if (links.length === 0) {
+        const link = document.createElement('link')
+        link.setAttribute('rel', 'icon')
+        link.setAttribute('type', 'image/svg+xml')
+        link.setAttribute('href', FAVICON_HREF)
+        document.head.appendChild(link)
+        return () => { if (link.parentNode) link.parentNode.removeChild(link) }
+      }
+      for (const link of links) {
+        link.setAttribute('type', 'image/svg+xml')
+        link.setAttribute('href', FAVICON_HREF)
+      }
+      return () => {
+        links.forEach((link, i) => {
+          if (saved[i] === null) link.removeAttribute('href')
+          else link.setAttribute('href', saved[i])
+          link.setAttribute('type', 'image/x-icon')
+        })
+      }
+    }
+
+    /* --- the tab title ----------------------------------------------------
+       DSH's DocumentTitle renders `productTitle` or `<session> — productTitle`.
+       The product title is a build-time string in the shipped client bundle
+       (`DeepSeek Harness` in this image), not a slot or a locale key. Rewrite
+       only the trailing product title, so a session prefix survives and a
+       future build that already names the product "AI Agent Harness" is left
+       alone. The DSH local-build fallback is covered too. */
+    const BRAND_TITLE = 'AI Agent Harness'
+    const SHIPPED_TITLES = ['DeepSeek Harness', 'DSH Local Build']
+
+    /**
+     * @param {string} title - current document.title.
+     * @returns {string} the title with a shipped product suffix branded.
+     */
+    function retitle(title) {
+      for (const shipped of SHIPPED_TITLES) {
+        if (title.endsWith(shipped)) return title.slice(0, -shipped.length) + BRAND_TITLE
+      }
+      return title
+    }
+
+    /**
+     * Brand `document.title` and keep it branded across DocumentTitle renders.
+     * The observer watches `<head>` (text and child changes), ignores our own
+     * write, and is disconnected on dispose; disposing restores the last raw
+     * title when it is still the one we wrote.
+     * @returns {() => void} disposer.
+     */
+    function installTitle() {
+      if (typeof document === 'undefined' || !document.head || typeof document.title !== 'string') return () => {}
+      let lastRaw = document.title
+      let lastApplied = null
+      let disposed = false
+      const enforce = () => {
+        if (disposed) return
+        const current = document.title
+        // Our own document.title write surfaces as a head mutation; do not
+        // treat the branded string as the new raw value.
+        if (lastApplied !== null && current === lastApplied) return
+        lastRaw = current
+        const next = retitle(current)
+        if (next === current) {
+          lastApplied = null
+          return
+        }
+        lastApplied = next
+        document.title = next
+      }
+      enforce()
+      let observer = null
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver(enforce)
+        observer.observe(document.head, { childList: true, subtree: true, characterData: true })
+      }
+      return () => {
+        disposed = true
+        if (observer !== null) observer.disconnect()
+        if (lastApplied !== null && document.title === lastApplied) document.title = lastRaw
+      }
+    }
+
     /**
      * The HPE element: a parallelogram with the top edge shifted right by a
      * quarter of its width. Geometry is the reference UI's clip-path
@@ -190,6 +305,16 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('conversation.hero.brand.mark', () =>
           ctx.slots.register({ name: 'conversation.hero.brand.mark' }, HpeMark))
+
+        /* The tab icon and tab title. Labelled and disposable like the accent
+           layer: an unload (or HMR reload) restores the favicons and the raw
+           title that shipped. */
+        if (typeof document !== 'undefined' && document.head) {
+          ctx.effect(() => installFavicon(), 'hpe-brand: favicon')
+          if (typeof document.title === 'string') {
+            ctx.effect(() => installTitle(), 'hpe-brand: document title')
+          }
+        }
 
         /* The accent layer, attached last and without a throw path: the service
            is read straight off the context, and only a service that actually

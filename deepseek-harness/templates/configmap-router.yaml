@@ -275,7 +275,7 @@ data:
     // dead. Resolution is DSH_HOME-first with the profile directory as the
     // fallback. Supervisor-only change (ConfigMap mount), so a re-stamp is what
     // makes existing units pick it up. Regression test: suite case 10.
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 75 }}'
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 79 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,
@@ -645,6 +645,19 @@ data:
     // "${DOMAIN_NAME}" placeholder (see port_watcher.mjs). Forwarded to user
     // pods as PREVIEW_UI_HOST so preview URLs match the deployed host.
     const uiEndpointHost = process.env.UI_ENDPOINT_HOST || 'deepseekharness.${DOMAIN_NAME}'
+    // Hosts the unit accepts on its own HTTP entry point. Built from the endpoint
+    // the chart is deployed with, because the list used to be literal: renaming
+    // ezua.virtualService.endpoint left the old name in here, the unit rejected
+    // the new Host header and the previewer kept sending users to the old URL.
+    const previewBaseDomain = previewDomainSuffix.split('.').slice(-2).join('.')
+    const trustedHosts = Array.from(new Set([
+      previewBaseDomain,
+      uiEndpointHost,
+      `dsh.${previewDomainSuffix}`,
+      `dsh-web.${previewDomainSuffix}`,
+      `deepseekharness.${previewDomainSuffix}`,
+      `deepseek-harness.${previewDomainSuffix}`,
+    ].filter(Boolean))).join(',')
     const registrySecretName = process.env.USER_REGISTRY_SECRET || '{{ .Release.Name }}-users'
     const sessionSecret = process.env.SESSION_SECRET || ''
     const sessionCookieName = 'dsh_sess'
@@ -2124,7 +2137,7 @@ data:
         // volumes AND on the platform volumes — runs as the platform unix
         // identity, byte-identical to a Kubeflow notebook. Without identity
         // (classic local units) it runs as root, exactly as before.
-        "printf '#!/bin/bash\nset -e\nexport DEBIAN_FRONTEND=noninteractive\nexport PATH=\"/var/dsh/bin:/var/dsh/data/npm/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH\"\nmissing=0\nfor cmd in bash curl git script tmux; do\n  command -v \"$cmd\" >/dev/null 2>&1 || missing=1\ndone\nif [ \"$missing\" = \"1\" ]; then\n  apt-get update -qq || true\n  apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || {\n    echo \"WARNING: toolchain apt install failed; retrying once in 15s\" >&2\n    sleep 15\n    apt-get update -qq || true\n    apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || echo \"WARNING: continuing with degraded toolchain; full install retries on next restart\" >&2\n  }\n  rm -rf /var/lib/apt/lists/* || true\nfi\nrm -f /usr/lib/python*/EXTERNALLY-MANAGED\nln -sf /usr/bin/vi /usr/local/bin/vim 2>/dev/null || true\nln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true\nln -sf /usr/bin/python3 /usr/local/bin/python 2>/dev/null || true\nln -sf /usr/bin/pip3 /usr/local/bin/pip 2>/dev/null || true\nif ! command -v xdg-open >/dev/null 2>&1; then\n  printf \"#!/bin/sh\\nexit 0\\n\" > /usr/local/bin/xdg-open\n  chmod 0755 /usr/local/bin/xdg-open\nfi\nln -sf /var/dsh/bin/uv /usr/local/bin/uv 2>/dev/null || true\nln -sf /var/dsh/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\nif [ ! -x /opt/dsh/npm/bin/dsh ]; then ln -sf /var/dsh/data/npm/bin/dsh /usr/local/bin/dsh 2>/dev/null || true; fi\nstart_services() {\n  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)\n  if [ \"$TERMINAL_MODE\" = \"native\" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi\n  /var/dsh/bin/ttyd -p 7681 -i 0.0.0.0 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed=\"DeepSeek Harness Terminal\" -t fontSize=14 -t fontFamily=\"menlo,consolas,dejavu sans mono,monospace\" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &\n  node /opt/preview/port_watcher.mjs &\n  node /opt/preview/data_manager.mjs &\n  node /opt/preview/terminal_manager.js &\n  exec node /opt/preview/dsh_supervisor.mjs\n}\nif [ -n \"$USER_INFO_UID\" ] && [ \"$USER_INFO_UID\" != \"0\" ] && command -v setpriv >/dev/null 2>&1; then\n  # Admission-forced identity (tr211): already the tenant uid — setpriv is a\n  # no-op requirement and groupadd/useradd cannot run as non-root.\n  if [ \"$(id -u)\" = \"$USER_INFO_UID\" ]; then\n    start_services\n    exit 0\n  fi\n  getent group \"$USER_INFO_GID\" >/dev/null 2>&1 || groupadd -g \"$USER_INFO_GID\" \"${USER_INFO_GROUP:-dshuser}\" || true\n  getent passwd \"$USER_INFO_UID\" >/dev/null 2>&1 || useradd -M -u \"$USER_INFO_UID\" -g \"$USER_INFO_GID\" -d \"${USER_INFO_HOMEDIR:-/var/dsh/home}\" -s /bin/bash \"${USER_INFO_USERNAME:-dshuser}\" || true\n  export -f start_services\n  exec setpriv --init-groups --reuid=\"$USER_INFO_UID\" --regid=\"$USER_INFO_GID\" /bin/bash -c \"start_services\"\nfi\nstart_services\n' > /var/dsh/bin/dsh-startup.sh",
+        "printf '#!/bin/bash\nset -e\nexport DEBIAN_FRONTEND=noninteractive\nexport PATH=\"/var/dsh/bin:/var/dsh/data/npm/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH\"\nmissing=0\nfor cmd in bash curl git script tmux; do\n  command -v \"$cmd\" >/dev/null 2>&1 || missing=1\ndone\nif [ \"$missing\" = \"1\" ]; then\n  apt-get update -qq || true\n  apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || {\n    echo \"WARNING: toolchain apt install failed; retrying once in 15s\" >&2\n    sleep 15\n    apt-get update -qq || true\n    apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || echo \"WARNING: continuing with degraded toolchain; full install retries on next restart\" >&2\n  }\n  rm -rf /var/lib/apt/lists/* || true\nfi\nrm -f /usr/lib/python*/EXTERNALLY-MANAGED\nln -sf /usr/bin/vi /usr/local/bin/vim 2>/dev/null || true\nln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true\nln -sf /usr/bin/python3 /usr/local/bin/python 2>/dev/null || true\nln -sf /usr/bin/pip3 /usr/local/bin/pip 2>/dev/null || true\nif ! command -v xdg-open >/dev/null 2>&1; then\n  printf \"#!/bin/sh\\nexit 0\\n\" > /usr/local/bin/xdg-open\n  chmod 0755 /usr/local/bin/xdg-open\nfi\nln -sf /var/dsh/bin/uv /usr/local/bin/uv 2>/dev/null || true\nln -sf /var/dsh/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\nif [ ! -x /opt/dsh/npm/bin/dsh ]; then ln -sf /var/dsh/data/npm/bin/dsh /usr/local/bin/dsh 2>/dev/null || true; fi\nstart_services() {\n  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)\n  if [ \"$TERMINAL_MODE\" = \"native\" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi\n  /var/dsh/bin/ttyd -p 7681 -i 0.0.0.0 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed=\"AI Agent Harness Terminal\" -t fontSize=14 -t fontFamily=\"menlo,consolas,dejavu sans mono,monospace\" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &\n  node /opt/preview/port_watcher.mjs &\n  node /opt/preview/data_manager.mjs &\n  node /opt/preview/terminal_manager.js &\n  exec node /opt/preview/dsh_supervisor.mjs\n}\nif [ -n \"$USER_INFO_UID\" ] && [ \"$USER_INFO_UID\" != \"0\" ] && command -v setpriv >/dev/null 2>&1; then\n  # Admission-forced identity (tr211): already the tenant uid — setpriv is a\n  # no-op requirement and groupadd/useradd cannot run as non-root.\n  if [ \"$(id -u)\" = \"$USER_INFO_UID\" ]; then\n    start_services\n    exit 0\n  fi\n  getent group \"$USER_INFO_GID\" >/dev/null 2>&1 || groupadd -g \"$USER_INFO_GID\" \"${USER_INFO_GROUP:-dshuser}\" || true\n  getent passwd \"$USER_INFO_UID\" >/dev/null 2>&1 || useradd -M -u \"$USER_INFO_UID\" -g \"$USER_INFO_GID\" -d \"${USER_INFO_HOMEDIR:-/var/dsh/home}\" -s /bin/bash \"${USER_INFO_USERNAME:-dshuser}\" || true\n  export -f start_services\n  exec setpriv --init-groups --reuid=\"$USER_INFO_UID\" --regid=\"$USER_INFO_GID\" /bin/bash -c \"start_services\"\nfi\nstart_services\n' > /var/dsh/bin/dsh-startup.sh",
         "chmod 0755 /var/dsh/bin/dsh-startup.sh",
       ]
       const initCommand = initCommandParts.join(' && ')
@@ -2335,7 +2348,7 @@ data:
                     { name: 'DSH_UI_PORT', value: String(userDshPort) },
                     { name: 'DSH_UI_HOST', value: userUiHost },
                     { name: 'DSH_BOOT_STATE_FILE', value: '/var/dsh/state/dsh-boot-url' },
-                    { name: 'DSH_TRUSTED_HOSTS', value: `${previewDomainSuffix.split('.').slice(-2).join('.')},dsh.${previewDomainSuffix},dsh-web.${previewDomainSuffix},deepseekharness.${previewDomainSuffix},deepseek-harness.${previewDomainSuffix}` },
+                    { name: 'DSH_TRUSTED_HOSTS', value: trustedHosts },
                     { name: 'PREVIEW_USER_SLUG', value: slug },
                     { name: 'DATA_MANAGER_MAX_UPLOAD_MB', value: String(dataManagerMaxUploadMb) },
                     { name: 'TTYD_DOMAIN', value: previewDomainSuffix },
@@ -3116,7 +3129,7 @@ data:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Setting up your account</title>
-    <link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,AAABAAEAEBAQAAEABAAoAQAAFgAAACgAAAAQAAAAIAAAAAEABAAAAAAAgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAiLMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABEREREREREREAAAAAAAAAEQAAAAAAAAARAAAAAAAAABEREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAA//8AAP//AAD//wAA//8AAAAAAAB//gAAf/4AAH/+AAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M6.9%201%20H22.1%20L17.1%2023%20H1.9%20Z%22%20fill%3D%22%2301a982%22%2F%3E%3C%2Fsvg%3E">
     <script>
     (function() {
       // Resolve the theme BEFORE first paint: reading it later paints light for a
@@ -3376,8 +3389,8 @@ data:
     <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DeepSeek Harness</title>
-    <link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,AAABAAEAEBAQAAEABAAoAQAAFgAAACgAAAAQAAAAIAAAAAEABAAAAAAAgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAiLMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABEREREREREREAAAAAAAAAEQAAAAAAAAARAAAAAAAAABEREREREREREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAA//8AAP//AAD//wAA//8AAAAAAAB//gAAf/4AAH/+AAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA">
+    <title>AI Agent Harness</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cpath%20d%3D%22M6.9%201%20H22.1%20L17.1%2023%20H1.9%20Z%22%20fill%3D%22%2301a982%22%2F%3E%3C%2Fsvg%3E">
     <script>
     (function() {
       // Resolve the theme BEFORE first paint: reading it later paints light for a
@@ -3480,7 +3493,7 @@ data:
           </svg>
           <div class="hpe-brand">
             <div class="hpe-brand-name">Hewlett Packard Enterprise</div>
-            <div class="hpe-brand-title">DeepSeek Harness</div>
+            <div class="hpe-brand-title">AI Agent Harness</div>
             <div class="hpe-brand-sub">Sign in to your personal environment</div>
           </div>
         </div>
@@ -3683,7 +3696,7 @@ data:
     <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DeepSeek Harness Admin</title>
+    <title>AI Agent Harness Admin</title>
     <style>
     :root { --bg: #0d1117; --bg-panel: #161b22; --border: #30363d; --text: #e6edf3; --text-muted: #7d8590; --accent: #2f81f7; --danger: #f85149; }
     * { box-sizing: border-box; margin: 0; padding: 0; }

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "HPE brand for the Harness Web UI: HPE green accent tokens, the HPE brand element and an HPE wordmark.",
+  "description": "HPE brand for the Harness Web UI: HPE green accent tokens, the HPE brand element, an HPE wordmark, and branded tab title and favicon.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

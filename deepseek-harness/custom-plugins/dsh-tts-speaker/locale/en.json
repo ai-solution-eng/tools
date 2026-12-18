@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Read-aloud speaker and hands-free voice",
+    "description": "Adds a per-session speaker button to the composer toolbar that reads the current session's latest completed assistant reply aloud through an OpenAI-compatible TTS endpoint, plus a hands-free mode that listens continuously, submits when you pause, reads replies back, and uses an LLM intent gate to stop when you say so. The TTS model, voice, language, endpoint, credential source, VAD tuning and intent-gate model are configured in cordis.patch.yml; API keys stay on the Host."
+  }
+}

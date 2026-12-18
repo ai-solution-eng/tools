@@ -55,7 +55,7 @@
         # accepts it verbatim, so it would become a dead link. The Client half
         # rejects a host containing `$`, `{` or `}` and falls back to its
         # built-in default, which is this same URL.
-        loginUrl: https://deepseekharness.pcai-se-ai-application.hst.rdlabs.hpecorp.net
+        loginUrl: https://ai-agent-harness.pcai-se-ai-application.hst.rdlabs.hpecorp.net
         # The Feedback entry deliberately has NO value here. It is read from
         # `ui-settings-account.config.contactFormUrl`, which that plugin's Host
         # half publishes on a page global, so the feedback URL has exactly one

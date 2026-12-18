@@ -14,10 +14,13 @@ its brand element, and its two-tone product wordmark.
 | Sidebar brand mark | the fish | the HPE element |
 | Sidebar wordmark | the shipped DeepSeek Harness wordmark | **AI Agent** + **Harness** in HPE green |
 | Blank-session mark | the fish | the HPE element |
+| Browser tab title | `DeepSeek Harness` (`<session> — DeepSeek Harness` for a named session) | `AI Agent Harness` (`<session> — AI Agent Harness`) |
+| Browser tab icon | the shipped icon | the HPE element |
 
 ## How it works
 
-Three sanctioned extension points, no DOM patching, no root replacement:
+Three sanctioned extension points for the in-app brand, plus two small
+document-head effects, no root replacement:
 
 1. **Accent — one token layer.** `ctx.theme.overrideTokens()` stacks a
    `--dsw-alias-*` override over the active theme. Eight tokens change:
@@ -68,6 +71,21 @@ Three sanctioned extension points, no DOM patching, no root replacement:
    theme change follow. The mark's fill reads `--dsw-alias-brand-primary`, the
    very token this plugin sets, so the artwork is HPE green in both schemes
    without pinning a literal colour.
+4. **Tab title — document-head effect.** DSH's `DocumentTitle` sets
+   `document.title` to the product title or `<session> — <product>`, where the
+   product title is a **build-time string** (`process.env.DSH_CLIENT_TITLE`,
+   compiled into `@deepseek-ai/dsh-client-ui-layout`; this image has
+   `DeepSeek Harness`). Because the deployed image is immutable and we do not
+   want a rebuild/restamp for a string, `installTitle()` rewrites the trailing
+   shipped product name to `AI Agent Harness` and observes `<head>` so every
+   later `DocumentTitle` render is branded too. A session prefix is preserved.
+   If a future build sets `DSH_CLIENT_TITLE=AI Agent Harness`, the rewrite is a
+   no-op. Disposing restores the last raw title and disconnects the observer.
+   The durable upstream route is the build-time variable; this is the
+   no-rebuild/no-restamp route.
+5. **Favicon — document-head effect.** `installFavicon()` points every
+   `<link rel="icon">` at the HPE element and restores the shipped icons on
+   dispose.
 
 The wordmark words are proper nouns and stay untranslated in every locale,
 so the browser half registers no locale dictionary; the Plugin Manager
@@ -80,22 +98,24 @@ in `HpeWordmark` in `client.js`.
 
 ## What the product name does *not* reach
 
-The sidebar row is the only seat for the name that the slot system exposes.
-Three other places still say "DeepSeek Harness", and this plugin leaves them
-alone:
+The browser tab title is covered at runtime by `installTitle()` (item 4). Two
+in-page places still say "DeepSeek Harness", and this plugin leaves them alone:
 
 | Surface | Where it comes from | Why not here |
 |---|---|---|
-| Browser tab title (`<session> — DeepSeek Harness`) | `productTitle` hard-coded in `@deepseek-ai/dsh-client-ui-layout`'s `AppFrame`, plus `<title>` in `dsh-web-frontend/dist/index.html` | not a slot and not a config field; the Client exposes no title or brand service (`layout`, `locale`, `sessions`, `slots`, `theme`, `timer`, `uiWorkspace`, `workspaces` is the whole set) |
 | First-run onboarding headline | `onboardingBrand` locale string in `@deepseek-ai/dsh-client-ui-settings-account` | another plugin's locale namespace |
 | Settings → Models preview notice, Plugin Manager install warning | locale strings in those packages | same |
 
-Changing the tab title needs one of: a three-line `MutationObserver` on the
-`<title>` element that rewrites the product name (self-healing across session
-title changes, fully disposable — but it writes DOM outside this component,
-which `references/practices.md` tells plugins not to do), or a patch to the
-installed `dsh-client-ui-layout` bundle (correct, but lost on every DSH
-upgrade). Neither is wired in.
+For the tab title, DSH's own compile-time route is
+`DSH_CLIENT_TITLE=AI Agent Harness` when the DSH client is built from source
+(the official brand package documents the browser title as a build-environment
+concern, outside the slot system). The npm bundle in this custom image carries
+`DeepSeek Harness` baked into `dsh-client-ui-layout`, so setting an env var in
+the user image would not change it — a true build-time change would need a
+rebuilt DSH client. The runtime rewrite in this plugin exists so the currently
+deployed, immutable image gets the right tab title without an image rebuild or
+pod restamp. If a future client build sets that variable, the rewrite becomes a
+no-op.
 
 ## Behaviour and limits
 
@@ -106,7 +126,8 @@ upgrade). Neither is wired in.
   restore the whale, at the cost of these marks.
 - Turning the plugin off restores the shipped look — the token layer is
   disposed, the three seats fall back to their declared fallbacks (the fish),
-  and the whale row comes back if you re-enable it.
+  the shipped favicon and raw tab title are restored, and the whale row comes
+  back if you re-enable it.
 - Not covered, on purpose: `state-success-primary` (brand green and success
   green must stay distinguishable), `button-primary-dimmed` (a disabled button
   has to stay visibly disabled), `--dsw-specific-sidebar-fill` (it feeds a
@@ -126,7 +147,7 @@ upgrade). Neither is wired in.
 | File | Role |
 |---|---|
 | `index.js` | Host half: `apply()` with no behaviour |
-| `client.js` | Browser half: token layer, brand mark, wordmark |
+| `client.js` | Browser half: token layer, brand mark, wordmark, favicon and document-title effects |
 | `cordis.patch.yml` | Inserts `id: hpe-brand`, and disables `ui-brand-official` |
 | `locale/en.json`, `locale/it.json` | Plugin Manager title + description |
 | `icon.svg` | The HPE element |

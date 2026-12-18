@@ -16,6 +16,9 @@
 #                 surrounding controls, the collapsed rail and the new-session
 #                 button alone.
 #   wordmark      `sidebar.brand.name` is the text seat beside the mark.
+#   tab title     document.title's shipped product suffix is rewritten to
+#                 "AI Agent Harness" (session prefixes preserved), because the
+#                 deployed image bakes the product title at build time.
 #
 # `ui-brand-official` is DISABLED on purpose. A single slot keeps only its
 # first registration (`entriesOfSlot(slot)[0]`), and that shipped row — the
