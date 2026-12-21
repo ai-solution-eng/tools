@@ -8,8 +8,9 @@ metadata:
     hpe-ezua/app: {{ .Chart.Name }}
 data:
   nginx.conf: |
-    # Non-root-safe (admission-forced tenant uid on some clusters): pid file
-    # and temp paths under /tmp (pid), everything else is emptyDir-mounted.
+    # Stage B: nginx runs as non-root UID 1000 with a read-only root filesystem.
+    # pid/tmp go under the /tmp emptyDir; cache/log dirs are emptyDir-mounted
+    # (/var/cache/nginx, /var/log/nginx) and are writable by the runtime uid.
     pid /tmp/nginx.pid;
     worker_processes 1;
     events {
@@ -1460,7 +1461,10 @@ data:
     import net from 'node:net'
 
     const PORT = parseInt(process.env.DATA_MANAGER_PORT || '7682', 10)
-    const HOST = '0.0.0.0'
+    // Stage B: loopback by default — only the in-pod nginx (8082) proxies to
+    // the managers; the Service exposes 8082 only and the unit NP blocks
+    // everything except the router. DATA_MANAGER_HOST can still override.
+    const HOST = process.env.DATA_MANAGER_HOST || '127.0.0.1'
     const BASE = '/data-manager'
     // Legacy alias — the endpoint was renamed from /data_manager (underscore
     // seen badly in URLs, chart 0.4.14). Normalized in-app in handleRequest
@@ -10156,7 +10160,9 @@ data:
     import { execFile } from 'node:child_process'
 
     const PORT = parseInt(process.env.TERMINAL_MANAGER_PORT || '7683', 10)
-    const HOST = '0.0.0.0'
+    // Stage B: loopback by default; only the in-pod nginx proxies to it.
+    // TERMINAL_MANAGER_HOST can still override.
+    const HOST = process.env.TERMINAL_MANAGER_HOST || '127.0.0.1'
     const BASE = '/terminal'
     const SESSION_NAME = /^[a-zA-Z0-9_.-]{1,64}$/
     const USER_SLUG = process.env.PREVIEW_USER_SLUG || ''

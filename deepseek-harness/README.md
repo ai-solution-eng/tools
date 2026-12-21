@@ -116,7 +116,7 @@ helm upgrade --install dsh-web-helm ./dsh-web-helm-0.2.0.tgz -n dsh-web-helm -f 
 helm test dsh-web-helm -n dsh-web-helm
 
 # 4. DNS: <endpoint host> → the ingressgateway LB IP
-# 5. Log in at https://<host>/ → create users at /__dsh_admin (admin creds in values)
+# 5. Log in at https://<host>/ → create users at /__dsh_admin (admin creds from the CR/Secret; values carry CHANGEME)
 # 6. Replace CHANGEME keys: Data Manager → DSH Home → .env (hot-reloaded)
 ```
 
@@ -235,22 +235,22 @@ Design contract (see `docker/user/Dockerfile`):
 - The image tag is folded into `user-template-version`, so a `helm upgrade` with a new tag re-stamps all existing units (dedicated) onto the new image automatically.
 - User pods pull with `IfNotPresent` — use immutable tags (no `latest`). If the registry package is private, set `images.pullSecret` to an imagePullSecret in the release namespace (public ghcr.io packages pull anonymously).
 
-Build & push (single source of truth: the script reads `dsh.version` + `provisioning.aptPackages` from the values file; the image tag defaults to `dsh.version` — a version bump and an image rebuild stay coupled):
+Build & push (single source of truth: the script reads `dsh.version`, `provisioning.aptPackages`, `provisioning.helmVersion` and `provisioning.pnpmVersion` from the values file; the default tag is `0.2.2-rc.5-r2`, i.e. `<dsh.version>-r<rev>` with `--rev 2`):
 
 ```sh
-docker buildx build --platform linux/amd64 \
-  -t ghcr.io/ai-solution-eng/deepseek-harness:0.1.7-rc.2 --push docker/user
-# or simply: scripts/build-user-image.sh --push
+# builds ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2 (no Docker CLI/buildx baked)
+scripts/build-user-image.sh --values values-g2.yaml
+docker push ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2
 ```
 
-Then `helm upgrade` (the values files already point at the matching tag).
+Tags are immutable — never re-push over an existing tag; a rebuild gets a new `--rev N` (e.g. `-r3`) and both `images.user`/`images.init` move to it. The old `-dind` tag remains only as a rollback baseline. Then `helm upgrade` (the values files point at the matching tag). Docker-in-Docker is retired in 0.4.80 (see **Security hardening**); the image is built on a build host/CI, not from inside a unit.
 
 ---
 
 ## dsh 0.2.2-rc.5 (0.4.67)
 
 Bumps `@deepseek-ai/dsh` 0.2.2-rc.3 -> **0.2.2-rc.5** (npm `latest` AND `next`; `alpha` is on the
-untouched 0.2.3 line) and the baked image to `:0.2.2-rc.5-dind`. Node stays `24.22.2` — rc.5 still
+untouched 0.2.3 line) and the baked image to `:0.2.2-rc.5-dind` (rebuilt Docker-free as `:0.2.2-rc.5-r2` in 0.4.80). Node stays `24.22.2` — rc.5 still
 declares `engines.node >= 24.9.0`, so no base-image change. RC 0.2.3-alpha.4 was considered and
 rejected: it needs node `^24.22.3 || >=26.13.1`, is a feature release (session-resume plugin, IM
 adapters), and adds session event types that make a rollback lossy.
@@ -355,81 +355,45 @@ mode during the soak window if rollback must stay clean.
 
 ---
 
-## Docker in Docker (0.4.17)
+## Security hardening (0.4.80, Stage B — full)
 
-**Docker is an SSO-identity capability** (security decision 2026-10-03: the classic login is a *shared* credential and daemon access is node-root-equivalent, so units resolved by a local session never get a daemon). SSO units get full `docker` power — build, run, tag, **push** — with no cluster-wide docker socket and no host mounts:
+**Docker-in-Docker retired.** The privileged `dind` sidecar, the per-user broker Deployment/Service/NP, the `DOCKER_HOST` annotation/env, the `docker-data` volume and the `docker.*` values are gone. The user image (`ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2`) ships no `docker`/`buildx`/`dockerbuild`; builds run on an external builder/CI. The router's startup sweep still deletes any legacy `dsh-dind-*` broker objects in the release namespace (it never touches `dsh-user-*` unit objects).
 
-- **SSO + platform namespace (`project-user-*`, the default SSO path):** the daemon runs in a **per-user broker pod** in the release namespace (below); the unit's `dsh-web` container gets `DOCKER_HOST=tcp://dsh-dind-<user>-svc.<release-ns>.svc.cluster.local:2375` and the baked **docker CLI + buildx plugin**.
-- **SSO + release-namespace fallback unit** (no platform project yet): the daemon is an **in-pod sidecar** on a loopback-only listener (`DOCKER_HOST=tcp://127.0.0.1:2375`) — reachable solely through the authenticated session.
-- **Local (non-SSO) units: no daemon** — the CLI is present but `docker` reports "Cannot connect to the Docker daemon". Deliberate, not a bug.
-- Its `/var/lib/docker` is **node-local `emptyDir`**: overlay2 layer extraction fails on VAST network volumes, so the image store is ephemeral — **push after building** (or `docker save` to the workspace).
-- The daemon is not a shared socket: the in-pod sidecar is private to the unit's network namespace; the broker is private to the owning user's unit via the per-user NetworkPolicy.
+**0.4.81 init fix for existing 0.4.79 units:** 0.4.80 wrote `/var/dsh/bin/dsh-startup.sh` as the runtime UID, but units created by 0.4.79 have that file root-owned (0.4.79 wrote it from the root shell). On an existing state PVC the redirect failed with `Permission denied`, crash-looping `init-dsh-storage`. 0.4.81 recursively re-owns the chart-owned `/var/dsh/bin` directory as root before the runtime-UID steps, removes any stale launcher before writing it, and restores the `id -u = 0` guard around `setpriv`/chown so forced-UID namespaces keep working. `RUNTIME_REV` is 81, so the router re-stamps every unit onto the fixed init command.
 
-### Proxied clusters (g2)
+**0.4.84 bash login shell for `dsh-web` (classic units with bash-only `.bashrc`):** the `dsh-web` container command is now `['/bin/bash', '-lc', appCommand]` (was `['/bin/sh', '-lc', appCommand]`). On Debian `/bin/sh` is dash, and a login shell with `HOME=/var/dsh/home` sources `.profile` → `.bashrc`; a classic user's existing `.bashrc` with bash-only function/eval syntax (`function foo() { …; }`, `eval 'function …'`) aborted dash at `eval: Syntax error: "(" unexpected` before the startup script ran, leaving the unit in `CrashLoopBackOff` while init, nginx and auth were healthy. Bash parses `.bash_profile`/`.bashrc` as bash, so the same file works. Only `dsh-web` moved to bash: `init-dsh-storage` deliberately stays `/bin/sh -lc` (it runs as root and its login shell never gets `HOME=/var/dsh/home`, so it never sources the unit user's `.bashrc`; its command is `sh -n` gated, and the startup launcher keeps its `#!/bin/bash` shebang and `bash -n` gate). `RUNTIME_REV` is 82 (chart 0.4.84) so every existing unit — including the classic release-namespace units and the platform units — re-stamps and rolls onto the fixed command; the image stays `0.2.2-rc.5-r2`.
 
-The router forwards `proxy.env` to the daemon (pulls/pushes go through `hpeproxy`) and mounts the `certificatesPolicy` CA bundle with `SSL_CERT_FILE`, so the Go daemon trusts the corporate MITM TLS for `ghcr.io`/Docker Hub. **Build** `RUN` steps need two extra adjustments (both proven necessary on g2 via the clearwing + container-builder-mcp work) — use the baked wrapper instead of raw `docker build`:
 
-```sh
-cd /workspace/personal/my-app
+**Unit pod (`dsh-user-<slug>`):**
+- `serviceAccountName: default`, `automountServiceAccountToken: false` (no K8s API token in an agent pod), pod `seccompProfile: RuntimeDefault`.
+- `dsh-web` and `dsh-auth` run as the runtime UID/GID — the platform project identity (`USER_INFO_UID/GID`, e.g. `10000029:1001` for francesco) on platform units, `1000:1000` on classic units — with `runAsNonRoot`, `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`; no `SYS_PTRACE`.
+- `dsh-preview-proxy` (nginx) runs as `1000:1000` with the same hardening; cache/log/tmp dirs are emptyDirs (`/var/cache/nginx`, `/var/log/nginx`, `/tmp`).
+- `init-dsh-storage` is the only root container: `runAsUser: 0`, `readOnlyRootFilesystem`, no privilege escalation, `capabilities: {drop: [ALL], add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]}`, `seccompProfile: RuntimeDefault`; it chowns only chart-owned PVC paths (`/var/dsh`, `/workspace/personal`, and the per-namespace shared claim when not cross-namespace) — never the platform volumes (`/mnt/shared`, `/mnt/user`). All user-owned file work runs as the runtime UID via `setpriv`; no root `apt-get`/`useradd`/`groupadd`, no `/usr/local/bin` writes (symlinks are baked into the image), and the startup launcher is written as the runtime UID via base64.
+- `build-ca-bundle` runs non-root `1000:1000`, RO rootfs, drop ALL.
+- Writable paths: state/workspace PVCs, `/tmp`, `/workspace` (emptyDir root around the nested PVCs), nginx cache/log/tmp emptyDirs. The rootfs is read-only.
+- Loopback-only internal listeners: dsh web `127.0.0.1:3080`, auth validator `127.0.0.1:7684`, ttyd `127.0.0.1:7681`, Data Manager `127.0.0.1:7682`, Terminal Manager `127.0.0.1:7683` (env-overridable via `*_HOST`). Only nginx `:8082` is exposed; the unit Service exposes `http-preview:8082` only.
+- Startup fails loudly if a required tool is missing (baked image required; no install-at-boot).
+- `NODE_USE_ENV_PROXY=1` makes Node fetch/webfetch honor `HTTP(S)_PROXY`; proxy env stays.
 
-# RECOMMENDED: proxy-aware wrapper (adds --network host + explicit proxy
-# build-args only when a proxy is configured; plain passthrough otherwise)
-dockerbuild --platform linux/amd64 -t ghcr.io/<org>/my-app:0.0.1 --push .
+**NetworkPolicies:**
+- Per-unit NP (`dsh-user-np-<slug>`, created/updated by the router on reconcile and startup sweep; release + platform namespaces): ingress only from the release-namespace router pod (`dsh-role=router`) on TCP 8082; egress only `networkPolicy.allowedCidrs` (kube-dns `10.96.0.10/32`, live MCP/model ClusterIPs, proxy `10.79.90.173/32` + `10.78.90.46/32`) and post-DNAT-safe `networkPolicy.egressServices` namespace/port rules (kube-system kube-dns 53 UDP+TCP; pcai-llm 9200; hpe-networking-mcp 8000; outlook-mcp 9104; litellm-0-4-12 + litellm 4000; trivy-mcp 8080; langfuse-v4 3000; ezapp-deploy-mcp 9090; applygate-mcp 9102; finance-mcp 8000; searxng-mcp 9090). `allowPublicEgress: false` is the default and means no direct public internet (HTTP(S) goes through the allowlisted proxy). The K8s API (`10.96.0.1`, `172.28.1.61-63`), `k8s-mcp-ops`, `10.0.0.0/8`, `172.16.0.0/12` and `0.0.0.0/0` are deliberately not allowed. If a dependency moves, re-resolve its ClusterIP and update `allowedCidrs`; the namespace rule keeps working regardless.
+- Router NP (`<release>-router-netpol`): ingress only `istio-system` + `istio=ingressgateway` on TCP 8080; egress only `networkPolicy.router.egressCidrs` (`10.96.0.0/12`, `10.224.0.0/16`, kube-apiserver endpoints `172.28.1.61-63/32`). No node CIDRs; no public egress.
 
-# Raw equivalent (proxy env assumed set in your shell):
-docker buildx build --platform linux/amd64 --network host \
-  --build-arg HTTP_PROXY="$HTTP_PROXY" --build-arg HTTPS_PROXY="$HTTPS_PROXY" \
-  --build-arg NO_PROXY="$NO_PROXY" \
-  -t ghcr.io/<org>/my-app:0.0.1 --push .
-```
+**Router pod:** UID/GID `1000`, `runAsNonRoot`, `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, `/tmp` emptyDir; the ServiceAccount token is still mounted (the router needs the K8s API).
 
-Why: the daemon's default bridge network cannot reach `hpeproxy` (builds fail with connection errors), and Docker's *implicit* proxy build-arg forwarding does not reach the `RUN` steps' environment inside DinD — explicit `--build-arg`s do. `--network host` shares the pod network, where the proxy is reachable. `NO_PROXY` must contain `127.0.0.1` (the g2 values already do) so the CLI never proxies its own dial to the daemon.
+**Startup convergence / re-stamp:**
+- `sweepLegacyDind()` (~1.5 s after listen): deletes legacy `dsh-dind-*` brokers in the release namespace, retires a classic release-ns duplicate when a platform unit exists (PVCs kept), trims every unit Service to `8082`, ensures every unit's NP. It never patches unit Deployments.
+- `restampAllUnits()` (chained ~1.5 s after the sweep): enumerates every `dsh-user-managed=true` Deployment cluster-wide (release + platform namespaces), rebuilds its manifest from the existing claims and platform context (identity env + `platform-mounts` annotation), calls `ensureService` + `ensureUnitNetworkPolicy` + `upsertUserDeployment`, and logs `[restamp] <ns>/<name>: <old> -> <new>`; a unit already on the current template is a no-op. Per-unit errors are logged and skipped; the sweep never crashes the router. Idempotent.
+- `rollout.restampOnStart` (default `true`): when `false`, the router still runs the broker sweep + Service trim + NP ensure (no pod restart) and newly created units use the new template, but **existing unit Deployments are not patched** — not by the startup sweep and not by a user login/reconcile (zero unit restarts). Turn it back to `true` (or omit it) and `helm upgrade` to roll all units.
 
-Pushing to a private registry needs credentials (pods ship none):
+**Auth/platform (unchanged from Stage A):** self-registration is disabled (`/__dsh_register` → 403 for every method; accounts are created in the admin console); platform namespace adoption is gated on `platformEnabled && isSsoUser`; platform context/PVC fetches fail closed (only 404 = absent); duplicate cleanup prefers the platform unit. `sessionSecret` and `admin` values are `CHANGEME` placeholders in the chart values — the real rotated values live in the CR/Secret. The dead `auth` block was removed.
 
-```sh
-echo "$GHCR_TOKEN" | docker login ghcr.io -u <username> --password-stdin
-dockerbuild -t ghcr.io/<org>/my-app:0.0.1 --push .   # build + push in one shot
-```
-
-### Caveats
-
-- **Bind mounts don't cross the DinD boundary**: `docker run -v /workspace/x:/x ...` resolves paths inside the *sidecar's* filesystem, not your PVC — the classic DinD limitation. Build contexts are fine (the CLI streams them to the daemon over the API).
-- Built images are ephemeral (node-local emptyDir, **disk-capped via values `docker.diskSize`, 50Gi by default** — rendered as both the volume `sizeLimit` and the daemon container's `ephemeral-storage` limit, since the pairing is what makes the cap enforceable; exceeding it evicts the daemon's pod and the build fails with `no space left on device`, never node DiskPressure; `docker.diskRequest` tunes the scheduler reservation). **The blast radius depends on where the daemon runs**: broker mode (SSO/platform units) — only the *broker* pod is evicted and its Deployment restarts it with a fresh store; the user's session stays up. In-pod sidecar mode (classic units) — the eviction restarts the *user's* pod (the session dies with it). Either way, builds/pulls can never grow past the cap or put pressure on the node. Check usage with `docker system df`, reclaim with `docker system prune`; everything is re-pulled/re-built after a reschedule, and a `docker build` cache is likewise lost.
-- Each running build/container consumes the pod's resources — the sidecar requests 250m/512Mi with 4 CPU / 8Gi limits (values `docker.resources`).
-- **Platform units (`project-user-*`, SSO) get their daemon OUT-OF-POD (default).** The platform Kyverno policies deny privileged containers in user namespaces (observed on tr7: `ezprojects-restrict-privileged-pods` — an in-pod sidecar there makes the unit's Deployment POST fail with 400 and **breaks platform SSO entirely**). So the router deploys a **per-user broker** — one privileged `dsh-dind-<user>` Deployment + Service + NetworkPolicy (ingress restricted to the owning unit's pod) in the **release namespace**, where privileged is admitted — and the unit's terminal reaches it via `DOCKER_HOST=tcp://dsh-dind-<user>-svc.<release-ns>.svc.cluster.local:2375`. Same docker UX, no policy change needed. `docker.brokerForPlatformUnits: false` disables it (platform units then have no docker); `docker.onPlatformUnits: true` moves the daemon INTO the platform pod (loopback) — only after the platform team applies the Kyverno `PolicyException` (`dsh-user-managed=true`, kinds Deployment+Pod, policy `ezprojects-restrict-privileged-pods`).
-- **Broker lifecycle:** created on the unit's first SSO resolve and converged on image/values changes (the `dsh-web-helm/dind-template-version` annotation), deleted on user delete, swept by the helm-uninstall hook (`dsh-user-managed=true`). Sizing reuses `docker.resources` / `docker.diskSize`.
-- **Broker security note:** the docker API on 2375 is **unauthenticated** — the NetworkPolicy scopes dialing to the owning unit's pod; on clusters whose CNI ignores NetworkPolicy the exposure widens to the whole cluster (keep `brokerForPlatformUnits: false` there).
-- Enable/disable per environment with values `docker.enabled` (requires the cluster to admit privileged containers; off by default in the HT/devday values).
-
-Ready-made `PolicyException` for the platform team (one per `project-user-*` namespace; the two `any:` entries are ORed — dsh units carry `dsh-user-managed`, opencode units `opencode-user-managed`, never both):
-
-```yaml
-apiVersion: kyverno.io/v2
-kind: PolicyException
-metadata:
-  name: dsh-opencode-dind-privileged
-  namespace: project-user-<name>
-spec:
-  background: true
-  exceptions:
-    - policyName: ezprojects-restrict-privileged-pods
-      ruleNames:
-        - autogen-restrict-privileged-pods-user-namespace
-        - restrict-privileged-pods-user-namespace
-  match:
-    any:
-      - resources:
-          kinds: [Pod, Deployment]
-          selector:
-            matchLabels:
-              dsh-user-managed: "true"
-      - resources:
-          kinds: [Pod, Deployment]
-          selector:
-            matchLabels:
-              opencode-user-managed: "true"
-```
+**Rollback / kill switches:**
+- Staged: apply with `rollout.restampOnStart: false`, verify router/NP/egress, then set `true` to roll units.
+- `networkPolicy.enabled: false` drops per-unit NP enforcement (existing unit NPs are deleted by `ensureUnitNetworkPolicy` when disabled; the router NP is also removed); `networkPolicy.router.enabled: false` removes only the router NP. Both roll the router; units roll only via `restampOnStart` or a template change.
+- Egress breakage: add the missing destination to `allowedCidrs`/`egressServices` and `helm upgrade` (unit NPs PATCH in place, no pod restart). Emergency: `allowPublicEgress: true` (NOT recommended).
+- Chart rollback to 0.4.79 / `-dind`: re-enables broker creation + old unit template; all units restart onto the old image. Security regression — time-boxed emergency only; forward-fix preferred. Old image tag `0.2.2-rc.5-dind` remains pushed for this purpose.
+- No PVC/data changes; state/workspace/platform volumes survive unit restarts. `Recreate` strategy means all `dsh-user-*` pods (including the DSH session running the upgrade) terminate and restart once during the roll; deploy from outside a DSH unit.
 
 ---
 
@@ -459,8 +423,9 @@ The first login after logout used to strand the user on the login menu ("Signed 
 | Units **stuck NotReady** after 0.1.5 | Readiness probed dsh's nonexistent `/healthz` route | chart ≥0.1.7 (probe hits dsh root — 302 counts as ready); immediate unblock: revert readinessProbe to `tcpSocket 8082` |
 | PVCs hang Pending / VAST quota collisions | VAST CSI 64-char quota-name truncation | `scripts/cleanup-dsh-web-helm-stale-quotas.sh` (dry-run by default) |
 | **`dsh plugin add` / Plugins page: `ERR_PNPM_ADDING_TO_ROOT`** | the profile dir is a pnpm workspace root (dsh writes `profiles/web/pnpm-workspace.yaml` with `packages: [.]`) and `dsh plugin` forwards its arguments verbatim to pnpm | `echo 'ignore-workspace-root-check=true' >> ~/.dsh/profiles/web/.npmrc` (also fixes the UI; chart ≥0.4.47 seeds it), or pass `-w` to that one command |
+| **Classic unit in CrashLoopBackOff, `dsh-web` log `/bin/sh: … eval: Syntax error: "(" unexpected`** (init/nginx/auth healthy) | `dsh-web` ran `/bin/sh -lc` = dash; the login shell with `HOME=/var/dsh/home` sources `.profile` → the user's `.bashrc`, which contains bash-only function/eval syntax | chart ≥0.4.84: `dsh-web` runs `['/bin/bash', '-lc', appCommand]` (image `0.2.2-rc.5-r2` already has `/bin/bash`); re-stamp/RUNTIME_REV 82 rolls the unit onto the bash command. `init-dsh-storage` stays `/bin/sh -lc` |
 
-**Convergence:** per-user runtime changes roll automatically — the router stamps `dsh-web-helm/user-template-version` (RUNTIME_REV + dsh version + user image tag) and re-templates units whose annotation differs. **`RUNTIME_REV` is operator-tunable** (`values.yaml` / EzAppConfig values blob): bump it to force every unit to re-stamp onto the current template without editing the chart. The template's own fallback is 44 (used only when the value is unset); `values.yaml` ships 54. If ever needed: `kubectl -n <ns> rollout restart deploy -l dsh-user-managed=true`.
+**Convergence:** per-user runtime changes roll automatically — the router stamps `dsh-web-helm/user-template-version` (RUNTIME_REV + dsh version + user image tag) and re-templates units whose annotation differs. **`RUNTIME_REV` is operator-tunable** (`values.yaml` / EzAppConfig values blob): bump it to force every unit to re-stamp onto the current template without editing the chart. The template's own fallback is 82 (used only when the value is unset); `values.yaml` ships 82. If ever needed: `kubectl -n <ns> rollout restart deploy -l dsh-user-managed=true`.
 
 ---
 
@@ -486,7 +451,7 @@ The first login after logout used to strand the user on the login menu ("Signed 
 - `scripts/push_dsh_cordis_patch.sh` — **stage** the web profile's patch layer into user envs without touching the live patch. Prefer `--from-configmap` (reads that same ConfigMap); `--from-cluster` remains as a fallback for clusters still on a chart that predates it.
   - **Staged, not applied:** the push lands as `profiles/web/cordis.patch-update.yml` beside the live `cordis.patch.yml`, which is never written. The sibling is inert — dsh loads the patch by fixed filename (not a glob) and the supervisor watches an explicit file list — so nothing reloads and no restart fires. Promote by moving it over the live name (the script prints the exact per-unit command). `TARGET_NAME=cordis.patch.yml` restores the old overwrite behaviour.
   - **Source:** `--from-cluster` takes the patch the chart already rendered into a unit's `init-dsh-storage` init container (the `dshCordisPatch` value baked in as base64), so `helm upgrade` → `--from-cluster` needs no local file. `--file PATH` pushes a local copy instead. Note there is **no** `cordis.patch.yml` in the repo and no ConfigMap for it — the chart seeds it into the deployment spec.
-  - **Scope:** `--user <id>` (repeatable / comma-separated) targets specific users — the safe way to try a patch on yourself first; `--list-users` prints the IDs to pass. With no `--user` it targets every user unit (the default), and an ID that matches nothing exits 1 rather than silently pushing to all. Docker-in-Docker broker deployments share the `dsh-user-managed=true` label but are not dsh units, so they are skipped.
+  - **Scope:** `--user <id>` (repeatable / comma-separated) targets specific users — the safe way to try a patch on yourself first; `--list-users` prints the IDs to pass. With no `--user` it targets every user unit (the default), and an ID that matches nothing exits 1 rather than silently pushing to all. Legacy `dsh-dind-*` broker Deployments are excluded (and swept by the router).
   - **Where your unit lives:** platform (Option B) users have their unit in `project-user-<slug>`, not the release namespace — pass `--namespace project-user-<slug>`.
 - `scripts/user_manager.ipynb` — bulk user admin against the router API
 - `scripts/pre-upgrade-check.sh` — preflight/record/verify around an upgrade. Asserts `KEEP_PVC_ON_DELETE=true` (a blocker if not — that setting is what stops an uninstall deleting user PVCs), reports the live `storage.nameVersion` prefix (a bump mints **fresh empty** volumes), and inventories the PVCs that must survive. On uninstall+install it notes the accurate picture: with `keepPvcOnDelete=true` the router's `ensurePersistentVolumeClaim()` finds existing claims and reuses the **same** volumes, so nothing is re-provisioned — the VAST quota-collision hazard only appears if a PVC is actually deleted first (`keepPvcOnDelete=false`, a manual `kubectl delete pvc`, or a `storage.nameVersion` bump; the VAST quota name `csi:<ns>:<pvc>:pvc-<uid>` is truncated at 64 chars, cutting off the UID, so a re-create reuses the same quota name). `--out DIR` records a manifest (namespace/name/UID/volumeName/phase); `--verify DIR` afterwards proves every PVC kept the **same UID and volumeName** — the check that catches a silent re-bind to an empty volume. The dump is a **record, not a backup**: PVs here use `reclaimPolicy: Delete`, so deleting a PVC destroys its data.

@@ -15,7 +15,9 @@ rules:
   verbs: ["get", "list", "patch", "delete"]
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get", "create", "patch", "update", "delete"]
+  # list: the Stage A startup sweep enumerates Services in the release
+  # namespace to delete legacy dsh-dind-*-svc broker Services by name/label.
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 - apiGroups: ["apps"]
   resources: ["deployments"]
   verbs: ["get", "create", "list", "patch", "update", "delete"]
@@ -35,11 +37,11 @@ rules:
   resources: ["gateways"]
   verbs: ["get"]
 - apiGroups: ["networking.k8s.io"]
-  # Per-user DinD broker isolation (docker.onPlatformUnits=false path): the
-  # broker's NetworkPolicy restricts the unauthenticated daemon port to the
-  # owning user's unit pod.
+  # Stage A containment: per-unit ingress-only NetworkPolicies in the release
+  # namespace (get/list/create/patch/update/delete) and removal of legacy
+  # dsh-dind-*-netpol broker policies during the startup sweep.
   resources: ["networkpolicies"]
-  verbs: ["get", "create", "list", "delete"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -97,6 +99,10 @@ rules:
 - apiGroups: ["batch"]
   resources: ["jobs"]
   verbs: ["get", "list", "create", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  # Per-unit NetworkPolicies live in the user's project namespace.
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
