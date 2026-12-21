@@ -123,6 +123,7 @@
           <th aria-sort="none"><button type="button" class="sort-btn" data-sort="endpoint">Endpoint<span class="sort-ind" aria-hidden="true"></span></button></th>
           <th aria-sort="none"><button type="button" class="sort-btn" data-sort="replicas" title="Autoscaling minimum / maximum replicas">Replicas<span class="sort-ind" aria-hidden="true"></span></button></th>
           <th aria-sort="none"><button type="button" class="sort-btn" data-sort="canary" title="Share of traffic the canary receives">Canary<span class="sort-ind" aria-hidden="true"></span></button></th>
+          <th aria-sort="none"><button type="button" class="sort-btn" data-sort="priority" title="Scheduling priority class (higher value = more important)">Priority<span class="sort-ind" aria-hidden="true"></span></button></th>
           <th>Actions</th>
         </tr>
       </thead>
@@ -220,6 +221,11 @@
                 <input id="deploy-pipeline" type="number" min="1" step="1" value="1">
               </label>
               <label class="full-width">
+                <span>Priority class</span>
+                <select id="deploy-priority"><option value="">Default (no override)</option></select>
+                <small id="deploy-priority-note" class="field-note" hidden></small>
+              </label>
+              <label class="full-width">
                 <span>Arguments to add (one per line)</span>
                 <textarea id="deploy-args" rows="3" placeholder="--debug"></textarea>
               </label>
@@ -276,6 +282,32 @@
         </div>
       </div>
     </div>
+    <div id="priority-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="priority-title">
+      <div class="modal-backdrop"></div>
+      <div class="modal-panel mlis-dialog-panel">
+        <div class="modal-header">
+          <span id="priority-title">Priority</span>
+          <button class="modal-close" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body-scroll">
+          <p class="hint">Scheduling priority for <strong id="priority-name"></strong>. A higher value wins when GPUs are contested; a pending pod can preempt lower-priority pods. Saving rolls the pod.</p>
+          <div class="form-grid">
+            <label class="full-width">
+              <span>Priority class</span>
+              <select id="priority-class"><option value="">Default (no override)</option></select>
+              <small id="priority-note" class="field-note" hidden></small>
+            </label>
+          </div>
+          <p class="field-note">The new pod needs a free GPU, or enough priority to preempt a lower-priority one. If neither is available the rollout waits while the old pod keeps serving.</p>
+          <p id="priority-error" class="md-modal-error" role="alert" hidden></p>
+        </div>
+        <div class="md-modal-actions">
+          <button type="button" id="priority-cancel" class="secondary-btn">Cancel</button>
+          <button type="button" id="priority-go">Apply</button>
+        </div>
+      </div>
+    </div>
+
     <div id="edit-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="edit-title">
       <div class="modal-backdrop"></div>
       <div class="modal-panel modal-wide">

@@ -1,0 +1,19 @@
+{{- if and .Values.mlis.enabled .Values.mlis.priorityClasses.create }}
+{{- range .Values.mlis.priorityClasses.classes }}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "model-manager.labels" $ | nindent 4 }}
+  annotations:
+    # Classes are referenced by deployment rows and pod specs; deleting one on
+    # uninstall would make the next pod creation fail admission.
+    helm.sh/resource-policy: keep
+value: {{ .value }}
+preemptionPolicy: PreemptLowerPriority
+globalDefault: false
+description: {{ .description | quote }}
+{{- end }}
+{{- end }}

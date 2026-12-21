@@ -75,7 +75,7 @@ no state of our own.
 | `GET /api/v1/deployments` | list the deployments the token may see | `GET /api/mlis/deployments` |
 | `GET /api/v1/models` | list packaged models (the deploy picker) | `GET /api/mlis/models` |
 | `POST /api/v1/deployments` | create a deployment from a packaged model | `POST /api/mlis/deployments` |
-| `PUT /api/v1/deployments/{id}` | update it: pause/resume, scale, canary, model switch | `PUT /api/mlis/deployments/{id}` |
+| `PUT /api/v1/deployments/{id}` | update it: pause/resume, scale, canary, priority, model switch | `PUT /api/mlis/deployments/{id}` |
 | `DELETE /api/v1/deployments/{id}` | delete it and the InferenceService it owns | `DELETE /api/mlis/deployments/{id}` |
 | — (not MLIS) | probe an endpoint with the caller token and report the status | `POST /api/mlis/deployments/{id}/probe` |
 
@@ -111,6 +111,7 @@ can pin it.
 | `environment` | `environment` | Environment variables **added** for this deployment, on top of the packaged model's own. |
 | `arguments` | `arguments` | Arguments **added** to the serving command line, on top of the packaged model's own. |
 | `pipeline_parallel_size` | `pipelineParallelSize` | Model-parallel width; only sent when `> 1` (a value of 1 would select the multi-node path), and `> 1` spans nodes (§8). |
+| `priority_class_name` | `priorityClassName` | Scheduling PriorityClass for the deployment's pods; `""` clears the override back to MLIS's default. The dialogs offer **Default** plus the chart's `model-manager-gpu-*` classes with their numeric values; MLIS stores the name on the row and its controller sets it on the InferenceService, so a pod-template change rolls the pod. The app never creates a PriorityClass: the chart owns its prefixed pair (see §9), and an admin owns every other tier. |
 
 **Arguments and environment have two homes, and they are not the same thing.**
 The packaged model carries the recipe — argv and env, written by the catalog push
@@ -140,10 +141,14 @@ the operator changed, then reads the current deployment and sends it back whole
 with those fields replaced: a body that omits the namespace is rejected with
 `Changing the deployment namespace is not supported` (the server compares every
 field it receives against the stored object, so an absent key reads as a change
-to empty), and anything else omitted would be reset. The update surface is
+to empty), and anything else omitted would be reset. `priorityClassName` and
+`nodeSelectors` are echoed too: the lab cluster showed that leaving
+`priorityClassName` out of a PUT cleared it, so a pause, scale or edit would
+otherwise drop a class another writer had set. The update surface is
 therefore still one endpoint — pause is `goal_status: Paused`, resume is
-`Ready`, scale is `auto_scaling`, canary is `canary_traffic_percent`, a model
-switch is `model_id` — with no per-operation endpoints to keep in sync.
+`Ready`, scale is `auto_scaling`, canary is `canary_traffic_percent`, priority
+is `priority_class_name`, a model switch is `model_id` — with no per-operation
+endpoints to keep in sync.
 
 ### 3.2 Managed fields
 
@@ -370,6 +375,12 @@ still displays instead of crashing.
 | `endpointTokens.policyNamespace` | `ENDPOINT_TOKENS_POLICY_NAMESPACE` | `ezuser-system` | Where the EzPolicy/EzPolicyBinding pair lives. |
 | `endpointTokens.defaultDays` / `maxDays` | `ENDPOINT_TOKENS_DEFAULT_DAYS` / `_MAX_DAYS` | `30` / `365` | The lifetime the dialog offers and the ceiling it enforces. |
 | `endpointTokens.admins` / `adminGroups` | `ENDPOINT_TOKENS_ADMINS` / `_ADMIN_GROUPS` | `[]` | Who may mint. Empty means nobody — the action is admin-only, like PCAI's own page. |
+| `mlis.priorityClasses.create` | — | `true` | Render the chart's Model Manager-owned PriorityClasses. Helm cannot adopt an object it does not own, so a site that pre-created these names sets it false. |
+| `mlis.priorityClasses.classes` | — | low 7000, high 10000 | `{name, value, description}` entries for the `model-manager-gpu-*` ladder. Names carry the app prefix so they never collide with MLIS's `mlis-gpu*` classes; each object is annotated `helm.sh/resource-policy: keep` so uninstall cannot delete a class a running deployment still references. |
+
+The ClusterRole gains a read-only `scheduling.k8s.io/priorityclasses` rule when
+`mlis.enabled` is true so the picker can show each class's value. A denial
+degrades the picker to **Default** and says so in the dialog.
 
 `catalog.mlisUrl` is unchanged and unrelated: it is the human-facing link to
 the MLIS UI on the catalog page. `mlis.apiUrl` is the API.

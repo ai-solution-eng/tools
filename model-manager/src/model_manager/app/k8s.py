@@ -190,6 +190,7 @@ class K8sClient:
         self._batch: client.BatchV1Api | None = None
         self._core: client.CoreV1Api | None = None
         self._custom: client.CustomObjectsApi | None = None
+        self._scheduling: client.SchedulingV1Api | None = None
 
     @property
     def batch(self) -> client.BatchV1Api:
@@ -211,6 +212,12 @@ class K8sClient:
             raise RuntimeError("K8sClient not started")
         return self._custom
 
+    @property
+    def scheduling(self) -> client.SchedulingV1Api:
+        if self._scheduling is None:
+            raise RuntimeError("K8sClient not started")
+        return self._scheduling
+
     async def start(self) -> None:
         try:
             from kubernetes.config import load_incluster_config
@@ -224,6 +231,7 @@ class K8sClient:
         self._batch = client.BatchV1Api(api_client)
         self._core = client.CoreV1Api(api_client)
         self._custom = client.CustomObjectsApi(api_client)
+        self._scheduling = client.SchedulingV1Api(api_client)
 
         # A client that only needs the API (the in-pod delete Job reads the
         # AIOLI Secret and lists Jobs) names no template ConfigMap. Reading one
@@ -1116,6 +1124,31 @@ class K8sClient:
         except Exception as e:
             log.warning("scan %s: log read failed: %s", job_name, e)
             return ""
+
+    # ---- PriorityClass picker (MLIS deployment priority) ----
+
+    async def list_priority_classes(self) -> list[dict]:
+        """Every cluster PriorityClass as {name, value, description}, by value.
+
+        Read-only: the app never creates or edits a PriorityClass. A missing
+        read rule surfaces as an ApiException, which the route turns into the
+        Kubernetes API's 403 detail.
+        """
+        result = await asyncio.to_thread(self.scheduling.list_priority_class)
+        classes: list[dict] = []
+        for item in result.items or []:
+            metadata = getattr(item, "metadata", None)
+            classes.append(
+                {
+                    "name": str(getattr(metadata, "name", "") or ""),
+                    "value": getattr(item, "value", None),
+                    "description": str(getattr(item, "description", "") or ""),
+                }
+            )
+        return sorted(
+            classes,
+            key=lambda c: (c["value"] if isinstance(c["value"], int) else -1, c["name"]),
+        )
 
     # ---- Namespace dropdown search (front page) ----
 

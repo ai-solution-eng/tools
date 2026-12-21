@@ -267,3 +267,62 @@ class TestManualDeleteEnabled:
         env = _deployment_env(_render_docs("manualDelete.enabled=true"))
         assert env["MANUAL_DELETE_ADMIN_GROUPS"] == "admin"
         assert env["MANUAL_DELETE_ADMINS"] == ""
+
+
+class TestPriorityClasses:
+    def _classes(self, *sets: str) -> dict:
+        return {d["metadata"]["name"]: d for d in _render_docs(*sets) if d["kind"] == "PriorityClass"}
+
+    def test_default_render_ships_the_prefixed_ladder(self):
+        classes = self._classes()
+        assert set(classes) == {
+            "model-manager-gpu-low-priority",
+            "model-manager-gpu-high-priority",
+        }
+        assert classes["model-manager-gpu-low-priority"]["value"] == 7000
+        assert classes["model-manager-gpu-high-priority"]["value"] == 10000
+        for item in classes.values():
+            assert item["preemptionPolicy"] == "PreemptLowerPriority"
+            assert item["globalDefault"] is False
+            # Deleting a referenced class on uninstall would break pod admission.
+            assert item["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+
+    def test_creation_is_gated(self):
+        assert self._classes("mlis.priorityClasses.create=false") == {}
+        assert self._classes("mlis.enabled=false") == {}
+
+    def test_values_are_configurable(self):
+        # A list of maps cannot be overridden field-by-field with --set (it
+        # replaces the element); --set-json is the supported spelling.
+        proc = subprocess.run(
+            [
+                "helm",
+                "template",
+                "mdtest",
+                ".",
+                "-n",
+                "project-user-x",
+                "--set-json",
+                'mlis.priorityClasses.classes=[{"name":"model-manager-gpu-low-priority","value":7500,"description":"low"}]',
+            ],
+            cwd=HELM_DIR,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        classes = {
+            d["metadata"]["name"]: d
+            for d in yaml.safe_load_all(proc.stdout)
+            if d and d["kind"] == "PriorityClass"
+        }
+        assert classes["model-manager-gpu-low-priority"]["value"] == 7500
+        assert "model-manager-gpu-high-priority" not in classes
+
+    def test_rbac_allows_listing_priority_classes_only_when_mlis_is_enabled(self):
+        def rules(*sets: str) -> list:
+            role = next(d for d in _render_docs(*sets) if d["kind"] == "ClusterRole")
+            return [r for r in role["rules"] if "priorityclasses" in r.get("resources", [])]
+
+        on = rules()
+        assert on == [{"apiGroups": ["scheduling.k8s.io"], "resources": ["priorityclasses"], "verbs": ["get", "list"]}]
+        assert rules("mlis.enabled=false") == []

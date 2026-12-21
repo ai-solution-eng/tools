@@ -10,6 +10,7 @@
 const STATUS_URL = '/api/mlis/status';
 const DEPLOYMENTS_URL = '/api/mlis/deployments';
 const MODELS_URL = '/api/mlis/models';
+const PRIORITY_CLASSES_URL = '/api/mlis/priority-classes';
 const CATALOG_URL = '/api/catalog';
 
 const bannerEl = document.getElementById('mlis-banner');
@@ -26,6 +27,10 @@ const readonlyEl = document.getElementById('mlis-readonly');
 // cannot.
 let status = null;
 let deployments = [];
+let priorityClasses = [];
+let priorityClassesError = '';
+const PRIORITY_PREFIX = 'model-manager-gpu-';
+const MLIS_DEFAULT_PRIORITY_CLASS = 'mlis-gpu';
 
 function esc(s) {
   const d = document.createElement('div');
@@ -113,6 +118,77 @@ async function loadStatus() {
     return;
   }
   renderBanner();
+}
+
+// ---- Priority classes ----
+//
+// The chart owns the model-manager-gpu-* ladder; the picker also keeps a
+// deployment's current class visible when it is not one of ours, so a
+// hand-set class can still be kept or cleared. MLIS accepts any class name.
+async function loadPriorityClasses() {
+  try {
+    const data = await apiFetch(PRIORITY_CLASSES_URL);
+    priorityClasses = Array.isArray(data.classes) ? data.classes : [];
+    priorityClassesError = '';
+  } catch (e) {
+    priorityClasses = [];
+    priorityClassesError = e.message || String(e);
+  }
+}
+
+function priorityValue(name) {
+  const found = priorityClasses.find((item) => item.name === name);
+  const value = found ? Number(found.value) : NaN;
+  return Number.isFinite(value) ? value : null;
+}
+
+function priorityLabel(name) {
+  const value = priorityValue(name);
+  return name + (value === null ? '' : ' \u2014 ' + value);
+}
+
+function defaultPriorityValue() {
+  return priorityValue(MLIS_DEFAULT_PRIORITY_CLASS);
+}
+
+function defaultPriorityLabel() {
+  const value = defaultPriorityValue();
+  return value === null
+    ? 'Default (no override)'
+    : 'Default \u2014 ' + MLIS_DEFAULT_PRIORITY_CLASS + ' ' + value;
+}
+
+function priorityOptions(current) {
+  const options = [{ value: '', label: defaultPriorityLabel() }];
+  const managed = priorityClasses
+    .filter((item) => String(item.name || '').startsWith(PRIORITY_PREFIX))
+    .slice()
+    .sort((a, b) => numOr(a.value, -1) - numOr(b.value, -1) || String(a.name).localeCompare(String(b.name)));
+  for (const item of managed) options.push({ value: item.name, label: priorityLabel(item.name) });
+  const chosen = String(current || '');
+  if (chosen && !options.some((option) => option.value === chosen)) {
+    options.push({ value: chosen, label: priorityLabel(chosen) + ' (current)' });
+  }
+  return options;
+}
+
+function fillPrioritySelect(select, current, noteEl) {
+  select.innerHTML = '';
+  for (const option of priorityOptions(current)) {
+    const el = document.createElement('option');
+    el.value = option.value;
+    el.textContent = option.label;
+    select.appendChild(el);
+  }
+  select.value = String(current || '');
+  if (noteEl) {
+    const problem = priorityClassesError
+      ? 'Priority classes could not be listed; only Default is available (' + priorityClassesError + ').'
+      : '';
+    noteEl.textContent = problem;
+    noteEl.hidden = !problem;
+    noteEl.className = 'field-note' + (problem ? ' field-note-error' : '');
+  }
 }
 
 // Row actions exist only when the server will accept them: with writes off the
@@ -241,7 +317,7 @@ async function probeDeployment(dep, noteEl, btn) {
 // Name-ascending is the default because that is the order MLIS already returns:
 // the table looks the same on load as it did before sorting existed, and the
 // indicator on the Name header teaches the affordance.
-const SORT_KEYS = ['name', 'model', 'project', 'status', 'auth', 'endpoint', 'replicas', 'canary'];
+const SORT_KEYS = ['name', 'model', 'project', 'status', 'auth', 'endpoint', 'replicas', 'canary', 'priority'];
 
 // Default order: what is serving first, then what is in flight, then what is
 // parked, then what is broken. Alphabetical status would put Canceled and
@@ -279,6 +355,12 @@ function sortValue(dep, key) {
     case 'endpoint': return [String(dep.endpoint || '')];
     case 'replicas': return [numOr(dep.max_replicas, -1), numOr(dep.min_replicas, -1)];
     case 'canary': return [numOr(dep.traffic_percentage, -1)];
+    case 'priority': {
+      const value = dep.priority_class_name
+        ? priorityValue(dep.priority_class_name)
+        : defaultPriorityValue();
+      return [value === null ? -1 : value, String(dep.priority_class_name || '')];
+    }
     case 'name':
     default: return [String(dep.name || dep.id || '')];
   }
@@ -494,6 +576,22 @@ function buildRow(dep) {
     : dep.traffic_percentage + '%';
   tr.appendChild(tdCanary);
 
+  const tdPriority = document.createElement('td');
+  const priorityName = dep.priority_class_name || '';
+  if (priorityName) {
+    tdPriority.appendChild(document.createTextNode(priorityName));
+    const value = priorityValue(priorityName);
+    if (value !== null) tdPriority.appendChild(note(String(value)));
+  } else {
+    tdPriority.textContent = 'Default';
+    const defaultValue = defaultPriorityValue();
+    if (defaultValue !== null) tdPriority.appendChild(note(MLIS_DEFAULT_PRIORITY_CLASS + ' ' + defaultValue));
+    tdPriority.title = defaultValue === null
+      ? 'No priority class override; MLIS applies its default'
+      : 'No priority class override; MLIS applies ' + MLIS_DEFAULT_PRIORITY_CLASS;
+  }
+  tr.appendChild(tdPriority);
+
   // Actions exist only when the server will accept them. Pause/Resume follows
   // the goal status: MLIS resumes with Ready, not with a separate endpoint.
   const tdActions = document.createElement('td');
@@ -506,6 +604,7 @@ function buildRow(dep) {
     }));
     actions.appendChild(actionButton('Edit', 'action-btn', () => { openEdit(dep); }));
     actions.appendChild(actionButton('Scale', 'action-btn', () => { openScale(dep); }));
+    actions.appendChild(actionButton('Priority', 'action-btn', () => { openPriority(dep); }));
     if (tokenConfig.enabled) {
       actions.appendChild(actionButton('API token', 'action-btn', () => { openTokens(dep); }));
     }
@@ -522,7 +621,7 @@ function renderPlaceholder(text) {
   tableBody.innerHTML = '';
   const tr = document.createElement('tr');
   const td = document.createElement('td');
-  td.colSpan = 9;
+  td.colSpan = 10;
   td.className = 'mlis-empty';
   td.textContent = text;
   tr.appendChild(td);
@@ -559,7 +658,7 @@ async function loadDeployments() {
 
 async function refresh() {
   setBusy(true);
-  await loadStatus();
+  await Promise.all([loadStatus(), loadPriorityClasses()]);
   applyWriteGate();
   await loadDeployments();
   setBusy(false);
@@ -582,6 +681,8 @@ const deployMetric = document.getElementById('deploy-metric');
 const deployTarget = document.getElementById('deploy-target');
 const deployCanary = document.getElementById('deploy-canary');
 const deployPipeline = document.getElementById('deploy-pipeline');
+const deployPriority = document.getElementById('deploy-priority');
+const deployPriorityNote = document.getElementById('deploy-priority-note');
 const deployArgs = document.getElementById('deploy-args');
 const deployEnv = document.getElementById('deploy-env');
 const deployError = document.getElementById('deploy-error');
@@ -590,6 +691,11 @@ const deploySubmit = document.getElementById('deploy-submit');
 const scaleModal = document.getElementById('scale-modal');
 const scaleError = document.getElementById('scale-error');
 const scaleGo = document.getElementById('scale-go');
+
+const priorityModal = document.getElementById('priority-modal');
+const priorityError = document.getElementById('priority-error');
+const priorityGo = document.getElementById('priority-go');
+const prioritySelect = document.getElementById('priority-class');
 
 const deleteModal = document.getElementById('delete-modal');
 const deleteError = document.getElementById('delete-error');
@@ -672,6 +778,7 @@ deployName.addEventListener('blur', () => {
 });
 
 let scaleTarget = null;
+let priorityTarget = null;
 let deleteTarget = null;
 let editTarget = null;
 // Snapshot of the form as opened. The PUT is a diff against THIS, not against
@@ -693,7 +800,7 @@ function hideError(el) {
   el.textContent = '';
 }
 
-const MODALS = [deployModal, scaleModal, deleteModal, editModal, tokenModal];
+const MODALS = [deployModal, scaleModal, priorityModal, deleteModal, editModal, tokenModal];
 for (const modal of MODALS) {
   modal.querySelector('.modal-close').addEventListener('click', () => closeModal(modal));
   modal.querySelector('.modal-backdrop').addEventListener('click', () => closeModal(modal));
@@ -778,6 +885,46 @@ async function applyScale() {
     showError(scaleError, 'Scale failed: ' + (e.message || e));
   } finally {
     scaleGo.disabled = false;
+  }
+}
+
+// ---- Priority ----
+//
+// A priority change is a pod-template change: MLIS reconciles it into the
+// InferenceService and Knative rolls a new pod. The row is re-read afterwards
+// because the rollout is asynchronous.
+function openPriority(dep) {
+  priorityTarget = dep;
+  document.getElementById('priority-name').textContent = dep.name || dep.id || '';
+  fillPrioritySelect(prioritySelect, dep.priority_class_name || '', document.getElementById('priority-note'));
+  hideError(priorityError);
+  openModal(priorityModal);
+}
+
+async function applyPriority() {
+  const dep = priorityTarget;
+  if (!dep) return;
+  const value = prioritySelect.value || '';
+  if (value === (dep.priority_class_name || '')) {
+    showError(priorityError, 'No change to apply.');
+    return;
+  }
+  const label = dep.name || dep.id;
+  priorityGo.disabled = true;
+  hideError(priorityError);
+  try {
+    await apiFetch(DEPLOYMENTS_URL + '/' + encodeURIComponent(dep.id), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ priority_class_name: value }),
+    });
+    closeModal(priorityModal);
+    await refresh();
+    setStatus('Priority updated for ' + label + '.', 'ok');
+  } catch (e) {
+    showError(priorityError, 'Priority update failed: ' + (e.message || e));
+  } finally {
+    priorityGo.disabled = false;
   }
 }
 
@@ -1133,6 +1280,7 @@ function prefillFromEntry(entry) {
 
 async function openDeploy() {
   deployForm.reset();
+  fillPrioritySelect(deployPriority, '', deployPriorityNote);
   deploySubmit.disabled = false;
   deployModel.disabled = true;
   deployCatalog.disabled = true;
@@ -1221,6 +1369,7 @@ deployForm.addEventListener('submit', async (e) => {
     environment: parseKv(deployEnv.value),
     arguments: deployArgs.value.split('\n').map((line) => line.trim()).filter(Boolean),
     pipeline_parallel_size: pipeline,
+    priority_class_name: deployPriority.value || '',
   };
   deploySubmit.disabled = true;
   hideError(deployError);
@@ -1363,8 +1512,10 @@ deployBtn.addEventListener('click', () => {
 });
 refreshBtn.addEventListener('click', refresh);
 scaleGo.addEventListener('click', applyScale);
+priorityGo.addEventListener('click', applyPriority);
 deleteGo.addEventListener('click', deleteDeployment);
 document.getElementById('scale-cancel').addEventListener('click', () => closeModal(scaleModal));
+document.getElementById('priority-cancel').addEventListener('click', () => closeModal(priorityModal));
 document.getElementById('delete-cancel').addEventListener('click', () => closeModal(deleteModal));
 document.getElementById('edit-cancel').addEventListener('click', () => closeModal(editModal));
 editGo.addEventListener('click', applyEdit);
