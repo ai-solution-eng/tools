@@ -294,7 +294,14 @@ data:
     // dsh-startup.sh ran (CrashLoopBackOff). Bash parses .bash_profile/.bashrc
     // as bash. init-dsh-storage intentionally stays /bin/sh -lc (root HOME,
     // does not source the user's .bashrc, and its command is sh -n gated).
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 82 }}'
+    // 83 (0.4.85): self-service personal workspace expansion. The router now
+    // serves POST /data-manager/api/storage/expand itself (units run with no
+    // ServiceAccount token / K8s API) — session-authenticated, increase-only,
+    // PATCHing only the signed-in user's own personal-workspace PVC, capped by
+    // storage.maxWorkspaceGi (default 50 GiB). The unit's Data Manager gets
+    // DATA_MANAGER_MAX_WORKSPACE_GI for the UI hint; data_manager.mjs/.html are
+    // subPath mounts, so every unit re-stamps to pick up the Expand control.
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 83 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,
@@ -751,6 +758,13 @@ data:
     // nginx rejects first and the SPA gets an HTML 413 instead of a JSON
     // error from the Data Manager.
     const dataManagerMaxUploadMb = parseInt('{{ .Values.dataManager.maxUploadMb | default 2048 }}', 10) || 2048
+    // Self-service personal-workspace expansion cap (GiB) — values.yaml
+    // storage.maxWorkspaceGi. The router enforces it on POST
+    // /data-manager/api/storage/expand and stamps the same number into the
+    // unit's Data Manager (DATA_MANAGER_MAX_WORKSPACE_GI) so the UI hint and
+    // the server-side limit agree. Default 50 when the value is absent.
+    const maxWorkspaceGiRaw = parseInt('{{ .Values.storage.maxWorkspaceGi | default 50 }}', 10)
+    const maxWorkspaceGi = Number.isFinite(maxWorkspaceGiRaw) && maxWorkspaceGiRaw > 0 ? maxWorkspaceGiRaw : 50
     const userPullSecret = process.env.USER_IMAGE_PULL_SECRET || ''
     const usernameHeader = 'x-auth-request-preferred-username'
     const fallbackUserHeader = 'x-auth-request-user'
@@ -2560,6 +2574,10 @@ data:
                     { name: 'DSH_TRUSTED_HOSTS', value: trustedHosts },
                     { name: 'PREVIEW_USER_SLUG', value: slug },
                     { name: 'DATA_MANAGER_MAX_UPLOAD_MB', value: String(dataManagerMaxUploadMb) },
+                    // Self-service personal workspace expansion cap (GiB): the
+                    // Data Manager renders this as the input max / hint; the
+                    // router enforces the same value on the expand endpoint.
+                    { name: 'DATA_MANAGER_MAX_WORKSPACE_GI', value: String(maxWorkspaceGi) },
                     { name: 'TTYD_DOMAIN', value: previewDomainSuffix },
                     { name: 'TTYD_SLUG', value: slug },
 
@@ -4204,6 +4222,230 @@ data:
       response.end(adminPageHtml())
     }
 
+    // --- Self-service personal workspace expansion ------------------------
+    // Units run with no ServiceAccount token and cannot reach the K8s API, so
+    // the Data Manager's Expand button POSTs /data-manager/api/storage/expand
+    // to this router (a root-relative request would otherwise be forwarded to
+    // the pod). The router holds the PVC RBAC and is the only component that
+    // can PATCH the claim. Security contract:
+    //   * session cookie required (readSessionIdentity); no session -> 401
+    //   * ONLY sizeGi is read from the body; claim/namespace are resolved from
+    //     the signed-in user's own unit — never from the request
+    //   * increase only: the new size must be strictly greater than the live
+    //     spec.resources.requests.storage (compared in bytes) and <= the
+    //     configured cap (storage.maxWorkspaceGi, default 50 GiB)
+    //   * the PATCH targets only the personal-workspace claim mounted by the
+    //     user's own Deployment (fallback: names.workspaceClaim)
+    // Upstream K8s errors are logged raw and mapped to JSON (404 claim gone,
+    // 422 resize rejected by the StorageClass, everything else 502).
+    const STORAGE_QUANTITY_RE = /^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|K|M|G|T)?$/
+    // A PVC name (DNS-1123 subdomain). Validated before it is interpolated into
+    // a K8s API path, so a malformed Deployment volume can never turn the claim
+    // lookup into a path traversal.
+    const PVC_NAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/
+    const STORAGE_UNIT_BYTES = {
+      '': 1,
+      K: 1000,
+      M: 1000 * 1000,
+      G: 1000 * 1000 * 1000,
+      T: 1000 * 1000 * 1000 * 1000,
+      Ki: 1024,
+      Mi: 1024 * 1024,
+      Gi: 1024 * 1024 * 1024,
+      Ti: 1024 * 1024 * 1024 * 1024,
+    }
+    const GIB_BYTES = 1024 * 1024 * 1024
+
+    // Parse a Kubernetes storage quantity (spec.resources.requests.storage)
+    // into bytes. Accepts plain numbers, decimal values and the binary/decimal
+    // suffixes PVC sizes use: Ki/Mi/Gi/Ti and K/M/G/T. Returns null for anything
+    // unreadable so the caller can fail closed with a 502.
+    function parseStorageQuantityBytes(value) {
+      if (typeof value !== 'string') return null
+      const match = STORAGE_QUANTITY_RE.exec(value.trim())
+      if (!match) return null
+      const amount = Number(match[1])
+      const unit = STORAGE_UNIT_BYTES[match[2] || '']
+      if (!Number.isFinite(amount) || amount <= 0 || !unit) return null
+      const bytes = amount * unit
+      return Number.isFinite(bytes) ? Math.round(bytes) : null
+    }
+
+    // Raw upstream error text for router logs only — never echoed to a user
+    // (K8s error bodies can name other objects/namespaces).
+    function upstreamErrorText(error) {
+      if (!error) return 'unknown error'
+      const payload = error.payload
+      const detail = payload && typeof payload === 'object'
+        ? (payload.message || payload.reason || '')
+        : ''
+      const text = detail || error.message || String(error)
+      return String(text).replace(/\s+/g, ' ').trim().slice(0, 500)
+    }
+
+    // Map an upstream PVC GET/PATCH error to the browser-facing JSON. Raw text
+    // stays in the logs. 422 is the classic "resize rejected" status, but
+    // Kubernetes' PersistentVolumeClaimResize admission returns 403 Forbidden
+    // ("... can be resized and the storageclass that provisions the pvc must
+    // support resize") when allowVolumeExpansion is false — recognise that one
+    // by its message so the user gets the actionable storage-class hint. Any
+    // other 403 (e.g. RBAC) remains the generic 502.
+    function mapStorageUpstreamError(error) {
+      const status = Number(error && error.statusCode) || 0
+      const raw = upstreamErrorText(error)
+      if (status === 404) return { status: 404, error: 'personal workspace claim not found' }
+      if (status === 422 || (status === 403 && /resiz|expan/i.test(raw))) {
+        return { status: 422, error: 'the storage class rejected the resize (it may not support volume expansion)' }
+      }
+      return { status: 502, error: 'storage expansion failed; try again later' }
+    }
+
+    // Bounded JSON reader for the expansion endpoint: the body is one integer
+    // ({"sizeGi":N}), so anything larger than 1 KiB is refused instead of
+    // buffered — an authenticated user can never make the router buffer an
+    // unbounded body.
+    function readExpandBody(request, maxBytes = 1024) {
+      return new Promise((resolve, reject) => {
+        const chunks = []
+        let size = 0
+        let tooLarge = false
+        request.on('data', (chunk) => {
+          size += chunk.length
+          if (size > maxBytes) {
+            tooLarge = true
+            return
+          }
+          chunks.push(chunk)
+        })
+        request.on('end', () => {
+          if (tooLarge) {
+            reject(Object.assign(new Error('request body too large'), { tooLarge: true }))
+            return
+          }
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+          } catch (error) {
+            reject(error)
+          }
+        })
+        request.on('error', reject)
+      })
+    }
+
+    async function handleStorageExpand(request, response, identity) {
+      const slug = slugForUser(identity)
+      // 1. Body: only sizeGi, a whole positive number of GiB.
+      let body
+      try {
+        body = await readExpandBody(request)
+      } catch (error) {
+        if (error && error.tooLarge) {
+          json(response, 413, { error: 'request body too large' })
+        } else {
+          json(response, 400, { error: 'invalid JSON body' })
+        }
+        return
+      }
+      const sizeGi = body && typeof body === 'object' && !Array.isArray(body) ? body.sizeGi : undefined
+      if (typeof sizeGi !== 'number' || !Number.isInteger(sizeGi) || sizeGi < 1) {
+        json(response, 400, { error: 'sizeGi must be a whole number of GiB' })
+        return
+      }
+      if (sizeGi > maxWorkspaceGi) {
+        json(response, 400, { error: 'sizeGi exceeds the maximum of ' + maxWorkspaceGi + ' GiB' })
+        return
+      }
+
+      // 2. Resolve the signed-in user's own environment. The claim name and
+      //    namespace come from here (and from the user's own Deployment), never
+      //    from the request body.
+      let environment
+      try {
+        environment = await resolveUserEnvironment(identity)
+      } catch (error) {
+        console.error('[storage] ' + slug + ': environment resolve failed: ' + upstreamErrorText(error))
+        json(response, 502, { error: 'storage expansion failed; try again later' })
+        return
+      }
+      const names = (environment && environment.names) || {}
+      const unitNs = names.namespace || namespace
+      const deploymentName = names.deployment || ''
+
+      try {
+        // 3. Claim: the personal-workspace volume the user's own unit mounts,
+        //    falling back to the canonical per-user claim name.
+        let claimName = names.workspaceClaim || ''
+        if (deploymentName) {
+          try {
+            const deployment = await k8sRequest('GET', '/apis/apps/v1/namespaces/' + unitNs + '/deployments/' + deploymentName)
+            claimName = claimForDeploymentVolume(deployment, 'personal-workspace') || claimName
+          } catch (error) {
+            console.error('[storage] ' + slug + ': deployment lookup failed, using canonical claim: ' + upstreamErrorText(error))
+          }
+        }
+        if (!claimName || claimName.length > 253 || claimName.indexOf('..') >= 0 || !PVC_NAME_RE.test(claimName)) {
+          console.error('[storage] ' + slug + ': refusing an invalid personal-workspace claim name in ' + unitNs + ': ' + JSON.stringify(claimName))
+          json(response, 502, { error: 'storage expansion failed; try again later' })
+          return
+        }
+        // Protected-claim rail: a misconfigured Deployment must never let a user
+        // resize a shared or platform-owned PVC. Only their own personal-workspace
+        // claim is expandable.
+        const protectedClaims = [platformSharedClaim, platformUserClaim, unitSharedClaim, sharedWorkspaceClaim]
+        if (protectedClaims.indexOf(claimName) >= 0) {
+          console.error('[storage] ' + slug + ': refusing to expand protected shared/platform claim ' + unitNs + '/' + claimName)
+          json(response, 403, { error: 'storage expansion is not permitted for this workspace' })
+          return
+        }
+
+        // 4. Current size from the live PVC — the source of truth for both the
+        //    increase-only check and the reported previousGi.
+        const pvcPath = '/api/v1/namespaces/' + unitNs + '/persistentvolumeclaims/' + claimName
+        const pvc = await k8sRequest('GET', pvcPath)
+        if (!pvc) {
+          json(response, 404, { error: 'personal workspace claim not found' })
+          return
+        }
+        const currentRaw = pvc.spec && pvc.spec.resources && pvc.spec.resources.requests
+          ? pvc.spec.resources.requests.storage
+          : undefined
+        const currentBytes = parseStorageQuantityBytes(currentRaw)
+        if (currentBytes === null) {
+          console.error('[storage] ' + slug + ': unreadable current storage on ' + unitNs + '/' + claimName + ': ' + JSON.stringify(currentRaw))
+          json(response, 502, { error: 'storage expansion failed; try again later' })
+          return
+        }
+        if (sizeGi * GIB_BYTES <= currentBytes) {
+          json(response, 400, { error: 'storage can only be increased' })
+          return
+        }
+
+        // 5. Increase-only resize. The PATCH body is built here from the
+        //    validated integer, so nothing else from the request can reach it.
+        try {
+          await k8sRequest('PATCH', pvcPath, {
+            spec: { resources: { requests: { storage: sizeGi + 'Gi' } } },
+          })
+        } catch (error) {
+          console.error('[storage] ' + slug + ': PATCH ' + unitNs + '/' + claimName + ' -> ' + sizeGi + 'Gi failed: ' + upstreamErrorText(error))
+          const mapped = mapStorageUpstreamError(error)
+          json(response, mapped.status, { error: mapped.error })
+          return
+        }
+
+        const previousGi = Math.round((currentBytes / GIB_BYTES) * 100) / 100
+        console.log('[storage] ' + slug + ': expanded ' + unitNs + '/' + claimName + ' ' + String(currentRaw) + ' -> ' + sizeGi + 'Gi')
+        json(response, 200, { ok: true, previousGi, sizeGi, maxGi: maxWorkspaceGi, claim: claimName, namespace: unitNs })
+      } catch (error) {
+        // GET PVC / any unexpected upstream failure. A K8s 404 resolves to null
+        // in k8sRequest (handled above), so a throw here is a real failure; keep
+        // the response JSON.
+        console.error('[storage] ' + slug + ': failed in ' + unitNs + ': ' + upstreamErrorText(error))
+        const mapped = mapStorageUpstreamError(error)
+        json(response, mapped.status, { error: mapped.error })
+      }
+    }
+
     const server = http.createServer(async (request, response) => {
       const url = new URL(request.url || '/', 'http://internal')
       const pathname = url.pathname
@@ -4211,6 +4453,36 @@ data:
 
       if (pathname === '/healthz') {
         json(response, 200, { ok: true })
+        return
+      }
+
+      // Self-service personal-workspace expansion: the Data Manager's
+      // root-relative POST (API='/data-manager/api'). The router serves it
+      // directly — units have no K8s API access — before any proxy /
+      // session-passthrough path can hand it to the pod. Any other method on
+      // this exact path is 405 (Allow: POST), never proxied.
+      if (pathname === '/data-manager/api/storage/expand') {
+        if (method !== 'POST') {
+          response.writeHead(405, { 'content-type': 'application/json', allow: 'POST' })
+          response.end(JSON.stringify({ error: 'method not allowed' }))
+          return
+        }
+        const expandIdentity = readSessionIdentity(request)
+        if (!expandIdentity) {
+          json(response, 401, { error: 'authentication required' })
+          return
+        }
+        try {
+          await handleStorageExpand(request, response, expandIdentity)
+        } catch (error) {
+          // A rejected handler must produce a JSON response, never a hanging socket.
+          console.error('[storage] ' + slugForUser(expandIdentity) + ': unhandled expand failure: ' + upstreamErrorText(error))
+          if (!response.headersSent) {
+            json(response, 502, { error: 'storage expansion failed; try again later' })
+          } else {
+            response.destroy()
+          }
+        }
         return
       }
 

@@ -1487,6 +1487,14 @@ data:
     // browser holding a cached SPA copy could otherwise hand that handler a
     // body large enough to OOM the pod (2 Gi container limit).
     const MAX_MULTIPART_SIZE = Math.min(MAX_UPLOAD_SIZE, 64 * 1024 * 1024)
+    // Cap (GiB) for self-service personal workspace expansion. The router
+    // enforces this on POST /data-manager/api/storage/expand; here it drives
+    // the UI's maxGi, the input max and the hint. Default 50 when the env is
+    // absent (e.g. a unit that has not re-stamped yet).
+    const MAX_WORKSPACE_GI = (() => {
+      const parsed = parseInt(process.env.DATA_MANAGER_MAX_WORKSPACE_GI || '50', 10)
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 50
+    })()
 
     const BASE_ROOTS = [
       { key: 'personal', label: 'Personal', path: '/workspace/personal', navigable: true, shared: false },
@@ -3715,9 +3723,13 @@ data:
       json(res, 200, { ok: true, results })
     }
 
-    async function handleStorage(req, res) {
+    async function handleStorage(req, res, url) {
+      // ?refresh=1 skips the short statfs cache: the Data Manager reloads the
+      // storage panel a few seconds after an expansion so the resized PVC size
+      // is read fresh instead of from the 2s cache.
+      const refresh = !!(url && url.searchParams && url.searchParams.get('refresh') === '1')
       const now = Date.now()
-      if (storageCache && now - storageCacheTime < STORAGE_CACHE_MS) {
+      if (!refresh && storageCache && now - storageCacheTime < STORAGE_CACHE_MS) {
         json(res, 200, storageCache)
         return
       }
@@ -3744,6 +3756,11 @@ data:
             navigable: root.navigable,
             shared: root.shared,
             platform: !!root.platform,
+            // Only the Personal root can be self-expanded (the router's
+            // /storage/expand endpoint resizes the user's personal-workspace
+            // PVC); Shared, DSH Home, State and the platform mounts stay as-is.
+            expandable: root.key === 'personal',
+            ...(root.key === 'personal' ? { maxGi: MAX_WORKSPACE_GI } : {}),
             total,
             used,
             available,
@@ -3762,6 +3779,8 @@ data:
             navigable: root.navigable,
             shared: root.shared,
             platform: !!root.platform,
+            expandable: root.key === 'personal',
+            ...(root.key === 'personal' ? { maxGi: MAX_WORKSPACE_GI } : {}),
             error: err.message,
           })
         }
@@ -4578,7 +4597,7 @@ data:
       }
 
       if (subPath === '/api/storage' && req.method === 'GET') {
-        return handleStorage(req, res)
+        return handleStorage(req, res, url)
       }
 
       sendError(res, 404, 'Not found: ' + subPath)
@@ -4777,6 +4796,37 @@ data:
       color: var(--text-muted);
     }
     .storage-item .si-inodes {
+      font-size: 10px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    /* Self-service expansion controls on the Personal root (increase-only). */
+    .storage-item .si-expand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .storage-item .si-expand-input {
+      width: 72px;
+      padding: 5px 8px;
+      font: inherit;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      box-sizing: border-box;
+    }
+    .storage-item .si-expand-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .storage-item .si-expand-input:disabled { opacity: 0.5; cursor: not-allowed; }
+    .storage-item .si-expand-btn { padding: 5px 12px; font-size: 12px; }
+    .storage-item .si-expand-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 6px;
+    }
+    .storage-item .si-expand-note {
       font-size: 10px;
       color: var(--text-muted);
       margin-top: 2px;
@@ -6044,9 +6094,11 @@ data:
       return null;
     }
 
-    async function loadStorage() {
+    async function loadStorage(refresh) {
       try {
-        const data = await api('/storage');
+        // refresh=true skips the data_manager's 2s statfs cache. Used after an
+        // expansion so the resized PVC total is read fresh.
+        const data = await api('/storage' + (refresh ? '?refresh=1' : ''));
         const list = storageList(data);
         if (!list) {
           console.error('Storage load failed: unexpected payload', data);
@@ -6109,6 +6161,93 @@ data:
         inodes.className = 'si-inodes';
         inodes.textContent = item.inodesUsed.toLocaleString() + ' / ' + item.inodesTotal.toLocaleString() + ' inodes (' + item.inodesPercent + '%)';
         div.appendChild(inodes);
+
+        // Self-service expansion: only the Personal root carries expandable +
+        // maxGi from /api/storage. The size is an integer number of GiB, must
+        // be larger than the current size and at most maxGi. The actual resize
+        // is enforced by the router (POST /data-manager/api/storage/expand);
+        // these checks just keep obvious mistakes from making a round trip.
+        if (item.expandable) {
+          const GIB = 1024 * 1024 * 1024;
+          const maxGi = Number(item.maxGi) > 0 ? Math.floor(Number(item.maxGi)) : 50;
+          const totalBytes = Number(item.total);
+          const currentGi = Number.isFinite(totalBytes) ? Math.max(0, Math.ceil(totalBytes / GIB)) : 0;
+          const canExpand = maxGi > currentGi;
+          const defaultGi = Math.min(maxGi, currentGi + 5);
+
+          const expand = document.createElement('div');
+          expand.className = 'si-expand';
+
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.className = 'si-expand-input';
+          input.min = String(currentGi + 1);
+          input.max = String(maxGi);
+          input.step = '1';
+          input.value = String(defaultGi);
+          input.setAttribute('aria-label', 'New personal workspace size in GiB');
+          input.disabled = !canExpand;
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn btn-primary si-expand-btn';
+          btn.textContent = 'Expand';
+          btn.disabled = !canExpand;
+
+          const hint = document.createElement('div');
+          hint.className = 'si-expand-hint';
+          hint.textContent = 'Current ' + currentGi + ' GiB · max ' + maxGi + ' GiB' + (canExpand ? '' : ' (at maximum)');
+
+          const note = document.createElement('div');
+          note.className = 'si-expand-note';
+          note.textContent = 'Personal workspace — increase only; up to ' + maxGi + ' GiB; resize may take a few seconds';
+
+          btn.onclick = async function () {
+            if (btn.disabled) return;
+            const raw = String(input.value || '').trim();
+            const sizeGi = Number(raw);
+            if (raw === '' || !Number.isInteger(sizeGi)) {
+              toast('Enter a whole number of GiB', 'error');
+              return;
+            }
+            if (sizeGi <= currentGi) {
+              toast('Storage can only be increased — enter a size above ' + currentGi + ' GiB', 'error');
+              return;
+            }
+            if (sizeGi > maxGi) {
+              toast('Maximum personal workspace size is ' + maxGi + ' GiB', 'error');
+              return;
+            }
+            // Disable the control while the request is in flight so a double
+            // click cannot send two resize requests.
+            btn.disabled = true;
+            input.disabled = true;
+            try {
+              const result = await api('/storage/expand', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sizeGi }),
+              });
+              const newGi = result && Number.isInteger(result.sizeGi) ? result.sizeGi : sizeGi;
+              toast('Personal workspace expanded to ' + newGi + ' GiB — the new size may take a few seconds to appear', 'success');
+              // The PVC resize is asynchronous: re-read storage (cache bypassed)
+              // once it has had time to complete, then once more as a fallback.
+              setTimeout(function () { loadStorage(true); }, 4000);
+              setTimeout(function () { loadStorage(true); }, 10000);
+            } catch (e) {
+              toast('Expand failed: ' + e.message, 'error');
+            } finally {
+              btn.disabled = !canExpand;
+              input.disabled = !canExpand;
+            }
+          };
+
+          expand.appendChild(input);
+          expand.appendChild(btn);
+          div.appendChild(expand);
+          div.appendChild(hint);
+          div.appendChild(note);
+        }
 
         panel.appendChild(div);
       });

@@ -9,7 +9,10 @@ metadata:
 rules:
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "create", "list", "delete"]
+  # patch: self-service workspace expansion — the router PATCHes
+  # spec.resources.requests.storage on the signed-in user's own
+  # personal-workspace PVC (POST /data-manager/api/storage/expand).
+  verbs: ["get", "create", "list", "delete", "patch"]
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get", "list", "patch", "delete"]
@@ -81,7 +84,9 @@ rules:
   verbs: ["get", "list", "delete"]
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "list", "create", "delete"]
+  # patch: self-service workspace expansion — PATCH spec.resources.requests.storage
+  # on the signed-in user's own personal-workspace PVC in their project namespace.
+  verbs: ["get", "list", "create", "delete", "patch"]
 - apiGroups: [""]
   resources: ["services"]
   verbs: ["get", "list", "create", "patch", "update", "delete"]

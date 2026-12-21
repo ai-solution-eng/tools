@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Stage B security regression gate for the DSH chart (0.4.84).
+# Stage B security regression gate for the DSH chart (0.4.85).
 # Full hardening: Docker-in-Docker removed (no broker/dind/DOCKER_HOST), unit
 # pod non-root/RO rootfs/drop ALL/seccomp/automount off + minimal root init,
 # loopback internal binds, ingress+egress per-unit NP allowlist, hardened
 # router pod + router NP egress, startup broker sweep + gated re-stamp sweep,
 # Service trim to 8082, register 403, SSO-gated fail-closed platform adoption,
-# RBAC/cleanup, scrubbed placeholder secrets.
+# RBAC/cleanup, scrubbed placeholder secrets. 0.4.85 also gates the
+# self-service personal-workspace expansion (router PVC-patch RBAC + expand
+# endpoint, DATA_MANAGER_MAX_WORKSPACE_GI, Data Manager payload/UI; see
+# scripts/test-storage.mjs).
 # Runs locally; needs helm + python3(PyYAML) + node. No cluster required.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -18,6 +21,8 @@ helm template dsh-web-helm . -f values-g2.yaml --namespace dsh-web-helm > "$TMP/
 helm template dsh-web-helm . -f values-g2.yaml --namespace dsh-web-helm --set networkPolicy.router.enabled=false > "$TMP/render-no-router-np.yaml"
 helm template dsh-web-helm . -f values-g2.yaml --namespace dsh-web-helm --set networkPolicy.enabled=false > "$TMP/render-no-np.yaml"
 helm template dsh-web-helm . -f values-g2.yaml --namespace dsh-web-helm --set rollout.restampOnStart=false > "$TMP/render-restamp-off.yaml"
+helm template dsh-web-helm . -f values-g2.yaml --namespace dsh-web-helm --set storage.maxWorkspaceGi=17 > "$TMP/render-max17.yaml"
+helm template dsh-web-helm . -f values-g2.yaml --namespace dsh-web-helm --set storage.maxWorkspaceGi=null > "$TMP/render-max-default.yaml"
 helm template dsh-web-helm . -f values.yaml --namespace dsh-web-helm > "$TMP/render-default.yaml"
 helm template dsh-web-helm . -f values-dev-day.yaml --namespace dsh-web-helm > "$TMP/render-devday.yaml"
 
@@ -36,10 +41,12 @@ def read(rel):
 
 # ---- Chart / values invariants (Stage B) ----
 chart = read('Chart.yaml')
-check('version: "0.4.84"' in chart, 'Chart.yaml version must be 0.4.84')
+check('version: "0.4.85"' in chart, 'Chart.yaml version must be 0.4.85')
 for name in ['values.yaml', 'values-g2.yaml', 'values-dev-day.yaml']:
     v = yaml.safe_load(read(name))
-    check(v.get('RUNTIME_REV') == 82, name + ': RUNTIME_REV must be 82')
+    check(v.get('RUNTIME_REV') == 83, name + ': RUNTIME_REV must be 83')
+    check(v.get('storage', {}).get('maxWorkspaceGi') == 50, name + ': storage.maxWorkspaceGi must be 50')
+    check(v.get('storage', {}).get('workspaceSize') == '5Gi', name + ': storage.workspaceSize must stay 5Gi')
     check(v.get('images', {}).get('user') == 'ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2', name + ': images.user must be the -r2 image')
     check(v.get('images', {}).get('init') == 'ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2', name + ': images.init must be the -r2 image')
     check('docker' not in v, name + ': docker.* block must be removed')
@@ -73,6 +80,7 @@ for name in ['values.yaml', 'values-g2.yaml', 'values-dev-day.yaml', 'README.md'
 check('Docker-in-Docker retired' in read('README.md'), 'README: Docker-in-Docker retirement documented')
 check('Security hardening (0.4.80' in read('README.md'), 'README: Stage B security section present')
 check('0.4.84' in read('README.md') and 'bash login shell' in read('README.md'), 'README: 0.4.84 bash login-shell fix documented')
+check('0.4.85' in read('README.md') and 'maxWorkspaceGi' in read('README.md'), 'README: 0.4.85 self-service workspace expansion documented')
 check('0.4.81' in read('README.md'), 'README: 0.4.81 init migration fix documented')
 check('rollout.restampOnStart' in read('README.md'), 'README: restampOnStart documented')
 check('Rollback / kill switches' in read('README.md'), 'README: rollback documented')
@@ -159,6 +167,11 @@ check({'get', 'list', 'delete'} <= cp_np, 'cleanup platform ClusterRole networkp
 cleanup_rel = roles.get('dsh-web-helm-cleanup', {})
 cr_np = rule(cleanup_rel, 'networking.k8s.io', 'networkpolicies')
 check({'get', 'list', 'delete'} <= cr_np, 'cleanup release Role networkpolicies verbs incomplete: ' + str(sorted(cr_np)))
+# ---- 0.4.85 RBAC: self-service personal workspace expansion PATCHes a PVC ----
+pvc_rel = rule(rel, '', 'persistentvolumeclaims')
+check({'get', 'create', 'list', 'delete', 'patch'} <= pvc_rel, 'release Role persistentvolumeclaims must include patch for self-service expand: ' + str(sorted(pvc_rel)))
+pvc_plat = rule(plat, '', 'persistentvolumeclaims')
+check({'get', 'list', 'create', 'delete', 'patch'} <= pvc_plat, 'platform ClusterRole persistentvolumeclaims must include patch for self-service expand: ' + str(sorted(pvc_plat)))
 
 # ---- Pre-delete cleanup script: per-unit NPs in release + platform namespaces ----
 cleanup_jobs = [d for d in docs if d.get('kind') == 'Job' and d['metadata']['name'] == 'dsh-web-helm-cleanup']
@@ -185,7 +198,40 @@ if router_cm:
     check("command: ['/bin/sh', '-lc', appCommand]" not in js, "router JS must NOT launch dsh-web with '/bin/sh -lc' (dash aborts on a bash-only user .bashrc)")
     check("command: ['/bin/sh', '-lc', initCommand]" in js, "router JS must keep init-dsh-storage on ['/bin/sh', '-lc', initCommand]")
     check("command: ['/bin/bash', '-lc', initCommand]" not in js, "init-dsh-storage must stay on /bin/sh, not move to bash")
-    check("const RUNTIME_REV = '82'" in js, "rendered router JS RUNTIME_REV must be 82")
+    check("const RUNTIME_REV = '83'" in js, "rendered router JS RUNTIME_REV must be 83")
+    # ---- 0.4.85: self-service personal workspace expansion (router-served) ----
+    check("const maxWorkspaceGiRaw = parseInt('50', 10)" in js, "router must embed storage.maxWorkspaceGi (50) for the expand cap")
+    check("const maxWorkspaceGi = Number.isFinite(maxWorkspaceGiRaw) && maxWorkspaceGiRaw > 0 ? maxWorkspaceGiRaw : 50" in js, "router must default the expand cap to 50 when storage.maxWorkspaceGi is absent/invalid")
+    check("{ name: 'DATA_MANAGER_MAX_WORKSPACE_GI', value: String(maxWorkspaceGi) }" in js, "dsh-web container must get DATA_MANAGER_MAX_WORKSPACE_GI from the router max")
+    check("if (pathname === '/data-manager/api/storage/expand')" in js, "router must intercept POST /data-manager/api/storage/expand before proxying")
+    check("if (method !== 'POST')" in js and "allow: 'POST'" in js, "expand path must answer non-POST with 405 + Allow: POST")
+    check("error: 'authentication required'" in js, "expand endpoint must 401 without a session")
+    check("error: 'method not allowed'" in js, "expand endpoint 405 JSON")
+    check("error: 'invalid JSON body'" in js, "expand endpoint 400 invalid JSON body")
+    check("error: 'sizeGi must be a whole number of GiB'" in js, "expand endpoint 400 invalid sizeGi")
+    check("error: 'sizeGi exceeds the maximum of ' + maxWorkspaceGi + ' GiB'" in js, "expand endpoint 400 over-max")
+    check("error: 'storage can only be increased'" in js, "expand endpoint 400 increase-only phrase")
+    check("error: 'personal workspace claim not found'" in js, "expand endpoint 404 claim-not-found JSON")
+    check("error: 'the storage class rejected the resize (it may not support volume expansion)'" in js, "expand endpoint 422 storage-class rejection JSON")
+    check("function mapStorageUpstreamError(error)" in js and "status === 403 && /resiz|expan/i.test(raw)" in js, "expand endpoint must map the K8s 403 resize-admission rejection to the storage-class 422 hint")
+    check("const mapped = mapStorageUpstreamError(error)" in js, "expand endpoint must route upstream errors through mapStorageUpstreamError")
+    check("error: 'storage expansion failed; try again later'" in js, "expand endpoint generic 502 JSON")
+    check("async function handleStorageExpand(request, response, identity)" in js, "handleStorageExpand handler missing")
+    check("claimForDeploymentVolume(deployment, 'personal-workspace') || claimName" in js, "expand endpoint must derive the claim from the user's own Deployment (fallback names.workspaceClaim)")
+    check("const unitNs = names.namespace || namespace" in js, "expand endpoint must use the resolved unit namespace")
+    check("storage: sizeGi + 'Gi'" in js, "expand PATCH body must be the validated integer + Gi")
+    check("json(response, 200, { ok: true, previousGi, sizeGi, maxGi: maxWorkspaceGi, claim: claimName, namespace: unitNs })" in js, "expand success payload shape")
+    check("console.log('[storage] ' + slug + ': expanded ' + unitNs + '/' + claimName + ' ' + String(currentRaw) + ' -> ' + sizeGi + 'Gi')" in js, "[storage] expand log line")
+    check("function parseStorageQuantityBytes(value)" in js and "Ki|Mi|Gi|Ti|K|M|G|T" in js, "storage quantity parser (Gi/Mi/G/M/plain) missing")
+    check("sizeGi * GIB_BYTES <= currentBytes" in js, "increase-only check must compare bytes")
+    check("function readExpandBody(request, maxBytes = 1024)" in js, "expand body reader must be capped at 1 KiB")
+    check("error: 'storage expansion is not permitted for this workspace'" in js, "expand endpoint must refuse protected shared/platform claims with 403")
+    check("const protectedClaims = [platformSharedClaim, platformUserClaim, unitSharedClaim, sharedWorkspaceClaim]" in js, "protected-claim rail missing")
+    check("const PVC_NAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/" in js, "PVC name validation regex missing")
+    check("claimName.indexOf('..') >= 0 || !PVC_NAME_RE.test(claimName)" in js, "expand endpoint must reject a malformed Deployment claim name before building an API path")
+    check("unhandled expand failure" in js, "expand intercept must catch a rejected handler and answer JSON")
+    for forbidden in ['body.claim', 'body.namespace', 'body.user', 'body.slug', 'body.maxGi', 'body.storage']:
+        check(forbidden not in js, 'expand endpoint must never read ' + forbidden + ' from the request body')
     # ---- 0.4.81 init fixes must remain in place alongside the 0.4.84 shell change ----
     check('if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ] && [ "$(id -u)" = "0" ]' in js, '0.4.81 root guard (USER_INFO_UID/forced-UID namespaces) missing from init command')
     check('chown -R "$USER_INFO_UID:$USER_INFO_GID" /var/dsh/bin' in js, '0.4.81 root chown of /var/dsh/bin missing from init command')
@@ -272,6 +318,13 @@ if off_cm:
     (out / 'router-restamp-off.mjs').write_text(off_cm.get('server.mjs', ''))
     check('const restampOnStart = false' in off_cm.get('server.mjs', ''), 'restamp-off render must set const restampOnStart = false')
 
+# ---- 0.4.85: storage.maxWorkspaceGi is embedded in the router; absent -> default 50 ----
+for fname, expected in [('render-max17.yaml', '17'), ('render-max-default.yaml', '50')]:
+    md = [d for d in yaml.safe_load_all((out / fname).read_text()) if d]
+    mcm = next((v for k, v in {d['metadata']['name']: d.get('data', {}) for d in md if d.get('kind') == 'ConfigMap'}.items() if k.endswith('-router-config')), None)
+    check(mcm is not None and ("const maxWorkspaceGiRaw = parseInt('" + expected + "', 10)") in mcm.get('server.mjs', ''), fname + ': router expand cap must render storage.maxWorkspaceGi as ' + expected)
+    check(mcm is not None and "{ name: 'DATA_MANAGER_MAX_WORKSPACE_GI', value: String(maxWorkspaceGi) }" in mcm.get('server.mjs', ''), fname + ': dsh-web env must carry the rendered cap')
+
 # ---- preview config: loopback binds + nginx non-root paths ----
 pv = next((d.get('data', {}) for d in docs if d.get('kind') == 'ConfigMap' and d['metadata']['name'].endswith('-preview-config')), None)
 check(pv is not None, 'preview-config ConfigMap missing')
@@ -280,6 +333,9 @@ if pv:
     tm = pv.get('terminal_manager.js', '')
     ng = pv.get('nginx.conf', '')
     av = pv.get('auth_validator.mjs', '')
+    dhtml = pv.get('data_manager.html', '')
+    (out / 'data_manager.mjs').write_text(dm)
+    (out / 'data_manager.html').write_text(dhtml)
     check("const HOST = process.env.DATA_MANAGER_HOST || '127.0.0.1'" in dm, 'data_manager must default to 127.0.0.1')
     check("const HOST = process.env.TERMINAL_MANAGER_HOST || '127.0.0.1'" in tm, 'terminal_manager must default to 127.0.0.1')
     check("const HOST = '0.0.0.0'" not in dm and "const HOST = '0.0.0.0'" not in tm, 'managers must not hardcode 0.0.0.0')
@@ -287,6 +343,31 @@ if pv:
     check('pid /tmp/nginx.pid;' in ng, 'nginx pid under /tmp')
     check('listen 8082;' in ng, 'nginx listens on 8082')
     check('worker_processes 1;' in ng and 'user ' not in ng.split('http {')[0], 'nginx stays non-root-safe (no user directive)')
+    # ---- 0.4.85: data_manager storage payload + refresh + expand UI ----
+    check("process.env.DATA_MANAGER_MAX_WORKSPACE_GI || '50'" in dm, 'data_manager must read DATA_MANAGER_MAX_WORKSPACE_GI with a 50 default')
+    check('const MAX_WORKSPACE_GI' in dm, 'data_manager MAX_WORKSPACE_GI missing')
+    check("async function handleStorage(req, res, url)" in dm, 'handleStorage must receive the request URL (for ?refresh=1)')
+    check("return handleStorage(req, res, url)" in dm, 'storage route must pass the URL to handleStorage')
+    check("const refresh = !!(url && url.searchParams && url.searchParams.get('refresh') === '1')" in dm, 'handleStorage must parse refresh=1')
+    check("if (!refresh && storageCache && now - storageCacheTime < STORAGE_CACHE_MS)" in dm, 'refresh=1 must bypass storageCache')
+    check("expandable: root.key === 'personal'" in dm, 'only the personal root must be expandable in /api/storage')
+    check("...(root.key === 'personal' ? { maxGi: MAX_WORKSPACE_GI } : {})" in dm, 'personal root must carry maxGi from MAX_WORKSPACE_GI')
+    check("const API = '/data-manager/api';" in dhtml, 'Data Manager API base must be root-relative /data-manager/api')
+    for marker in [
+        "api('/storage/expand'",
+        "method: 'POST'",
+        "'Content-Type': 'application/json'",
+        'JSON.stringify({ sizeGi })',
+        'setTimeout(function () { loadStorage(true); }, 4000)',
+        'setTimeout(function () { loadStorage(true); }, 10000)',
+        "'/storage' + (refresh ? '?refresh=1' : '')",
+        'si-expand-input',
+        'si-expand-note',
+        'increase only; up to ',
+        'resize may take a few seconds',
+        'Expand',
+    ]:
+        check(marker in dhtml, 'data_manager.html missing storage-expand marker: ' + marker)
 
 # ---- default/dev-day renders are Stage B too ----
 for fname in ['render-default.yaml', 'render-devday.yaml']:
@@ -301,7 +382,7 @@ if fails:
     for x in fails:
         print(' -', x)
     sys.exit(1)
-print('PASS: helm render Stage B static security assertions (0.4.84, values/images/RUNTIME_REV 82/no docker, bash login shell for dsh-web + sh init, 0.4.81 init fixes preserved, router NP ingress+egress, hardened router pod, RBAC/cleanup, unit/pod/NP/startup markers, restamp gating, register 403, SSO gate/fail-closed, loopback binds, scrubbed secrets)')
+print('PASS: helm render Stage B static security assertions (0.4.85, values/images/RUNTIME_REV 83/no docker, bash login shell for dsh-web + sh init, 0.4.81 init fixes preserved, router NP ingress+egress, hardened router pod, RBAC/cleanup incl. PVC patch, unit/pod/NP/startup markers, restamp gating, register 403, SSO gate/fail-closed, loopback binds, scrubbed secrets, self-service storage: storage.maxWorkspaceGi/default 50 + DATA_MANAGER_MAX_WORKSPACE_GI + expand endpoint markers/error map + data_manager refresh/payload + UI markers)')
 PY
 
 echo '==> node --check router server.mjs'
@@ -310,6 +391,9 @@ node --check "$TMP/router-restamp-off.mjs"
 
 echo '==> runtime manifest / NetworkPolicy / sweep / restamp / platform harness'
 POD_NAMESPACE=dsh-web-helm PLATFORM_INTEGRATION_ENABLED=true USER_REGISTRY_SECRET=dsh-web-helm-users node scripts/test-user-manifest.mjs "$TMP/router-server.mjs" "$TMP/router-restamp-off.mjs"
+
+echo '==> self-service storage expansion (router endpoint/auth/validation/cross-user, DM payload/refresh, UI, env/max)'
+node scripts/test-storage.mjs "$TMP/router-server.mjs" "$TMP/data_manager.mjs" "$TMP/data_manager.html"
 
 echo '==> classic user .bashrc login-shell regression (bash -lc succeeds, dash sh -lc fails)'
 REG_HOME="$TMP/classic-user-home"

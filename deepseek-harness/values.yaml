@@ -39,6 +39,11 @@ storage:
   nameVersion: v2
   keepPvcOnDelete: true
   stateSize: 2Gi
+  # Maximum size (GiB) a user may self-expand their own personal-workspace PVC
+  # to from the Data Manager UI (increase-only; never shrinks). Enforced by the
+  # router on POST /data-manager/api/storage/expand and passed to the unit's
+  # Data Manager as DATA_MANAGER_MAX_WORKSPACE_GI. Default 50 when unset.
+  maxWorkspaceGi: 50
 
 # Cross-namespace shared workspace: make /workspace/shared the SAME filesystem in
 # every namespace, for SSO and non-SSO users alike.
@@ -131,7 +136,14 @@ dataManager:
 #      .bashrc (function/eval syntax), sourced through .profile, aborted dash
 #      before dsh-startup.sh ran (CrashLoopBackOff). init-dsh-storage stays
 #      /bin/sh -lc. Every unit re-stamps and rolls onto the fixed command.
-RUNTIME_REV: 82
+# r83 (0.4.85): self-service personal workspace expansion from the Data Manager.
+#      Personal root shows an Expand control (POST /data-manager/api/storage/expand,
+#      router-served); the router PATCHes only the signed-in user's own
+#      personal-workspace PVC — increase-only, capped by storage.maxWorkspaceGi
+#      (default 50 GiB) — and passes DATA_MANAGER_MAX_WORKSPACE_GI to the unit.
+#      data_manager.mjs/html are subPath mounts, so every unit re-stamps onto the
+#      new UI + env; image stays r2.
+RUNTIME_REV: 83
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload

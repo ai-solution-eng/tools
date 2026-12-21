@@ -74,8 +74,8 @@ const mod = await import(pathToFileURL(testable).href)
 // ===========================================================================
 // 1. Unit template: new version, hardened pod, no Docker artifacts
 // ===========================================================================
-const EXPECTED_VERSION = 'dsh-web-v82-0.2.2-rc.5-0.2.2-rc.5-r2'
-eq(mod.userTemplateVersion, EXPECTED_VERSION, 'userTemplateVersion must be the r82 / -r2 template')
+const EXPECTED_VERSION = 'dsh-web-v83-0.2.2-rc.5-0.2.2-rc.5-r2'
+eq(mod.userTemplateVersion, EXPECTED_VERSION, 'userTemplateVersion must be the r83 / -r2 template')
 check(!/dind/.test(mod.userTemplateVersion), 'userTemplateVersion must not contain dind')
 const platform = {
   identity: { uid: '10000029', gid: '1001', user: 'francesco-caliva', group: 'francesco-caliva', homedir: '/home/francesco-caliva' },
@@ -154,6 +154,7 @@ for (const [label, m] of [['platform', platformManifest], ['classic', classicMan
   eq(ev('NODE_USE_ENV_PROXY'), '1', label + ': NODE_USE_ENV_PROXY=1')
   eq(ev('DATA_MANAGER_HOST'), '127.0.0.1', label + ': DATA_MANAGER_HOST loopback')
   eq(ev('TERMINAL_MANAGER_HOST'), '127.0.0.1', label + ': TERMINAL_MANAGER_HOST loopback')
+  eq(ev('DATA_MANAGER_MAX_WORKSPACE_GI'), '50', label + ': DATA_MANAGER_MAX_WORKSPACE_GI=50 (r83 self-service expansion cap)')
   eq(ev('DOCKER_HOST'), undefined, label + ': no DOCKER_HOST env')
   check('HTTP_PROXY' in webEnv.map((e) => e.name).reduce((a, k) => { a[k] = 1; return a }, {}), label + ': proxy env preserved')
   // 0.4.84 login-shell contract: dsh-web runs under /bin/bash -lc (a classic
@@ -739,4 +740,4 @@ if (fails.length) {
   for (const f of fails) console.error(' - ' + f)
   process.exit(1)
 }
-console.log('PASS: r82 hardened unit manifest (' + mod.userTemplateVersion + '), bash login shell for dsh-web (bash -lc parses a bash-only .bashrc; sh -lc fails), init stays sh -lc with sh -n gate + startup bash -n gate, no Docker artifacts, non-root/RO/drop ALL/seccomp/init caps, egress allowlist NP, Service 8082 trim, broker sweep (no unit patch), restamp sweep (all units, platform identity/claims preserved, docker annotation nulled, skip/failure handling, restampOnStart gating), register 403, platform SSO gate + fail-closed, dedup prefers platform')
+console.log('PASS: r83 hardened unit manifest (' + mod.userTemplateVersion + '), DATA_MANAGER_MAX_WORKSPACE_GI env, bash login shell for dsh-web (bash -lc parses a bash-only .bashrc; sh -lc fails), init stays sh -lc with sh -n gate + startup bash -n gate, no Docker artifacts, non-root/RO/drop ALL/seccomp/init caps, egress allowlist NP, Service 8082 trim, broker sweep (no unit patch), restamp sweep (all units, platform identity/claims preserved, docker annotation nulled, skip/failure handling, restampOnStart gating), register 403, platform SSO gate + fail-closed, dedup prefers platform')
