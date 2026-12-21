@@ -1,0 +1,72 @@
+image:
+  repository: docker.io/nchanduka/aie-keywatch
+  tag: ""            # default: chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# When to run the check (cron; the cluster's time zone is normally UTC).
+schedule: "0 7 * * *"
+
+# AIE Import Framework: ${DOMAIN_NAME} is replaced by AIE when the chart is imported in the UI.
+# With a plain `helm install` set the values explicitly (see deploy/values-aie-d1.example.yaml);
+# the chart stops with a clear message if the placeholder is still there.
+ezua:
+  domainName: "${DOMAIN_NAME}"
+  virtualService:
+    enabled: true                              # publish the status page through the Istio gateway
+    endpoint: "aie-keywatch.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+  # SSO (oauth2-proxy AuthorizationPolicy) is NOT included yet. Until it is, the page is reachable by
+  # anyone who can reach the gateway, so it shows totals only (config.STATUS_DETAIL=false).
+
+# The read-only status page (`aie-keywatch serve`). It has its own ServiceAccount that can only read
+# the state ConfigMap: no AIE token, no secrets.
+web:
+  enabled: true
+  service:
+    port: 80
+  resources:
+    requests: {cpu: 10m, memory: 48Mi}
+    limits: {memory: 128Mi}
+
+# Non-secret settings. Each key becomes the env var KEYWATCH_<KEY>. See the README for all of them.
+config:
+  DOMAIN: "${DOMAIN_NAME}"     # REQUIRED. AIE substitutes it on import; otherwise e.g. aie-d1.dmo.ctc.int.hpe.com
+  AIE_USER: ""                 # REQUIRED. An AIE *admin*: its token is used, so it can see every user's keys
+  THRESHOLDS_DAYS: "5,3,1,0"   # email at 5, 3, 1 days before expiry, and when expired
+  TIMEZONE: UTC                # e.g. Asia/Kolkata, Europe/Berlin
+  FALLBACK_TO: ""              # recipient when a project has no owner / the owner has no email
+  STATUS_DETAIL: "false"       # "true" also shows model/project/days-left per key on the status page
+  # PROJECTS: "models,user-*"  # only watch these AIE projects (globs)
+  # MODELS: "ministral*"       # only watch these deployments (globs)
+  # REDIRECT_TO: me@example.com  # TESTING: send every mail here instead of to the owners
+  # CA_BUNDLE: /etc/ssl/aie/ca.pem   # if the platform uses a private CA (mount it yourself)
+  TEAMS_MODE: channel          # channel: post to a Teams channel and @mention the owner by email
+                               # direct:  also send {recipient: email} for a custom flow that DMs the owner
+  # Optional email (SMTP) in addition to / instead of Teams:
+  SMTP_HOST: ""
+  SMTP_PORT: "587"
+  SMTP_SECURITY: starttls      # starttls | ssl | none
+  SMTP_FROM: ""
+  # SMTP_USERNAME: ...
+
+# Secrets: the Teams webhook URL (it IS the credential) and, if used, the SMTP password.
+# Preferred: create the Secret yourself and name it here, e.g.
+#   kubectl -n <ns> create secret generic aie-keywatch-secrets \
+#     --from-literal=KEYWATCH_TEAMS_WEBHOOK_URL='https://...logic.azure.com/...'
+existingSecret: ""
+# Alternative: let the chart create it from values (they end up in Helm release history).
+secretEnv: {}
+
+rbac:
+  # Role "get the one Secret `access-token`" in project-user-<AIE_USER>, plus small Roles for the
+  # state ConfigMap in the release namespace. An admin must install the first one.
+  create: true
+
+resources:
+  requests: {cpu: 20m, memory: 64Mi}
+  limits: {memory: 256Mi}
+
+history:
+  successful: 3
+  failed: 3

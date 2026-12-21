@@ -26,7 +26,7 @@ OPENCODE_VERSION="$(read_section_value openwork opencodeVersion)"
 OPENWORK_SERVER_VERSION="$(read_section_value openwork serverVersion)"
 [ -n "$OPENCODE_VERSION" ] && [ -n "$OPENWORK_SERVER_VERSION" ] || {
   echo "ERROR: could not parse openwork.serverVersion / openwork.opencodeVersion from $VALUES" >&2; exit 1; }
-IMAGE="${1:-ghcr.io/ai-solution-eng/openwork-server:${OPENWORK_SERVER_VERSION}-${OPENCODE_VERSION}-dind}"
+IMAGE="${1:-ghcr.io/ai-solution-eng/openwork-server:${OPENWORK_SERVER_VERSION}-${OPENCODE_VERSION}-r4}"
 
 echo "==> image: $IMAGE ($PLATFORM), openwork-server=$OPENWORK_SERVER_VERSION opencode=$OPENCODE_VERSION"
 

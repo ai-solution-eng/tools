@@ -1,52 +1,76 @@
 #!/usr/bin/env bash
-# Build (and optionally push) the baked OpenCode user image.
+# Build (and optionally push) the baked OpenWork user image.
 #
-# The image bakes the apt toolchain, openwork-server, the OpenCode engine, uv and
-# ttyd so user pods stop installing everything at boot. See
-# docker/user/Dockerfile for the design contract (artifacts under
-# /opt/opencode, guarded fallbacks).
+# The image bakes the apt toolchain, openwork-server, the pinned OpenCode
+# engine, uv, ttyd and helm so user pods stop installing everything at boot.
+# See docker/user/Dockerfile for the design contract (artifacts under
+# /opt/openwork; no Docker daemon/client or image-build tooling in the image).
 #
 # Usage:
 #   scripts/build-user-image.sh                                # build for
 #                              # linux/amd64, repo name derived from the
-#                              # versions in values.yaml, tag 0.0.1
-#   scripts/build-user-image.sh --tag 0.0.2 --push             # build + push
+#                              # versions in values.yaml, tag <server>-<engine>-r4
+#   scripts/build-user-image.sh --rev 5 --push                 # build + push
 #   scripts/build-user-image.sh --values values-g2.yaml
 #
 # Sources of truth (kept in sync automatically):
 #   - apt package list:   provisioning.aptPackages in the selected values file
-#   - opencode version:   opencode.version in the selected values file
-#   - openwork server version: openwork.serverVersion in the selected values file
-#   - image repo name:    ghcr.io/ai-solution-eng/openwork-server (override --repo)\
-#   - image tag:          <serverVersion>-<opencodeVersion>-dind
-#   - image tag:          --tag (default 0.0.1) — the image revision; an app
-#                         version bump mints a new repo name, --tag iterates
-#                         image-only fixes
+#   - openwork server ver: openwork.serverVersion in the selected values file
+#   - opencode version:   openwork.opencodeVersion in the selected values file
+#   - image repo name:    ghcr.io/ai-solution-eng/openwork-server (override --repo)
+#   - image tag:          <serverVersion>-<opencodeVersion>-r<imageRev>
+#                         (override --tag, or bump --rev) — a version or image
+#                         change mints a new tag; keep images.user / images.init
+#                         in values.yaml in step with it
 #   - ttyd version:       --ttyd-version flag (default 1.7.7; must mirror the
 #                         ttydVersion const in templates/configmap-router.yaml)
 #   - helm version:       provisioning.helmVersion in the values file (default
 #                         3.22.0; --helm-version overrides)
+#
+# PROXY SUPPORT (behind a corporate proxy):
+#   Nothing proxy-related is stored in this repo. The script reads the standard
+#   HTTP_PROXY / HTTPS_PROXY / NO_PROXY (or lowercase) variables FROM THE
+#   ENVIRONMENT at run time and forwards them as build-args. Values are NEVER
+#   echoed, so a proxy URL carrying credentials cannot leak into CI logs or a
+#   committed file.
+#
+#   When a proxy is set the script also adds `--network host`, because the
+#   Docker daemon's default bridge cannot reach the corporate proxy. Pass
+#   --no-network-host to suppress it (e.g. on Docker Desktop/macOS).
+#
+#     export HTTPS_PROXY=http://proxy.example:8080
+#     export NO_PROXY=.cluster.local,.svc,10.0.0.0/8
+#     scripts/build-user-image.sh --values values-g2.yaml --push
+#
+#   NO_PROXY is always extended with 127.0.0.1, ::1 and localhost so buildx's
+#   own gRPC dial to the daemon is never proxied.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 VALUES="values.yaml"
-# TAG="${TAG:-${OPENWORK_SERVER_VERSION}-${OPENCODE_VERSION}}-dind" The tag is now specified below
 TTYD_VERSION="1.7.7"
+IMAGE_REV="4"
 HELM_VERSION=""
 PLATFORM="linux/amd64"
 IMAGE_REPO=""
 PUSH=0
 LOAD=0
+# 1 = allow '--network host' when a proxy is configured (default). Set 0 with
+# --no-network-host on Docker Desktop/macOS, which does not support it.
+NETWORK_HOST=1
 
 usage() {
-  sed -n '2,27p' "$0"
+  # Print the header comment block (everything above 'set -euo pipefail'),
+  # so the proxy section is included automatically as the header grows.
+  sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
   exit 1
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) TAG="$2"; shift 2 ;;
+    --rev) IMAGE_REV="$2"; shift 2 ;;
     --values) VALUES="$2"; shift 2 ;;
     --ttyd-version) TTYD_VERSION="$2"; shift 2 ;;
     --helm-version) HELM_VERSION="$2"; shift 2 ;;
@@ -54,6 +78,7 @@ while [ $# -gt 0 ]; do
     --repo) IMAGE_REPO="$2"; shift 2 ;;
     --push) PUSH=1; shift ;;
     --load) LOAD=1; shift ;;
+    --no-network-host) NETWORK_HOST=0; shift ;;
     -h|--help) usage ;;
     *) echo "unknown arg: $1" >&2; usage ;;
   esac
@@ -82,9 +107,8 @@ fi
 DOCKER_BIN_DIR="$(dirname "$DOCKER")"
 export PATH="$DOCKER_BIN_DIR:/usr/local/bin:/opt/homebrew/bin:$PATH"
 
-# Section-aware values parsing: `version:` appears under both `opencode:` and
-# `openwork:` (and aptPackages under `provisioning:`), so grab the first
-# two-space-indented key AFTER the section header.
+# Section-aware values parsing: grab the first two-space-indented key AFTER
+# the section header.
 read_section_value() {
   local section="$1" key="$2"
   awk -v section="$section" -v key="$key" '
@@ -92,8 +116,8 @@ read_section_value() {
     insec && /^[^ ]/   { insec = 0 }
     insec && $0 ~ "^  " key ":" {
       sub("^  " key ":[[:space:]]*", "")
-      sub(/[[:space:]]*#.*$/, "")            # strip trailing YAML comment
-      gsub(/^"/, ""); gsub(/"$/, "")         # strip surrounding quotes
+      sub(/[[:space:]]*#.*$/, "")            # strip trailing YAML comment (openwork values annotate the pins)
+      gsub(/^"/, ""); gsub(/"[[:space:]]*$/, "")
       print; exit
     }
   ' "$VALUES"
@@ -115,54 +139,68 @@ fi
 HELM_VERSION="${HELM_VERSION:-3.22.0}"
 
 IMAGE_REPO="${IMAGE_REPO:-ghcr.io/ai-solution-eng/openwork-server}"
-TAG="${TAG:-${OPENWORK_SERVER_VERSION}-${OPENCODE_VERSION}}-dind"
+IMAGE_REV="${IMAGE_REV:-4}"
+TAG="${TAG:-${OPENWORK_SERVER_VERSION}-${OPENCODE_VERSION}-r${IMAGE_REV}}"
 
 echo "==> values:          $VALUES"
-echo "==> openwork.opencodeVersion: $OPENCODE_VERSION"
 echo "==> openwork.serverVersion:  $OPENWORK_SERVER_VERSION"
+echo "==> openwork.opencodeVersion: $OPENCODE_VERSION"
+echo "==> image revision:  r$IMAGE_REV"
 echo "==> ttyd version:    $TTYD_VERSION"
 echo "==> helm version:    $HELM_VERSION"
 echo "==> apt packages:    $APT_PACKAGES"
 echo "==> image:           ${IMAGE_REPO}:${TAG} (${PLATFORM})"
+
+# --- Proxy (environment only; never stored in the repo) ---------------------
+PROXY_HTTP="${HTTP_PROXY:-${http_proxy:-}}"
+PROXY_HTTPS="${HTTPS_PROXY:-${https_proxy:-}}"
+PROXY_BYPASS="${NO_PROXY:-${no_proxy:-}}"
+PROXY_FROM_ENV=""
+[ -n "$PROXY_HTTP" ] && PROXY_FROM_ENV="${PROXY_FROM_ENV}HTTP_PROXY "
+[ -n "$PROXY_HTTPS" ] && PROXY_FROM_ENV="${PROXY_FROM_ENV}HTTPS_PROXY "
+[ -n "$PROXY_BYPASS" ] && PROXY_FROM_ENV="${PROXY_FROM_ENV}NO_PROXY "
+
+PROXY_ARGS=()
+if [ -n "$PROXY_HTTP" ] || [ -n "$PROXY_HTTPS" ]; then
+  # buildx dials the daemon itself; that dial must never go through the proxy.
+  for _extra in 127.0.0.1 ::1 localhost; do
+    case ",${PROXY_BYPASS}," in
+      *",${_extra},"*) ;;
+      *) PROXY_BYPASS="${PROXY_BYPASS:+${PROXY_BYPASS},}${_extra}" ;;
+    esac
+  done
+  if [ -n "$PROXY_HTTP" ]; then
+    PROXY_ARGS+=(--build-arg "HTTP_PROXY=$PROXY_HTTP" --build-arg "http_proxy=$PROXY_HTTP")
+  fi
+  if [ -n "$PROXY_HTTPS" ]; then
+    PROXY_ARGS+=(--build-arg "HTTPS_PROXY=$PROXY_HTTPS" --build-arg "https_proxy=$PROXY_HTTPS")
+  fi
+  PROXY_ARGS+=(--build-arg "NO_PROXY=$PROXY_BYPASS" --build-arg "no_proxy=$PROXY_BYPASS")
+  if [ "$NETWORK_HOST" = 1 ]; then
+    PROXY_ARGS+=(--network host)
+  fi
+  # Report only WHICH variables the caller set — never their values.
+  echo "==> proxy:           enabled from environment (${PROXY_FROM_ENV% }) — values not printed"
+  if [ "$NETWORK_HOST" = 1 ]; then
+    echo "                     --network host added (daemon bridge cannot reach the proxy)"
+  else
+    echo "                     --network host NOT added (--no-network-host)"
+  fi
+else
+  echo "==> proxy:           none (HTTP_PROXY/HTTPS_PROXY unset) — direct build"
+fi
 echo
 
 BUILD_ARGS=(
   --platform "$PLATFORM"
-  --build-arg "OPENCODE_VERSION=${OPENCODE_VERSION}" \
+  --build-arg "OPENCODE_VERSION=${OPENCODE_VERSION}"
   --build-arg "OPENWORK_SERVER_VERSION=${OPENWORK_SERVER_VERSION}"
   --build-arg "TTYD_VERSION=${TTYD_VERSION}"
   --build-arg "HELM_VERSION=${HELM_VERSION}"
   --build-arg "APT_PACKAGES=${APT_PACKAGES}"
   -t "${IMAGE_REPO}:${TAG}"
 )
-
-# --- corporate proxy handling (ported from the sibling chart's dockerbuild
-# wrapper, proven live on the g2 cluster) -------------------------------------
-# Docker's implicit forwarding of the HTTP_PROXY family does NOT reliably
-# reach the RUN steps' environment inside DinD, and the daemon's default
-# bridge cannot reach the corporate proxy at all. When proxy env is present
-# in the calling shell, pass it EXPLICITLY as build-args and share the host
-# network so apt/pip/curl stages can egress. NO_PROXY gains
-# 127.0.0.1,::1,localhost so buildx's gRPC dial to the daemon is never proxied.
-BUILD_HTTP="${HTTP_PROXY:-${http_proxy:-}}"
-BUILD_HTTPS="${HTTPS_PROXY:-${https_proxy:-}}"
-if [ -n "$BUILD_HTTP" ] || [ -n "$BUILD_HTTPS" ]; then
-  NP="${NO_PROXY:-${no_proxy:-}}"
-  for extra in 127.0.0.1 ::1 localhost; do
-    case ",${NP}," in
-      *",${extra},"*) ;;
-      *) NP="${NP:+${NP},}${extra}" ;;
-    esac
-  done
-  [ -n "$BUILD_HTTP" ]  && BUILD_ARGS+=(--build-arg "HTTP_PROXY=$BUILD_HTTP"  --build-arg "http_proxy=$BUILD_HTTP")
-  [ -n "$BUILD_HTTPS" ] && BUILD_ARGS+=(--build-arg "HTTPS_PROXY=$BUILD_HTTPS" --build-arg "https_proxy=$BUILD_HTTPS")
-  BUILD_ARGS+=(--build-arg "NO_PROXY=$NP" --build-arg "no_proxy=$NP")
-  BUILD_ARGS+=(--network host)
-  echo "==> proxy detected: build-args + --network host enabled"
-else
-  echo "==> no proxy env in shell (export HTTP_PROXY/HTTPS_PROXY if this host needs one)"
-fi
-
+[ "${#PROXY_ARGS[@]}" -gt 0 ] && BUILD_ARGS+=("${PROXY_ARGS[@]}")
 [ "$PUSH" = 1 ] && BUILD_ARGS+=(--push)
 [ "$LOAD" = 1 ] && BUILD_ARGS+=(--load)
 
@@ -171,6 +209,9 @@ fi
 if [ "$PUSH" != 1 ]; then
   echo
   echo "==> Built ${IMAGE_REPO}:${TAG} locally. Push with:"
-  echo "    docker buildx build --platform ${PLATFORM} -t ${IMAGE_REPO}:${TAG} --push docker/user"
-  echo "    (or rerun this script with --push)"
+  # Point at the script rather than printing a raw docker command: the raw form
+  # would silently omit the proxy build-args above, and a proxy URL with
+  # credentials must not be echoed into logs.
+  echo "    scripts/build-user-image.sh --values ${VALUES} --rev ${IMAGE_REV} --push"
+  echo "    (same versions/apt list; re-runs the build and pushes it)"
 fi

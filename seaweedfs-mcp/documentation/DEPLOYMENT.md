@@ -1,6 +1,6 @@
 # SeaweedFS on HPE Private Cloud AI — Deployment Guide
 
-Chart: `seaweedfs` v0.2.2 (live on SE G2: chart 0.2.2, gate image v0.2.2) · Image: `chrislusf/seaweedfs:4.55` · Namespace: `seaweedfs` · Site: SE G2
+Chart: `seaweedfs` v0.4.0 (tree; live on SE G2: chart 0.3.1) · Image: `chrislusf/seaweedfs:4.55` · Namespace: `seaweedfs` · Site: SE G2
 
 Deploying, upgrading and uninstalling the release, plus the failure modes that were actually hit while bringing it up. For the *why* behind the objects, read [ARCHITECTURE.md](ARCHITECTURE.md); for day-2 procedures, [OPERATIONS.md](OPERATIONS.md); for the layer-by-layer proof that a deployment works, [VERIFICATION.md](VERIFICATION.md).
 
@@ -13,7 +13,7 @@ Three StatefulSets own persistent storage; the S3 gateway, the filer gate and th
 | Workload | Kind | Replicas | Ports | PVC | Holds |
 |---|---|---|---|---|---|
 | `seaweedfs-master` | StatefulSet | 1 | 9333 / 19333 | `data-seaweedfs-master-0` (5Gi) | Volume registry / raft metadata |
-| `seaweedfs-volume` | StatefulSet | 3 | 8080 / 18080 | `data-seaweedfs-volume-{0,1,2}` (100Gi each) | **The actual bytes** (needles) |
+| `seaweedfs-volume` | StatefulSet | 3 | 8080 / 18080 | `data-seaweedfs-volume-{0,1,2}` (1Ti each; expanded from 100Gi in place 2026-12-18) | **The actual bytes** (needles) |
 | `seaweedfs-filer` | StatefulSet | 1 | 8888 / 18888 | `data-seaweedfs-filer-0` (10Gi) | Namespace + LevelDB metadata |
 | `seaweedfs-s3` | Deployment | 1 (chart default 2) | 8333 / 9327 | **none** | Nothing — stateless translator |
 | `seaweedfs-filer-gate` | Deployment | 1 | 8080 | **none** | Nothing — authenticated proxy in front of the filer UI |
@@ -28,7 +28,7 @@ client -> VirtualService seaweedfs-s3 -> Service :8333 -> s3 pod
    s3 -> volume :8080                (writes the bytes to /data)
 ```
 
-**Durability.** The volume and filer PVCs are the two load-bearing claims. Losing the volume claims loses bytes (except where a replicated copy survives on another volume server); losing the filer claim loses the namespace, which makes every needle unaddressable even though the bytes are intact. The master PVC is the least critical — volume servers re-register on startup. With `001` there are two copies per volume, which protects against a volume *server* failure but not against losing the filer claim, and not against losing the namespace. The full failure matrix is in [ARCHITECTURE.md § 5](ARCHITECTURE.md#5-failure-matrix).
+**Durability.** The volume and filer PVCs are the two load-bearing claims. Losing the volume claims loses bytes (except where a replicated copy survives on another volume server); losing the filer claim loses the namespace, which makes every needle unaddressable even though the bytes are intact. The master PVC is the least critical — volume servers re-register on startup. With `001` there are two copies per volume, which protects against a volume *server* failure but not against losing the filer claim, and not against losing the namespace. The full failure matrix is in [ARCHITECTURE.md § 5](ARCHITECTURE.md#5-failure-matrix). Claims on `gl4f-filesystem` can be expanded online in place (`kubectl patch pvc`, no pod restart, no data moved); see [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling).
 
 ---
 
@@ -114,7 +114,7 @@ On PCAI the pasted values **replace** the chart's `values.yaml` entirely rather 
 `./automation.sh <version>` is the only supported way to build a release. It is one command because a release is not just a tarball:
 
 ```bash
-./automation.sh 0.2.2        # from the package root
+./automation.sh 0.4.0        # from the package root
 ```
 
 It bumps `Chart.yaml` `version:` and the two **chart-side** image refs (`filerGate.image.*`, `mcp.image.*`) in `values.yaml`, both shipped profiles and any `helm/local` site file; builds and pushes `ghcr.io/ai-solution-eng/seaweedfs-{filer-gate,mcp}:v<version>`; packages the chart and normalises `seaweedfs-<version>.tgz` to `seaweedfs-<version>.tar.gz` at mode 775; runs the full suite, including the check that the packaged tarball matches the tree; and prunes older archives. **A hand-run `helm package` is not equivalent** — it emits a `.tgz` under whatever version `Chart.yaml` already carries, bumps nothing, builds and pushes no image, and runs no test, so the artifact can disagree with the tree it came from while the chart points at an image tag nobody published.
@@ -286,6 +286,7 @@ python3 test_s3_boto3.py
 | `exec: no such file or directory` for the container binary | Overriding `command` with a path that may not exist | Do not set `command:`; the image ENTRYPOINT is already `weed` and appends args |
 | `VirtualService ... timeout: must be a valid duration greater than 1ms` | `timeout: 0s` is rejected by Istio | Omit `timeout` entirely — omitted means disabled |
 | PVCs stuck `Pending`, `Quota name must be unique per tenant` | VAST CSI truncates quota names at 64 chars; stale quotas collide on reinstall | Use a fresh namespace per cycle, or clear stale VAST quotas |
+| `helm upgrade` fails with `StatefulSet.apps "seaweedfs-volume" is invalid: spec: Forbidden: updates to statefulset spec for fields other than ... are forbidden` | A `*.persistence.size` value changed in the values; `volumeClaimTemplates` are immutable | Either expand the claims in place instead (`kubectl patch pvc`; [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling)) and leave the values, or `kubectl -n <ns> delete statefulset <name> --cascade=orphan` first and re-run the upgrade. Never delete the PVCs |
 | Pod `Pending`, event `Multi-Attach error for volume ... already used by pod(s)` | The claim is ReadWriteOnce and the old node has not detached yet | Expected after a drain or node loss — wait for the detach; do not force-delete the pod |
 | `SSL: CERTIFICATE_VERIFY_FAILED` from boto3 | PCAI gateway cert signed by the cluster-internal AIE Root CA | `verify=<ca.pem>` or `AWS_CA_BUNDLE=<ca.pem>` |
 | boto3 DNS error / wrong host | Virtual-hosted-style addressing against a single-host endpoint | `Config(s3={'addressing_style': 'path'})` — mandatory |

@@ -1,0 +1,10 @@
+.git/
+.DS_Store
+.ipynb_checkpoints/
+*.swp
+*.bak
+*.tmp
+*.orig
+.env
+.env.*
+*kubeconfig*

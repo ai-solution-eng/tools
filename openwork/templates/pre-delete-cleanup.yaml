@@ -74,7 +74,8 @@ rules:
   resources: ["virtualservices"]
   verbs: ["get", "list", "delete"]
 - apiGroups: ["networking.k8s.io"]
-  # Per-user DinD broker isolation policies (release namespace only).
+  # Per-unit ingress/egress NetworkPolicies (and any legacy DinD broker
+  # isolation policies) in the release namespace.
   resources: ["networkpolicies"]
   verbs: ["get", "list", "delete"]
 {{- if .Values.platformIntegration.enabled }}
@@ -105,6 +106,10 @@ rules:
   verbs: ["get", "list", "delete"]
 - apiGroups: ["batch"]
   resources: ["jobs"]
+  verbs: ["get", "list", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  # Per-unit ingress/egress NetworkPolicies in project-user-* namespaces.
+  resources: ["networkpolicies"]
   verbs: ["get", "list", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -333,6 +338,7 @@ spec:
               '/apis/apps/v1/deployments',
               '/api/v1/persistentvolumeclaims',
               '/api/v1/pods',
+              '/apis/networking.k8s.io/v1/networkpolicies',
             ]
             for (const scanPath of scans) {
               try {
@@ -363,12 +369,13 @@ spec:
                 deleteByLabel('/api/v1/namespaces/' + ns + '/services', um, 'services', ns),
                 deleteByLabel('/apis/batch/v1/namespaces/' + ns + '/jobs', um, 'jobs', ns),
                 deleteByLabel('/api/v1/namespaces/' + ns + '/configmaps', um, 'configmaps', ns),
+                deleteByLabel('/apis/networking.k8s.io/v1/namespaces/' + ns + '/networkpolicies', um, 'networkpolicies', ns),
               ])
             }
-            // Release-namespace-only resources (registry, leases, VS,
-            // per-user DinD broker NetworkPolicies — the broker deployments
-            // and services are swept by the openwork-user-managed label
-            // above).
+            // Release-namespace-only resources (registry, leases, VS, and any
+            // legacy DinD broker NetworkPolicies — broker deployments and
+            // services are swept by the openwork-user-managed label above;
+            // per-unit NetworkPolicies were removed in the per-namespace loop).
             await Promise.all([
               deleteByLabel('/api/v1/namespaces/' + namespace + '/secrets', um, 'secrets', namespace),
               deleteByLabel('/apis/coordination.k8s.io/v1/namespaces/' + namespace + '/leases', um, 'leases', namespace),

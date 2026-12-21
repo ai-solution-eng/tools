@@ -1,0 +1,26 @@
+{{- if and .Values.web.enabled .Values.ezua.virtualService.enabled }}
+# Publishes the status page on the AIE Istio gateway (AIE Import Framework convention).
+# No AuthorizationPolicy / SSO yet: see values.yaml. The page shows totals only by default.
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: {{ include "keywatch.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+spec:
+  gateways:
+    - {{ .Values.ezua.virtualService.istioGateway | quote }}
+  hosts:
+    - {{ include "keywatch.endpoint" . | quote }}
+  http:
+    - match:
+        - uri:
+            prefix: /
+      route:
+        - destination:
+            host: {{ include "keywatch.name" . }}-web.{{ .Release.Namespace }}.svc.cluster.local
+            port:
+              number: {{ .Values.web.service.port }}
+      timeout: 30s
+{{- end }}

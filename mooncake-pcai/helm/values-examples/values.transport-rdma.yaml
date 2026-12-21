@@ -8,24 +8,34 @@
 # because it touches the store AND every client:
 #   1. every node the store or a client can land on must advertise the device
 #      resource below (NVIDIA RDMA shared-device plugin);
-#   2. /dev/infiniband must exist on those nodes. Whether the device plugin
-#      also injects the device nodes into the pod depends on how it is
-#      configured, so the store pods mount the host path explicitly
-#      (store.rdma.infinibandHostPath) rather than rely on it;
+#   2. /dev/infiniband must exist on those nodes. The device plugin injects the
+#      allocated HCA's uverbs/rdma_cm/umad nodes (verified on G2 2026-12-17);
+#      the store's belt-and-braces hostPath mount also exposes every other
+#      host HCA, so on a multi-HCA host pin the SAME verbs device on both sides:
+#      store.rdma.device (here) and MOONCAKE_DEVICE on every client
+#      (G2: "mlx5_0" = gnd0 = rdma/rdma_shared_device_a);
 #   3. every model client must be repatched to the same protocol:
 #      scripts/patch-model-mooncake.py --isvc <name> --protocol rdma
-#      (sets MOONCAKE_RDMA=true; the Kyverno policy in deploy/ then adds the
-#      device, IPC_LOCK and /dev/infiniband to the serving pod);
+#      (sets MOONCAKE_RDMA=true, MC_FORCE_HCA=true and MOONCAKE_DEVICE; the
+#      Kyverno policy in deploy/ then adds the device, IPC_LOCK and
+#      /dev/infiniband to the serving pod);
 #   4. verify, do not assume:
-#        kubectl -n mooncake exec <store-pod> -- ibv_devices      # an HCA, not empty
+#        kubectl -n mooncake exec <store-pod> -- ls -l /dev/infiniband
+#          # uverbsN + rdma_cm + umadN, not empty (the image has no ibv_devices)
+#        kubectl -n mooncake logs <store-pod> | grep -iE "HCA|RDMA transport|TCP-only"
 #        kubectl -n <model-ns> logs <pod> -c kserve-container \
 #          | grep -iE "HCA|RDMA transport|TCP-only"
 #      The transfer engine falls back to TCP when it finds no HCA and reports
-#      that only in the log, so nothing alerts. Set MC_FORCE_HCA=true on the
-#      client while bringing RDMA up to turn the fallback into a startup error.
+#      that only in the log, so nothing alerts. MC_FORCE_HCA=true (rendered by
+#      store.rdma.forceHca, below) turns the fallback into an install error.
 
 store:
   protocol: rdma
   rdma:
     deviceResource: "rdma/rdma_shared_device_a"
     infinibandHostPath: "/dev/infiniband"
+    # Pin ONE verbs device on both the store and every client on a multi-HCA
+    # host (G2: "mlx5_0" = gnd0 = rdma_shared_device_a); empty = autodiscovery.
+    device: ""
+    # Missing HCA = loud install failure instead of a silent TCP fallback.
+    forceHca: true

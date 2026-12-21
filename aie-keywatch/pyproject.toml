@@ -1,0 +1,45 @@
+[project]
+name = "aie-keywatch"
+version = "0.2.0"
+description = "Notifies admins before HPE AIE model-endpoint API keys expire (Slack, Teams, email, webhook)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "kubernetes>=35,<36",
+  "httpx>=0.27,<1",
+  "pydantic>=2.7,<3",
+  "pydantic-settings>=2.3,<3",
+  "typer>=0.12,<1",
+  "tzdata",
+]
+
+[project.scripts]
+aie-keywatch = "aie_keywatch.cli:app"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "types-PyYAML"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aie_keywatch"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM"]
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: needs a real cluster (read-only)"]

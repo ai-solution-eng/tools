@@ -9,13 +9,14 @@ metadata:
 rules:
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "create", "list", "delete"]
+  # patch: self-service personal-workspace expansion (increase-only, capped).
+  verbs: ["get", "create", "list", "patch", "delete"]
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get", "list", "patch", "delete"]
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get", "create", "patch", "update", "delete"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 - apiGroups: ["apps"]
   resources: ["deployments"]
   verbs: ["get", "create", "list", "patch", "update", "delete"]
@@ -35,11 +36,10 @@ rules:
   resources: ["gateways"]
   verbs: ["get"]
 - apiGroups: ["networking.k8s.io"]
-  # Per-user DinD broker isolation (docker.onPlatformUnits=false path): the
-  # broker's NetworkPolicy restricts the unauthenticated daemon port to the
-  # owning user's unit pod.
+  # Per-unit ingress/egress NetworkPolicies (and removal of legacy DinD
+  # broker policies) in the release namespace.
   resources: ["networkpolicies"]
-  verbs: ["get", "create", "list", "delete"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -79,7 +79,9 @@ rules:
   verbs: ["get", "list", "delete"]
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "list", "create", "delete"]
+  # patch: self-service personal-workspace expansion (increase-only, capped)
+  # in the user's own platform project namespace.
+  verbs: ["get", "list", "create", "patch", "delete"]
 - apiGroups: [""]
   resources: ["services"]
   verbs: ["get", "list", "create", "patch", "update", "delete"]
@@ -106,6 +108,10 @@ rules:
 - apiGroups: ["batch"]
   resources: ["jobs"]
   verbs: ["get", "list", "create", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  # Per-unit NetworkPolicy lives in the user's project namespace.
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

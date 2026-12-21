@@ -7,7 +7,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-store
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 spec:
   # A node drain takes one store pod at a time; two must stay for the pool to
   # keep serving.

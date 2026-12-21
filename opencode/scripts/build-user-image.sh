@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # Build (and optionally push) the baked OpenCode user image.
 #
-# The image bakes the apt toolchain, opencode-ai, @openchamber/web, uv and
-# ttyd so user pods stop installing everything at boot. See
+# The image bakes the apt toolchain, opencode-ai, @openchamber/web, uv, ttyd,
+# helm, Monaco and the Jupyter stack so user pods stop installing everything at
+# boot. It contains NO Docker daemon, Docker CLI or image-build tooling (the
+# DinD sidecar/broker and the dockerbuild wrapper were removed in 1.2.70). See
 # docker/user/Dockerfile for the design contract (artifacts under
-# /opt/opencode, guarded fallbacks).
+# /opt/opencode).
 #
 # Usage:
-#   scripts/build-user-image.sh                                # build for
-#                              # linux/amd64, repo name derived from the
-#                              # versions in values.yaml, tag 0.0.1
-#   scripts/build-user-image.sh --tag 0.0.2 --push             # build + push
-#   scripts/build-user-image.sh --values values-g2.yaml
+#   scripts/build-user-image.sh --values values-g2.yaml --push
+#                              # build + push the default tag derived from
+#                              # values-g2: ghcr.io/ai-solution-eng/
+#                              # opencode-openchamber:1.19.4-1.24.2-r3
+#   scripts/build-user-image.sh --rev 4 --push                 # bump image rev
+#   scripts/build-user-image.sh --tag 1.19.4-1.24.2-r3 --push  # explicit tag
 #
 # Sources of truth (kept in sync automatically):
 #   - apt package list:   provisioning.aptPackages in the selected values file
@@ -19,27 +22,28 @@
 #   - openchamber version: openchamber.version in the selected values file
 #   - image repo name:    ghcr.io/ai-solution-eng/opencode-openchamber
 #                         (override --repo)
-#   - image tag:          <opencode.version>-<openchamber.version>-dind
-#                         (override --tag) — an app version bump mints a new
-#                         tag; keep images.user/images.init in values.yaml in
-#                         step with it
+#   - image tag:          <opencode.version>-<openchamber.version>-r<image rev>
+#                         (override --tag, or bump --rev; default rev 3) — an
+#                         app version or image change mints a new tag; keep
+#                         images.user/images.init in values.yaml in step with it
 #   - ttyd version:       --ttyd-version flag (default 1.7.7; must mirror the
 #                         ttydVersion const in templates/configmap-router.yaml)
 #   - helm version:       provisioning.helmVersion in the values file (default
 #                         3.22.0; --helm-version overrides)
 #
-# PROXY SUPPORT (behind a corporate proxy / DinD):
+# PROXY SUPPORT (building behind a corporate proxy):
 #   Nothing proxy-related is stored in this repo. The script reads the standard
 #   HTTP_PROXY / HTTPS_PROXY / NO_PROXY (or lowercase) variables FROM THE
-#   ENVIRONMENT at run time and forwards them as build-args — the same contract
-#   as the `dockerbuild` wrapper baked into the user image (see
-#   docker/user/Dockerfile). Values are NEVER echoed, so a proxy URL carrying
-#   credentials cannot leak into CI logs or a committed file.
+#   ENVIRONMENT at run time and forwards them as build-args. Values are NEVER
+#   echoed, so a proxy URL carrying credentials cannot leak into CI logs or a
+#   committed file.
 #
-#   When a proxy is set the script also adds `--network host`, because inside
-#   DinD the daemon's default bridge cannot reach the proxy and Docker's
-#   implicit proxy forwarding does not reach RUN steps. Pass --no-network-host
-#   to suppress it (e.g. on Docker Desktop/macOS, where it is unsupported).
+#   When a proxy is set the script also adds `--network host`, because a build
+#   daemon running in a container/remote with the default bridge cannot reach
+#   the proxy and Docker's implicit proxy forwarding does not reach RUN steps.
+#   Pass --no-network-host to suppress it (e.g. on Docker Desktop/macOS, where
+#   it is unsupported). This is a build-host helper only — the baked user image
+#   itself has no Docker tooling.
 #
 #     export HTTPS_PROXY=http://user:pass@proxy.example:8080
 #     export NO_PROXY=.cluster.local,.svc,10.0.0.0/8
@@ -54,6 +58,7 @@ cd "$(dirname "$0")/.."
 VALUES="values.yaml"
 # TAG="0.0.1" The tag is now specified below
 TTYD_VERSION="1.7.7"
+IMAGE_REV="3"
 HELM_VERSION=""
 PLATFORM="linux/amd64"
 IMAGE_REPO=""
@@ -73,6 +78,7 @@ usage() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --tag) TAG="$2"; shift 2 ;;
+    --rev) IMAGE_REV="$2"; shift 2 ;;
     --values) VALUES="$2"; shift 2 ;;
     --ttyd-version) TTYD_VERSION="$2"; shift 2 ;;
     --helm-version) HELM_VERSION="$2"; shift 2 ;;
@@ -141,21 +147,22 @@ fi
 HELM_VERSION="${HELM_VERSION:-3.22.0}"
 
 IMAGE_REPO="${IMAGE_REPO:-ghcr.io/ai-solution-eng/opencode-openchamber}"
-TAG="${TAG:-${OPENCODE_VERSION}-${OPENCHAMBER_VERSION}}-dind"
+IMAGE_REV="${IMAGE_REV:-3}"
+TAG="${TAG:-${OPENCODE_VERSION}-${OPENCHAMBER_VERSION}-r${IMAGE_REV}}"
 
 echo "==> values:          $VALUES"
 echo "==> opencode.version:   $OPENCODE_VERSION"
 echo "==> openchamber.version: $OPENCHAMBER_VERSION"
+echo "==> image revision:  r$IMAGE_REV"
 echo "==> ttyd version:    $TTYD_VERSION"
 echo "==> helm version:    $HELM_VERSION"
 echo "==> apt packages:    $APT_PACKAGES"
 echo "==> image:           ${IMAGE_REPO}:${TAG} (${PLATFORM})"
 
 # --- Proxy (environment only; never stored in the repo) ---------------------
-# Mirrors the 'dockerbuild' wrapper baked into the user image so a build from
-# this script behaves the same as a build from inside a pod. The VALUES ARE
-# NEVER ECHOED: a proxy URL may carry credentials (http://user:pass@host) and
-# this script's output routinely lands in CI logs and chat transcripts.
+# The VALUES ARE NEVER ECHOED: a proxy URL may carry credentials
+# (http://user:pass@host) and this script's output routinely lands in CI logs
+# and chat transcripts.
 PROXY_HTTP="${HTTP_PROXY:-${http_proxy:-}}"
 PROXY_HTTPS="${HTTPS_PROXY:-${https_proxy:-}}"
 PROXY_BYPASS="${NO_PROXY:-${no_proxy:-}}"
@@ -191,7 +198,7 @@ if [ -n "$PROXY_HTTP" ] || [ -n "$PROXY_HTTPS" ]; then
     echo "                     NO_PROXY was unset; forwarding only the loopback bypass list"
   fi
   if [ "$NETWORK_HOST" = 1 ]; then
-    echo "                     --network host added (DinD: bridge cannot reach the proxy)"
+    echo "                     --network host added (build daemon bridge cannot reach the proxy)"
   else
     echo "                     --network host NOT added (--no-network-host)"
   fi

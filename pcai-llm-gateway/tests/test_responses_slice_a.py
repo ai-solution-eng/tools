@@ -722,7 +722,13 @@ def test_affinity_pin_is_dropped_when_no_endpoint_is_healthy(monkeypatch: pytest
     def handler(request: httpx2.Request) -> httpx2.Response:  # pragma: no cover - must not run
         raise AssertionError("no endpoint is healthy: nothing may reach the upstream")
 
-    cooling = [Endpoint(id="ep1", model_name=MODEL, base_url=BASE, cooldown_until=_time.monotonic() + 600)]
+    # TWO cooling endpoints: endpoint pin reads/writes are skipped for a
+    # single-endpoint pool (a pin cannot change its pick(), 2026-12-20), so
+    # the dead-pool pin drop is a multi-endpoint behaviour.
+    cooling = [
+        Endpoint(id="ep1", model_name=MODEL, base_url=BASE, cooldown_until=_time.monotonic() + 600),
+        Endpoint(id="ep2", model_name=MODEL, base_url=BASE, cooldown_until=_time.monotonic() + 600),
+    ]
     tc, fake_db, _key_rec = _install(monkeypatch, handler, endpoints=cooling)
     r = tc.post("/v1/responses", json={"model": MODEL, "input": "hi"}, headers=AUTH)
     assert r.status_code == 503, r.text

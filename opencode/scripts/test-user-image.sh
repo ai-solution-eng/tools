@@ -42,7 +42,7 @@ HELM_VERSION="${HELM_VERSION:-3.22.0}"
 # Default image repo/tag follow the build script's convention: the repo is
 # fixed and the tag encodes both app versions, so this matches images.user /
 # images.init in values.yaml.
-IMAGE="${1:-ghcr.io/ai-solution-eng/opencode-openchamber:${OPENCODE_VERSION}-${OPENCHAMBER_VERSION}-dind}"
+IMAGE="${1:-ghcr.io/ai-solution-eng/opencode-openchamber:${OPENCODE_VERSION}-${OPENCHAMBER_VERSION}-r3}"
 
 # Resolve docker the same way build-user-image.sh does.
 DOCKER="$(command -v docker || true)"
@@ -111,12 +111,13 @@ echo "==> [1/4] baked artifacts present in the image"
   echo "  ttyd:             $(command -v ttyd) ($(/opt/opencode/bin/ttyd --version 2>/dev/null | head -1))"
   echo "  helm:             $(command -v helm) ($(helm version --short 2>/dev/null | head -1))"
   case "$(helm version --short 2>/dev/null)" in "v${HELM_VERSION}"*) ;; *) echo "  FAIL: helm version mismatch (want v${HELM_VERSION})"; exit 1 ;; esac
-  echo "  docker:           $(command -v docker) ($(docker --version 2>/dev/null | head -1))"
-  echo "  buildx:           $(docker buildx version 2>/dev/null | head -1)"
-  echo "  dockerbuild:      $(command -v dockerbuild)"
-  [ -x /usr/local/bin/docker ] || { echo "  FAIL: docker CLI missing"; exit 1; }
-  [ -x /usr/local/libexec/docker/cli-plugins/docker-buildx ] || { echo "  FAIL: buildx plugin missing from the cli-plugins dir"; exit 1; }
-  [ -x /usr/local/bin/dockerbuild ] || { echo "  FAIL: dockerbuild wrapper missing"; exit 1; }
+  # 1.2.70 security hardening: the image must NOT ship Docker tooling.
+  for banned in docker docker-buildx dockerbuild; do
+    if command -v "$banned" >/dev/null 2>&1; then echo "  FAIL: Docker tooling present in image: $banned"; exit 1; fi
+  done
+  [ ! -e /opt/opencode/bin/docker ] || { echo "  FAIL: /opt/opencode/bin/docker present"; exit 1; }
+  [ ! -e /usr/local/libexec/docker/cli-plugins/docker-buildx ] || { echo "  FAIL: buildx plugin present"; exit 1; }
+  echo "  docker tooling:   absent (retired in 1.2.70)"
   for c in bash curl git script tmux jq make python3 pip3 rg gh vim fd unzip zstd; do
     command -v "$c" >/dev/null || { echo "  MISSING: $c"; exit 1; }
   done

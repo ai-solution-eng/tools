@@ -55,6 +55,16 @@ LAB_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     # Thinking Machines publishes Inkling from the org "thinkingmachines", so
     # the org fallback would title-case the lab header to "Thinkingmachines".
     (("inkling",), "Thinking Machines"),
+    # Meta publishes Muse from the org "meta-models": the org fallback would
+    # title-case the lab header to "Meta Models" and the family key starts with
+    # "muse", not "meta".
+    (("muse",), "Meta"),
+    # Mistral publishes the Mistral 5 preview family as mistralai/NemoChonk-*,
+    # so the org fallback would title-case the lab header to "Mistralai" and
+    # the family key starts with "nemochonk", not "mistral".  Both prefixes are
+    # listed so either the codename or a future Mistral-* repo files under the
+    # lab; neither collides with the NVIDIA "nemotron" prefix below.
+    (("mistral", "nemochonk"), "Mistral"),
     # NVIDIA publishes its own Nemotron family as nvidia/NVIDIA-Nemotron-*, and
     # the org fallback would render that lab as "Nvidia".  "nemotron" alone
     # never matches today (the family key starts with "nvidia-"), but it is
@@ -73,6 +83,7 @@ LAB_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
 VARIANT_TOKENS = (
     "fp8",
     "nvfp4",
+    "mxfp4",
     "fp4",
     "bf16",
     "fp16",
@@ -104,7 +115,7 @@ _VARIANT_RE = re.compile(
 # --kv-cache-dtype fp8 is FP8 in its KV CACHE, not in its weights, and
 # labelling it "FP8" would misdescribe the model.
 QUANT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(NVFP4|FP8|FP4|BF16|FP16|INT8|INT4|AWQ|GPTQ|GGUF)(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])(NVFP4|MXFP4|FP8|FP4|BF16|FP16|INT8|INT4|AWQ|GPTQ|GGUF)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -598,6 +609,84 @@ def entry_cu12_vllm_pin(entry: dict) -> bool:
     return bool(_CUDA12_TAG.search(tag))
 
 
+# Catalog-only caveat attached while a Mistral 5 row still pins the Day-0 image.
+# The Day-0 build (PR #59465 only) has no SM90 MoE path: its mistral5_hook.py
+# falls through to the Triton runner, which dequantizes the MXFP4 routed experts
+# to BF16 during process_weights_after_loading, and the BF16 weights do not fit
+# an H200 (Nano TP1 about 177 GiB, Flash TP4 about 193 GiB against 139.81 GiB).
+# The 2026-12-20 Mistral-5-Nano TP1 deployment OOM'd exactly there.  PR #59565
+# carries the Hopper path (SM90 defaults fa3 + humming W4A8, experts stay
+# 4-bit); until its rebuilt tag is published and the entry's engine.digest is
+# re-pinned, the row cannot boot on H200.  Deriving the caveat from the digest
+# means re-pinning the digest is what clears it -- no separate edit.
+MISTRAL5_DAY0_DIGEST = "sha256:2a8851e6d4ebc37acedaa249d0925a0aec593659f161e90671016309179ae690"
+
+MISTRAL5_HOPPER_IMAGE_CAVEAT: dict = {
+    "id": "mistral5-hopper-image",
+    "chip": "H200 needs #59565",
+    "hover": (
+        "Pinned mistral5 digest is the Day-0 build (PR #59465 only): on H200 its "
+        "SM90 hook picks Triton MoE and dequantizes the MXFP4 experts to BF16, "
+        "which OOMs at load. Wait for the rebuilt tag carrying PR #59565, then "
+        "re-pin the digest."
+    ),
+    "title": "Pinned mistral5 image is the Day-0 build -- H200 boot OOMs until it is rebuilt",
+    "body": (
+        "The pinned digest sha256:2a8851e6... is the 2026-12-18 Day-0 image (PR #59465 "
+        "only). PR #59565 -- the Hopper path (SM90 defaults --attention-backend fa3 + "
+        "--moe-runner-backend humming W4A8: the MXFP4 experts stay 4-bit) -- was still "
+        "open on 2026-12-20 and no rebuilt tag had been published. On SM90 the Day-0 "
+        "hook resolves moe_runner_backend=triton, whose MoE runner dequantizes the MXFP4 "
+        "routed experts to BF16 during process_weights_after_loading; the BF16 weights "
+        "do not fit an H200: Nano at TP1 needs about 177 GiB and Flash at TP4 about "
+        "193 GiB against 139.81 GiB. The 2026-12-20 Mistral-5-Nano TP1 deployment OOM'd "
+        "there (mxfp4.py:1487 _dequant_mxfp4_to_bf16; 137.89 GiB in use, 3.00 GiB "
+        "requested, 1.91 GiB free) -- a capacity wall, not a mem-fraction or HiCache "
+        "setting, so do not retune flags and retry. The rows pass no --attention-backend "
+        "pin, so on the Day-0 digest a launch now resolves the SM90 default "
+        "attention_backend=trtllm_mha (no SM90 kernels) and fails before weight load: "
+        "the Day-0 image is unusable either way. Wait for the rebuilt "
+        "lmsysorg/sglang:mistral5 tag (verify its digest differs from 2a8851e6 and its "
+        "push time is after 2026-12-19T04:20Z), re-pin engine.digest to it and boot "
+        "once: the launch defaults line must then print attention_backend=fa3 and "
+        "moe_runner_backend=humming. Re-pinning the digest is what clears this caveat. "
+        "Nano on Hopper is still not validated by PR #59565 ('Not validated: Nano on "
+        "Hopper (its cells are unchanged)')."
+    ),
+    "link": {
+        "url": "https://github.com/sgl-project/sglang/pull/59565",
+        "label": "sgl-project/sglang PR #59565 - Serve Mistral 5 Flash on Hopper",
+    },
+    "commands": [
+        {
+            "label": "is the pod still on the Day-0 build?",
+            "command": "kubectl -n <ns> get pod <predictor-pod> -o jsonpath='{.status.containerStatuses[0].imageID}'",
+        },
+        {
+            "label": "which backends did the launch resolve?",
+            "command": "kubectl -n <ns> logs <predictor-pod> -c kserve-container | grep -E 'Mistral 5 launch defaults|Load weight (begin|end)'",
+        },
+    ],
+}
+
+
+def entry_requires_mistral5_hopper_image(entry: dict) -> bool:
+    """True while a Mistral 5 row still pins the Day-0 image digest.
+
+    Keyed on the digest rather than the tag: the rebuilt image is expected to
+    re-push the same lmsysorg/sglang:mistral5 tag with a new digest, and
+    re-pinning engine.digest is the action that makes the row bootable, so it
+    must also clear the caveat.  A missing/malformed engine block or a digest
+    on a non-Mistral row is simply "not Day-0" (entry_engine is defensive by
+    design).
+    """
+    image = str(entry.get("image") or "").strip().lower()
+    if "mistral5" not in image:
+        return False
+    engine = entry_engine(entry) or {}
+    return (engine.get("digest") or "") in ("", MISTRAL5_DAY0_DIGEST)
+
+
 def entry_mamba_model(entry: dict) -> bool:
     """True when the serving args configure a hybrid recurrent/linear-attention model.
 
@@ -641,6 +730,7 @@ def entry_caveats(entry: dict) -> list[dict]:
         (entry_engram_host_table(entry), ENGRAM_HUGEPAGES_CAVEAT),
         (entry_requires_cuda13(entry), CUDA13_PCAI_CAVEAT),
         (entry_cu12_vllm_pin(entry), VLLM_LATEST_AFTER_PCAI_CAVEAT),
+        (entry_requires_mistral5_hopper_image(entry), MISTRAL5_HOPPER_IMAGE_CAVEAT),
     ):
         if detected:
             caveat = dict(
@@ -670,11 +760,43 @@ def entry_caveats(entry: dict) -> list[dict]:
 # This is a pointer, not a deprecation with a deadline: the successor may need a
 # different engine and a fresh deploy, so "superseded" tells the user which row
 # to choose next time, never that the running pod stops working.
+#
+# Records may carry two display/verification overrides beyond by/since/why:
+#   by_label       -- how the successor is named in the hover/title/body.  "by"
+#                     must stay the model_key the tree checks against, which for
+#                     a repo whose name differs from its product name (NemoChonk
+#                     vs Mistral 5) is not what a user should read.
+#   successor_grep -- the grep term for the "is the successor deployed?" command;
+#                     defaults to the model_key.  Pod/ISVC names follow the
+#                     packaged-model name, not the repo key.
 SUPERSEDED_MODELS: dict[str, dict] = {
     "cohere-transcribe-03-2026": {
         "by": "cohere-transcribe-2.0",
         "since": "2026-12-09",
         "why": "the same lab's current 2B ASR model, on Cohere's day-0 vLLM engine",
+    },
+    # 2026-12-19: the Mistral 5 preview family replaces the two H200 models it
+    # is sized for -- Flash takes Inkling-2-Small's 4xH200 / 675Gi-835Gi HiCache
+    # slot and Nano takes Qwen4-35B-A3B's 1xH200 / 192Gi-256Gi slot.
+    # 2026-12-20: the slots stand, but the pinned Day-0 mistral5 digest cannot
+    # boot the H200 rows (no #59565 Hopper MoE path -> BF16 dequant of the MXFP4
+    # experts; Nano TP1 OOM'd at 137.89 GiB in use). They carry the derived
+    # mistral5-hopper-image caveat until the rebuilt tag lands and engine.digest
+    # is re-pinned; the pointers below stay because both are still the designed
+    # replacements once that image is published.
+    "inkling-2-small": {
+        "by": "nemochonk-flash-422b-a24b-preview",
+        "by_label": "Mistral 5 Flash",
+        "since": "2026-12-19",
+        "why": "Mistral 5 Flash is sized for the same 4xH200 / 675Gi-835Gi HiCache slot",
+        "successor_grep": "-iE '(mistral-5-flash|nemochonk-flash)'",
+    },
+    "qwen4-35b-a3b": {
+        "by": "nemochonk-nano-95b-a7b-preview",
+        "by_label": "Mistral 5 Nano",
+        "since": "2026-12-19",
+        "why": "Mistral 5 Nano is sized for the same 1xH200 / 192Gi-256Gi HiCache slot",
+        "successor_grep": "-iE '(mistral-5-nano|nemochonk-nano)'",
     },
 }
 
@@ -690,25 +812,29 @@ def entry_superseded(entry: dict) -> dict | None:
     if record is None:
         return None
     successor = record["by"]
+    display = record.get("by_label", successor)
     since = record["since"]
     return {
         "by": successor,
+        "by_label": display,
         "since": since,
         "chip": "Superseded",
-        "hover": f"Superseded by {successor} ({since}) -- {record['why']}. Click for what to do.",
-        "title": f"Superseded by {successor}",
+        "hover": f"Superseded by {display} ({since}) -- {record['why']}. Click for what to do.",
+        "title": f"Superseded by {display}",
         "body": (
             "This family is still in the catalog on purpose: the seed merge only "
             "ADDS entries, so a catalog that was seeded with it keeps it until the "
             "row is deleted here, and the seed file carries both generations so a "
             "fresh deployment can compare them. Nothing is broken and nothing has "
-            f"to be done today -- but a NEW deployment should use {successor}, "
-            "which sits in this same lab list. It is not a drop-in swap: the "
-            "successor runs a different serving engine, so moving to it is a new "
-            "deploy, not an image bump on this row. Deleting these rows is what "
-            "retires them, and a deleted seed row is recorded in removed_seeds.json "
-            "so a later upgrade cannot resurrect it. A predictor already serving "
-            "this model keeps running until it is redeployed onto the successor."
+            f"to be done today -- but a NEW deployment should use the successor row "
+            f"this marker names ({display}; model key '{successor}'), which sits in "
+            "this catalog, possibly under a different lab. It is not a drop-in "
+            "swap: the successor is a new serving recipe (and may need a different "
+            "image), so moving to it is a new deploy, not an image bump on this "
+            "row. Deleting these rows is what retires them, and a deleted seed row "
+            "is recorded in removed_seeds.json so a later upgrade cannot resurrect "
+            "it. A predictor already serving this model keeps running until it is "
+            "redeployed onto the successor."
         ),
         "commands": [
             {
@@ -717,7 +843,7 @@ def entry_superseded(entry: dict) -> dict | None:
             },
             {
                 "label": "is the successor deployed?",
-                "command": f"kubectl get inferenceservices -A | grep {successor}",
+                "command": f"kubectl get inferenceservices -A | grep {record.get('successor_grep', successor)}",
             },
         ],
     }
@@ -1037,9 +1163,13 @@ def config_label(entry: dict, *, with_publisher: bool = False) -> str:
 
 # Per-GPU specs shown in the catalog tier headers: the quantization levels the
 # card supports and its VRAM. NVFP4 needs Blackwell tensor cores, so only the
-# RTX Pro 6000 lists it; H200 (Hopper) and L40S (Ada) do FP8.
+# RTX Pro 6000 lists it; H200 (Hopper) and L40S (Ada) do FP8.  H200 also lists
+# MXFP4: the Mistral 5 preview checkpoints are mixed MXFP4-expert / MXFP8-or-
+# BF16-dense, and the H200 rows serve them (BF16-dequant or W4A8, never NVFP4).
+# BF16 is listed for H200 since the Muse Glimmer 1.5 rows: its H200 recipe is
+# the BF16 checkpoint (the NVFP4 checkpoint is Blackwell-only).
 TIER_INFO = {
-    "h200": {"quants": ["FP8"], "vram_gb": 141},
+    "h200": {"quants": ["FP8", "MXFP4", "BF16"], "vram_gb": 141},
     "rtx-pro-6000": {"quants": ["FP8", "NVFP4"], "vram_gb": 96},
     "l40s": {"quants": ["FP8"], "vram_gb": 48},
 }

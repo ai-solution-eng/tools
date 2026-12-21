@@ -121,5 +121,6 @@ it verbatim.
 
 ## What these are not
 
-`helm/local/values.g2.yaml` is the SE G2 **lab** deployment (3 × 100Gi, `001`, one S3
-replica). It is gitignored and never packaged, and it is not a profile to copy.
+`helm/local/values.g2.yaml` is the SE G2 **lab** deployment (3 × 1Ti since 2026-12-18,
+expanded in place from 100Gi; `001`, one S3 replica). It is gitignored and never
+packaged, and it is not a profile to copy.

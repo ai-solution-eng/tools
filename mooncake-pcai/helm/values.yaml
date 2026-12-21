@@ -111,11 +111,21 @@ store:
     # Resource from the NVIDIA RDMA shared-device plugin. Empty string = the
     # chart will not request one (only meaningful when protocol: rdma).
     deviceResource: "rdma/rdma_shared_device_a"
-    # The device plugin allocates a device; whether it also injects the device
-    # nodes depends on how it is configured, so the store pod mounts this host
-    # path explicitly instead of relying on it. Empty string = do not mount and
-    # rely on the plugin alone.
+    # The device plugin injects the allocated HCA's uverbs/rdma_cm/umad nodes
+    # (verified on G2 2026-12-17). This directory mount is belt-and-braces, but
+    # it exposes every HCA on the host as well; on a multi-HCA node pin
+    # device below (and clients' MOONCAKE_DEVICE) to one device. Empty string
+    # = do not mount and rely on the plugin alone.
     infinibandHostPath: "/dev/infiniband"
+    # RDMA device(s) to use, comma-separated verbs names (e.g. "mlx5_0").
+    # Empty = no MOONCAKE_DEVICE env (autodiscovery). Pin the same device on
+    # the store and every client, otherwise both sides can select different
+    # HCAs and the RDMA handshake fails (G2 hosts expose 8: gnd0-gnd3 plus
+    # storage/service NICs; gnd0 is mlx5_0).
+    device: ""
+    # Render MC_FORCE_HCA=true: a missing HCA fails the transfer-engine install
+    # instead of silently falling back to TCP.
+    forceHca: true
   resources:
     requests:
       cpu: 500m

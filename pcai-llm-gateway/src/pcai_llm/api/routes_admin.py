@@ -44,7 +44,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config import settings
 from ..core import agents as agents_mod
-from ..core import console_cache, costs, mcp_weights, registry, secretbox, teams, tool_pin, url_guard
+from ..core import (
+    console_cache,
+    costs,
+    mcp_weights,
+    model_fallbacks,
+    registry,
+    secretbox,
+    teams,
+    tool_pin,
+    url_guard,
+)
 from ..core import guardrails as _guardrails_mod
 from ..core import metrics as _metrics
 from ..core.audit import audit_action, stable_actor_label
@@ -58,6 +68,7 @@ from ..core.budgets import (
     budget_status_many,
     split_preset_budgets,
 )
+from ..core.cascade import invalidate_profile_order_cache
 from ..core.guardrails import GUARDRAIL_ENGINES as _GUARDRAIL_ENGINES
 from ..core.identity import (
     IDP_ADMIN_ASSERTED,
@@ -66,7 +77,7 @@ from ..core.identity import (
     browser_identity_from_headers,
     normalize_subject,
 )
-from ..core.keys import generate_key, hash_key, list_keys, revoke_key
+from ..core.keys import generate_key, hash_key, invalidate_auth_cache, list_keys, revoke_key
 from ..db import db
 from ..mcpf.federation import (
     MCP_SERVER_CLASSES,
@@ -876,6 +887,20 @@ async def _exists(table: str, row_id: uuid.UUID) -> bool:
     return await db.fetchval(f"SELECT 1 FROM {table} WHERE id = $1", row_id) is not None
 
 
+def _invalidate_key_caches() -> None:
+    """Drop the per-process auth + profile-order caches after an admin write.
+
+    Called AFTER a write that can change a key's KeyRecord or its ordering
+    (key create/patch/revoke/rotate/apply-profile, MCP-grant and budget
+    writes, profile upsert/delete, user profile assignment) commits. Both
+    caches are per-process: this pod serves the fresh state immediately; other
+    pods converge within their TTLs (``auth_cache_ttl_s`` = 2 s,
+    ``profile_order_cache_ttl_s`` = 30 s).
+    """
+    invalidate_auth_cache()
+    invalidate_profile_order_cache()
+
+
 # ---------------------------------------------------------------------------
 # tenants + users
 # ---------------------------------------------------------------------------
@@ -1249,6 +1274,7 @@ async def bind_sso_users(tenant_id: uuid.UUID, request: Request, _: AdminDep) ->
         tenant_id,
         profile_id,
     )
+    _invalidate_key_caches()
     await _audit(
         request,
         action="tenant.sso_users.bind",
@@ -1427,6 +1453,9 @@ async def create_key_endpoint(body: KeyCreate, request: Request, _: AdminDep) ->
                     "VALUES ($1,$2,$3,TRUE) ON CONFLICT (key_id, server, tool) DO UPDATE SET allowed = TRUE",
                     [(key_id, g[0], g[1]) for g in profile["mcp_grants"]],
                 )
+    # New key row (+ the owner's profile assignment when profile_id was
+    # passed) is committed: drop this pod's auth + ordering caches.
+    _invalidate_key_caches()
     # Audit AFTER the create commits (best-effort; core.audit tradeoff).
     # details: scopes/limits/profile preset COUNTS — never key material (the
     # plaintext exists only in this response; the hash lives in api_keys).
@@ -1460,6 +1489,7 @@ async def revoke_key_endpoint(key_id: uuid.UUID, request: Request, _: AdminDep) 
     if not await _exists("api_keys", key_id):
         raise HTTPException(404, f"key {key_id} not found")
     revoked = await revoke_key(key_id)
+    _invalidate_key_caches()
     await _audit(
         request, action="key.revoke", resource_type="key", resource_id=str(key_id), details={"revoked": revoked}
     )
@@ -1599,6 +1629,7 @@ async def patch_key(key_id: uuid.UUID, body: KeyPatch, request: Request, _: Admi
         key_id,
     )
     assert row is not None
+    _invalidate_key_caches()
     # details: ONLY the fields the PATCH actually set (body.model_fields_set
     # is the diff — the trail records the change, not the row).
     await _audit(
@@ -1829,6 +1860,9 @@ async def rotate_key(key_id: uuid.UUID, _: AdminDep, request: Request) -> KeyRot
         revoked = revoke_row is not None
     if not revoked:
         log.warning("rotate: old key %s was already revoked when the revoke ran (new key %s live)", key_id, new_id)
+    # Both the new key row and the old key's revocation are committed: drop
+    # this pod's auth + ordering caches.
+    _invalidate_key_caches()
     # One audit row for the rotation as a WHOLE (old→new linkage in details);
     # key.revoke for the old id is implied by old_key_id — two rows would
     # double-count one operator action.
@@ -1979,6 +2013,7 @@ async def set_self_mint_eligibility(body: SelfMintEligibility, request: Request,
         )
     if row is None:
         raise HTTPException(404, "user not found for the given selector")
+    _invalidate_key_caches()
     await _audit(
         request,
         action="key.self_mint_eligibility",
@@ -2050,6 +2085,7 @@ async def replace_budgets(key_id: uuid.UUID, body: BudgetsReplace, request: Requ
                 "ON CONFLICT (key_id, model, period) DO UPDATE SET limit_usd = $4",
                 usd_rows,
             )
+    _invalidate_key_caches()
     await _audit(
         request,
         action="budget.set",
@@ -3080,6 +3116,12 @@ async def delete_model(model_name: str, request: Request, _: AdminDep) -> dict[s
         # masked exactly this). fetch returns the deleted rows.
         deleted = await conn.fetch("DELETE FROM model_endpoints WHERE model_name = $1 RETURNING id", model_name)
         removed = len(deleted)
+    # Fallback ROWS are deliberately left inert (schema.py model_fallbacks
+    # note: a row naming a since-deleted model is skipped at walk time), so
+    # no other model's cached chain changes meaning. Drop only this model's
+    # cached chain so a re-created model starts from a fresh read within the
+    # TTL window instead of a stale pre-delete entry.
+    model_fallbacks.invalidate_cache(model_name)
     await _refresh_registry_best_effort()
     await _audit(
         request,
@@ -3197,6 +3239,11 @@ async def put_fallbacks(model_name: str, body: FallbackChainReplace, request: Re
                 "INSERT INTO model_fallbacks (model_name, rank, fallback_model) VALUES ($1, $2, $3)",
                 [(model_name, rank, name) for rank, name in enumerate(deduped)],
             )
+    # Chain rows just changed under a committed transaction: drop THIS pod's
+    # TTL cache entry so the new chain is visible on the very next request
+    # (core.model_fallbacks.invalidate_cache docstring: other gateway pods
+    # converge within settings.model_fallback_cache_ttl_s).
+    model_fallbacks.invalidate_cache(model_name)
     await _audit(
         request,
         action="model.fallbacks.set",
@@ -3304,6 +3351,7 @@ async def put_mcp_grants(key_id: uuid.UUID, body: McpGrantsReplace, request: Req
                 "VALUES ($1,$2,$3,FALSE) ON CONFLICT DO NOTHING",
                 [(key_id, server, tool) for server, tool in deny_pairs],
             )
+    _invalidate_key_caches()
     await _audit(
         request,
         action="mcp.acl.set",
@@ -3476,6 +3524,7 @@ async def patch_mcp_grants_server(
                     [(key_id, srv, tool) for srv, tool in catalog_restore],
                 )
     pairs_written = len(false_rows) if body.mode == "off" else len(catalog_restore)
+    _invalidate_key_caches()
     details: dict[str, Any] = {
         "server": server,
         "mode": body.mode,
@@ -3564,6 +3613,7 @@ async def copy_mcp_grants_from(
             copied = int(tag.split()[-1])
         except (AttributeError, ValueError):
             copied = 0
+    _invalidate_key_caches()
     await _audit(
         request,
         action="mcp.acl.copy",
@@ -3709,6 +3759,7 @@ async def apply_profile_to_key(
                     "VALUES ($1,$2,$3,TRUE) ON CONFLICT (key_id, server, tool) DO UPDATE SET allowed = TRUE",
                     [(key_id, s, t) for s, t in grant_pairs],
                 )
+    _invalidate_key_caches()
     applied_budgets = len(token_rows) + len(usd_rows)
     applied_grants = len(grant_pairs)
     await _audit(
@@ -5516,6 +5567,10 @@ async def create_profile(body: ProfileCreate, request: Request, _: AdminDep) -> 
     # otherwise the OLD N x preset caps keep enforcing for up to the TTL after
     # this save. "ANY write that changes an envelope" includes this one.
     teams.invalidate()
+    # The profile row (model_order, offpeak_fraction, tool_relay_budget) is
+    # committed: drop this pod's auth + profile-ordering caches so attached
+    # keys re-read it on the next request.
+    _invalidate_key_caches()
     # --- agent selection (2026-10-29) ---------------------------------------
     # Written to its OWN table, in ONE statement (delete+insert), because
     # create_profile rebuilds defaults_json from this request body — an agent
@@ -5712,6 +5767,7 @@ async def propagate_profile_limits(profile_id: uuid.UUID, request: Request, _: A
         "AND revoked_at IS NULL",
         *args,
     )
+    _invalidate_key_caches()
     await _audit(
         request,
         action="profile.limits.propagate",
@@ -5789,6 +5845,7 @@ async def propagate_profile_grants(profile_id: uuid.UUID, request: Request, _: A
         " WHERE u.profile_id = $1 AND k.revoked_at IS NULL",
         profile_id,
     )
+    _invalidate_key_caches()
     await _audit(
         request,
         action="profile.grants.propagate",
@@ -5849,6 +5906,7 @@ async def delete_profile(profile_id: uuid.UUID, request: Request, _: AdminDep, f
     from ..core import model_routing  # local: the module is deliberately import-light
 
     model_routing.clear_policy_cache()
+    _invalidate_key_caches()
     await _audit(
         request,
         action="profile.delete",
@@ -5872,6 +5930,7 @@ async def assign_profile(user_id: uuid.UUID, body: UserAssignProfile, request: R
         body.profile_id,
     )
     assert row is not None
+    _invalidate_key_caches()
     await _audit(
         request,
         action="user.profile.set",

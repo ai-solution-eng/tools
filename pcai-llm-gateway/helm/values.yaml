@@ -39,7 +39,7 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.10.0
+  tag: v4.10.3
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -185,15 +185,26 @@ settings:
   retention:
     effectivePromptCapture: true   # <=64 KB preview of every REAL model call; independent of the day knobs
     effectivePromptRetainDays: 7           # 0 = keep forever
+    # Per-call preview bounds (effective_prompts is the biggest rotating DB consumer):
+    # rolling tail window, per-message char cap, whole-payload char cap.
+    effectivePromptTailMessages: 40        # last N messages kept; 0 = keep the whole list
+    effectivePromptMessageCap: 2000        # per-message preview cap (chars)
+    effectivePromptTotalCap: 65536         # assembled payload cap (chars); 0 = uncapped
     traceDays: 0            # agent_traces — observability, not the audit artifact; 0 = never prune
     conversationDays: 0
-    canonicalDays: 0        # distiller input store; DISTILLED-ONLY deletes (un-distilled rows never lost); 0 = off
+    canonicalDays: 0        # distiller input store; DISTILLED-ONLY deletes (this knob never loses un-distilled rows); 0 = off
+    # Undistilled canonical age-out (2026-12-20): rows NEVER marked distilled (gate
+    # skips, abandoned sessions) go after this many days; 0 = keep forever. Independent
+    # of canonicalDays above. Default 7 bounds the biggest table.
+    canonicalUndistilledDays: 7
+    agentEvalDays: 0        # agent_eval_verdicts age-out (0 = keep forever); admin_audit / mcp_call_audit are hash-chained and never age-pruned
 
   # --- Cache: embeddings, exact-match answers, cache-aware metering ----------
   cache:
     embedding:
       enabled: true
       maxInputBytes: 65536
+      ttlS: 0                 # stored-vector TTL (seconds); 0 = keep forever; a RAG-heavy site can set e.g. 86400
     # Exact-match cache for NON-STREAMING chat, deterministic requests only
     # (temperature 0, not streamed, not relayed):
     #   off = legacy path | shadow = count would-be hits, serve nothing | active = serve
@@ -732,7 +743,12 @@ autoscaling:
   # (each pod pools its own connections) — keep that product within the database's
   # max_connections or pods fail to ACQUIRE at the scale-up spike (the render warns).
   maxReplicas: 6
+  # Percentage of the POD's total CPU request (app container + injected sidecar, e.g.
+  # istio-proxy 100m on G2). The HPA sums every container's request and usage.
   targetCPUUtilizationPercentage: 70
+  # Scale-up stabilization window (seconds). 60 = historical hardcoded default.
+  # On G2 set to 120: a 1-minute burst at 60s held a third replica for 14-28 min.
+  scaleUpStabilizationSeconds: 60
 
 # ============================================================================
 # Pod Security / Identity

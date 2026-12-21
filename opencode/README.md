@@ -103,16 +103,29 @@ gateway IP:
 No wildcard is needed — per-user traffic is routed to pods by path, not by
 per-user subdomains.
 
+### Install OpenChamber as a desktop PWA app
+
+OpenChamber is served as an installable PWA in `ui.mode: openchamber`. The
+router rewrites the manifest's `start_url` (and its shortcuts) to
+`/__oc_start`, which resolves the signed-in user's environment and redirects
+to `/{username}`. The installed app therefore opens directly in OpenChamber,
+using the same browser session/SSO cookies as the tab. Install it from the
+browser's app/install menu on your environment URL. The app window still talks
+only to the PCAI-hosted unit — nothing runs locally.
+
 ## Admin Console
 
 Admins manage accounts at `https://opencode.{DOMAIN_NAME}/__oc_admin`, reached
 via the **Admin login** form on the login page (or by navigating directly).
-Credentials come from your values file:
+The admin credentials are the `ADMIN_USERNAME` / `ADMIN_PASSWORD` keys of the
+pre-created Secret (`existingAuthSecret`); the `admin:` values block is only a
+fallback used when `existingAuthSecret` is empty. Never commit a real admin
+password to `values.yaml`:
 
 ```yaml
 admin:
-  username: admin-user
-  password: "admin-password"
+  username: ""
+  password: ""
 ```
 
 From the admin console you can:
@@ -153,10 +166,11 @@ All configuration lives in `values.yaml`:
 | `ui.mode` | `opencode` (default, built-in web UI) or `openchamber` (OpenChamber frontend) |
 | `sessionCookieTtlDays` | How long a login lasts, in **days** (default `180`; historically hardcoded to 7). It sets the signed `oc_sess` cookie's `Max-Age` and its `exp` claim, so it controls only **when a user must log in again** — it deletes nothing. Conversations (`opencode.db`), workspace files, `opencode.json`/agents/skills and `auth.json` all survive. Invalid values (`0`, negative, non-numeric) fall back to 7 so a typo cannot lock everyone out, and the result is clamped to [1 hour, 400 days] — 400 days is the hard cap browsers put on cookie lifetime (RFC 6265bis §5.5), so a larger number would just be truncated client-side. The expiry is baked in at issue time, so raising this does not retroactively extend cookies already in users' browsers — they pick it up at their next login. |
 | `existingAuthSecret` | Name of the pre-created Secret holding the five credential keys (see [Credentials](#credentials-pre-created-secret)). Empty = chart-managed Secret from `sessionSecret`/`auth`/`admin`. |
-| `RUNTIME_REV` | **Bump this to force every user unit to re-stamp** onto the current chart-rendered pod template (nginx.conf, supervisor, probes, env) on the next router reconcile — no chart or template edit needed. It is folded into the `opencode-web-helm/user-template-version` annotation as the `-r<value>` suffix; when the value changes the router patches each Deployment and the unit rolls. The chart ships a default (`27`), so it is always part of the marker — same contract as the dsh and openwork charts. Also settable from an EzAppConfig values blob. |
+| `RUNTIME_REV` | **Bump this to force every user unit to re-stamp** onto the current chart-rendered pod template (nginx.conf, supervisor, probes, env) on the next router reconcile — no chart or template edit needed. It is folded into the `opencode-web-helm/user-template-version` annotation as the `-r<value>` suffix; when the value changes the router patches each Deployment and the unit rolls. The chart ships a default (`63`), so it is always part of the marker — same contract as the dsh and openwork charts. Also settable from an EzAppConfig values blob. |
 | `nginx.clientMaxBodySize` | max request body the in-pod nginx accepts (default `64m`). nginx's own default is **1 MB**, which rejects a pasted/dropped image with **HTTP 413** once the browser base64-encodes it into a prompt body — the request never reaches the app. Raise it if users paste very large images. The platform gateway in front of the pod may impose its own, separate limit. |
 | `dataManager.clientMaxBodySize` | nginx body cap for the `/data-manager` locations only (default `2g`). The `http{}`-level `nginx.clientMaxBodySize` stays as the UI cap (pasted images); raise both if users need bigger single files. |
 | `dataManager.maxUploadMb` | server-side per-file guard (`DATA_MANAGER_MAX_UPLOAD_MB`, default `2048`). Keep it at or above `dataManager.clientMaxBodySize` so nginx stays the binding limit and an oversized file fails before it is streamed. |
+| `storage.maxWorkspaceGi` | Maximum personal-workspace size (GiB) a user may self-expand to from the Data Manager (default `50`, integer > 0; absent/invalid falls back to 50). Increase-only; requires the StorageClass to set `allowVolumeExpansion: true`. Embedded in the router and passed to the unit as `DATA_MANAGER_MAX_WORKSPACE_GI`. |
 
 To switch the version of either opencode or OpenChamber, change the number in `values.yaml` and repackage. The chart `version` (in `Chart.yaml`) is bumped manually per release; `appVersion` tracks the opencode major.minor family.
 
@@ -500,7 +514,8 @@ User pods previously ran vanilla `node:22-bookworm-slim` and installed everythin
 Design contract (see `docker/user/Dockerfile`):
 
 - Baked artifacts live under **`/opt/opencode`** (`/opt/opencode/npm`, `/opt/opencode/bin`) — never under `/var/opencode`, which the state PVC mounts and would shadow. The init container aliases the PVC paths (`/var/opencode/data/npm`, `/var/opencode/bin/{uv,uvx,ttyd}`) to the baked copies with guarded symlinks; `opencode-startup.sh` is unchanged.
-- **Every runtime install step remains as a guarded fallback.** On the baked image the guards no-op; set `images.user/init` back to `node:22-bookworm-slim` (or bump `opencode.version`/`openchamber.version` without rebuilding) and the old install-on-boot behavior resumes.
+- **The hardened unit REQUIRES this baked image** (or an image with the same layout): the unit containers run non-root with a read-only root filesystem and the init/startup no longer run `apt-get`, `useradd` or `groupadd` at boot. The npm guard still falls back to installing the configured pair into the state PVC when the baked markers mismatch, but the OS toolchain must already be in the image.
+- **No Docker tooling is baked.** The image contains no Docker daemon/client, buildx plugin or `dockerbuild` wrapper; DinD and the per-user brokers were removed in 1.2.70 (see [Security hardening](#security-hardening-1270)).
 - The image tag is folded into `user-template-version`, so a `helm upgrade` with a new tag re-stamps all existing units (dedicated) onto the new image automatically.
 - The **Helm CLI** is baked under `/opt/opencode/bin/helm` (version pinned via `provisioning.helmVersion` — latest Helm 3 release; Helm 4 exists but the chart and the platform-side install tooling are Helm 3), so `helm package` / `helm lint` / `helm template` run from any pod terminal — e.g. packaging this chart itself from inside the app.
 - User pods pull with `IfNotPresent` — use immutable tags (no `latest`). If the registry package is private, set `images.pullSecret` to an imagePullSecret in the release namespace (public ghcr.io packages pull anonymously).
@@ -509,17 +524,18 @@ Build & push (single source of truth: the script reads `opencode.version`, `open
 
 ```sh
 scripts/build-user-image.sh --values values-g2.yaml --push
+# default tag: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r3
 # raw equivalent (no proxy handling — see below):
 #   docker buildx build --platform linux/amd64 \
-#     -t ghcr.io/ai-solution-eng/opencode-openchamber:<opencode>-<openchamber>-dind docker/user
+#     -t ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r3 docker/user
 ```
 
 **Behind a corporate proxy:** nothing proxy-related is stored in this repo. The
 script reads `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` (or lowercase) **from the
 environment at run time** and forwards them as `--build-arg`s, and adds
-`--network host` when a proxy is set (inside DinD the default bridge cannot
-reach the proxy, and Docker's implicit proxy forwarding does not reach `RUN`
-steps). The values are never echoed, so a proxy URL carrying credentials does
+`--network host` when a proxy is set (a build daemon running in a container/remote
+with the default bridge cannot reach the proxy, and Docker's implicit proxy
+forwarding does not reach `RUN` steps). The values are never echoed, so a proxy URL carrying credentials does
 not land in CI logs. Pass `--no-network-host` on Docker Desktop/macOS, which
 does not support that flag. `NO_PROXY` is always extended with `127.0.0.1`,
 `::1` and `localhost` so buildx's own dial to the daemon is never proxied.
@@ -531,8 +547,8 @@ export NO_PROXY=.cluster.local,.svc,10.0.0.0/8,172.0.0.0/8
 scripts/build-user-image.sh --values values-g2.yaml --push
 ```
 
-This mirrors the `dockerbuild` wrapper baked into the user image, so a build
-from a laptop and a build from inside a pod behave the same.
+The build runs on the host/CI; the baked user image itself contains no Docker
+tooling and image builds are no longer possible from inside a user pod.
 
 Then `helm upgrade` (the values files already point at the matching image).
 
@@ -544,81 +560,98 @@ scripts/test-user-image.sh   # verifies baked artifacts + replays the router's r
 
 ---
 
-## Docker in Docker (1.2.6)
+## Security hardening (1.2.70)
 
-**Docker is an SSO-identity capability** (security decision 2026-10-03: the classic login is a *shared* credential and daemon access is node-root-equivalent, so units resolved by a local session never get a daemon). SSO units get full `docker` power — build, run, tag, **push** — with no cluster-wide docker socket and no host mounts:
+Chart 1.2.70 ports the opencode-2 0.2.1 security model. **There is no Docker-in-Docker, no per-user broker, no `DOCKER_HOST`, no privileged sidecar and no Docker CLI/buildx/dockerbuild wrapper in this chart or in the user image.** Image builds happen outside the unit (host/CI, e.g. `scripts/build-user-image.sh`).
 
-- **SSO + platform namespace (`project-user-*`, the default SSO path):** the daemon runs in a **per-user broker pod** in the release namespace (below); the unit's container gets `DOCKER_HOST=tcp://opencode-dind-<user>-svc.<release-ns>.svc.cluster.local:2375` and the baked **docker CLI + buildx plugin**.
-- **SSO + release-namespace fallback unit** (no platform project yet): the daemon is an **in-pod sidecar** on a loopback-only listener (`DOCKER_HOST=tcp://127.0.0.1:2375`) — reachable solely through the authenticated session.
-- **Local (non-SSO) units: no daemon** — the CLI is present but `docker` reports "Cannot connect to the Docker daemon". Deliberate, not a bug.
-- Its `/var/lib/docker` is **node-local `emptyDir`**: overlay2 layer extraction fails on VAST network volumes, so the image store is ephemeral — **push after building** (or `docker save` to the workspace).
-- The daemon is not a shared socket: the in-pod sidecar is private to the unit's network namespace; the broker is private to the owning user's unit via the per-user NetworkPolicy.
+### 1.2.73 — self-service personal workspace expansion (Data Manager)
 
-### Proxied clusters (g2)
+Chart 1.2.73 lets a signed-in user **increase** their own `personal-workspace` PVC from the Data Manager storage panel (increase-only, capped by `storage.maxWorkspaceGi`, default `50` GiB). `RUNTIME_REV` is bumped **62 → 63**; `data_manager.mjs` / `data_manager.html` are ConfigMap subPath mounts, so existing units pick the new UI up only after they re-stamp (the next router reconcile: a login/`/__oc_start` or any request that resolves the user's environment). This chart has no startup re-stamp sweep, so a unit that sees no traffic keeps the old page until the next resolve; the router-only endpoint is live as soon as the router rolls.
 
-The router forwards `proxy.env` to the daemon (pulls/pushes go through `hpeproxy`) and mounts the `certificatesPolicy` CA bundle with `SSL_CERT_FILE`, so the Go daemon trusts the corporate MITM TLS for `ghcr.io`/Docker Hub. **Build** `RUN` steps need two extra adjustments (both proven necessary on g2 via the clearwing + container-builder-mcp work) — use the baked wrapper instead of raw `docker build`:
+- **Router endpoint (the only PVC writer).** `POST /data-manager/api/storage/expand` is intercepted before the session passthrough. Authentication is the signed `oc_sess` cookie (`readSessionIdentity`); no session → `401`. The body accepts only an integer `sizeGi`; the claim and namespace are never taken from the request — the router resolves the caller's own environment (`resolveUserEnvironment`), reads the `personal-workspace` volume from the caller's own Deployment (fallback `names.workspaceClaim`), GETs the PVC, compares bytes (`Gi/Mi/G/M/plain`, plus Ki/Ti/decimal), and PATCHes `spec.resources.requests.storage: "<N>Gi"`. A request that would not increase the claim returns `400 {"error":"storage can only be increased"}`; `sizeGi` above the cap returns `400`; invalid input returns `400`. Upstream failures are sanitized: `404` missing claim, `422` — and a `403` from the PVC-resize admission when `allowVolumeExpansion=false` — "the storage class rejected the resize (it may not support volume expansion)", everything else `502`; raw Kubernetes errors stay in router logs. Success returns `{ok, previousGi, sizeGi, maxGi, claim, namespace}` and logs `[storage] <slug>: expanded <ns>/<claim> <old> -> <new>Gi`. The request body is capped at 1 KiB (`413` beyond that), and the endpoint refuses (`403`) if the resolved claim is a platform or shared claim (`kubeflow-shared-pvc`, `user-pvc`, the shared workspace claim), so it can only ever resize the caller's own personal claim.
+- **RBAC.** `patch` is added to `persistentvolumeclaims` in the release-namespace router `Role` and the platform `ClusterRole` (existing verbs kept). The unit still has no ServiceAccount token and no Kubernetes API access; the Data Manager only posts to the router.
+- **UI.** The personal row in the storage panel gets a compact number input (default `min(maxGi, currentGi + 5)`, whole GiB only, `> current` and `<= maxGi`), an **Expand** button, and the hint `Current N GiB; increase only; up to X GiB; resize may take a few seconds`. The input/button disable in flight; success/error toast; on success the panel reloads with `GET /data-manager/api/storage?refresh=1` after ~4 s and again after ~10 s (`refresh=1` bypasses the 2 s storage cache). Shared/platform/info-only rows are unchanged.
+- **Values/env.** `storage.maxWorkspaceGi: 50` is added to the values files; it is embedded in the router and passed to the unit as `DATA_MANAGER_MAX_WORKSPACE_GI` on the container that runs `/opt/preview/data_manager.mjs`; the Data Manager defaults to 50 when the env is absent/invalid. The personal row is marked `expandable: true` with `maxGi`. Changing `storage.maxWorkspaceGi` alone rolls the router (the new cap is enforced immediately); existing units pick up the new `maxGi` hint / `DATA_MANAGER_MAX_WORKSPACE_GI` env on their next re-stamp, so bump `RUNTIME_REV` when you need every unit updated at once.
+- **StorageClass caveat.** PATCH succeeds only if the `StorageClass` (values default `gl4f-filesystem`) has `allowVolumeExpansion: true` and the CSI driver supports online expansion; otherwise Kubernetes returns `422` and the UI shows the sanitized "storage class rejected the resize" error. Verify the live StorageClass before relying on the feature; the PVC stays at its old size on rejection.
+- **Rollout / rollback.** On upgrade 1.2.72 → 1.2.73 the router rolls (ConfigMap checksum) and the endpoint is live immediately; each unit's Data Manager page/UI updates when it re-stamps (`RUNTIME_REV 63` and the new `DATA_MANAGER_MAX_WORKSPACE_GI` env are part of the pod template). Existing PVCs are not touched until a user expands one; expansion is one-way (a later chart downgrade keeps the larger claim — `ensurePersistentVolumeClaim` never shrinks an existing claim). Rollback to 1.2.72 is chartVersion-only from a hardening standpoint, but `RUNTIME_REV` reverts to 62 and units re-stamp to the old (non-expandable) UI on their next resolve; the old router no longer accepts the expand path and the old UI has no Expand control. No PVC is deleted by rollback.
 
-```sh
-cd /workspace/personal/my-app
+### 1.2.72 — fail-closed registry + duplicate/orphan auto-heal
 
-# RECOMMENDED: proxy-aware wrapper (adds --network host + explicit proxy
-# build-args only when a proxy is configured; plain passthrough otherwise)
-dockerbuild --platform linux/amd64 -t ghcr.io/<org>/my-app:0.0.1 --push .
+Chart 1.2.72 is a router-only follow-up to 1.2.70 (**no image change, no `RUNTIME_REV` bump — units do not restart**):
 
-# Raw equivalent (proxy env assumed set in your shell):
-docker buildx build --platform linux/amd64 --network host \
-  --build-arg HTTP_PROXY="$HTTP_PROXY" --build-arg HTTPS_PROXY="$HTTPS_PROXY" \
-  --build-arg NO_PROXY="$NO_PROXY" \
-  -t ghcr.io/<org>/my-app:0.0.1 --push .
-```
+- **Fail closed on the user registry.** `resolveUserEnvironment()` no longer catches a registry read/API error and sets `isSsoUser = false` (that treated SSO users as local, skipped platform adoption, and let the classic path create a release-namespace duplicate). Registry errors are logged and rethrown; the request returns 5xx and no classic unit is created or served. `loadUserRegistry()` also throws (503) on corrupt JSON / non-object registry content instead of silently returning `{}`; a missing Secret (404/null) is still an empty registry. The HTTP handler catches any uncaught async error as a 5xx JSON response instead of crashing the router.
+- **Auto-heal duplicates and orphans.** On resolve for an SSO user, if a classic release-namespace Deployment AND a platform unit both exist, the router prefers the platform unit, retires the classic Deployment/Service/NetworkPolicy/Lease (and a release-ns anchor if owned), and routes to the platform namespace without waiting for a restart. If the platform-context lookup errors in that decision, it fails closed (5xx) — it never lands on classic. Local non-SSO users remain classic; SSO users with no platform context remain classic; existing classic units without a platform unit keep sticky semantics.
+- **Startup orphan sweep.** `sweepLegacyDind()` now also handles a slug that has a platform unit (non-release namespace) and NO classic Deployment: it deletes orphaned release-ns Service (`namesForSlug`), NetworkPolicy, Lease (`opencode-user-<slug>`), and an owned anchor ConfigMap if present. When both Deployments exist, the existing dedup path retires classic compute/Service/NP/Lease. **PVCs are never auto-deleted**: leftover release-ns user PVCs are listed in the `[unit-heal]` log for manual cleanup after verifying data.
+- **Live incident (2026-12-18, fixed by this release):** a duplicate classic unit appeared in `opencode-web-helm` for SSO user `francesco-caliva` while the platform unit already existed in `project-user-francesco-caliva` — the registry read timed out and was treated as non-SSO. The operator already removed the leftover classic objects; 1.2.72 prevents recurrence and auto-heals either state on startup or next login.
 
-Why: the daemon's default bridge network cannot reach `hpeproxy` (builds fail with connection errors), and Docker's *implicit* proxy build-arg forwarding does not reach the `RUN` steps' environment inside DinD — explicit `--build-arg`s do. `--network host` shares the pod network, where the proxy is reachable. `NO_PROXY` must contain `127.0.0.1` (the g2 values already do) so the CLI never proxies its own dial to the daemon.
+### DinD removal + startup sweep
 
-Pushing to a private registry needs credentials (pods ship none):
+- The privileged `opencode-dind-<user>` broker Deployments/Services/NetworkPolicies and any in-pod `docker-dind` sidecar are gone from the templates and values (`docker.*` removed).
+- On every router start, `sweepLegacyDind()` deletes any remaining broker objects in the release namespace that carry `opencode-dind-broker=true` (plus an `opencode-dind-*` name fallback for early revisions), strips `docker-dind` containers / `DOCKER_HOST` env / `docker-data` volumes / the `opencode-web-helm/docker` annotation from unit Deployments, and retires duplicate release-namespace units when the platform unit exists (the platform unit is canonical; PVCs are kept). It runs once ~1.5 s after the router boots; a failed delete is logged and retried on the next router restart.
+- The router Role keeps `networkpolicies` verbs (and gains `services` list) for the sweep and per-unit policies. The uninstall hook (`pre-delete-cleanup.yaml`) now discovers and deletes per-unit NetworkPolicies in `project-user-*` namespaces too.
 
-```sh
-echo "$GHCR_TOKEN" | docker login ghcr.io -u <username> --password-stdin
-dockerbuild -t ghcr.io/<org>/my-app:0.0.1 --push .   # build + push in one shot
-```
+### Unit pod hardening
 
-### Caveats
+- `automountServiceAccountToken: false` and `serviceAccountName: default` — agent pods never receive a Kubernetes API token.
+- Pod `seccompProfile: RuntimeDefault`; `opencode-web`, `opencode-auth` and `opencode-preview-proxy` (nginx) run non-root (platform project uid/gid, or 1000:1000 for classic units) with `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` and `capabilities.drop: [ALL]`. `SYS_PTRACE` is gone.
+- The init container `init-opencode-storage` is the only root container: `readOnlyRootFilesystem: true`, `drop: [ALL]` plus only `CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID`; it chowns the chart-owned volumes to the runtime identity and writes the startup script as the runtime user. It runs no `apt-get`, `useradd` or `groupadd`. `build-ca-bundle` runs non-root (1000) with a read-only rootfs.
+- Writable paths are emptyDirs/PVCs: `/workspace` and `/tmp` emptyDirs, nginx `/var/cache/nginx`, `/var/log/nginx`, `/tmp` (`nginx-cache`, `nginx-logs`, `nginx-tmp`), plus the state/workspace PVCs. The startup script is root-free and requires the baked image (`bash node python3 ttyd`); a missing tool fails loudly instead of installing at boot.
+- The unit Service exposes **only** the in-pod nginx auth gate (`:8082`); the internal ports (`8080/7681/7682/7683`) are no longer advertised. ttyd binds `127.0.0.1:7681`, the Data Manager `127.0.0.1:7682`, the terminal manager `127.0.0.1:7683`, the auth validator `127.0.0.1:7684`, and the chamber-mode opencode backend `127.0.0.1:4096`. OpenChamber (`3000`) / opencode (`4096` in non-chamber mode) remain the probe endpoint behind nginx, reachable only through the NetworkPolicy.
+- `NODE_USE_ENV_PROXY=1` is set for the main container so Node `fetch`/webfetch honor `HTTP(S)_PROXY` under the proxy-only egress policy.
 
-- **Bind mounts don't cross the DinD boundary**: `docker run -v /workspace/x:/x ...` resolves paths inside the *sidecar's* filesystem, not your PVC — the classic DinD limitation. Build contexts are fine (the CLI streams them to the daemon over the API).
-- Built images are ephemeral (node-local emptyDir, **disk-capped via values `docker.diskSize`, 50Gi by default** — rendered as both the volume `sizeLimit` and the daemon container's `ephemeral-storage` limit, since the pairing is what makes the cap enforceable; exceeding it evicts the daemon's pod and the build fails with `no space left on device`, never node DiskPressure; `docker.diskRequest` tunes the scheduler reservation). **The blast radius depends on where the daemon runs**: broker mode (SSO/platform units) — only the *broker* pod is evicted and its Deployment restarts it with a fresh store; the user's session stays up. In-pod sidecar mode (classic units) — the eviction restarts the *user's* pod (the session dies with it). Either way, builds/pulls can never grow past the cap or put pressure on the node. Check usage with `docker system df`, reclaim with `docker system prune`; everything is re-pulled/re-built after a reschedule, and a `docker build` cache is likewise lost.
-- Each running build/container consumes the pod's resources — the sidecar requests 250m/512Mi with 4 CPU / 8Gi limits (values `docker.resources`).
-- **Platform units (`project-user-*`, SSO) get their daemon OUT-OF-POD (default).** The platform Kyverno policies deny privileged containers in user namespaces (observed on tr7: `ezprojects-restrict-privileged-pods` — an in-pod sidecar there makes the unit's Deployment POST fail with 400 and **breaks platform SSO entirely**). So the router deploys a **per-user broker** — one privileged `opencode-dind-<user>` Deployment + Service + NetworkPolicy (ingress restricted to the owning unit's pod) in the **release namespace**, where privileged is admitted — and the unit's terminal reaches it via `DOCKER_HOST=tcp://opencode-dind-<user>-svc.<release-ns>.svc.cluster.local:2375`. Same docker UX, no policy change needed. `docker.brokerForPlatformUnits: false` disables it (platform units then have no docker); `docker.onPlatformUnits: true` moves the daemon INTO the platform pod (loopback) — only after the platform team applies the Kyverno `PolicyException` (`opencode-user-managed=true`, kinds Deployment+Pod, policy `ezprojects-restrict-privileged-pods`).
-- **Broker lifecycle:** created on the unit's first SSO resolve and converged on image/values changes (the `opencode-web-helm/dind-template-version` annotation), deleted on user delete, swept by the helm-uninstall hook (`opencode-user-managed=true`). Sizing reuses `docker.resources` / `docker.diskSize`.
-- **Broker security note:** the docker API on 2375 is **unauthenticated** — the NetworkPolicy scopes dialing to the owning unit's pod; on clusters whose CNI ignores NetworkPolicy the exposure widens to the whole cluster (keep `brokerForPlatformUnits: false` there).
-- Enable/disable per environment with values `docker.enabled` (requires the cluster to admit privileged containers; off by default in the HT/devday values).
+### Network isolation
 
-Ready-made `PolicyException` for the platform team (one per `project-user-*` namespace; the two `any:` entries are ORed — dsh units carry `dsh-user-managed`, opencode units `opencode-user-managed`, never both):
+Per-unit NetworkPolicies are created in the release and platform namespaces, **before** the unit Deployment; if the policy cannot be ensured, provisioning fails closed (no unit is created without its policy). The policy is deleted when the user environment is deleted, and the uninstall hook cleans up per-unit policies.
 
-```yaml
-apiVersion: kyverno.io/v2
-kind: PolicyException
-metadata:
-  name: dsh-opencode-dind-privileged
-  namespace: project-user-<name>
-spec:
-  background: true
-  exceptions:
-    - policyName: ezprojects-restrict-privileged-pods
-      ruleNames:
-        - autogen-restrict-privileged-pods-user-namespace
-        - restrict-privileged-pods-user-namespace
-  match:
-    any:
-      - resources:
-          kinds: [Pod, Deployment]
-          selector:
-            matchLabels:
-              dsh-user-managed: "true"
-      - resources:
-          kinds: [Pod, Deployment]
-          selector:
-            matchLabels:
-              opencode-user-managed: "true"
-```
+- **Ingress:** only the release-namespace router pod (`opencode-role: router`) may reach the unit's nginx entrypoint on TCP `8082`. Direct pod-to-pod access to the unit, and direct access to its internal ports, is blocked. Calico allows kubelet probes from the node independently (verified live in opencode-2); the unit probes are TCP on the UI port (`3000` chamber / `4096` opencode).
+- **Egress:** an explicit `/32` allowlist (`networkPolicy.allowedCidrs`) plus post-DNAT namespace/port rules (`networkPolicy.egressServices`). Direct public internet egress is blocked (`allowPublicEgress: false`). The shipped `values-g2.yaml` posture:
+
+  | Destination | Purpose |
+  |---|---|
+  | `kube-system` (kube-dns) UDP/TCP 53 | cluster DNS |
+  | `10.96.0.10/32` | kube-dns ClusterIP |
+  | `pcai-llm` TCP 9200 / `10.96.3.47/32` | `pcai-llm-gateway-service.pcai-llm:9200` (current ClusterIP; was `10.96.1.29`) |
+  | `searxng-mcp` TCP 9090 / `10.96.3.231/32` | `searxng-mcp-service.searxng-mcp:9090` |
+  | `finance-mcp` TCP 8000 / `10.96.0.145/32`, `10.96.3.219/32` | yahoo-finance-mcp + alpaca-mcp |
+  | `hpe-networking-mcp` TCP 8000 / `10.96.1.24/32` | `hpe-networking-mcp-service` (Aruba Central MCP) |
+  | `project-user-andrew-bydlon` TCP 80 | **model-endpoint exception** (user model baseURLs point at Services in this namespace; keep narrow) |
+  | `10.79.90.173/32`, `10.78.90.46/32` | corporate egress proxy `hpeproxy.its.hpecorp.net:8080` |
+
+  Under Calico the namespace/port rules are the real post-DNAT enforcement; the CIDRs are belt-and-braces. This blocks the Kubernetes API (`10.96.0.1`), all other cluster services, other pods, node IPs (`172.28.1.x`), link-local metadata and direct public internet. HTTP(S) through the configured proxy still works because the proxy IP is allowlisted. Update `allowedCidrs` when a dependency's Service is recreated; `k8s-mcp-ops` / `10.96.2.111` are intentionally **not** allowed. `values-devday.yaml` and `values-ht.yaml` set `networkPolicy.enabled: false` because the reference allowlist is g2-specific; enable them with site-specific addresses before use.
+- **Router isolation:** the static router NetworkPolicy allows ingress on `:8080` only from the Istio ingress-gateway pod (`istio=ingressgateway` in `istio-system`). No node CIDRs are opened (Calico permits kubelet probes independently; add them only if your CNI does not). This closes an SSO-header spoofing path: the router trusts `x-auth-request-*` headers from oauth2-proxy, and before this policy any in-cluster pod could call the router Service directly with a forged header to mint a session for any user. Router egress is limited to `10.96.0.0/12` (API + unit Services), `10.224.0.0/16` (unit pods) and the real kube-apiserver endpoints `172.28.1.61-63/32` (post-DNAT egress needs the node endpoints, not just the `10.96.0.1` ClusterIP). Controlled by `networkPolicy.router.enabled`.
+
+NetworkPolicy enforcement requires a CNI that enforces policies. Verify with the cluster's CNI; if policies are ignored, the isolation claims do not hold.
+
+### Auth, platform and self-registration
+
+- Self-registration is disabled: `POST /__oc_register` returns 403; local accounts are created only through the admin console.
+- Platform namespace adoption is gated to SSO identities (`platformEnabled && isSsoUser`); a local admin-created account cannot adopt an SSO user's `project-user-*` namespace by name collision.
+- Platform context fails closed: only a 404 on `project-info` / PVC lookups means "absent"; 403/timeout/5xx throws and the request fails instead of silently falling back to a classic release-namespace unit (which could create a duplicate without platform volumes). `sweepLegacyDind()` retires a release-namespace duplicate whenever the platform unit exists, keeping PVCs. Platform mounts (`kubeflow-shared-pvc`, `user-pvc`) keep working unchanged.
+
+### Credentials and tokens
+
+- The old values files embedded a live `k8s-ops-mcp` **Bearer token**, sample login credentials and live model-provider bearer tokens. They are removed/scrubbed from the chart files: `k8s-ops-mcp` and `k8s-ops-dev-day-internal` entries are gone and remaining model `apiKey`s are `CHANGEME`. **Rotate/revoke the old k8s-ops tokens (`d9e657d4…` / `6c8a1c5a…`) and the model-provider tokens** — removing them from the chart does not invalidate them.
+- The lead-owned EzAppConfig must receive the same scrub (see the audit report). Existing user PVCs may keep the old `k8s-ops-mcp` entry and stale model URLs in `~/.config/opencode/opencode.json`, because the unit init only seeds that file when missing. **Do not overwrite user configs**: the old k8s-ops entry is dead once the token is revoked and the egress policy does not allow `k8s-mcp-ops`. Optionally, a user can remove the `k8s-ops-mcp` key from their own config.
+- The live Secret (`existingAuthSecret`) remains the single source of truth for `SESSION_SECRET`, `OPENCODE_SERVER_USERNAME`, `OPENCODE_SERVER_PASSWORD`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`; the `existingAuthSecret` mechanism is unchanged. `values*.yaml` and this README no longer carry sample credential values.
+
+### Upgrade and rollback
+
+- Do **not** roll back to a `-dind` chart version; the old chart archives were removed from the chart directory. If an image/model rollback is needed, change only the affected values; never reintroduce the privileged daemon or broker.
+- On upgrade 1.2.70 → 1.2.72: only the router rolls (ConfigMap checksum); `RUNTIME_REV` stays 62 and unit pods do not restart. The startup orphan sweep runs ~1.5 s after the new router boots and logs `[unit-heal]` lines for any cleanup/PVCs left for manual deletion. An SSO login during the window self-heals a classic+platform duplicate on resolve.
+- On upgrade from 1.2.69: the router rolls first. Its startup sweep removes the live privileged brokers and strips `DOCKER_HOST`/in-pod DinD fields; existing units re-stamp to the hardened pod template on the next reconcile (`user-template-version` + `RUNTIME_REV 62`), their PVCs are chowned to the runtime UID by the root init on first boot, and their unit Service is trimmed to port 8082. The change is rolling: a unit mid-restart while the sweep runs may briefly show the old template; the sweep is idempotent and runs again on router restart.
+- If the startup sweep cannot delete a broker (RBAC gap), fix the router Role and restart the router; the migration is idempotent.
+- Rolling back 1.2.72 → 1.2.70 is safe from a hardening standpoint but re-introduces the fail-open registry catch and the orphan blind spot; prefer forward-fix. Rollback is chartVersion-only (RUNTIME_REV stays 62; no unit restart). Rolling back to 1.2.69 would re-introduce privileged brokers on the next reconcile. If rollback is unavoidable, disable `docker.enabled` in the old values and manually delete `opencode-dind-*` objects (not recommended).
+
+### Residual risks / follow-ups
+
+- Existing user PVCs keep their old `~/.config/opencode/opencode.json` (k8s-ops MCP entry + stale model baseURLs). The old token must be revoked externally; egress does not allow `k8s-mcp-ops`.
+- The lead-owned CR still carries the k8s-ops token + sample credentials until the CR deltas are applied; the model-provider `apiKey`s in the CR are live credentials and should be moved to a Secret/rotated.
+- Unit egress includes one namespace+port exception (`project-user-andrew-bydlon:80`) for model endpoints; re-resolve ClusterIPs when a Service is recreated and keep the list tight.
+- Router RBAC is still broad (creates workloads in tenant namespaces); it is network-isolated and non-root/read-only.
+- The router trusts unsigned `x-auth-request-*` headers from oauth2-proxy; the router NetworkPolicy restricts the source to `istio=ingressgateway` in `istio-system`, but anything able to run there (or a hostNetwork pod) could still forge them. A signed header/mTLS from the gateway is the durable fix.
+- Session cookie lifetime (`sessionCookieTtlDays`, 180 by default) is not server-side revocable; rotate `SESSION_SECRET` + `RUNTIME_REV` to revoke all sessions.
+- Slug collision: two identities sanitizing to the same readable slug share a unit/signing key (pre-existing).
+- The `pre-delete-cleanup` Job still runs as root; its RBAC is label-scoped and it never deletes platform PVCs, but it is not hardened like the workload pods.
 
 ---
 

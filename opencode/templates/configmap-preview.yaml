@@ -380,11 +380,11 @@ data:
     const chamberPort = Number(process.env.OPENCHAMBER_PORT || '3000')
 
     // The chart installs the configured opencode/openchamber versions into the
-    // state PVC; the image also carries baked copies under /usr/local/bin.
-    // opencode-startup.sh relinks /usr/local/bin to the PVC copies, but that
-    // needs root — on forced-uid platform units the relink silently fails and
-    // the baked versions would win. Resolve the PVC copy (what the chart asked
-    // for) and fall back to the image only when it is missing.
+    // state PVC (or aliases it to the image's baked prefix); the image also
+    // carries baked copies under /usr/local/bin. The hardened unit runs
+    // non-root, so there is no /usr/local/bin relink at boot: resolve the PVC
+    // copy (what the chart asked for) and fall back to the image only when it
+    // is missing.
     function resolveBinary(name) {
       const statePath = `/var/opencode/data/npm/bin/${name}`
       try {
@@ -888,7 +888,9 @@ data:
     import net from 'node:net'
 
     const PORT = parseInt(process.env.DATA_MANAGER_PORT || '7682', 10)
-    const HOST = '0.0.0.0'
+    // Loopback-only: the Data Manager is reached through the in-pod nginx auth
+    // gate (:8082 -> /data-manager); it must not listen on the pod IP.
+    const HOST = process.env.DATA_MANAGER_HOST || '127.0.0.1'
     const BASE = '/data-manager'
     const USER_SLUG = process.env.PREVIEW_USER_SLUG || ''
     const MAX_TEXT_SIZE = 5 * 1024 * 1024
@@ -905,6 +907,15 @@ data:
     // browser holding a cached SPA copy could otherwise hand that handler a
     // body large enough to OOM the pod (2 Gi container limit).
     const MAX_MULTIPART_SIZE = Math.min(MAX_UPLOAD_SIZE, 64 * 1024 * 1024)
+    // Self-service personal-workspace expansion cap (GiB), stamped into the unit
+    // as DATA_MANAGER_MAX_WORKSPACE_GI from storage.maxWorkspaceGi. The Data
+    // Manager cannot patch PVCs itself (the unit has no K8s API token): it only
+    // advertises the cap and the UI posts to the router's expand endpoint.
+    // Absent/invalid env falls back to 50, matching the chart default.
+    const MAX_WORKSPACE_GI = (() => {
+      const parsed = parseInt(process.env.DATA_MANAGER_MAX_WORKSPACE_GI || '50', 10)
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 50
+    })()
 
     const BASE_ROOTS = [
       { key: 'personal', label: 'Personal', path: '/workspace/personal', navigable: true, shared: false },
@@ -3126,9 +3137,12 @@ data:
       json(res, 200, { ok: true, results })
     }
 
-    async function handleStorage(req, res) {
+    async function handleStorage(req, res, url) {
       const now = Date.now()
-      if (storageCache && now - storageCacheTime < STORAGE_CACHE_MS) {
+      // ?refresh=1 bypasses the short storage cache so the UI can show a
+      // just-applied PVC resize immediately; normal reads keep the cache.
+      const refresh = !!(url && url.searchParams && url.searchParams.get('refresh') === '1')
+      if (!refresh && storageCache && now - storageCacheTime < STORAGE_CACHE_MS) {
         json(res, 200, storageCache)
         return
       }
@@ -3155,6 +3169,9 @@ data:
             navigable: root.navigable,
             shared: root.shared,
             platform: !!root.platform,
+            // Self-service expansion is offered for the personal workspace only;
+            // maxGi is the router-enforced cap surfaced by the expand row.
+            ...(root.key === 'personal' ? { expandable: true, maxGi: MAX_WORKSPACE_GI } : {}),
             total,
             used,
             available,
@@ -3173,6 +3190,7 @@ data:
             navigable: root.navigable,
             shared: root.shared,
             platform: !!root.platform,
+            ...(root.key === 'personal' ? { expandable: true, maxGi: MAX_WORKSPACE_GI } : {}),
             error: err.message,
           })
         }
@@ -3985,7 +4003,7 @@ data:
       }
 
       if (subPath === '/api/storage' && req.method === 'GET') {
-        return handleStorage(req, res)
+        return handleStorage(req, res, url)
       }
 
       sendError(res, 404, 'Not found: ' + subPath)
@@ -4187,6 +4205,34 @@ data:
       font-size: 10px;
       color: var(--text-muted);
       margin-top: 2px;
+    }
+
+    /* Self-service personal-workspace expansion row (increase-only). */
+    .storage-item .si-expand {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .storage-item .si-expand input[type="number"] {
+      width: 64px;
+      padding: 4px 6px;
+      font-size: 12px;
+      font-family: inherit;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .storage-item .si-expand input[type="number"]:disabled { opacity: 0.55; }
+    .storage-item .si-expand .btn { padding: 4px 10px; font-size: 12px; }
+    .storage-item .si-expand-hint {
+      flex-basis: 100%;
+      font-size: 10px;
+      color: var(--text-muted);
     }
 
     /* Toolbar */
@@ -5451,9 +5497,9 @@ data:
       return null;
     }
 
-    async function loadStorage() {
+    async function loadStorage(refresh) {
       try {
-        const data = await api('/storage');
+        const data = await api('/storage' + (refresh ? '?refresh=1' : ''));
         const list = storageList(data);
         if (!list) {
           console.error('Storage load failed: unexpected payload', data);
@@ -5463,6 +5509,86 @@ data:
       } catch (e) {
         console.error('Storage load failed:', e);
       }
+    }
+
+    // Compact "expand personal workspace" row. Rendered only when the server
+    // marks the personal item expandable (key 'personal' + maxGi); shared,
+    // platform and info-only rows keep their existing presentation. The actual
+    // PVC resize is performed by the router (the unit has no K8s API access);
+    // the browser only posts the integer sizeGi and refreshes the panel.
+    function storageExpandRow(item) {
+      const GIB = 1024 * 1024 * 1024;
+      const currentGi = Math.round(item.total / GIB);
+      const maxGi = Number(item.maxGi);
+      const defaultGi = Math.min(maxGi, currentGi + 5);
+      const row = document.createElement('div');
+      row.className = 'si-expand';
+
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.id = 'storage-expand-gi';
+      input.min = String(currentGi + 1);
+      input.max = String(maxGi);
+      input.step = '1';
+      input.value = String(defaultGi);
+      input.setAttribute('aria-label', 'New personal workspace size in GiB');
+      row.appendChild(input);
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-primary si-expand-btn';
+      button.textContent = 'Expand';
+      button.disabled = currentGi >= maxGi;
+      row.appendChild(button);
+
+      const hint = document.createElement('div');
+      hint.className = 'si-expand-hint';
+      hint.textContent = 'Current ' + currentGi + ' GiB; increase only; up to ' + maxGi + ' GiB; resize may take a few seconds';
+      row.appendChild(hint);
+
+      let busy = false;
+      async function expand() {
+        if (busy) return;
+        const raw = String(input.value || '').trim();
+        const sizeGi = Number(raw);
+        // Whole GiB only, strictly larger than the current size and within the
+        // cap. The router re-validates against the live PVC (authoritative).
+        if (!/^\d+$/.test(raw) || !Number.isInteger(sizeGi) || sizeGi <= currentGi || sizeGi > maxGi) {
+          toast('Enter a whole number of GiB greater than ' + currentGi + ' and at most ' + maxGi, 'error');
+          return;
+        }
+        busy = true;
+        button.disabled = true;
+        input.disabled = true;
+        const label = button.textContent;
+        button.textContent = 'Expanding…';
+        try {
+          const result = await api('/storage/expand', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sizeGi }),
+          });
+          const applied = result && Number.isFinite(Number(result.sizeGi)) ? Number(result.sizeGi) : sizeGi;
+          toast('Personal workspace expansion to ' + applied + ' GiB requested; the new size should appear shortly', 'success');
+          button.textContent = 'Requested';
+          // The PVC resize is applied by the router; statfs inside the pod can
+          // lag behind the patch, so refresh the panel once after ~4 s and
+          // again after ~10 s if the first read raced the resize.
+          setTimeout(function () { loadStorage(true); }, 4000);
+          setTimeout(function () { loadStorage(true); }, 10000);
+        } catch (e) {
+          busy = false;
+          button.disabled = false;
+          input.disabled = false;
+          button.textContent = label;
+          toast('Expand failed: ' + e.message, 'error');
+        }
+      }
+      button.onclick = expand;
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); expand(); }
+      });
+      return row;
     }
 
     function renderStorage(data) {
@@ -5516,6 +5642,12 @@ data:
         inodes.className = 'si-inodes';
         inodes.textContent = item.inodesUsed.toLocaleString() + ' / ' + item.inodesTotal.toLocaleString() + ' inodes (' + item.inodesPercent + '%)';
         div.appendChild(inodes);
+
+        // Personal workspace only: compact increase-only expand row. Shared,
+        // platform and info-only items keep the existing panel behaviour.
+        if (item.key === 'personal' && item.expandable && Number(item.maxGi) > 0) {
+          div.appendChild(storageExpandRow(item));
+        }
 
         panel.appendChild(div);
       });
@@ -8006,7 +8138,7 @@ data:
       'set -g history-limit 5000' \
       > "${tty_conf}"
     if ! command -v tmux >/dev/null 2>&1; then
-      printf '\n[terminal] tmux is not installed in this container; starting a plain shell.\n[terminal] Tab sessions will not persist and the toolchain install retries on the next container restart.\n\n' >&2
+      printf '\n[terminal] tmux is not installed in this container; starting a plain shell.\n[terminal] Tab sessions will not persist; install tmux through the baked image.\n\n' >&2
       exec /var/opencode/bin/opencode-login-shell
     fi
     exec tmux -u new -A -s "$name" /var/opencode/bin/opencode-login-shell
@@ -10309,7 +10441,9 @@ data:
     import { execFile } from 'node:child_process'
 
     const PORT = parseInt(process.env.TERMINAL_MANAGER_PORT || '7683', 10)
-    const HOST = '0.0.0.0'
+    // Loopback-only: the terminal manager is reached through the in-pod nginx
+    // auth gate (:8082 -> /terminal); it must not listen on the pod IP.
+    const HOST = process.env.TERMINAL_MANAGER_HOST || '127.0.0.1'
     const BASE = '/terminal'
     const SESSION_NAME = /^[a-zA-Z0-9_.-]{1,64}$/
     const USER_SLUG = process.env.PREVIEW_USER_SLUG || ''

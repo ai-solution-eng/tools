@@ -1,6 +1,6 @@
 # SeaweedFS on HPE Private Cloud AI — S3 Clients
 
-Chart `seaweedfs` v0.2.0 · Image `chrislusf/seaweedfs:4.55` · Site SE G2 · Domain `pcai-se-ai-application.hst.rdlabs.hpecorp.net` · Verified 2026-11-24
+Chart `seaweedfs` v0.4.0 (tree; live on SE G2: chart 0.3.1) · Image `chrislusf/seaweedfs:4.55` · Site SE G2 · Domain `pcai-se-ai-application.hst.rdlabs.hpecorp.net` · Client checks verified 2026-11-24
 
 How to point a real S3 client at this deployment, which two configuration choices are not optional, and what each failure looks like from the client side. Deployment is [DEPLOYMENT.md](DEPLOYMENT.md); the layer-by-layer proof that the stack works is [VERIFICATION.md](VERIFICATION.md).
 

@@ -27,6 +27,11 @@ spec:
     metadata:
       annotations:
         sidecar.istio.io/inject: "false"
+        # The app reads the job-template ConfigMap once at startup (k8s.start).
+        # Hash it into the pod template so a chart-only ConfigMap change (e.g.
+        # the download completion gate) rolls the Deployment and the new
+        # templates are actually loaded, instead of silently serving stale ones.
+        checksum/job-template: {{ include (print $.Template.BasePath "/configmap-job-template.yaml") . | sha256sum }}
       labels:
         app.kubernetes.io/name: {{ include "model-manager.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}

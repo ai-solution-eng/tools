@@ -174,6 +174,19 @@ if _REAL:
         ["model"],
         buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0),
     )
+    # Plain-stream pre-work split of gateway_ttft_seconds (2026-12-20): the
+    # benchmark could not separate gateway pre-upstream cost from upstream
+    # queueing (u=64 gaps of 3-5 s between handler entry and the upstream call
+    # had no server-side series). Observed ONCE per plain-stream request, just
+    # before the FIRST upstream send: request start -> first send = admission,
+    # routing, DB pre-work (rate/budget/stickiness/canonical), breaker pick.
+    # gateway_ttft_seconds minus this is the upstream's own time to first byte.
+    PLAIN_PRE_UPSTREAM = Histogram(
+        "gateway_plain_pre_upstream_seconds",
+        "Plain-stream proxy: request start -> first upstream model call start (the gateway-added pre-stream cost; gateway_ttft_seconds minus this is the upstream's own time to first byte). One sample per plain-stream request that reaches an upstream send.",
+        ["model"],
+        buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+    )
     BUDGET_REJECTIONS = Counter(
         "gateway_budget_rejections_total",
         # HONEST SCOPE (audit C7, 2026-10-29): this counts GATE EVALUATIONS that
@@ -340,6 +353,21 @@ if _REAL:
         "gateway_distill_writes_total",
         "Distiller memory writes by path and outcome.",
         ["path", "outcome"],  # outcome: ok | failed | skipped
+    )
+    # Skip-reason visibility (2026-12-20): WRITES{outcome=skipped} says a row
+    # was skipped but not WHY. On 2026-12-19: 88 skipped/24h against 14 ok —
+    # the skipped bucket hides the difference between "row was deliberately
+    # claimed" (short/unchanged/suppressed markers) and "row is starving on a
+    # broken gate/model/memory path" (gate_not_attached, model_unavailable,
+    # memory_unavailable, raw_fallback_disabled, floored, ...). Bounded
+    # vocabulary, no per-key labels (design rule 3). WRITES itself is
+    # unchanged: dashboards/alerts depend on its labels.
+    DISTILL_SKIPS = Counter(
+        "gateway_distill_skips_total",
+        "Distiller row skips by path and reason (one tick per row whose engine "
+        "returned False). Complements gateway_distill_writes_total{outcome=skipped} "
+        "without changing it.",
+        ["path", "reason"],  # path: conversations | canonical; reason: see observe_distill_skip
     )
     # --- decision-model routing (2026-10-26) -------------------------------
     # Added because NOTHING could answer "how often does the router call the
@@ -573,6 +601,7 @@ else:
     PLAYBOOK_SCORES: Any = _NoopMetric()  # type: ignore[no-redef]
     LATENCY: Any = _NoopMetric()  # type: ignore[no-redef]
     TTFT: Any = _NoopMetric()  # type: ignore[no-redef]
+    PLAIN_PRE_UPSTREAM: Any = _NoopMetric()  # type: ignore[no-redef]
     BUDGET_REJECTIONS: Any = _NoopMetric()  # type: ignore[no-redef]
     RATE_LIMITED: Any = _NoopMetric()  # type: ignore[no-redef]
     BREAKER_OPEN: Any = _NoopMetric()  # type: ignore[no-redef]
@@ -591,6 +620,7 @@ else:
     DISTILL_DUE_ROWS: Any = _NoopMetric()  # type: ignore[no-redef]
     DISTILL_LAST_WRITE_TS: Any = _NoopMetric()  # type: ignore[no-redef]
     DISTILL_WRITES: Any = _NoopMetric()  # type: ignore[no-redef]
+    DISTILL_SKIPS: Any = _NoopMetric()  # type: ignore[no-redef]
     DECISION_CALLS: Any = _NoopMetric()  # type: ignore[no-redef]
     DECISION_LATENCY: Any = _NoopMetric()  # type: ignore[no-redef]
     ROUTE_SWITCHES: Any = _NoopMetric()  # type: ignore[no-redef]
@@ -742,6 +772,25 @@ def observe_distill_write(path: str, outcome: str) -> None:
         DISTILL_LAST_WRITE_TS.set(_time.time())
 
 
+def observe_distill_skip(path: str, reason: str) -> None:
+    """One distiller row skipped without a write, by reason.
+
+    Complements `gateway_distill_writes_total{outcome="skipped"}` (left
+    untouched: dashboards/alerts depend on its labels). `path` is
+    conversations|canonical; `reason` is a bounded token:
+      * marked-skip class (a marker was written, so the row leaves the due
+        window): short, unchanged, suppressed;
+      * deferred/gate class (nothing was written; the row stays due or backs
+        off): gate_not_attached, transcript_too_short, key_gone,
+        conversation_gone, budget_exhausted, model_unavailable,
+        memory_unavailable, raw_fallback_disabled, floored;
+      * residual: write_failed (the memory write failed; row stays due), other.
+    Unknown reasons pass through as given so a new branch cannot silently lose
+    its telemetry.
+    """
+    DISTILL_SKIPS.labels(path=path, reason=reason).inc()
+
+
 def derive_kind(endpoint: str) -> str:
     """Map a settle() endpoint argument onto the metric `kind` label.
 
@@ -778,6 +827,19 @@ def observe_ttft(model: str, seconds: float) -> None:
     caller from its own started-clock — monotonic vs wall differences
     stay in the caller)."""
     TTFT.labels(model=model).observe(seconds)
+
+
+def observe_plain_pre_upstream(model: str, seconds: float) -> None:
+    """Plain-stream proxy: request start -> first upstream call start (see
+    PLAIN_PRE_UPSTREAM). Negative/NaN inputs are dropped (a clock fault must
+    never poison the histogram)."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if math.isnan(value) or value < 0.0:
+        return
+    PLAIN_PRE_UPSTREAM.labels(model=model).observe(value)
 
 
 def observe_relay_ttft(model: str, seconds: float) -> None:

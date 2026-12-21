@@ -60,7 +60,7 @@ from ..core.budgets import (
     budget_status_many,
 )
 from ..core.identity import IDP_ADMIN_ASSERTED, VIA_ENROLLMENT, bind_key_subject, normalize_subject
-from ..core.keys import create_key, list_keys, revoke_key
+from ..core.keys import create_key, invalidate_auth_cache, list_keys, revoke_key
 from ..db import db
 from ..routing.router import router as model_router
 from .routes_admin import (
@@ -872,6 +872,11 @@ async def patch_team_key(key_id: uuid.UUID, body: TeamKeyPatch, request: Request
         # a concurrent revoke between the existence probe and the UPDATE —
         # the scoped write matched nothing; same honest 404
         raise HTTPException(404, f"key {key_id} not found")
+    # The patched limits/expiry/name are committed: drop this pod's auth cache
+    # so the key is live immediately here too (other pods converge within
+    # settings.auth_cache_ttl_s; the team-leader DELETE path already clears via
+    # core.keys.revoke_key).
+    invalidate_auth_cache()
     await _audit(
         request,
         action="team.key.patch",

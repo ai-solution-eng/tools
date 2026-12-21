@@ -16,7 +16,10 @@ data:
 {{ $content | toString | indent 4 }}
   {{- end }}
 {{- end }}
-{{- range $path, $content := .Files.Glob "create-server.sh" }}
-  create-server.sh: |
-{{ $content | toString | indent 4 }}
-{{- end }}
+{{- /*
+  create-server.sh is already rendered by the personal/** glob above
+  (personal/create-server.sh is the canonical copy; the chart-root copy is
+  identical). Do NOT render it a second time — a duplicate YAML key makes
+  strict parsers reject the manifest and leaves the effective value
+  parser-dependent.
+*/ -}}

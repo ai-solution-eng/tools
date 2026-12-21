@@ -1,0 +1,68 @@
+{{- include "keywatch.checkPlaceholders" . }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "keywatch.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: {{ .Values.history.successful }}
+  failedJobsHistoryLimit: {{ .Values.history.failed }}
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        metadata:
+          labels:
+            {{- include "keywatch.labels" . | nindent 12 }}
+            {{- include "keywatch.ezuaPodLabels" . | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "keywatch.name" . }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: keywatch
+              image: "{{ include "keywatch.image" . }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args: ["check"]
+              env:
+                - name: KEYWATCH_STATE_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                {{- range $k, $v := .Values.config }}
+                - name: KEYWATCH_{{ $k }}
+                  value: {{ $v | quote }}
+                {{- end }}
+              {{- if or .Values.existingSecret .Values.secretEnv }}
+              envFrom:
+                - secretRef:
+                    name: {{ default (printf "%s-secrets" (include "keywatch.name" .)) .Values.existingSecret }}
+              {{- end }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

@@ -275,7 +275,33 @@ data:
     // dead. Resolution is DSH_HOME-first with the profile directory as the
     // fallback. Supervisor-only change (ConfigMap mount), so a re-stamp is what
     // makes existing units pick it up. Regression test: suite case 10.
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 79 }}'
+    // 80 (0.4.80): Stage B full hardening — DinD removed (no broker creation,
+    // no DOCKER_HOST/annotation/docker-dind sidecar/docker-data); unit pods
+    // run non-root (runtime UID/GID) with RO rootfs, drop ALL, RuntimeDefault
+    // seccomp and automount off; root init only with minimal caps; ttyd and
+    // the data/terminal managers bind 127.0.0.1 only; egress allowlist NP;
+    // router pod hardened (UID 1000, RO rootfs, drop ALL); startup re-stamp
+    // sweep (rollout.restampOnStart); image 0.2.2-rc.5-r2.
+    // 81 (0.4.81): init fix for existing 0.4.79 units — restores the
+    // `id -u = 0` guard around setpriv/chown (forced-UID namespaces),
+    // re-owns the chart-owned /var/dsh/bin tree as root before the runtime-UID
+    // writes, and removes a stale /var/dsh/bin/dsh-startup.sh before rewriting
+    // it. No image change (r2).
+    // 82 (0.4.84): dsh-web's login shell is /bin/bash -lc instead of
+    // /bin/sh -lc. /bin/sh is dash in the image; a login shell with
+    // HOME=/var/dsh/home sources .profile -> .bashrc, and a classic user's
+    // bash-only .bashrc (function/eval syntax) killed dash before
+    // dsh-startup.sh ran (CrashLoopBackOff). Bash parses .bash_profile/.bashrc
+    // as bash. init-dsh-storage intentionally stays /bin/sh -lc (root HOME,
+    // does not source the user's .bashrc, and its command is sh -n gated).
+    // 83 (0.4.85): self-service personal workspace expansion. The router now
+    // serves POST /data-manager/api/storage/expand itself (units run with no
+    // ServiceAccount token / K8s API) — session-authenticated, increase-only,
+    // PATCHing only the signed-in user's own personal-workspace PVC, capped by
+    // storage.maxWorkspaceGi (default 50 GiB). The unit's Data Manager gets
+    // DATA_MANAGER_MAX_WORKSPACE_GI for the UI hint; data_manager.mjs/.html are
+    // subPath mounts, so every unit re-stamps to pick up the Expand control.
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 83 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,
@@ -290,37 +316,29 @@ data:
       const tag = String(userInstanceImage || '').split('@')[0].split(':').pop() || ''
       return (tag.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 32)) || 'untagged'
     })()
-    // Docker-in-Docker (values docker.*): the privileged dind sidecar can
-    // only be ADMITTED where the platform Kyverno policies allow privileged
-    // containers. tr7's ezprojects-restrict-privileged-pods denies them in
-    // project-user-* namespaces (release-namespace units are unaffected), so
-    // the sidecar is RUNTIME-GATED per unit:
-    //   - release-namespace units (classic): sidecar when
-    //     docker.enabled.
-    //   - platform units (project-user-*): sidecar only when
-    //     docker.onPlatformUnits is ALSO true — which requires the platform
-    //     team's Kyverno PolicyException for the chart-managed units
-    //     (dsh-user-managed=true); otherwise the Deployment POST dies with
-    //     400 and platform SSO breaks entirely.
-    // The state participates in the convergence contract so flipping any of
-    // it re-stamps existing units.
-    const dockerEnabled = {{ if and .Values.docker .Values.docker.enabled }}true{{ else }}false{{ end }}
-    const dockerOnPlatformUnits = {{ if and .Values.docker .Values.docker.onPlatformUnits }}true{{ else }}false{{ end }}
-    const dockerBrokerForPlatformUnits = {{ if and .Values.docker .Values.docker.brokerForPlatformUnits }}true{{ else }}false{{ end }}
-    const dockerImage = '{{ .Values.docker.image | default "docker:28-dind" }}'
-    const dockerDiskSize = '{{ .Values.docker.diskSize | default "50Gi" }}'
-    const dockerDiskRequest = '{{ .Values.docker.diskRequest | default "5Gi" }}'
-    // Convergence marker (in-pod dind placement only): dind-classic
-    // (in-pod, release ns) / dind-platform (in-pod sidecar on platform
-    // units — requires the Kyverno PolicyException) / nodind. The broker
-    // mode (docker.brokerForPlatformUnits) is NOT part of this marker — the
-    // broker pod lives outside the unit pod template; broker flips converge
-    // via the unit pod's dsh-web-helm/docker annotation (DOCKER_HOST state).
-    const dockerSidecar = dockerEnabled
-      ? (dockerOnPlatformUnits ? 'dind-platform' : 'dind-classic')
-      : 'nodind'
-    const dindBrokerVersion = `${dockerSidecar}-${(dockerImage.split(':').pop() || 'untagged')}-${dockerDiskSize}`
-    const userTemplateVersion = `dsh-web-v${RUNTIME_REV}-${dockerSidecar}-${[...new Set([userDshVersion, userImageRev])].join('-')}`
+    // Stage B: Docker-in-Docker is RETIRED. The dind sidecar, per-user broker,
+    // DOCKER_HOST env/annotation and docker-data volume are gone; the user
+    // image ships no docker CLI/buildx. userTemplateVersion carries only the
+    // chart-side revision and the dsh/image versions; stale docker artifacts on
+    // pre-0.4.80 units are convergence triggers in upsertUserDeployment (the
+    // old annotation is explicitly nulled in the PATCH).
+    const userTemplateVersion = `dsh-web-v${RUNTIME_REV}-${[...new Set([userDshVersion, userImageRev])].join('-')}`
+
+    // Stage A NetworkPolicy toggle (values networkPolicy.enabled; absent
+    // block = false). The static router NetworkPolicy template is gated
+    // by networkPolicy.enabled && networkPolicy.router.enabled.
+    const networkPolicyEnabled = {{ if and .Values.networkPolicy .Values.networkPolicy.enabled }}true{{ else }}false{{ end }}
+    // Egress allowlist for units (Stage B). allowPublicEgress false means ONLY
+    // allowedCidrs + egressServices are reachable; never 10.0.0.0/8,
+    // 172.16.0.0/12, the K8s API, k8s-mcp-ops or 0.0.0.0/0.
+    const networkPolicyAllowPublicEgress = {{ if and .Values.networkPolicy .Values.networkPolicy.allowPublicEgress }}true{{ else }}false{{ end }}
+    const networkPolicyAllowedCidrs = {{ toJson (default (list) (and .Values.networkPolicy .Values.networkPolicy.allowedCidrs)) }}
+    const networkPolicyEgressServices = {{ toJson (default (list) (and .Values.networkPolicy .Values.networkPolicy.egressServices)) }}
+    // Startup re-stamp sweep toggle (values rollout.restampOnStart; absent =
+    // true). false = safe staged apply: broker sweep + Service trim + NP ensure
+    // still run, new resolves use the new template, but EXISTING unit
+    // Deployments are NOT patched (zero unit restarts).
+    const restampOnStart = {{ if and .Values.rollout (hasKey .Values.rollout "restampOnStart") }}{{ if .Values.rollout.restampOnStart }}true{{ else }}false{{ end }}{{ else }}true{{ end }}
 
     // --- Unit-pod container resources -------------------------------------
     // A ResourceQuota that pins limits.cpu/limits.memory (the platform
@@ -349,253 +367,23 @@ data:
       caBundle: {{ toJson (default (dict "requests" (dict "cpu" "10m" "memory" "16Mi") "limits" (dict "cpu" "100m" "memory" "64Mi")) $caRes) }},
     }
 
-    // --- DinD daemon spec (single source for the in-pod sidecar AND the
-    // --- per-user broker pods) ------------------------------------------
-    // Proven recipe (clearwing chart + container-builder-mcp): dockerd on
-    // tcp://0.0.0.0:2375 (no unix socket when -H is passed, so the probes
-    // dial DOCKER_HOST explicitly), no TLS. securityContext is the FULL root
-    // triple: dockerd cannot run as a non-root uid, and platform admission
-    // forces the tenant uid into every container of project-user-* namespaces
-    // (v30 note) — container-level overrides beat both the forced uid and the
-    // run-as-non-root policy (both hit live on this cluster class). Proxy env
-    // -> daemon-level pulls/pushes through the corporate proxy; the
-    // certificatesPolicy combined CA bundle (SSL_CERT_FILE) makes the Go
-    // daemon trust its MITM TLS. docker-data is emptyDir/node-local on
-    // purpose: overlay2 layer extraction fails on VAST network volumes, so
-    // the image store is ephemeral (push after build).
-    const dindDaemonEnv = [
-      { name: 'DOCKER_TLS_CERTDIR', value: '' },
-      // The probes exec `docker info` inside the daemon container; with -H
-      // passed dockerd binds no unix socket — point the local CLI at the TCP
-      // listener.
-      { name: 'DOCKER_HOST', value: 'tcp://127.0.0.1:2375' },
-      {{- if and .Values.proxy .Values.proxy.enabled }}
-      {{- range .Values.proxy.env }}
-      { name: '{{ .name }}', value: '{{ .value }}' },
-      {{- end }}
-      {{- end }}
-      {{- if and .Values.no_proxy .Values.no_proxy.enabled }}
-      {{- range .Values.no_proxy.env }}
-      { name: '{{ .name }}', value: '{{ .value }}' },
-      {{- end }}
-      {{- end }}
-      {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
-      {{- range .Values.certificatesPolicy.env }}
-      { name: '{{ .name }}', value: '{{ .value }}' },
-      {{- end }}
-      {{- end }}
-    ]
-    const dindCertVolumeMounts = [
-      {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
-      {{- range .Values.certificatesPolicy.volumeMounts }}
-      { name: '{{ .name }}', mountPath: '{{ .mountPath }}'{{ if .subPath }}, subPath: '{{ .subPath }}'{{ end }}{{ if hasKey . "readOnly" }}, readOnly: {{ .readOnly }}{{ end }} },
-      {{- end }}
-      {{- end }}
-    ]
-    const dindCertVolumes = [
-      {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
-      {{- range .Values.certificatesPolicy.volumes }}
-      { name: '{{ .name }}', {{ if hasKey . "emptyDir" }}emptyDir: {}{{ else }}configMap: { name: '{{ .configMap.name }}', {{- if .configMap.items }} items: [ {{- range .configMap.items }} { key: '{{ .key }}', path: '{{ .path }}' }, {{- end }} ] {{- end }} }{{ end }} },
-      {{- end }}
-      {{- end }}
-    ]
-    function dindContainerSpec() {
-      return {
-        name: 'docker-dind',
-        image: dockerImage,
-        imagePullPolicy: 'IfNotPresent',
-        command: ['dockerd', '--host=tcp://0.0.0.0:2375', '--tls=false'],
-        env: dindDaemonEnv,
-        securityContext: {
-          privileged: true,
-          runAsUser: 0,
-          runAsNonRoot: false,
-        },
-        readinessProbe: {
-          exec: { command: ['docker', 'info'] },
-          initialDelaySeconds: 10, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6,
-        },
-        livenessProbe: {
-          exec: { command: ['docker', 'info'] },
-          initialDelaySeconds: 30, periodSeconds: 30, timeoutSeconds: 5, failureThreshold: 3,
-        },
-        resources: {
-          // The ephemeral-storage limit is what makes the emptyDir sizeLimit
-          // enforceable (kubelet evicts when either is exceeded): a runaway
-          // build dies with ENOSPC instead of filling the node disk.
-          requests: { cpu: '{{ .Values.docker.resources.requests.cpu | default "250m" }}', memory: '{{ .Values.docker.resources.requests.memory | default "512Mi" }}', 'ephemeral-storage': dockerDiskRequest },
-          limits: { cpu: '{{ .Values.docker.resources.limits.cpu | default "4" }}', memory: '{{ .Values.docker.resources.limits.memory | default "8Gi" }}', 'ephemeral-storage': dockerDiskSize },
-        },
-        volumeMounts: [
-          { name: 'docker-data', mountPath: '/var/lib/docker' },
-          ...dindCertVolumeMounts,
-        ],
-      }
-    }
+    // --- Legacy DinD broker naming / cleanup ---------------------------------
+    // Broker CREATION is gone (Stage A removed the broker-creation helper and the broker
+    // Deployment/Service/NP builders; Stage B removed the in-pod sidecar spec
+    // too). These names survive for deleteDindBroker() on user-delete and for
+    // sweepLegacyDind(), which deletes any pre-0.4.80 broker objects still in
+    // the release namespace.
 
-    // --- Per-user DinD broker (platform units) ---------------------------
-    // Privileged containers are DENIED in project-user-* namespaces by the
-    // platform Kyverno policies (tr7: ezprojects-restrict-privileged-pods),
-    // so an SSO unit cannot carry the in-pod sidecar. Instead the router
-    // deploys ONE privileged dind pod per platform user in THIS (release)
-    // namespace — where privileged vendor deployments are admitted — and the
-    // unit reaches it cross-namespace via DOCKER_HOST. Lifecycle is bound to
-    // the user: created on unit provision/convergence, deleted on user
-    // delete, and swept by the uninstall hook (dsh-user-managed=true label).
-    // Ingress is restricted to the owning unit's pod via NetworkPolicy; the
-    // docker API on 2375 is UNAUTHENTICATED, so if the cluster CNI ignores
-    // NetworkPolicy the exposure widens to the cluster (keep
-    // docker.brokerForPlatformUnits=false where that is unacceptable).
+    // --- Legacy DinD broker naming (broker CREATION removed in Stage A) ---
+    // Helper for deleteDindBroker() and the startup broker sweep only.
     function dindBrokerNames(slug) {
-      // Cap the slug portion so every broker name (plus its -svc/-netpol
-      // suffixes) stays a valid DNS-1123 label (<= 63). Truncated slugs get
-      // a hash suffix so two distinct long usernames sharing the cap can
-      // never collapse into one broker / one NetworkPolicy.
       const brokerSlug = slug.length > 40
-        ? `${slug.slice(0, 33)}-${crypto.createHash('sha256').update(slug).digest('hex').slice(0, 6)}`
+        ? slug.slice(0, 33) + '-' + crypto.createHash('sha256').update(slug).digest('hex').slice(0, 6)
         : slug
       return {
-        deployment: `dsh-dind-${brokerSlug}`,
-        service: `dsh-dind-${brokerSlug}-svc`,
-        netpol: `dsh-dind-${brokerSlug}-netpol`,
-      }
-    }
-    function dindBrokerDeploymentManifest(slug) {
-      const names = dindBrokerNames(slug)
-      // NOT dsh-user-slug: that label means "I am the user's unit" to the
-      // router's discovery paths (conversation-clear target lookup, cleanup
-      // pod pinning) — a broker must never be mistaken for the unit. It
-      // carries its own dsh-dind-slug for service/policy selection instead.
-      const labels = {
-        app: '{{ .Chart.Name }}',
-        'dsh-user-managed': 'true',
-        'dsh-dind-broker': 'true',
-        'dsh-dind-slug': slug,
-      }
-      return {
-        apiVersion: 'apps/v1',
-        kind: 'Deployment',
-        metadata: { name: names.deployment, namespace, labels },
-        spec: {
-          replicas: 1,
-          strategy: { type: 'Recreate' },
-          selector: { matchLabels: { 'dsh-dind-broker': 'true', 'dsh-dind-slug': slug } },
-          template: {
-            metadata: {
-              labels,
-              annotations: {
-                'sidecar.istio.io/inject': 'false',
-                'dsh-web-helm/dind-template-version': dindBrokerVersion,
-              },
-            },
-            spec: {
-              containers: [dindContainerSpec()],
-              volumes: [
-                { name: 'docker-data', emptyDir: { sizeLimit: dockerDiskSize } },
-                ...dindCertVolumes,
-              ],
-            },
-          },
-        },
-      }
-    }
-    function dindBrokerServiceManifest(slug) {
-      const names = dindBrokerNames(slug)
-      return {
-        apiVersion: 'v1',
-        kind: 'Service',
-        metadata: {
-          name: names.service,
-          namespace,
-          labels: {
-            app: '{{ .Chart.Name }}',
-            'dsh-user-managed': 'true',
-            'dsh-dind-broker': 'true',
-            'dsh-dind-slug': slug,
-          },
-        },
-        spec: {
-          type: 'ClusterIP',
-          selector: { 'dsh-dind-broker': 'true', 'dsh-dind-slug': slug },
-          ports: [
-            { name: 'docker', protocol: 'TCP', port: 2375, targetPort: 2375 },
-          ],
-        },
-      }
-    }
-    function dindBrokerNetpolManifest(slug, unitNs) {
-      const names = dindBrokerNames(slug)
-      return {
-        apiVersion: 'networking.k8s.io/v1',
-        kind: 'NetworkPolicy',
-        metadata: {
-          name: names.netpol,
-          namespace,
-          labels: {
-            app: '{{ .Chart.Name }}',
-            'dsh-user-managed': 'true',
-            'dsh-dind-broker': 'true',
-            'dsh-dind-slug': slug,
-          },
-        },
-        spec: {
-          podSelector: { matchLabels: { 'dsh-dind-broker': 'true', 'dsh-dind-slug': slug } },
-          policyTypes: ['Ingress'],
-          ingress: [
-            {
-              // Only the owning unit's pod may dial the daemon (2375 is an
-              // UNAUTHENTICATED docker API — treat reachability as root on
-              // the broker pod).
-              from: [
-                {
-                  namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': unitNs } },
-                  podSelector: { matchLabels: { 'dsh-user-slug': slug } },
-                },
-              ],
-              ports: [{ port: 2375, protocol: 'TCP' }],
-            },
-          ],
-        },
-      }
-    }
-    async function ensureDindBroker(slug, unitNs) {
-      if (!dockerEnabled || !dockerBrokerForPlatformUnits) return
-      const names = dindBrokerNames(slug)
-      try {
-        const depManifest = dindBrokerDeploymentManifest(slug)
-        const existing = await k8sRequest('GET', `/apis/apps/v1/namespaces/${namespace}/deployments/${names.deployment}`)
-        if (existing) {
-          const version = existing.spec?.template?.metadata?.annotations?.['dsh-web-helm/dind-template-version']
-          if (version !== dindBrokerVersion) {
-            await k8sRequest('PATCH', `/apis/apps/v1/namespaces/${namespace}/deployments/${names.deployment}`, { spec: { template: depManifest.spec.template } })
-          }
-        } else {
-          try {
-            await k8sRequest('POST', `/apis/apps/v1/namespaces/${namespace}/deployments`, depManifest)
-            console.log(`[dind] broker deployed for ${slug} (unit ns ${unitNs})`)
-          } catch (error) {
-            if (error.statusCode !== 409) throw error
-          }
-        }
-        if (!(await k8sRequest('GET', `/api/v1/namespaces/${namespace}/services/${names.service}`))) {
-          try {
-            await k8sRequest('POST', `/api/v1/namespaces/${namespace}/services`, dindBrokerServiceManifest(slug))
-          } catch (error) {
-            if (error.statusCode !== 409) throw error
-          }
-        }
-        if (!(await k8sRequest('GET', `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies/${names.netpol}`))) {
-          try {
-            await k8sRequest('POST', `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`, dindBrokerNetpolManifest(slug, unitNs))
-          } catch (error) {
-            if (error.statusCode !== 409) throw error
-          }
-        }
-      } catch (error) {
-        // The broker is an ENHANCEMENT: a failure (RBAC not yet upgraded,
-        // quota, admission) must never break the unit resolve — the unit
-        // simply runs without a reachable daemon.
-        console.error(`[dind] broker ensure failed for ${slug}: ${error.message}`)
+        deployment: 'dsh-dind-' + brokerSlug,
+        service: 'dsh-dind-' + brokerSlug + '-svc',
+        netpol: 'dsh-dind-' + brokerSlug + '-netpol',
       }
     }
     async function deleteDindBroker(slug) {
@@ -615,6 +403,354 @@ data:
       }
     }
 
+    // --- Per-unit NetworkPolicies (Stage B: ingress + egress allowlist) -----
+    // INGRESS: only the release-namespace router pod (dsh-role=router) may
+    // reach the in-pod nginx on TCP 8082. ttyd/data-manager/terminal-manager
+    // (7681-7683) are loopback-only now and are not exposed by the Service.
+    // EGRESS: allowlist ONLY — allowedCidrs (DNS + live MCP/model ClusterIPs +
+    // proxy) and post-DNAT-safe egressServices namespace/port rules. Public
+    // internet is not reachable directly (allowPublicEgress false); HTTP(S)
+    // goes through the allowlisted corporate proxy. The K8s API, k8s-mcp-ops,
+    // other user pods and arbitrary cluster ranges are deliberately NOT
+    // allowed. Calico may apply egress policy post-DNAT, which is why the
+    // namespace/port rules exist in addition to the ClusterIP CIDRs.
+    function unitNetworkPolicyName(slug) {
+      const raw = 'dsh-user-np-' + slug
+      if (raw.length <= 63) return raw
+      const hash = crypto.createHash('sha256').update(slug).digest('hex').slice(0, 8)
+      return 'dsh-user-np-' + slug.slice(0, 39).replace(/-+$/, '') + '-' + hash
+    }
+    function unitNetworkPolicyManifest(slug, ns = namespace) {
+      const cidrs = (networkPolicyAllowedCidrs && networkPolicyAllowedCidrs.length)
+        ? networkPolicyAllowedCidrs
+        : ['10.96.0.10/32']
+      const egress = networkPolicyAllowPublicEgress
+        ? [{ to: [] }]
+        : [{ to: cidrs.map((cidr) => ({ ipBlock: { cidr } })) }]
+      if (!networkPolicyAllowPublicEgress && Array.isArray(networkPolicyEgressServices)) {
+        for (const svc of networkPolicyEgressServices) {
+          if (!svc || !svc.namespace || !Array.isArray(svc.ports) || svc.ports.length === 0) continue
+          const to = { namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': svc.namespace } } }
+          if (svc.podLabels) to.podSelector = { matchLabels: svc.podLabels }
+          egress.push({ to: [to], ports: svc.ports })
+        }
+      }
+      return {
+        apiVersion: 'networking.k8s.io/v1',
+        kind: 'NetworkPolicy',
+        metadata: {
+          name: unitNetworkPolicyName(slug),
+          namespace: ns,
+          labels: {
+            app: '{{ .Chart.Name }}',
+            'dsh-user-managed': 'true',
+            'dsh-user-slug': slug,
+            'dsh-role': 'unit-network-policy',
+          },
+        },
+        spec: {
+          podSelector: { matchLabels: { 'dsh-user-slug': slug } },
+          policyTypes: ['Ingress', 'Egress'],
+          ingress: [
+            {
+              from: [
+                {
+                  namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': namespace } },
+                  podSelector: { matchLabels: { 'dsh-role': 'router' } },
+                },
+              ],
+              ports: [{ protocol: 'TCP', port: 8082 }],
+            },
+          ],
+          egress,
+        },
+      }
+    }
+    async function ensureUnitNetworkPolicy(slug, ns = namespace) {
+      if (!slug) return
+      const name = unitNetworkPolicyName(slug)
+      const path = '/apis/networking.k8s.io/v1/namespaces/' + ns + '/networkpolicies/' + name
+      if (!networkPolicyEnabled) {
+        // Explicitly remove a stale policy when the operator disabled the
+        // feature (best effort, never break provisioning).
+        await deleteK8s('/apis/networking.k8s.io/v1/namespaces/' + ns + '/networkpolicies', name).catch(() => {})
+        return
+      }
+      const manifest = unitNetworkPolicyManifest(slug, ns)
+      try {
+        const existing = await k8sRequest('GET', path)
+        if (existing) {
+          await k8sRequest('PATCH', path, { metadata: { labels: manifest.metadata.labels }, spec: manifest.spec })
+        } else {
+          try {
+            await k8sRequest('POST', '/apis/networking.k8s.io/v1/namespaces/' + ns + '/networkpolicies', manifest)
+          } catch (error) {
+            if (error.statusCode !== 409) throw error
+          }
+        }
+      } catch (error) {
+        // Policy is defense in depth; a missing RBAC grant must not break unit
+        // provisioning, but it must be visible in the router log.
+        console.error('[netpol] ensure failed for ' + slug + ' in ' + ns + ': ' + error.message)
+      }
+    }
+
+    // --- Startup sweep: legacy DinD cleanup + Service trim + NP ensure ------
+    // Always runs (independent of rollout.restampOnStart). Deletes ONLY
+    // release-namespace legacy DinD broker objects: Deployments, Services and
+    // NetworkPolicies named dsh-dind-* or labelled dsh-dind-broker=true. It
+    // NEVER patches unit Deployments, annotations or templates — the separate
+    // restampAllUnits() pass (gated by rollout.restampOnStart) is the only
+    // place existing units are converged/rolled.
+    // Also trims every unit Service to the single 8082 port (PATCH, no pod
+    // restart), ensures every DSH-managed unit has its per-unit NetworkPolicy
+    // (release + project namespaces), and retires a release-namespace duplicate
+    // when a platform unit for the same slug exists (the platform unit is
+    // canonical; PVCs are never touched).
+    async function sweepLegacyDind() {
+      const brokerResources = [
+        ['/apis/networking.k8s.io/v1', 'networkpolicies'],
+        ['/api/v1', 'services'],
+        ['/apis/apps/v1', 'deployments'],
+      ]
+      for (const [api, resource] of brokerResources) {
+        let items = []
+        try {
+          const result = await k8sRequest('GET', api + '/namespaces/' + namespace + '/' + resource)
+          items = result?.items || []
+        } catch (error) {
+          console.error('[dind-cleanup] list ' + resource + ' failed: ' + error.message)
+          continue
+        }
+        for (const item of items) {
+          const name = item?.metadata?.name || ''
+          const labels = item?.metadata?.labels || {}
+          if (!name) continue
+          const isBroker = labels['dsh-dind-broker'] === 'true' || name.startsWith('dsh-dind-')
+          if (!isBroker) continue
+          // Belt-and-braces: a unit (dsh-user-*) must never be swept, even if
+          // it were mislabelled as a broker.
+          if (name.startsWith('dsh-user-')) continue
+          try {
+            await deleteK8s(api + '/namespaces/' + namespace + '/' + resource, name)
+            console.log('[dind-cleanup] deleted legacy broker ' + resource + '/' + name)
+          } catch (error) {
+            console.error('[dind-cleanup] delete ' + resource + '/' + name + ' failed: ' + error.message)
+          }
+        }
+      }
+
+      // Enumerate unit deployments cluster-wide (platform RBAC) with a
+      // release-namespace fallback. Exclude any broker-labelled deployment.
+      let deployments = []
+      try {
+        const result = await k8sRequest('GET', '/apis/apps/v1/deployments?labelSelector=' + encodeURIComponent('dsh-user-managed=true'))
+        deployments = result?.items || []
+      } catch (error) {
+        try {
+          const result = await k8sRequest('GET', '/apis/apps/v1/namespaces/' + namespace + '/deployments?labelSelector=' + encodeURIComponent('dsh-user-managed=true'))
+          deployments = result?.items || []
+        } catch (inner) {
+          console.error('[dind-cleanup] list unit deployments failed: ' + inner.message)
+        }
+      }
+      const units = []
+      for (const dep of deployments) {
+        const labels = dep?.metadata?.labels || {}
+        if (labels['dsh-dind-broker'] === 'true') continue
+        const depName = dep?.metadata?.name || ''
+        if (!depName || depName.startsWith('dsh-dind-')) continue
+        const slug = labels['dsh-user-slug']
+        if (!slug) continue
+        units.push({ dep, name: depName, slug, ns: dep.metadata?.namespace || namespace })
+      }
+
+      // Duplicate cleanup: a platform unit is canonical. When the same slug
+      // has both a platform-project unit and a classic release-namespace unit,
+      // retire the classic duplicate (Deployment/Service/NetworkPolicy/lease).
+      // PVCs are kept for manual data recovery.
+      const bySlug = new Map()
+      for (const u of units) {
+        if (!bySlug.has(u.slug)) bySlug.set(u.slug, [])
+        bySlug.get(u.slug).push(u)
+      }
+      const retired = new Set()
+      for (const [slug, list] of bySlug) {
+        if (list.length < 2) continue
+        const classic = list.filter((u) => u.ns === namespace)
+        const platformUnits = list.filter((u) => u.ns !== namespace)
+        if (classic.length === 0 || platformUnits.length === 0) continue
+        for (const u of classic) {
+          const names = namesForSlug(slug)
+          console.log('[unit-dedup] ' + slug + ': platform unit exists in ' + platformUnits.map((p) => p.ns).join(',') + '; retiring duplicate release-namespace unit ' + u.name + ' (PVCs kept)')
+          try {
+            await deleteK8s('/apis/apps/v1/namespaces/' + namespace + '/deployments', u.name)
+            await deleteK8s('/api/v1/namespaces/' + namespace + '/services', names.service)
+            await deleteK8s('/apis/networking.k8s.io/v1/namespaces/' + namespace + '/networkpolicies', unitNetworkPolicyName(slug))
+            await deleteK8s('/apis/coordination.k8s.io/v1/namespaces/' + namespace + '/leases', 'dsh-user-' + slug)
+            retired.add(u.ns + '/' + u.name)
+          } catch (error) {
+            console.error('[unit-dedup] ' + slug + ': cleanup failed: ' + error.message)
+          }
+        }
+      }
+
+      // Trim each remaining unit's Service to the single 8082 port (PATCH;
+      // existing pods are NOT restarted) and ensure its ingress-only
+      // NetworkPolicy in the unit's own namespace (release or project-user-*).
+      // Runs in the startup sweep so existing units converge even if no user
+      // request reaches resolveUserEnvironment after the router rolls.
+      for (const u of units) {
+        if (retired.has(u.ns + '/' + u.name)) continue
+        const names = namesForSlug(u.slug)
+        try {
+          await ensureService(names.service, u.slug, u.ns)
+        } catch (error) {
+          console.error('[service-trim] ensure failed for ' + u.ns + '/' + names.service + ': ' + error.message)
+        }
+        await ensureUnitNetworkPolicy(u.slug, u.ns)
+      }
+    }
+
+    // --- Stage B startup re-stamp sweep --------------------------------------
+    // Reconstructs each existing unit's platform context from its own pod
+    // template (identity env + platform-mounts annotation) so a re-stamp
+    // preserves the platform unix identity and platform volume mounts without
+    // needing a registry lookup or a user login.
+    function platformFromExistingDeployment(dep) {
+      if (!dep) return undefined
+      const depNs = dep.metadata?.namespace || namespace
+      const annotations = dep.spec?.template?.metadata?.annotations || {}
+      const mounts = annotations['dsh-web-helm/platform-mounts'] || 'off'
+      // The platform-mounts annotation is authoritative: 'off' = classic unit
+      // (even in a release-namespace fallback), 'pending'/'mounted' = platform
+      // unit whose identity/volume state must be preserved.
+      if (mounts === 'off') return undefined
+      const containers = dep.spec?.template?.spec?.containers || []
+      const web = containers.find((c) => c.name === 'dsh-web') || containers[0] || {}
+      const env = web.env || []
+      const envValue = (name) => {
+        const entry = env.find((e) => e.name === name)
+        return entry && entry.value !== undefined ? entry.value : undefined
+      }
+      const uid = envValue('USER_INFO_UID')
+      if (uid === undefined || uid === '' || uid === '0') return { volumesMounted: mounts === 'mounted' }
+      return {
+        volumesMounted: mounts === 'mounted',
+        identity: {
+          uid: Number(uid),
+          gid: Number(envValue('USER_INFO_GID') || '1000'),
+          user: envValue('USER_INFO_USERNAME') || '',
+          group: envValue('USER_INFO_GROUP') || '',
+          homedir: envValue('USER_INFO_HOMEDIR') || '/var/dsh/home',
+        },
+      }
+    }
+
+    // True when a unit Deployment still carries any pre-0.4.80 Docker artifact
+    // (docker-dind container, DOCKER_HOST env, docker-data volume, or the
+    // dsh-web-helm/docker annotation). Such a unit must be re-stamped even if
+    // its template version somehow already matches.
+    function deploymentHasDockerArtifacts(dep) {
+      const tpl = dep?.spec?.template || {}
+      const annotations = tpl.metadata?.annotations || {}
+      const spec = tpl.spec || {}
+      return ('dsh-web-helm/docker' in annotations)
+        || (spec.containers || []).some((c) => c.name === 'docker-dind' || (c.env || []).some((e) => e.name === 'DOCKER_HOST'))
+        || (spec.volumes || []).some((v) => v.name === 'docker-data')
+    }
+
+    // Converge EVERY dsh-user-managed Deployment (release + platform
+    // namespaces) to the current template/version, so all units roll on a
+    // chart upgrade without waiting for a user login. Idempotent: units
+    // already on userTemplateVersion get an ensure/no-op; per-unit failures
+    // are logged and skipped and never crash the router.
+    // Gated by values rollout.restampOnStart (default true); when false the
+    // router only runs sweepLegacyDind() (brokers + Service trim + NP ensure).
+    async function restampAllUnits() {
+      if (!restampOnStart) {
+        console.log('[restamp] skipped: rollout.restampOnStart=false (broker sweep + NP/Service convergence still applied; existing unit Deployments not patched)')
+        return
+      }
+      let deployments = []
+      try {
+        const result = await k8sRequest('GET', '/apis/apps/v1/deployments?labelSelector=' + encodeURIComponent('dsh-user-managed=true'))
+        deployments = result?.items || []
+      } catch (error) {
+        try {
+          const result = await k8sRequest('GET', '/apis/apps/v1/namespaces/' + namespace + '/deployments?labelSelector=' + encodeURIComponent('dsh-user-managed=true'))
+          deployments = result?.items || []
+        } catch (inner) {
+          console.error('[restamp] list unit deployments failed: ' + inner.message)
+          return
+        }
+      }
+      const units = []
+      for (const dep of deployments) {
+        const labels = dep?.metadata?.labels || {}
+        if (labels['dsh-dind-broker'] === 'true') continue
+        const name = dep?.metadata?.name || ''
+        if (!name || name.startsWith('dsh-dind-')) continue
+        const slug = labels['dsh-user-slug']
+        if (!slug) continue
+        units.push({ dep, name, slug, ns: dep.metadata?.namespace || namespace })
+      }
+      // Safety: never re-stamp a release-namespace duplicate that the startup
+      // sweep is retiring in favour of a platform unit for the same slug.
+      const platformNsBySlug = new Map()
+      for (const u of units) {
+        if (u.ns === namespace) continue
+        platformNsBySlug.set(u.slug, (platformNsBySlug.get(u.slug) || []).concat(u.ns))
+      }
+      let rolled = 0
+      let current = 0
+      let failed = 0
+      for (const u of units) {
+        if (u.ns === namespace && platformNsBySlug.has(u.slug)) {
+          console.log('[restamp] ' + u.slug + ': skipping release-namespace duplicate ' + u.name + ' (platform unit exists)')
+          continue
+        }
+        try {
+          const names = namesForSlug(u.slug, u.ns)
+          const workspaceClaim = claimForDeploymentVolume(u.dep, 'personal-workspace') || names.workspaceClaim
+          const stateClaim = claimForDeploymentVolume(u.dep, 'state') || names.stateClaim
+          const platform = platformFromExistingDeployment(u.dep)
+          const ownerRefs = u.dep.metadata?.ownerReferences || null
+          const oldVersion = u.dep.spec?.template?.metadata?.annotations?.['dsh-web-helm/user-template-version'] || 'unknown'
+          await ensureService(names.service, u.slug, u.ns, ownerRefs)
+          await ensureUnitNetworkPolicy(u.slug, u.ns)
+          // Stage B fix (0.4.84): the shared cross-namespace claim is mounted by
+          // every unit; restamp-only units (users who have not re-logged in)
+          // previously never got it created, leaving their pods Pending with
+          // 'persistentvolumeclaim dsh-web-helm-shared-xns-pvc not found'.
+          // Ensure it exists (idempotent; pre-bound clone via the anchor) before
+          // converging the Deployment. Workspace/state claims already exist for
+          // every existing unit; this is the one infrastructure claim.
+          await ensurePersistentVolumeClaim(unitSharedClaim, sharedWorkspaceSize, u.ns)
+          const manifest = await userDeploymentManifest({
+            name: u.name,
+            workspaceClaim,
+            stateClaim,
+            slug: u.slug,
+            unitNs: u.ns,
+            ownerRefs,
+            platform,
+          })
+          await upsertUserDeployment(u.name, manifest)
+          if (oldVersion === userTemplateVersion && !deploymentHasDockerArtifacts(u.dep)) {
+            current += 1
+          } else {
+            rolled += 1
+            console.log('[restamp] ' + u.ns + '/' + u.name + ': ' + oldVersion + ' -> ' + userTemplateVersion)
+          }
+        } catch (error) {
+          failed += 1
+          console.error('[restamp] ' + u.ns + '/' + u.name + ' failed: ' + error.message)
+        }
+      }
+      console.log('[restamp] done: ' + rolled + ' rolled, ' + current + ' already current, ' + failed + ' failed (of ' + units.length + ')')
+    }
+
     const ttydVersion = '1.7.7'
 
     // Data Manager upload guard (values.yaml dataManager.maxUploadMb). Keep
@@ -622,6 +758,13 @@ data:
     // nginx rejects first and the SPA gets an HTML 413 instead of a JSON
     // error from the Data Manager.
     const dataManagerMaxUploadMb = parseInt('{{ .Values.dataManager.maxUploadMb | default 2048 }}', 10) || 2048
+    // Self-service personal-workspace expansion cap (GiB) — values.yaml
+    // storage.maxWorkspaceGi. The router enforces it on POST
+    // /data-manager/api/storage/expand and stamps the same number into the
+    // unit's Data Manager (DATA_MANAGER_MAX_WORKSPACE_GI) so the UI hint and
+    // the server-side limit agree. Default 50 when the value is absent.
+    const maxWorkspaceGiRaw = parseInt('{{ .Values.storage.maxWorkspaceGi | default 50 }}', 10)
+    const maxWorkspaceGi = Number.isFinite(maxWorkspaceGiRaw) && maxWorkspaceGiRaw > 0 ? maxWorkspaceGiRaw : 50
     const userPullSecret = process.env.USER_IMAGE_PULL_SECRET || ''
     const usernameHeader = 'x-auth-request-preferred-username'
     const fallbackUserHeader = 'x-auth-request-user'
@@ -1298,9 +1441,12 @@ data:
       // mounts legacy-named claims that a name-derived lookup would miss
       // (leaking VAST quotas).
       let target = null
+        // Prefer the platform (project-user-*) unit when a duplicate pair
+        // exists: the classic release-namespace copy is the accidental one.
+        const targetOrder = [...targetNamespaces].sort((a, b) => (a === namespace ? 1 : 0) - (b === namespace ? 1 : 0))
         for (const candidate of candidates) {
           const candidateNames = namesForSlug(candidate)
-          for (const ns of targetNamespaces) {
+          for (const ns of targetOrder) {
             const dep = deployments.find((d) => d.metadata?.name === candidateNames.deployment && (d.metadata?.namespace || namespace) === ns)
             if (!dep) continue
             const volumeClaims = new Map(
@@ -1339,6 +1485,11 @@ data:
         const candidateNames = namesForSlug(candidate)
         await deleteK8s(`/apis/networking.istio.io/v1/namespaces/${namespace}/virtualservices`, candidateNames.virtualService)
         await deleteK8s(`/apis/coordination.k8s.io/v1/namespaces/${namespace}/leases`, `dsh-user-${candidate}`)
+        // Per-unit NetworkPolicies are not owner-referenced across namespaces;
+        // delete them explicitly alongside the VS/lease.
+        for (const ns of targetNamespaces) {
+          await deleteK8s('/apis/networking.k8s.io/v1/namespaces/' + ns + '/networkpolicies', unitNetworkPolicyName(candidate))
+        }
         // The per-user DinD broker lives in the release namespace (not
         // owner-anchored — cross-namespace ownerReferences are invalid) and
         // is therefore deleted explicitly alongside the VS/lease.
@@ -1834,8 +1985,15 @@ data:
     }
 
     function servicePortsMatch(existingPorts, desiredPorts) {
-      const byName = new Map((existingPorts || []).map((port) => [port.name, port]))
-      return desiredPorts.every((desired) => {
+      const existingList = existingPorts || []
+      const desiredList = desiredPorts || []
+      // EXACT-LENGTH convergence: a Service with extra legacy ports (http /
+      // ttyd / data-manager / term-mgr) must be PATCHed down to the single
+      // 8082 port, not treated as a match just because the desired port is
+      // present (that bug would leave 7681-7683 exposed forever).
+      if (existingList.length !== desiredList.length) return false
+      const byName = new Map(existingList.map((port) => [port.name, port]))
+      return desiredList.every((desired) => {
         const existing = byName.get(desired.name)
         return existing
           && existing.protocol === desired.protocol
@@ -1846,7 +2004,7 @@ data:
 
     function userServiceManifest(name, slug, ns = namespace, ownerRefs = null) {
       // 8082 = the in-pod nginx entry point (dsh web itself is loopback-only).
-      const spec = serviceSpec(8082)
+      const spec = serviceSpec()
       spec.selector = {
         'dsh-user-slug': slug,
       }
@@ -1867,18 +2025,19 @@ data:
       }
     }
 
-    function serviceSpec(appPort) {
+    function serviceSpec() {
+      // Stage A: expose ONLY the in-pod nginx auth gate (8082). ttyd (7681),
+      // data manager (7682) and terminal manager (7683) are no longer exposed
+      // by the Service (and are blocked by the per-unit NetworkPolicy); they
+      // remain reachable only via nginx's loopback proxy inside the pod. The
+      // router's targetForUserPath/targetForPassthrough already target 8082.
       return {
         type: 'ClusterIP',
         selector: {
           'dsh-user-slug': 'PLACEHOLDER',
         },
         ports: [
-          { name: 'http', protocol: 'TCP', port: 8080, targetPort: appPort },
           { name: 'http-preview', protocol: 'TCP', port: 8082, targetPort: 8082 },
-          { name: 'ttyd', protocol: 'TCP', port: 7681, targetPort: 7681 },
-          { name: 'data-manager', protocol: 'TCP', port: 7682, targetPort: 7682 },
-          { name: 'term-mgr', protocol: 'TCP', port: 7683, targetPort: 7683 },
         ],
       }
     }
@@ -1931,38 +2090,26 @@ data:
         ...matchLabels,
         ...(platformVolumesMounted ? { 'dsh-platform-unit': 'true' } : {}),
       }
-      // Identity env (Option B): the project's unix attributes from the
-      // platform project-info ConfigMap. Consumed by the init container
-      // (volume chown + installs under the identity) and by the startup
-      // (setpriv drop for the whole service stack). Absent for classic
-      // units — everything then behaves exactly as before.
-      const platformIdentityEnv = platform && platform.identity ? [
-        { name: 'USER_INFO_UID', value: String(platform.identity.uid) },
-        { name: 'USER_INFO_GID', value: String(platform.identity.gid) },
-        { name: 'USER_INFO_USERNAME', value: platform.identity.user || '' },
-        { name: 'USER_INFO_GROUP', value: platform.identity.group || '' },
-        { name: 'USER_INFO_HOMEDIR', value: platform.identity.homedir || '/var/dsh/home' },
-      ] : []
+      // Runtime identity for the unit. Every unit is non-root: dsh-web and the
+      // auth sidecar run as this UID/GID, nginx runs as 1000:1000, and the
+      // root init container uses the same numeric identity for chown and drops
+      // to the runtime UID for all user-owned file work. Platform units keep
+      // the project's unix identity (project-info ConfigMap); classic units get
+      // a fixed 1000:1000. This is deliberately independent of session type.
+      const runtimeUid = platform && platform.identity ? Number(platform.identity.uid) : 1000
+      const runtimeGid = platform && platform.identity ? Number(platform.identity.gid) : 1000
+      // One identity-env shape for ALL units so init/startup follow one code
+      // path and a classic unit is never root. USER_INFO_* also drives the
+      // shell identity/PS1 fallback inside the unit.
+      const platformIdentityEnv = [
+        { name: 'USER_INFO_UID', value: String(runtimeUid) },
+        { name: 'USER_INFO_GID', value: String(runtimeGid) },
+        { name: 'USER_INFO_USERNAME', value: platform && platform.identity ? (platform.identity.user || '') : slug },
+        { name: 'USER_INFO_GROUP', value: platform && platform.identity ? (platform.identity.group || '') : slug },
+        { name: 'USER_INFO_HOMEDIR', value: platform && platform.identity ? (platform.identity.homedir || '/var/dsh/home') : '/var/dsh/home' },
+      ]
       // Data Manager platform roots: mounted → show; pending/off → hide.
       const platformRootsMode = platform ? (platformVolumesMounted ? 'mounted' : 'pending') : 'off'
-      // DinD placement for THIS unit (see the dockerEnabled note at the top
-      // of the file). SECURITY (2026-10-03 decision): docker is an
-      // SSO-identity capability — the classic login is a SINGLE SHARED
-      // credential (values auth block) and daemon access is node-root-
-      // equivalent (privileged container + unauthenticated API), so units
-      // resolved by a local session NEVER get a daemon:
-      //   - SSO + platform namespace: per-user BROKER pod in the release
-      //     namespace (docker.brokerForPlatformUnits), or the in-pod
-      //     sidecar with the Kyverno PolicyException (onPlatformUnits).
-      //   - SSO + release-namespace fallback unit: in-pod sidecar (loopback,
-      //     reachable solely through the authenticated session).
-      //   - local (shared-credential) session: no daemon anywhere.
-      const unitIsSso = !!platform || !!ssoUnit
-      const dockerSidecarHere = dockerEnabled && unitIsSso && (manifestNs === namespace || dockerOnPlatformUnits)
-      const dockerBrokerHere = dockerEnabled && !dockerSidecarHere && manifestNs !== namespace && dockerBrokerForPlatformUnits
-      const dockerHostForUnit = dockerSidecarHere
-        ? 'tcp://127.0.0.1:2375'
-        : (dockerBrokerHere ? `tcp://${dindBrokerNames(slug).service}.${namespace}.svc.cluster.local:2375` : null)
       // Platform PVC volumes — mounted BY REFERENCE (claimName) into the
       // unit's namespace. Never labeled, never owner-referenced, never
       // deleted by DSH: they belong to the platform (EzProject).
@@ -1974,9 +2121,38 @@ data:
         { name: 'platform-shared', mountPath: platformSharedMount },
         { name: 'platform-user', mountPath: platformUserMount },
       ] : []
+      // --- Service launcher (written to the state PVC as the runtime UID) ----
+      // It runs entirely as the non-root runtime UID (the pod's runAsUser): no
+      // apt, no useradd/groupadd, no setpriv, no root symlink writes. The
+      // image is required to be the baked user image (toolchain + dsh + ttyd
+      // present); any missing tool is a loud startup failure rather than a
+      // root install at boot. ttyd binds 127.0.0.1 only (nginx is the entry).
+      const startupScript = [
+        '#!/bin/bash',
+        'set -e',
+        'export PATH="/var/dsh/bin:/var/dsh/data/npm/bin:/opt/dsh/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
+        'missing=0',
+        'for cmd in bash node python3 ttyd curl git script tmux; do',
+        '  command -v "$cmd" >/dev/null 2>&1 || { echo "[startup] required command missing: $cmd" >&2; missing=1; }',
+        'done',
+        '[ -x /var/dsh/bin/ttyd ] || { echo "[startup] required binary missing: /var/dsh/bin/ttyd" >&2; missing=1; }',
+        'command -v dsh >/dev/null 2>&1 || { echo "[startup] required command missing: dsh" >&2; missing=1; }',
+        '[ "$missing" = "0" ] || { echo "[startup] refusing to start with a missing toolchain (baked user image required)" >&2; exit 1; }',
+        'start_services() {',
+        '  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)',
+        '  if [ "$TERMINAL_MODE" = "native" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi',
+        '  # Loopback only: ttyd binds 127.0.0.1; in-pod nginx (8082) is the only entry point.',
+        '  /var/dsh/bin/ttyd -p 7681 -i 127.0.0.1 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed="AI Agent Harness Terminal" -t fontSize=14 -t fontFamily="menlo,consolas,dejavu sans mono,monospace" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &',
+        '  node /opt/preview/port_watcher.mjs &',
+        '  node /opt/preview/data_manager.mjs &',
+        '  node /opt/preview/terminal_manager.js &',
+        '  exec node /opt/preview/dsh_supervisor.mjs',
+        '}',
+        'start_services',
+      ].join('\n')
       const initCommandParts = [
-        'mkdir -p /workspace/personal /workspace/shared /var/dsh/home/.dsh/skills /var/dsh/data /var/dsh/state /var/dsh/cache /var/dsh/bin',
-        'if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*; fi',
+        'if [ "$(id -u)" = "0" ]; then chmod 1777 /workspace /tmp /init/nginx-cache /init/nginx-logs /init/nginx-tmp || true; fi',
+        'for cmd in git curl base64 setpriv bash; do command -v "$cmd" >/dev/null 2>&1 || { echo "[init] required tool missing: $cmd (baked user image required)" >&2; exit 1; }; done',
         // --- Platform identity (Option B): when USER_INFO_* is stamped (SSO
         // unit inside the project namespace), all VOLUME content work runs as
         // the project unix identity so file ownership matches the platform.
@@ -1991,7 +2167,8 @@ data:
         // NOT root, chown/setpriv cannot work, and the platform has already
         // applied the identity — so RUN_AS_USER degrades to "" and every step
         // runs directly as the (already correct) forced identity.
-        'RUN_AS_USER=""; if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ] && [ "$(id -u)" = "0" ]; then export HOME=/var/dsh/home; RUN_AS_USER="setpriv --clear-groups --reuid=$USER_INFO_UID --regid=$USER_INFO_GID"; for d in /var/dsh /workspace/personal{{ if not .Values.sharedWorkspace.crossNamespace }} /workspace/shared{{ end }}; do if [ "$(stat -c %u "$d" 2>/dev/null)" != "$USER_INFO_UID" ]; then chown -R "$USER_INFO_UID:$USER_INFO_GID" "$d" || true; fi; done; {{ if .Values.sharedWorkspace.crossNamespace }}if [ -n "$PREVIEW_USER_SLUG" ]; then mkdir -p "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; chown "$USER_INFO_UID:$USER_INFO_GID" "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; fi; {{ end }}fi',
+        'export HOME=/var/dsh/home; RUN_AS_USER=""; if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ] && [ "$(id -u)" = "0" ]; then RUN_AS_USER="setpriv --clear-groups --reuid=$USER_INFO_UID --regid=$USER_INFO_GID"; for d in /var/dsh /workspace/personal{{ if not .Values.sharedWorkspace.crossNamespace }} /workspace/shared{{ end }}; do if [ "$(stat -c %u "$d" 2>/dev/null)" != "$USER_INFO_UID" ]; then chown -R "$USER_INFO_UID:$USER_INFO_GID" "$d" || true; fi; done; chown -R "$USER_INFO_UID:$USER_INFO_GID" /var/dsh/bin 2>/dev/null || true;{{ if .Values.sharedWorkspace.crossNamespace }} if [ -n "$PREVIEW_USER_SLUG" ]; then mkdir -p "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; chown "$USER_INFO_UID:$USER_INFO_GID" "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; fi;{{ end }} fi',
+        '$RUN_AS_USER mkdir -p /workspace/personal /workspace/shared /var/dsh/home/.dsh/skills /var/dsh/data /var/dsh/state /var/dsh/cache /var/dsh/bin',
         '$RUN_AS_USER ln -sfn /workspace /var/dsh/home/workspace',
         // Per-user folder in the shared workspace: every real unit creates
         // /workspace/shared/<slug> — named after the login username (SSO or
@@ -2091,7 +2268,7 @@ data:
         // tmux pane couldn't exec → every terminal [exited]). Root performs
         // the chmod and hands the files to the project identity instead.
         'chmod 0755 /var/dsh/bin/dsh-login-shell',
-        'if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ]; then chown -f "$USER_INFO_UID:$USER_INFO_GID" /var/dsh/home/.bashrc /var/dsh/home/.bash_profile /var/dsh/home/.profile /var/dsh/bin/dsh-bashrc /var/dsh/bin/dsh-login-shell /var/dsh/bin/create-server.sh || true; fi',
+        'if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ]; then chown -f "$USER_INFO_UID:$USER_INFO_GID" /var/dsh/home/.bashrc /var/dsh/home/.bash_profile /var/dsh/home/.profile /var/dsh/bin/dsh-bashrc /var/dsh/bin/dsh-identity.sh /var/dsh/bin/dsh-login-shell /var/dsh/bin/dsh-startup.sh /var/dsh/bin/create-server.sh || true; fi',
 {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
         '$RUN_AS_USER sh -c \'for f in /var/dsh/home/.bashrc /var/dsh/home/.profile /var/dsh/bin/dsh-bashrc; do grep -qs NODE_EXTRA_CA_CERTS "$f" || echo "export NODE_EXTRA_CA_CERTS=/tmp/certs/ca-certificates.crt" >> "$f"; done\'',
 {{- end }}
@@ -2099,7 +2276,6 @@ data:
         // present; only download when neither the state PVC nor the image
         // ships one. Keeps the old install-on-boot behavior as the fallback.
         '$RUN_AS_USER sh -c \'if [ ! -f /var/dsh/bin/uv ] && [ ! -f /opt/dsh/bin/uv ]; then curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/var/dsh/bin sh; fi\' || true',
-        '$RUN_AS_USER sh -c \'ln -sf /var/dsh/bin/uv /usr/local/bin/uv 2>/dev/null || true; ln -sf /var/dsh/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\' || true',
         // The dsh npm install runs under the project identity when stamped:
         // version bumps then never re-create root-owned files on the state
         // volume (which would be unwritable for the unit process).
@@ -2110,14 +2286,14 @@ data:
         // Version mismatch or a vanilla image falls back to the original
         // install-into-the-state-PVC behavior. PATH keeps working because
         // the .bashrc entry /var/dsh/data/npm/bin resolves through the alias.
-        '$RUN_AS_USER sh -c \'if [ -f /opt/dsh/npm/.dsh-version ] && [ "$(cat /opt/dsh/npm/.dsh-version 2>/dev/null)" = "${DSH_VERSION}" ]; then if [ -d /var/dsh/data/npm ] && [ ! -L /var/dsh/data/npm ]; then PREV="$(cat /var/dsh/.dsh-version 2>/dev/null || echo unknown)"; DEST="/var/dsh/data/npm.pre-$PREV"; if [ -e "$DEST" ]; then DEST="$DEST.$(date +%s)"; fi; mv /var/dsh/data/npm "$DEST" 2>/dev/null || true; fi; if [ ! -e /var/dsh/data/npm ]; then ln -sfn /opt/dsh/npm /var/dsh/data/npm 2>/dev/null || true; fi; ln -sf /opt/dsh/npm/bin/dsh /usr/local/bin/dsh 2>/dev/null || true; elif [ ! -f /var/dsh/data/npm/bin/dsh ] || [ "$(cat /var/dsh/.dsh-version 2>/dev/null)" != "${DSH_VERSION}" ]; then if [ -L /var/dsh/data/npm ] && [ ! -e /var/dsh/data/npm ]; then rm -f /var/dsh/data/npm; fi; HOME=/var/dsh/home npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" --prefix /var/dsh/data/npm && echo "${DSH_VERSION}" > /var/dsh/.dsh-version && (ln -sf /var/dsh/data/npm/bin/dsh /usr/local/bin/dsh 2>/dev/null || true); fi\'',
+        '$RUN_AS_USER sh -c \'if [ -f /opt/dsh/npm/.dsh-version ] && [ "$(cat /opt/dsh/npm/.dsh-version 2>/dev/null)" = "${DSH_VERSION}" ]; then if [ -d /var/dsh/data/npm ] && [ ! -L /var/dsh/data/npm ]; then PREV="$(cat /var/dsh/.dsh-version 2>/dev/null || echo unknown)"; DEST="/var/dsh/data/npm.pre-$PREV"; if [ -e "$DEST" ]; then DEST="$DEST.$(date +%s)"; fi; mv /var/dsh/data/npm "$DEST" 2>/dev/null || true; fi; if [ ! -e /var/dsh/data/npm ]; then ln -sfn /opt/dsh/npm /var/dsh/data/npm 2>/dev/null || true; fi; elif [ ! -f /var/dsh/data/npm/bin/dsh ] || [ "$(cat /var/dsh/.dsh-version 2>/dev/null)" != "${DSH_VERSION}" ]; then if [ -L /var/dsh/data/npm ] && [ ! -e /var/dsh/data/npm ]; then rm -f /var/dsh/data/npm; fi; HOME=/var/dsh/home npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" --prefix /var/dsh/data/npm && echo "${DSH_VERSION}" > /var/dsh/.dsh-version; fi\'',
         '$RUN_AS_USER sh -c \'if [ ! -x /var/dsh/bin/ttyd ] && [ ! -x /opt/dsh/bin/ttyd ]; then arch="$(uname -m)"; case "$arch" in x86_64|amd64) ttyd_asset=ttyd.x86_64 ;; aarch64|arm64) ttyd_asset=ttyd.aarch64 ;; armv7l|armhf) ttyd_asset=ttyd.armhf ;; arm*) ttyd_asset=ttyd.arm ;; *) echo "unsupported architecture for ttyd: $arch" >&2; exit 1 ;; esac; curl -fsSL --retry 3 -o /var/dsh/bin/ttyd "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/${ttyd_asset}" && chmod 0755 /var/dsh/bin/ttyd; fi\'',
         // pnpm: dsh-plugin-manager shells out to the bare `pnpm` command (see
         // the Dockerfile). The baked image ships one under /opt/dsh/npm; a
         // vanilla node image must still end up with one, so install it into the
         // state PVC prefix when no pnpm exists anywhere. No-op on the baked
         // image, and the version mirrors provisioning.pnpmVersion.
-        '$RUN_AS_USER sh -c \'if [ ! -x /opt/dsh/npm/bin/pnpm ] && [ ! -x /var/dsh/data/npm/bin/pnpm ] && [ ! -x /var/dsh/bin/pnpm ]; then HOME=/var/dsh/home npm install -g "pnpm@{{ .Values.provisioning.pnpmVersion }}" --prefix /var/dsh/data/npm 2>/dev/null || true; ln -sf /var/dsh/data/npm/bin/pnpm /usr/local/bin/pnpm 2>/dev/null || true; fi\'',
+        '$RUN_AS_USER sh -c \'if [ ! -x /opt/dsh/npm/bin/pnpm ] && [ ! -x /var/dsh/data/npm/bin/pnpm ] && [ ! -x /var/dsh/bin/pnpm ]; then HOME=/var/dsh/home npm install -g "pnpm@{{ .Values.provisioning.pnpmVersion }}" --prefix /var/dsh/data/npm 2>/dev/null || true; fi\'',
         // Compat symlinks on the state PVC: dsh-startup.sh execs
         // /var/dsh/bin/ttyd directly (and PATH carries /var/dsh/bin), so
         // alias any baked binary into /var/dsh/bin when the PVC copy is
@@ -2137,8 +2313,7 @@ data:
         // volumes AND on the platform volumes — runs as the platform unix
         // identity, byte-identical to a Kubeflow notebook. Without identity
         // (classic local units) it runs as root, exactly as before.
-        "printf '#!/bin/bash\nset -e\nexport DEBIAN_FRONTEND=noninteractive\nexport PATH=\"/var/dsh/bin:/var/dsh/data/npm/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH\"\nmissing=0\nfor cmd in bash curl git script tmux; do\n  command -v \"$cmd\" >/dev/null 2>&1 || missing=1\ndone\nif [ \"$missing\" = \"1\" ]; then\n  apt-get update -qq || true\n  apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || {\n    echo \"WARNING: toolchain apt install failed; retrying once in 15s\" >&2\n    sleep 15\n    apt-get update -qq || true\n    apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || echo \"WARNING: continuing with degraded toolchain; full install retries on next restart\" >&2\n  }\n  rm -rf /var/lib/apt/lists/* || true\nfi\nrm -f /usr/lib/python*/EXTERNALLY-MANAGED\nln -sf /usr/bin/vi /usr/local/bin/vim 2>/dev/null || true\nln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true\nln -sf /usr/bin/python3 /usr/local/bin/python 2>/dev/null || true\nln -sf /usr/bin/pip3 /usr/local/bin/pip 2>/dev/null || true\nif ! command -v xdg-open >/dev/null 2>&1; then\n  printf \"#!/bin/sh\\nexit 0\\n\" > /usr/local/bin/xdg-open\n  chmod 0755 /usr/local/bin/xdg-open\nfi\nln -sf /var/dsh/bin/uv /usr/local/bin/uv 2>/dev/null || true\nln -sf /var/dsh/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\nif [ ! -x /opt/dsh/npm/bin/dsh ]; then ln -sf /var/dsh/data/npm/bin/dsh /usr/local/bin/dsh 2>/dev/null || true; fi\nstart_services() {\n  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)\n  if [ \"$TERMINAL_MODE\" = \"native\" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi\n  /var/dsh/bin/ttyd -p 7681 -i 0.0.0.0 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed=\"AI Agent Harness Terminal\" -t fontSize=14 -t fontFamily=\"menlo,consolas,dejavu sans mono,monospace\" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &\n  node /opt/preview/port_watcher.mjs &\n  node /opt/preview/data_manager.mjs &\n  node /opt/preview/terminal_manager.js &\n  exec node /opt/preview/dsh_supervisor.mjs\n}\nif [ -n \"$USER_INFO_UID\" ] && [ \"$USER_INFO_UID\" != \"0\" ] && command -v setpriv >/dev/null 2>&1; then\n  # Admission-forced identity (tr211): already the tenant uid — setpriv is a\n  # no-op requirement and groupadd/useradd cannot run as non-root.\n  if [ \"$(id -u)\" = \"$USER_INFO_UID\" ]; then\n    start_services\n    exit 0\n  fi\n  getent group \"$USER_INFO_GID\" >/dev/null 2>&1 || groupadd -g \"$USER_INFO_GID\" \"${USER_INFO_GROUP:-dshuser}\" || true\n  getent passwd \"$USER_INFO_UID\" >/dev/null 2>&1 || useradd -M -u \"$USER_INFO_UID\" -g \"$USER_INFO_GID\" -d \"${USER_INFO_HOMEDIR:-/var/dsh/home}\" -s /bin/bash \"${USER_INFO_USERNAME:-dshuser}\" || true\n  export -f start_services\n  exec setpriv --init-groups --reuid=\"$USER_INFO_UID\" --regid=\"$USER_INFO_GID\" /bin/bash -c \"start_services\"\nfi\nstart_services\n' > /var/dsh/bin/dsh-startup.sh",
-        "chmod 0755 /var/dsh/bin/dsh-startup.sh",
+        `$RUN_AS_USER sh -c 'rm -f /var/dsh/bin/dsh-startup.sh 2>/dev/null || true; echo ${Buffer.from(startupScript, 'utf8').toString('base64')} | base64 -d > /var/dsh/bin/dsh-startup.sh && chmod 0755 /var/dsh/bin/dsh-startup.sh'`,
       ]
       const initCommand = initCommandParts.join(' && ')
 
@@ -2172,10 +2347,6 @@ data:
               annotations: {
                 'sidecar.istio.io/inject': 'false',
                 'dsh-web-helm/user-template-version': userTemplateVersion,
-                // Docker placement state (DOCKER_HOST value or 'none'):
-                // flips of docker.enabled / brokerForPlatformUnits /
-                // onPlatformUnits converge here without a marker bump.
-                'dsh-web-helm/docker': dockerHostForUnit || 'none',
                 // Convergence key for the platform mounts: when the
                 // platform state changes (pending -> mounted), the router
                 // re-stamps the unit so the pod restarts with the volumes.
@@ -2190,9 +2361,16 @@ data:
               },
             },
             spec: {
+              // Hardened unit pod: never project a Kubernetes ServiceAccount
+              // token into an agent pod (the agent needs no K8s API identity;
+              // the router talks to the API on the unit's behalf). RuntimeDefault
+              // seccomp applies to every container in the pod.
+              serviceAccountName: 'default',
+              automountServiceAccountToken: false,
               securityContext: {
                 fsGroup: 1000,
                 fsGroupChangePolicy: 'OnRootMismatch',
+                seccompProfile: { type: 'RuntimeDefault' },
               },
               // Optional pull secret for private registries (e.g. a private
               // ghcr.io package): images.pullSecret -> USER_IMAGE_PULL_SECRET.
@@ -2207,6 +2385,18 @@ data:
                   // A quota that pins limits.cpu/memory requires them on init
                   // containers too — omitting them rejects the whole pod.
                   resources: unitResources.caBundle,
+                  // Non-root, no capabilities, RO rootfs: it only reads the
+                  // image/base CA bundle and writes /work (emptyDir, fsGroup
+                  // 1000) plus the read-only ezaf-root-ca ConfigMap.
+                  securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: 1000,
+                    runAsGroup: 1000,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   volumeMounts: [
                     {{- range .Values.certificatesPolicy.initVolumeMounts }}
                     { name: '{{ .name }}', mountPath: '{{ .mountPath }}'{{ if .subPath }}, subPath: '{{ .subPath }}'{{ end }}{{ if hasKey . "readOnly" }}, readOnly: {{ .readOnly }}{{ end }} },
@@ -2222,13 +2412,32 @@ data:
                   // round-trip on every pod start; image changes roll pods
                   // via the userTemplateVersion convergence instead.
                   imagePullPolicy: 'IfNotPresent',
+                  // Deliberately /bin/sh -lc: the init container runs as root
+                  // and its login shell never gets HOME=/var/dsh/home, so it
+                  // never sources the unit user's .bashrc; its command is also
+                  // checked with `sh -n` (scripts/test-user-manifest.mjs).
+                  // Only dsh-web moves to bash (0.4.84).
                   command: ['/bin/sh', '-lc', initCommand],
-                  // Runs apt/npm, so it gets the same ceiling as dsh-web.
                   resources: unitResources.init,
+                  // The only root container in the pod: trusted, short-lived
+                  // setup that chowns the chart-owned volumes and drops to the
+                  // runtime UID for all user-owned file work. Minimal caps only
+                  // (CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID); no extra capabilities,
+                  // no MKNOD, no host namespaces, read-only root filesystem.
+                  securityContext: {
+                    runAsUser: 0,
+                    runAsGroup: 0,
+                    runAsNonRoot: false,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'], add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETUID', 'SETGID'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   env: [
                     { name: 'DSH_VERSION', value: userDshVersion },
                     { name: 'TTYD_VERSION', value: ttydVersion },
                     { name: 'DSH_UI_PORT', value: String(userDshPort) },
+                    { name: 'PREVIEW_USER_SLUG', value: slug },
                     ...platformIdentityEnv,
                     {{- if and .Values.proxy .Values.proxy.enabled }}
                     {{- range .Values.proxy.env }}
@@ -2242,6 +2451,11 @@ data:
                     {{- end }}
                   ],
                   volumeMounts: [
+                    { name: 'workspace-root', mountPath: '/workspace' },
+                    { name: 'tmp', mountPath: '/tmp' },
+                    { name: 'nginx-cache', mountPath: '/init/nginx-cache' },
+                    { name: 'nginx-logs', mountPath: '/init/nginx-logs' },
+                    { name: 'nginx-tmp', mountPath: '/init/nginx-tmp' },
                     { name: 'personal-workspace', mountPath: '/workspace/personal' },
                     { name: 'shared-workspace', mountPath: '/workspace/shared' },
                     { name: 'state', mountPath: '/var/dsh' },
@@ -2266,11 +2480,26 @@ data:
                   // IfNotPresent; template convergence handles upgrades.
                   imagePullPolicy: 'IfNotPresent',
                   workingDir: '/workspace/personal',
-                  command: ['/bin/sh', '-lc', appCommand],
+                  // 0.4.84: bash, not /bin/sh. On Debian /bin/sh is dash, and
+                  // a login shell with HOME=/var/dsh/home sources .profile ->
+                  // .bashrc; classic users may have bash-only function/eval
+                  // syntax there, which kills dash before dsh-startup.sh runs.
+                  // Bash parses .bash_profile/.bashrc as bash (login shell).
+                  command: ['/bin/bash', '-lc', appCommand],
                   stdin: true,
                   tty: true,
+                  // Main agent/terminal container: non-root runtime UID, no
+                  // capabilities, no privilege escalation, RuntimeDefault
+                  // seccomp, read-only root filesystem. Writable state lives on
+                  // the PVCs, /workspace (emptyDir root + nested PVCs) and /tmp.
                   securityContext: {
-                    capabilities: { add: ['SYS_PTRACE'] },
+                    runAsNonRoot: true,
+                    runAsUser: runtimeUid,
+                    runAsGroup: runtimeGid,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
                   },
                   env: [
                     { name: 'HOME', value: '/var/dsh/home' },
@@ -2293,12 +2522,6 @@ data:
                     { name: 'XDG_CONFIG_HOME', value: '/var/dsh/home/.config' },
                     { name: 'XDG_STATE_HOME', value: '/var/dsh/state' },
                     { name: 'XDG_CACHE_HOME', value: '/var/dsh/cache' },
-                    // Docker CLI (baked in the user image) -> the DinD daemon
-                    // for THIS unit: loopback sidecar (release-ns units) or
-                    // the per-user broker pod cross-namespace (platform
-                    // units). The baked `dockerbuild` wrapper is the
-                    // proxy-aware way to run builds (see docker/user/Dockerfile).
-                    ...(dockerHostForUnit ? [{ name: 'DOCKER_HOST', value: dockerHostForUnit }] : []),
                     { name: 'DSH_CONFIG_PATH', value: '/var/dsh/home/.dsh/profiles/web/cordis.patch.yml' },
                     // Match the supervisor's safe watch defaults: config FILES
                     // only. dsh >= 0.2.1 has no settings.yaml — the profile
@@ -2351,6 +2574,10 @@ data:
                     { name: 'DSH_TRUSTED_HOSTS', value: trustedHosts },
                     { name: 'PREVIEW_USER_SLUG', value: slug },
                     { name: 'DATA_MANAGER_MAX_UPLOAD_MB', value: String(dataManagerMaxUploadMb) },
+                    // Self-service personal workspace expansion cap (GiB): the
+                    // Data Manager renders this as the input max / hint; the
+                    // router enforces the same value on the expand endpoint.
+                    { name: 'DATA_MANAGER_MAX_WORKSPACE_GI', value: String(maxWorkspaceGi) },
                     { name: 'TTYD_DOMAIN', value: previewDomainSuffix },
                     { name: 'TTYD_SLUG', value: slug },
 
@@ -2364,6 +2591,15 @@ data:
                     { name: '{{ .name }}', value: '{{ .value }}' },
                     {{- end }}
                     {{- end }}
+                    // Make Node's built-in fetch/undici honor HTTP(S)_PROXY so
+                    // dsh webfetch / Node HTTP clients work under the
+                    // proxy-only egress policy (validated in-cluster on
+                    // opencode-2 with NODE_EXTRA_CA_CERTS).
+                    { name: 'NODE_USE_ENV_PROXY', value: '1' },
+                    // Loopback binds for the in-pod managers (nginx proxies to
+                    // them on 127.0.0.1; nothing outside the pod can reach them).
+                    { name: 'DATA_MANAGER_HOST', value: '127.0.0.1' },
+                    { name: 'TERMINAL_MANAGER_HOST', value: '127.0.0.1' },
                     ...platformIdentityEnv,
                     { name: 'DSH_PLATFORM_ROOTS', value: platformRootsMode },
                     { name: 'DSH_PLATFORM_ROOTS_READONLY', value: platformReadOnly ? 'true' : 'false' },
@@ -2406,6 +2642,8 @@ data:
                   },
                   resources: unitResources.web,
                   volumeMounts: [
+                    { name: 'workspace-root', mountPath: '/workspace' },
+                    { name: 'tmp', mountPath: '/tmp' },
                     { name: 'personal-workspace', mountPath: '/workspace/personal' },
                     { name: 'shared-workspace', mountPath: '/workspace/shared' },
                     { name: 'state', mountPath: '/var/dsh' },
@@ -2434,6 +2672,18 @@ data:
                   image: 'nginx:1.27-alpine',
                   imagePullPolicy: 'IfNotPresent',
                   resources: unitResources.proxy,
+                  // Nginx runs non-root (1000:1000) with a read-only root
+                  // filesystem, no capabilities and RuntimeDefault seccomp.
+                  // Writable cache/log/tmp dirs are emptyDirs mounted below.
+                  securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: 1000,
+                    runAsGroup: 1000,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   // No ports[] here: the dsh-web container already declares
                   // containerPort 8082 (kubelet warns on duplicates), and
                   // the Service targets the pod on that port regardless.
@@ -2446,6 +2696,7 @@ data:
                     { name: 'preview-config', mountPath: '/etc/nginx/nginx.conf', subPath: 'nginx.conf' },
                     { name: 'nginx-cache', mountPath: '/var/cache/nginx' },
                     { name: 'nginx-logs', mountPath: '/var/log/nginx' },
+                    { name: 'nginx-tmp', mountPath: '/tmp' },
                   ],
                 },
                 {
@@ -2454,6 +2705,17 @@ data:
                   // Same image as dsh-web; IfNotPresent for the same reason.
                   imagePullPolicy: 'IfNotPresent',
                   resources: unitResources.auth,
+                  // Auth validator: non-root runtime UID, RO rootfs, no caps,
+                  // RuntimeDefault seccomp. Binds 127.0.0.1:7684 only.
+                  securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: runtimeUid,
+                    runAsGroup: runtimeGid,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   command: ['node', '/opt/preview/auth_validator.mjs'],
                   env: [
                     { name: 'SESSION_KEY', value: crypto.createHmac('sha256', sessionSecret).update(slug).digest('hex') },
@@ -2469,14 +2731,18 @@ data:
                     // supervisor container (dsh launch-token URL) on the
                     // shared state volume.
                     { name: 'state', mountPath: '/var/dsh', readOnly: true },
+                    { name: 'tmp', mountPath: '/tmp' },
                   ],
                 },
-                // ---- Docker-in-Docker sidecar (release-ns units; the spec
-                // lives in dindContainerSpec() so the per-user broker pods
-                // for platform units share the exact same daemon definition).
-                ...(dockerSidecarHere ? [dindContainerSpec()] : []),
               ],
               volumes: [
+                // Writable scratch for the non-root main container + nginx.
+                // The init container chmods them 1777; /workspace is an
+                // emptyDir root so nested PVC mounts live beneath it and the
+                // startup's /workspace/create-server.sh write works on a RO
+                // rootfs.
+                { name: 'workspace-root', emptyDir: {} },
+                { name: 'tmp', emptyDir: {} },
                 { name: 'personal-workspace', persistentVolumeClaim: { claimName: workspaceClaim } },
                 { name: 'shared-workspace', persistentVolumeClaim: { claimName: unitSharedClaim } },
                 { name: 'state', persistentVolumeClaim: { claimName: stateClaim } },
@@ -2487,12 +2753,10 @@ data:
                 // falls back to the value baked into initCommand.
                 { name: 'project-config', configMap: { name: '{{ .Release.Name }}-project-config', optional: true } },
                 { name: 'preview-config', configMap: { name: '{{ .Release.Name }}-preview-config', defaultMode: 365 } },
-                // DinD image store — node-local emptyDir (overlay2 fails on
-                // VAST network volumes; see the docker-dind sidecar note).
-                ...(dockerSidecarHere ? [{ name: 'docker-data', emptyDir: { sizeLimit: dockerDiskSize } }] : []),
                 // Non-root-safe nginx sidecar scratch dirs (see container above)
                 { name: 'nginx-cache', emptyDir: {} },
                 { name: 'nginx-logs', emptyDir: {} },
+                { name: 'nginx-tmp', emptyDir: {} },
 {{- if and .Values.sharedContent .Values.sharedContent.enabled }}
                 { name: 'shared-content-seed', configMap: { name: '{{ .Release.Name }}-shared-content' } },
 {{- end }}
@@ -2514,27 +2778,42 @@ data:
       const ns = manifest.metadata.namespace || namespace
       const existing = await k8sRequest('GET', `/apis/apps/v1/namespaces/${ns}/deployments/${name}`)
       if (existing) {
-        const version = existing.spec?.template?.metadata?.annotations?.['dsh-web-helm/user-template-version']
+        // Staged apply (rollout.restampOnStart=false): existing units are NOT
+        // patched — zero unit restarts, even on a user login. Newly created
+        // units still POST with the hardened template; turning restampOnStart
+        // on (or a later router start with it true) converges every unit.
+        if (!restampOnStart) return
+        const annotations = existing.spec?.template?.metadata?.annotations || {}
+        const version = annotations['dsh-web-helm/user-template-version']
         const needsStrategy = existing.spec?.strategy?.type !== 'Recreate'
         // Platform-mount state is part of the convergence contract: a unit
         // provisioned while the platform workspace was pending must be
         // re-stamped once the platform PVCs become available.
-        const mounts = existing.spec?.template?.metadata?.annotations?.['dsh-web-helm/platform-mounts']
+        const mounts = annotations['dsh-web-helm/platform-mounts']
         const desiredMounts = manifest.spec.template.metadata.annotations['dsh-web-helm/platform-mounts']
         // Claim names are part of the convergence contract too: a
         // storage.nameVersion bump (fresh VAST quota names) must reach
         // EXISTING units, not only newly-provisioned ones.
-        const claims = existing.spec?.template?.metadata?.annotations?.['dsh-web-helm/claims']
+        const claims = annotations['dsh-web-helm/claims']
         const desiredClaims = manifest.spec.template.metadata.annotations['dsh-web-helm/claims']
-        // Docker placement (DOCKER_HOST / 'none') is part of the convergence
-        // contract too: docker.enabled / brokerForPlatformUnits /
-        // onPlatformUnits flips roll platform units like any other key.
-        const dockerHost = existing.spec?.template?.metadata?.annotations?.['dsh-web-helm/docker']
-        const desiredDockerHost = manifest.spec.template.metadata.annotations['dsh-web-helm/docker']
-        if (version !== userTemplateVersion || needsStrategy || mounts !== desiredMounts || claims !== desiredClaims || dockerHost !== desiredDockerHost) {
+        // Stage B: any pre-0.4.80 Docker artifact (docker-dind container,
+        // DOCKER_HOST env, docker-data volume, dsh-web-helm/docker annotation)
+        // forces convergence even if the template version somehow matches. The
+        // PATCH replaces the pod template and explicitly nulls the obsolete
+        // annotation (a merge patch would otherwise leave the old key behind).
+        const legacyDocker = deploymentHasDockerArtifacts(existing)
+        if (version !== userTemplateVersion || needsStrategy || mounts !== desiredMounts || claims !== desiredClaims || legacyDocker) {
+          const template = manifest.spec.template
+          const patchTemplate = {
+            ...template,
+            metadata: {
+              ...template.metadata,
+              annotations: { ...template.metadata.annotations, 'dsh-web-helm/docker': null },
+            },
+          }
           await k8sRequest('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}`, {
             metadata: { labels: manifest.metadata.labels },
-            spec: { strategy: { type: 'Recreate' }, template: manifest.spec.template },
+            spec: { strategy: { type: 'Recreate' }, template: patchTemplate },
           })
         }
         return
@@ -2549,6 +2828,11 @@ data:
     }
 
     async function ensureDeployment(name, workspaceClaim, stateClaim, slug, options = {}) {
+      // Stage A: ensure the per-unit ingress-only NetworkPolicy before the
+      // Deployment converges (best-effort; logs on failure and never breaks
+      // provisioning). Existing units get their NP on the next reconcile and
+      // on the startup sweep without a pod restart.
+      await ensureUnitNetworkPolicy(slug, options.unitNs || namespace)
       const manifest = await userDeploymentManifest({ name, workspaceClaim, stateClaim, slug, ...options })
       await upsertUserDeployment(name, manifest)
     }
@@ -2641,9 +2925,21 @@ data:
         group: info.data.group || '',
         homedir: info.data.homedir || '',
       }
+      // Only a genuine 404 means 'claim absent' (volumes not mounted yet):
+      // k8sRequest resolves null on 404. A timeout/5xx/403 must NOT be
+      // mistaken for a missing claim — throw so the request fails closed and
+      // the existing platform deployment is left untouched.
+      const fetchPlatformPvc = async (claimName) => {
+        try {
+          return await k8sRequest('GET', '/api/v1/namespaces/' + unitNs + '/persistentvolumeclaims/' + claimName)
+        } catch (error) {
+          if (error.statusCode === 404) return null
+          throw error
+        }
+      }
       const [sharedPvc, userPvc] = await Promise.all([
-        k8sRequest('GET', `/api/v1/namespaces/${unitNs}/persistentvolumeclaims/${platformSharedClaim}`).catch(() => null),
-        k8sRequest('GET', `/api/v1/namespaces/${unitNs}/persistentvolumeclaims/${platformUserClaim}`).catch(() => null),
+        fetchPlatformPvc(platformSharedClaim),
+        fetchPlatformPvc(platformUserClaim),
       ])
       const bound = (pvc) => !!pvc && pvc.status?.phase === 'Bound'
       return {
@@ -2657,15 +2953,14 @@ data:
       const cached = platformContextCache.get(userId)
       const now = Date.now()
       if (cached && now - cached.at < 60000) return cached.value
-      let value = null
-      try {
-        value = await fetchPlatformContext(userId)
-      } catch (error) {
-        // 403 (cross-namespace RBAC not granted yet) and transient API
-        // failures degrade to the classic release-namespace unit — the
-        // platform feature must never break a user's request.
-        console.error(`[platform] context fetch failed for ${userId}: ${error.message}`)
-      }
+      // Stage A: fail CLOSED on API/RBAC errors. Swallowing them and returning
+      // null would fall through to the classic release-namespace path and
+      // could provision a DUPLICATE unit without platform volumes for an SSO
+      // user who already has a platform unit. A transient error surfaces as a
+      // failed request; the existing deployment stays untouched and the next
+      // request retries. Only a clean 404 (namespace/project-info not
+      // provisioned) yields null and the classic path.
+      const value = await fetchPlatformContext(userId)
       platformContextCache.set(userId, { at: now, value })
       return value
     }
@@ -2786,7 +3081,6 @@ data:
         await ensurePersistentVolumeClaim(names.dshSharedClaim, sharedWorkspaceSize, unitNs)
         await ensureService(names.service, slug, unitNs, ownerRefs)
         await ensureDeployment(names.deployment, names.workspaceClaim, names.stateClaim, slug, { unitNs, ownerRefs, platform })
-        await ensureDindBroker(slug, unitNs)
         return { slug, names }
       }
       // First provision inside the platform namespace: the unit is BORN here
@@ -2804,7 +3098,6 @@ data:
       await ensurePersistentVolumeClaim(names.dshSharedClaim, sharedWorkspaceSize, unitNs)
       await ensureService(names.service, slug, unitNs, ownerRefs)
       await ensureDeployment(names.deployment, names.workspaceClaim, names.stateClaim, slug, { unitNs, ownerRefs, platform })
-      await ensureDindBroker(slug, unitNs)
       try {
         // Persist the unit location so admin listing, conversation clears
         // and the uninstall cleanup find the unit without guessing.
@@ -2851,7 +3144,11 @@ data:
       // silently moved or reset). A fresh install therefore provisions every
       // SSO user inside their platform project namespace; an upgraded
       // cluster keeps existing units where they are until they are deleted.
-      if (platformEnabled) {
+      // Stage A: platform namespace adoption is gated on SSO identity
+      // (registry sso:true) AND platformIntegration.enabled. A locally created
+      // account whose name matches an unclaimed project-user-* namespace must
+      // never be adopted into it.
+      if (platformEnabled && isSsoUser) {
         const platform = await platformContextForUser(userId)
         if (platform) {
           return await resolvePlatformEnvironment(userId, slug, platform)
@@ -3925,6 +4222,230 @@ data:
       response.end(adminPageHtml())
     }
 
+    // --- Self-service personal workspace expansion ------------------------
+    // Units run with no ServiceAccount token and cannot reach the K8s API, so
+    // the Data Manager's Expand button POSTs /data-manager/api/storage/expand
+    // to this router (a root-relative request would otherwise be forwarded to
+    // the pod). The router holds the PVC RBAC and is the only component that
+    // can PATCH the claim. Security contract:
+    //   * session cookie required (readSessionIdentity); no session -> 401
+    //   * ONLY sizeGi is read from the body; claim/namespace are resolved from
+    //     the signed-in user's own unit — never from the request
+    //   * increase only: the new size must be strictly greater than the live
+    //     spec.resources.requests.storage (compared in bytes) and <= the
+    //     configured cap (storage.maxWorkspaceGi, default 50 GiB)
+    //   * the PATCH targets only the personal-workspace claim mounted by the
+    //     user's own Deployment (fallback: names.workspaceClaim)
+    // Upstream K8s errors are logged raw and mapped to JSON (404 claim gone,
+    // 422 resize rejected by the StorageClass, everything else 502).
+    const STORAGE_QUANTITY_RE = /^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|K|M|G|T)?$/
+    // A PVC name (DNS-1123 subdomain). Validated before it is interpolated into
+    // a K8s API path, so a malformed Deployment volume can never turn the claim
+    // lookup into a path traversal.
+    const PVC_NAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/
+    const STORAGE_UNIT_BYTES = {
+      '': 1,
+      K: 1000,
+      M: 1000 * 1000,
+      G: 1000 * 1000 * 1000,
+      T: 1000 * 1000 * 1000 * 1000,
+      Ki: 1024,
+      Mi: 1024 * 1024,
+      Gi: 1024 * 1024 * 1024,
+      Ti: 1024 * 1024 * 1024 * 1024,
+    }
+    const GIB_BYTES = 1024 * 1024 * 1024
+
+    // Parse a Kubernetes storage quantity (spec.resources.requests.storage)
+    // into bytes. Accepts plain numbers, decimal values and the binary/decimal
+    // suffixes PVC sizes use: Ki/Mi/Gi/Ti and K/M/G/T. Returns null for anything
+    // unreadable so the caller can fail closed with a 502.
+    function parseStorageQuantityBytes(value) {
+      if (typeof value !== 'string') return null
+      const match = STORAGE_QUANTITY_RE.exec(value.trim())
+      if (!match) return null
+      const amount = Number(match[1])
+      const unit = STORAGE_UNIT_BYTES[match[2] || '']
+      if (!Number.isFinite(amount) || amount <= 0 || !unit) return null
+      const bytes = amount * unit
+      return Number.isFinite(bytes) ? Math.round(bytes) : null
+    }
+
+    // Raw upstream error text for router logs only — never echoed to a user
+    // (K8s error bodies can name other objects/namespaces).
+    function upstreamErrorText(error) {
+      if (!error) return 'unknown error'
+      const payload = error.payload
+      const detail = payload && typeof payload === 'object'
+        ? (payload.message || payload.reason || '')
+        : ''
+      const text = detail || error.message || String(error)
+      return String(text).replace(/\s+/g, ' ').trim().slice(0, 500)
+    }
+
+    // Map an upstream PVC GET/PATCH error to the browser-facing JSON. Raw text
+    // stays in the logs. 422 is the classic "resize rejected" status, but
+    // Kubernetes' PersistentVolumeClaimResize admission returns 403 Forbidden
+    // ("... can be resized and the storageclass that provisions the pvc must
+    // support resize") when allowVolumeExpansion is false — recognise that one
+    // by its message so the user gets the actionable storage-class hint. Any
+    // other 403 (e.g. RBAC) remains the generic 502.
+    function mapStorageUpstreamError(error) {
+      const status = Number(error && error.statusCode) || 0
+      const raw = upstreamErrorText(error)
+      if (status === 404) return { status: 404, error: 'personal workspace claim not found' }
+      if (status === 422 || (status === 403 && /resiz|expan/i.test(raw))) {
+        return { status: 422, error: 'the storage class rejected the resize (it may not support volume expansion)' }
+      }
+      return { status: 502, error: 'storage expansion failed; try again later' }
+    }
+
+    // Bounded JSON reader for the expansion endpoint: the body is one integer
+    // ({"sizeGi":N}), so anything larger than 1 KiB is refused instead of
+    // buffered — an authenticated user can never make the router buffer an
+    // unbounded body.
+    function readExpandBody(request, maxBytes = 1024) {
+      return new Promise((resolve, reject) => {
+        const chunks = []
+        let size = 0
+        let tooLarge = false
+        request.on('data', (chunk) => {
+          size += chunk.length
+          if (size > maxBytes) {
+            tooLarge = true
+            return
+          }
+          chunks.push(chunk)
+        })
+        request.on('end', () => {
+          if (tooLarge) {
+            reject(Object.assign(new Error('request body too large'), { tooLarge: true }))
+            return
+          }
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+          } catch (error) {
+            reject(error)
+          }
+        })
+        request.on('error', reject)
+      })
+    }
+
+    async function handleStorageExpand(request, response, identity) {
+      const slug = slugForUser(identity)
+      // 1. Body: only sizeGi, a whole positive number of GiB.
+      let body
+      try {
+        body = await readExpandBody(request)
+      } catch (error) {
+        if (error && error.tooLarge) {
+          json(response, 413, { error: 'request body too large' })
+        } else {
+          json(response, 400, { error: 'invalid JSON body' })
+        }
+        return
+      }
+      const sizeGi = body && typeof body === 'object' && !Array.isArray(body) ? body.sizeGi : undefined
+      if (typeof sizeGi !== 'number' || !Number.isInteger(sizeGi) || sizeGi < 1) {
+        json(response, 400, { error: 'sizeGi must be a whole number of GiB' })
+        return
+      }
+      if (sizeGi > maxWorkspaceGi) {
+        json(response, 400, { error: 'sizeGi exceeds the maximum of ' + maxWorkspaceGi + ' GiB' })
+        return
+      }
+
+      // 2. Resolve the signed-in user's own environment. The claim name and
+      //    namespace come from here (and from the user's own Deployment), never
+      //    from the request body.
+      let environment
+      try {
+        environment = await resolveUserEnvironment(identity)
+      } catch (error) {
+        console.error('[storage] ' + slug + ': environment resolve failed: ' + upstreamErrorText(error))
+        json(response, 502, { error: 'storage expansion failed; try again later' })
+        return
+      }
+      const names = (environment && environment.names) || {}
+      const unitNs = names.namespace || namespace
+      const deploymentName = names.deployment || ''
+
+      try {
+        // 3. Claim: the personal-workspace volume the user's own unit mounts,
+        //    falling back to the canonical per-user claim name.
+        let claimName = names.workspaceClaim || ''
+        if (deploymentName) {
+          try {
+            const deployment = await k8sRequest('GET', '/apis/apps/v1/namespaces/' + unitNs + '/deployments/' + deploymentName)
+            claimName = claimForDeploymentVolume(deployment, 'personal-workspace') || claimName
+          } catch (error) {
+            console.error('[storage] ' + slug + ': deployment lookup failed, using canonical claim: ' + upstreamErrorText(error))
+          }
+        }
+        if (!claimName || claimName.length > 253 || claimName.indexOf('..') >= 0 || !PVC_NAME_RE.test(claimName)) {
+          console.error('[storage] ' + slug + ': refusing an invalid personal-workspace claim name in ' + unitNs + ': ' + JSON.stringify(claimName))
+          json(response, 502, { error: 'storage expansion failed; try again later' })
+          return
+        }
+        // Protected-claim rail: a misconfigured Deployment must never let a user
+        // resize a shared or platform-owned PVC. Only their own personal-workspace
+        // claim is expandable.
+        const protectedClaims = [platformSharedClaim, platformUserClaim, unitSharedClaim, sharedWorkspaceClaim]
+        if (protectedClaims.indexOf(claimName) >= 0) {
+          console.error('[storage] ' + slug + ': refusing to expand protected shared/platform claim ' + unitNs + '/' + claimName)
+          json(response, 403, { error: 'storage expansion is not permitted for this workspace' })
+          return
+        }
+
+        // 4. Current size from the live PVC — the source of truth for both the
+        //    increase-only check and the reported previousGi.
+        const pvcPath = '/api/v1/namespaces/' + unitNs + '/persistentvolumeclaims/' + claimName
+        const pvc = await k8sRequest('GET', pvcPath)
+        if (!pvc) {
+          json(response, 404, { error: 'personal workspace claim not found' })
+          return
+        }
+        const currentRaw = pvc.spec && pvc.spec.resources && pvc.spec.resources.requests
+          ? pvc.spec.resources.requests.storage
+          : undefined
+        const currentBytes = parseStorageQuantityBytes(currentRaw)
+        if (currentBytes === null) {
+          console.error('[storage] ' + slug + ': unreadable current storage on ' + unitNs + '/' + claimName + ': ' + JSON.stringify(currentRaw))
+          json(response, 502, { error: 'storage expansion failed; try again later' })
+          return
+        }
+        if (sizeGi * GIB_BYTES <= currentBytes) {
+          json(response, 400, { error: 'storage can only be increased' })
+          return
+        }
+
+        // 5. Increase-only resize. The PATCH body is built here from the
+        //    validated integer, so nothing else from the request can reach it.
+        try {
+          await k8sRequest('PATCH', pvcPath, {
+            spec: { resources: { requests: { storage: sizeGi + 'Gi' } } },
+          })
+        } catch (error) {
+          console.error('[storage] ' + slug + ': PATCH ' + unitNs + '/' + claimName + ' -> ' + sizeGi + 'Gi failed: ' + upstreamErrorText(error))
+          const mapped = mapStorageUpstreamError(error)
+          json(response, mapped.status, { error: mapped.error })
+          return
+        }
+
+        const previousGi = Math.round((currentBytes / GIB_BYTES) * 100) / 100
+        console.log('[storage] ' + slug + ': expanded ' + unitNs + '/' + claimName + ' ' + String(currentRaw) + ' -> ' + sizeGi + 'Gi')
+        json(response, 200, { ok: true, previousGi, sizeGi, maxGi: maxWorkspaceGi, claim: claimName, namespace: unitNs })
+      } catch (error) {
+        // GET PVC / any unexpected upstream failure. A K8s 404 resolves to null
+        // in k8sRequest (handled above), so a throw here is a real failure; keep
+        // the response JSON.
+        console.error('[storage] ' + slug + ': failed in ' + unitNs + ': ' + upstreamErrorText(error))
+        const mapped = mapStorageUpstreamError(error)
+        json(response, mapped.status, { error: mapped.error })
+      }
+    }
+
     const server = http.createServer(async (request, response) => {
       const url = new URL(request.url || '/', 'http://internal')
       const pathname = url.pathname
@@ -3932,6 +4453,36 @@ data:
 
       if (pathname === '/healthz') {
         json(response, 200, { ok: true })
+        return
+      }
+
+      // Self-service personal-workspace expansion: the Data Manager's
+      // root-relative POST (API='/data-manager/api'). The router serves it
+      // directly — units have no K8s API access — before any proxy /
+      // session-passthrough path can hand it to the pod. Any other method on
+      // this exact path is 405 (Allow: POST), never proxied.
+      if (pathname === '/data-manager/api/storage/expand') {
+        if (method !== 'POST') {
+          response.writeHead(405, { 'content-type': 'application/json', allow: 'POST' })
+          response.end(JSON.stringify({ error: 'method not allowed' }))
+          return
+        }
+        const expandIdentity = readSessionIdentity(request)
+        if (!expandIdentity) {
+          json(response, 401, { error: 'authentication required' })
+          return
+        }
+        try {
+          await handleStorageExpand(request, response, expandIdentity)
+        } catch (error) {
+          // A rejected handler must produce a JSON response, never a hanging socket.
+          console.error('[storage] ' + slugForUser(expandIdentity) + ': unhandled expand failure: ' + upstreamErrorText(error))
+          if (!response.headersSent) {
+            json(response, 502, { error: 'storage expansion failed; try again later' })
+          } else {
+            response.destroy()
+          }
+        }
         return
       }
 
@@ -3951,25 +4502,12 @@ data:
         return
       }
 
-      if (pathname === '/__dsh_register' && method === 'POST') {
-        const body = await readJsonBody(request).catch(() => null)
-        const identity = (body?.username || '').trim().toLowerCase()
-        const password = body?.password || ''
-        if (!/^[a-z0-9._-]{3,64}$/.test(identity)) {
-          json(response, 400, { error: 'username must be 3-64 chars (lowercase letters, digits, . _ -)' })
-          return
-        }
-        if (password.length < 6) {
-          json(response, 400, { error: 'password must be at least 6 characters' })
-          return
-        }
-        try {
-          await registerUser(identity, password)
-        } catch (error) {
-          json(response, error.statusCode || 500, { error: error.message })
-          return
-        }
-        jsonWithCookie(response, 200, { ok: true, redirect: '/__dsh_start' }, sessionCookieHeader(identity, false))
+      // Self-registration is intentionally DISABLED (Stage A hardening): the
+      // login page never exposes it, and local accounts are provisioned only
+      // by the admin console. Any method gets an explicit 403 so an old
+      // client cannot create accounts out-of-band.
+      if (pathname === '/__dsh_register') {
+        json(response, 403, { error: 'self-registration is disabled; ask an administrator to create the account' })
         return
       }
 
@@ -4436,3 +4974,24 @@ data:
     })
 
     setInterval(sweepStaleClearJobs, 60000)
+
+    // Stage B startup convergence, in two steps so /healthz answers first:
+    //   1. ~1.5 s: sweepLegacyDind() — delete legacy dsh-dind-* brokers in the
+    //      release namespace, retire classic duplicates, trim unit Services to
+    //      8082, ensure per-unit NPs (ingress + egress allowlist). Never
+    //      patches unit Deployments.
+    //   2. after the sweep resolves (~+1.5 s): restampAllUnits() — converge
+    //      EVERY dsh-user-managed Deployment (release + platform namespaces) to
+    //      the current template/version so all units roll without waiting for a
+    //      user login. Gated by rollout.restampOnStart (default true); when
+    //      false this logs a skip and existing units are untouched.
+    // Failures are logged, never fatal.
+    setTimeout(() => {
+      sweepLegacyDind()
+        .catch((error) => console.error('[dind-cleanup] failed: ' + error.message))
+        .finally(() => {
+          setTimeout(() => {
+            restampAllUnits().catch((error) => console.error('[restamp] failed: ' + error.message))
+          }, 1500)
+        })
+    }, 1500)

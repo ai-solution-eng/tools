@@ -12,8 +12,10 @@ prompt, 4 completion, 5 total, 6 cached, 7 cost, 8 status, 9 latency,
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -146,6 +148,18 @@ def _router(handler, models: dict[str, str]) -> Router:
     return r
 
 
+@pytest.fixture(autouse=True)
+def _reset_fallback_cache():
+    """``chain_for`` keeps a process-wide TTL cache; clear it around every
+    test so a chain cached against one test's FakeDB can never satisfy
+    another test's read. (``chain_for`` ALSO keys cached entries by the ``db``
+    handle identity, which protects other test modules that swap the handle
+    without importing this fixture.)"""
+    model_fallbacks.invalidate_cache()
+    yield
+    model_fallbacks.invalidate_cache()
+
+
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch):
     """Wire fake auth + fake db; return (db, key, helpers). The router is
@@ -270,8 +284,6 @@ def test_chain_for_reads_ranked_rows_and_caps(env, monkeypatch: pytest.MonkeyPat
     capped at PCAI_LLM_MODEL_FALLBACK_MAX, fail-safe on DB errors."""
     fake, _ = env
     fake.chain_rows[PRIMARY] = [FALLBACK, FALLBACK, "b"]
-    import asyncio
-
     monkeypatch.setattr(settings, "model_fallback_max", 2)
     out = asyncio.run(model_fallbacks.chain_for(PRIMARY))
     assert out == [FALLBACK, "b"]
@@ -282,6 +294,151 @@ def test_chain_for_reads_ranked_rows_and_caps(env, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(model_fallbacks, "db", SimpleNamespaceFetch(boom))
     out = asyncio.run(model_fallbacks.chain_for(PRIMARY))
     assert out == [], "a chain-read failure must degrade to an empty chain, never raise"
+
+
+# ---------------------------------------------------------------------------
+# 1b. chain_for TTL cache + admin invalidation (B1)
+# ---------------------------------------------------------------------------
+
+
+class CountingFallbackDB:
+    """Delegates to FakeDB and counts model_fallbacks SELECTs."""
+
+    def __init__(self, inner: FakeDB) -> None:
+        self.inner = inner
+        self.fetch_calls = 0
+        self.fail = False
+
+    async def fetch(self, sql: str, *args: Any):
+        if "FROM model_fallbacks" in sql:
+            self.fetch_calls += 1
+            if self.fail:
+                raise RuntimeError("db down")
+        return await self.inner.fetch(sql, *args)
+
+
+def test_chain_for_two_calls_one_db_read_and_returns_a_copy(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two fresh chain_for calls share ONE SELECT, and the caller gets a copy
+    (routes_proxy extends the returned list with the ordering tail)."""
+    fake, _ = env
+    fake.chain_rows[PRIMARY] = [FALLBACK]
+    counting = CountingFallbackDB(fake)
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    first = asyncio.run(model_fallbacks.chain_for(PRIMARY))
+    second = asyncio.run(model_fallbacks.chain_for(PRIMARY))
+    assert first == [FALLBACK] == second
+    assert counting.fetch_calls == 1, "a fresh TTL entry must serve the second call from cache"
+    first.append("mutated-by-caller")
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK], "cached list must not be shared with callers"
+    assert counting.fetch_calls == 1
+
+
+def test_chain_for_does_not_cross_db_handles(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A swapped ``db`` handle must never hit the previous handle's cache.
+    The autouse fixture clears this file's cache between tests, but other test
+    modules swap ``model_fallbacks.db`` without that fixture — the handle
+    identity guard is what keeps their fake DBs from leaking into each other."""
+    fake_a, _ = env
+    fake_a.chain_rows[PRIMARY] = [FALLBACK]
+    monkeypatch.setattr(model_fallbacks, "db", fake_a)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK]
+    fake_b = FakeDB()
+    fake_b.chain_rows[PRIMARY] = ["third-model"]
+    monkeypatch.setattr(model_fallbacks, "db", fake_b)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == ["third-model"], "cache must not cross db handles"
+
+
+def test_chain_for_caches_empty_chain(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The EMPTY chain is the common case and is cached too."""
+    fake, _ = env
+    counting = CountingFallbackDB(fake)
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == []
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == []
+    assert counting.fetch_calls == 1
+
+
+def test_chain_for_invalidate_cache_model_and_all(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """invalidate_cache(name) drops one entry; invalidate_cache() clears all."""
+    fake, _ = env
+    fake.chain_rows[PRIMARY] = [FALLBACK]
+    fake.chain_rows["other-model"] = ["third-model"]
+    counting = CountingFallbackDB(fake)
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK]
+    assert asyncio.run(model_fallbacks.chain_for("other-model")) == ["third-model"]
+    assert counting.fetch_calls == 2
+    # Mutate rows behind the cache's back, then invalidate ONE model.
+    fake.chain_rows[PRIMARY] = ["third-model"]
+    fake.chain_rows["other-model"] = [FALLBACK]
+    model_fallbacks.invalidate_cache(PRIMARY)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == ["third-model"], "invalidated model re-reads"
+    assert asyncio.run(model_fallbacks.chain_for("other-model")) == ["third-model"], "other model stays cached"
+    assert counting.fetch_calls == 3
+    model_fallbacks.invalidate_cache()
+    assert asyncio.run(model_fallbacks.chain_for("other-model")) == [FALLBACK]
+    assert counting.fetch_calls == 4
+
+
+def test_chain_for_ttl_zero_disables_cache(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PCAI_LLM_MODEL_FALLBACK_CACHE_TTL_S=0 -> no cache, every call reads."""
+    fake, _ = env
+    fake.chain_rows[PRIMARY] = [FALLBACK]
+    counting = CountingFallbackDB(fake)
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    monkeypatch.setattr(settings, "model_fallback_cache_ttl_s", 0.0)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK]
+    fake.chain_rows[PRIMARY] = []
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == []
+    assert counting.fetch_calls == 2
+
+
+def test_chain_for_ttl_expiry_refetches(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The entry expires at its monotonic deadline (boundary: expiry > now)."""
+    fake, _ = env
+    fake.chain_rows[PRIMARY] = [FALLBACK]
+    counting = CountingFallbackDB(fake)
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    clock = {"now": 100.0}
+    monkeypatch.setattr(model_fallbacks, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK]
+    fake.chain_rows[PRIMARY] = []
+    clock["now"] = 129.9
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK], "still inside the 30s TTL"
+    clock["now"] = 130.0
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [], "expiry boundary re-reads the DB"
+    assert counting.fetch_calls == 2
+
+
+def test_chain_for_db_error_is_not_cached(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed read degrades to [] and is NEVER cached: the next call retries."""
+    fake, _ = env
+    counting = CountingFallbackDB(fake)
+    counting.fail = True
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == []
+    assert counting.fetch_calls == 1
+    counting.fail = False
+    fake.chain_rows[PRIMARY] = [FALLBACK]
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK], "a DB fault must not poison the cache"
+    assert counting.fetch_calls == 2
+
+
+def test_admin_fallbacks_put_invalidates_cache(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An admin PUT replaces the chain and invalidates this process's cache:
+    the next chain_for sees the new chain immediately (no TTL wait)."""
+    fake, _ = env
+    fake.known_models = {PRIMARY, FALLBACK, "third"}
+    counting = CountingFallbackDB(fake)
+    monkeypatch.setattr(model_fallbacks, "db", counting)
+    fake.chain_rows[PRIMARY] = [FALLBACK]
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == [FALLBACK]
+    assert counting.fetch_calls == 1
+    tc = _admin_client(monkeypatch)
+    r = tc.put(f"/admin/models/{PRIMARY}/fallbacks", json={"fallbacks": ["third"]}, headers=_AH)
+    assert r.status_code == 200, r.text
+    assert asyncio.run(model_fallbacks.chain_for(PRIMARY)) == ["third"], "admin PUT invalidates the cached chain"
+    assert counting.fetch_calls == 2
 
 
 class SimpleNamespaceFetch:

@@ -23,6 +23,12 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-router.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ .Release.Name }}-router
+      # The router needs its ServiceAccount token to talk to the Kubernetes
+      # API (the user pods do NOT get one). RuntimeDefault seccomp applies to
+      # every container in this pod.
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
 {{- $hasInitContainers := or (and .Values.certificatesPolicy .Values.certificatesPolicy.enabled) (and .Values.sharedContent .Values.sharedContent.enabled) }}
 {{- if $hasInitContainers }}
       initContainers:
@@ -223,7 +229,21 @@ spec:
             limits:
               cpu: {{ .Values.router.resources.limits.cpu }}
               memory: {{ .Values.router.resources.limits.memory }}
+          # The router is the only pod that holds a Kubernetes API token and
+          # coordinates other tenants' workloads. Run it as a fixed non-root
+          # UID with no capabilities and a read-only root filesystem; only
+          # /tmp is writable.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
+            - name: router-tmp
+              mountPath: /tmp
             - name: router-config
               mountPath: /opt/router/server.mjs
               subPath: server.mjs
@@ -240,6 +260,8 @@ spec:
 {{- end }}
 {{- end }}
       volumes:
+        - name: router-tmp
+          emptyDir: {}
         - name: router-config
           configMap:
             name: {{ .Release.Name }}-router-config

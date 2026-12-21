@@ -35,6 +35,17 @@ data:
     const userServerPort = Number(process.env.USER_INSTANCE_OPENCODE_SERVER_PORT || '{{ .Values.ui.serverPort }}')
     const workspaceSize = process.env.PERSONAL_WORKSPACE_SIZE || '{{ .Values.storage.workspaceSize }}'
     const stateSize = process.env.PERSONAL_STATE_SIZE || '{{ .Values.storage.stateSize }}'
+    // Self-service personal-workspace expansion cap, in GiB (values.yaml
+    // storage.maxWorkspaceGi). Enforced by the router on
+    // POST /data-manager/api/storage/expand: a user may only INCREASE their
+    // own personal-workspace PVC, up to this many GiB. The same value is
+    // injected into the unit as DATA_MANAGER_MAX_WORKSPACE_GI so the Data
+    // Manager UI renders its default/hint from one source of truth.
+    // Keep the default at 50 when the value is absent/invalid.
+    const maxWorkspaceGi = (() => {
+      const parsed = parseInt('{{ .Values.storage.maxWorkspaceGi | default 50 }}', 10)
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 50
+    })()
     // PVC-survival contract (KEEP_PVC_ON_DELETE=true, the default): user data
     // PVCs (per-user ws/st and the per-namespace shared mirror) are never
     // deleted by the app — not via the anchor GC cascade, not by the admin
@@ -56,45 +67,28 @@ data:
     // v8→v10: readable user slugs (v9) + baked user image support (v10).
     // v10→v11: data-manager route renamed /data_manager → /data-manager (in-pod
     // nginx location + data_manager.mjs BASE + in-app links roll with the re-stamp).
-    // v11→v12: optional Docker-in-Docker sidecar (values docker.enabled) — the
-    // user container gains DOCKER_HOST and the pod a dockerd sidecar +
-    // docker-data volume; existing units re-stamp so the terminal can drive
-    // the daemon immediately.
+    // v12 (retired): Docker-in-Docker was REMOVED in the 0.1.90
+    // security-hardening release. There is no dockerd, no DinD sidecar, no
+    // per-user broker, no DOCKER_HOST and no privileged container anywhere in
+    // this chart. Image builds are retired (see README); rebuilds happen
+    // outside the unit through normal CI.
     const userImageRev = (() => {
       const tag = String(userInstanceImage || '').split('@')[0].split(':').pop() || ''
       return (tag.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 32)) || 'untagged'
     })()
-    // Docker-in-Docker (values docker.*): the privileged dind sidecar can
-    // only be ADMITTED where the platform Kyverno policies allow privileged
-    // containers. tr7's ezprojects-restrict-privileged-pods denies them in
-    // project-user-* namespaces (release-namespace units are unaffected), so
-    // the sidecar is RUNTIME-GATED per unit:
-    //   - release-namespace units (classic): sidecar when
-    //     docker.enabled.
-    //   - platform units (project-user-*): sidecar only when
-    //     docker.onPlatformUnits is ALSO true — which requires the platform
-    //     team's Kyverno PolicyException for the chart-managed units
-    //     (openwork-user-managed=true); otherwise the Deployment POST dies
-    //     with 400 and platform SSO breaks entirely.
-    // The state participates in the convergence contract so flipping any of
-    // it re-stamps existing units.
-    const dockerEnabled = {{ if and .Values.docker .Values.docker.enabled }}true{{ else }}false{{ end }}
-    const dockerOnPlatformUnits = {{ if and .Values.docker .Values.docker.onPlatformUnits }}true{{ else }}false{{ end }}
-    const dockerBrokerForPlatformUnits = {{ if and .Values.docker .Values.docker.brokerForPlatformUnits }}true{{ else }}false{{ end }}
-    const dockerImage = '{{ .Values.docker.image | default "docker:28-dind" }}'
-    const dockerDiskSize = '{{ .Values.docker.diskSize | default "50Gi" }}'
-    const dockerDiskRequest = '{{ .Values.docker.diskRequest | default "5Gi" }}'
-    // Convergence marker (in-pod dind placement only): dind-classic
-    // (in-pod, release ns) / dind-platform (in-pod sidecar on platform
-    // units — requires the Kyverno PolicyException) / nodind. The broker
-    // mode (docker.brokerForPlatformUnits) is NOT part of this marker — the
-    // broker pod lives outside the unit pod template; broker flips converge
-    // via the unit pod's openwork-web-helm/docker annotation (DOCKER_HOST
-    // state).
-    const dockerSidecar = dockerEnabled
-      ? (dockerOnPlatformUnits ? 'dind-platform' : 'dind-classic')
-      : 'nodind'
-    const dindBrokerVersion = `${dockerSidecar}-${(dockerImage.split(':').pop() || 'untagged')}-${dockerDiskSize}`
+    // NetworkPolicy posture for unit pods (values networkPolicy.*).
+    //   ingress: only the release-namespace router pod may reach the unit's
+    //            nginx entrypoint (port 8082); everything else is denied.
+    //   egress : default = the allowlisted destination CIDRs plus post-DNAT
+    //            egressServices (cluster DNS, model gateway, MCP backends,
+    //            corporate proxy). Direct public internet egress is blocked
+    //            while proxied HTTP(S) still works. Set
+    //            networkPolicy.allowPublicEgress=true to allow direct public
+    //            egress as well.
+    const networkPolicyEnabled = {{ if and .Values.networkPolicy .Values.networkPolicy.enabled }}true{{ else }}false{{ end }}
+    const networkPolicyAllowPublicEgress = {{ if and .Values.networkPolicy .Values.networkPolicy.allowPublicEgress }}true{{ else }}false{{ end }}
+    const networkPolicyAllowedCidrs = {{ toJson (default (list "10.96.0.10/32" "10.96.3.47/32" "10.96.3.231/32" "10.96.0.145/32" "10.96.3.219/32" "10.96.1.24/32" "10.79.90.173/32" "10.78.90.46/32") (and .Values.networkPolicy .Values.networkPolicy.allowedCidrs)) }}
+    const networkPolicyEgressServices = {{ toJson (default (list) (and .Values.networkPolicy .Values.networkPolicy.egressServices)) }}
     // v14: per-user folder in the shared workspace — the unit init creates
     // /workspace/shared/<login-username> (mkdir -p as the project identity;
     // warm-pool placeholders skipped until adopted by a user).
@@ -291,8 +285,16 @@ data:
     // want it. mode: ttyd keeps the r40 copy-mode scrollbar stack unchanged.
     // A re-stamp, because termd.py / term_attach.py / terminal_manager.{js,html}
     // are ConfigMap subPath mounts.
-    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 79 }}'
-    const userTemplateVersion = `terminal-tab-v22-openwork-${dockerSidecar}-${[...new Set([userOpencodeVersion, userOpenWorkServerVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
+    // r83 (RUNTIME_REV): self-service personal-workspace expansion. The router
+    // intercepts POST /data-manager/api/storage/expand before the passthrough
+    // and patches ONLY the signed-in user's personal-workspace PVC
+    // (increase-only, capped at storage.maxWorkspaceGi). The Data Manager
+    // storage panel gains an inline expand row and /api/storage?refresh=1
+    // bypasses the 2s statfs cache so the new size shows immediately.
+    // data_manager.html/.mjs are subPath mounts and the unit env list changes
+    // (DATA_MANAGER_MAX_WORKSPACE_GI), so every unit re-stamps onto them.
+    const userRuntimeRev = '{{ .Values.RUNTIME_REV | default 83 }}'
+    const userTemplateVersion = `terminal-tab-v23-openwork-secure-${[...new Set([userOpencodeVersion, userOpenWorkServerVersion, userImageRev])].join('-')}-r${userRuntimeRev}`
 
     // --- Unit-pod container resources -------------------------------------
     // A ResourceQuota that pins limits.cpu/limits.memory (the platform EzProject
@@ -320,268 +322,255 @@ data:
       caBundle: {{ toJson (default (dict "requests" (dict "cpu" "10m" "memory" "16Mi") "limits" (dict "cpu" "100m" "memory" "64Mi")) $caRes) }},
     }
 
-    // --- DinD daemon spec (single source for the in-pod sidecar AND the
-    // --- per-user broker pods) ------------------------------------------
-    // Proven recipe (clearwing chart + container-builder-mcp): dockerd on
-    // tcp://0.0.0.0:2375 (no unix socket when -H is passed, so the probes
-    // dial DOCKER_HOST explicitly), no TLS. securityContext is the FULL root
-    // triple: dockerd cannot run as a non-root uid, and platform admission
-    // forces the tenant uid into every container of project-user-* namespaces
-    // — container-level overrides beat both the forced uid and the
-    // run-as-non-root policy (both hit live on this cluster class). Proxy env
-    // -> daemon-level pulls/pushes through the corporate proxy; the
-    // certificatesPolicy combined CA bundle (SSL_CERT_FILE) makes the Go
-    // daemon trust its MITM TLS. docker-data is emptyDir/node-local on
-    // purpose: overlay2 layer extraction fails on VAST network volumes, so
-    // the image store is ephemeral (push after build).
-    const dindDaemonEnv = [
-      { name: 'DOCKER_TLS_CERTDIR', value: '' },
-      // The probes exec `docker info` inside the daemon container; with -H
-      // passed dockerd binds no unix socket — point the local CLI at the TCP
-      // listener.
-      { name: 'DOCKER_HOST', value: 'tcp://127.0.0.1:2375' },
-      {{- if and .Values.proxy .Values.proxy.enabled }}
-      {{- range .Values.proxy.env }}
-      { name: '{{ .name }}', value: '{{ .value }}' },
-      {{- end }}
-      {{- end }}
-      {{- if and .Values.no_proxy .Values.no_proxy.enabled }}
-      {{- range .Values.no_proxy.env }}
-      { name: '{{ .name }}', value: '{{ .value }}' },
-      {{- end }}
-      {{- end }}
-      {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
-      {{- range .Values.certificatesPolicy.env }}
-      { name: '{{ .name }}', value: '{{ .value }}' },
-      {{- end }}
-      {{- end }}
-    ]
-    const dindCertVolumeMounts = [
-      {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
-      {{- range .Values.certificatesPolicy.volumeMounts }}
-      { name: '{{ .name }}', mountPath: '{{ .mountPath }}'{{ if .subPath }}, subPath: '{{ .subPath }}'{{ end }}{{ if hasKey . "readOnly" }}, readOnly: {{ .readOnly }}{{ end }} },
-      {{- end }}
-      {{- end }}
-    ]
-    const dindCertVolumes = [
-      {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
-      {{- range .Values.certificatesPolicy.volumes }}
-      { name: '{{ .name }}', {{ if hasKey . "emptyDir" }}emptyDir: {}{{ else }}configMap: { name: '{{ .configMap.name }}', {{- if .configMap.items }} items: [ {{- range .configMap.items }} { key: '{{ .key }}', path: '{{ .path }}' }, {{- end }} ] {{- end }} }{{ end }} },
-      {{- end }}
-      {{- end }}
-    ]
-    function dindContainerSpec() {
-      return {
-        name: 'docker-dind',
-        image: dockerImage,
-        imagePullPolicy: 'IfNotPresent',
-        command: ['dockerd', '--host=tcp://0.0.0.0:2375', '--tls=false'],
-        env: dindDaemonEnv,
-        securityContext: {
-          privileged: true,
-          runAsUser: 0,
-          runAsNonRoot: false,
-        },
-        readinessProbe: {
-          exec: { command: ['docker', 'info'] },
-          initialDelaySeconds: 10, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6,
-        },
-        livenessProbe: {
-          exec: { command: ['docker', 'info'] },
-          initialDelaySeconds: 30, periodSeconds: 30, timeoutSeconds: 5, failureThreshold: 3,
-        },
-        resources: {
-          // The ephemeral-storage limit is what makes the emptyDir sizeLimit
-          // enforceable (kubelet evicts when either is exceeded): a runaway
-          // build dies with ENOSPC instead of filling the node disk.
-          requests: { cpu: '{{ .Values.docker.resources.requests.cpu | default "250m" }}', memory: '{{ .Values.docker.resources.requests.memory | default "512Mi" }}', 'ephemeral-storage': dockerDiskRequest },
-          limits: { cpu: '{{ .Values.docker.resources.limits.cpu | default "4" }}', memory: '{{ .Values.docker.resources.limits.memory | default "8Gi" }}', 'ephemeral-storage': dockerDiskSize },
-        },
-        volumeMounts: [
-          { name: 'docker-data', mountPath: '/var/lib/docker' },
-          ...dindCertVolumeMounts,
-        ],
-      }
+    // --- Unit NetworkPolicy + legacy DinD cleanup -------------------------
+    // Every unit gets a per-user NetworkPolicy selecting its pod by
+    // openwork-user-slug. Ingress is restricted to the release-namespace
+    // router pod on the nginx entrypoint (8082); egress defaults to the
+    // allowlisted CIDRs + post-DNAT egressServices (DNS, model gateway, MCP
+    // servers, corporate proxy) so direct public egress is blocked while
+    // proxied HTTP(S) still works. See networkPolicy.* in values.yaml.
+    function unitNetworkPolicyName(slug) {
+      const raw = `openwork-np-${slug}`
+      if (raw.length <= 63) return raw
+      const hash = crypto.createHash('sha256').update(slug).digest('hex').slice(0, 8)
+      return `openwork-np-${slug.slice(0, 40).replace(/-+$/, '')}-${hash}`
     }
-
-    // --- Per-user DinD broker (platform units) ---------------------------
-    // Privileged containers are DENIED in project-user-* namespaces by the
-    // platform Kyverno policies (tr7: ezprojects-restrict-privileged-pods),
-    // so an SSO unit cannot carry the in-pod sidecar. Instead the router
-    // deploys ONE privileged dind pod per platform user in THIS (release)
-    // namespace — where privileged vendor deployments are admitted — and the
-    // unit reaches it cross-namespace via DOCKER_HOST. Lifecycle is bound to
-    // the user: created on unit provision/convergence, deleted on user
-    // delete, and swept by the uninstall hook (openwork-user-managed=true
-    // label). Ingress is restricted to the owning unit's pod via
-    // NetworkPolicy; the docker API on 2375 is UNAUTHENTICATED, so if the
-    // cluster CNI ignores NetworkPolicy the exposure widens to the cluster
-    // (keep docker.brokerForPlatformUnits=false where that is unacceptable).
-    function dindBrokerNames(slug) {
-      // Cap the slug portion so every broker name (plus its -svc/-netpol
-      // suffixes) stays a valid DNS-1123 label (<= 63). Truncated slugs get
-      // a hash suffix so two distinct long usernames sharing the cap can
-      // never collapse into one broker / one NetworkPolicy.
-      const brokerSlug = slug.length > 40
-        ? `${slug.slice(0, 33)}-${crypto.createHash('sha256').update(slug).digest('hex').slice(0, 6)}`
-        : slug
-      return {
-        deployment: `openwork-dind-${brokerSlug}`,
-        service: `openwork-dind-${brokerSlug}-svc`,
-        netpol: `openwork-dind-${brokerSlug}-netpol`,
+    function unitNetworkPolicyManifest(slug, ns = namespace) {
+      const cidrs = (networkPolicyAllowedCidrs && networkPolicyAllowedCidrs.length)
+        ? networkPolicyAllowedCidrs
+        : ['10.96.0.10/32']
+      const egress = networkPolicyAllowPublicEgress
+        ? [{ to: [] }]
+        : [{ to: cidrs.map((cidr) => ({ ipBlock: { cidr } })) }]
+      if (!networkPolicyAllowPublicEgress && Array.isArray(networkPolicyEgressServices)) {
+        // Post-DNAT-safe rules: select the actual backend pods by namespace
+        // (and pod label for DNS) with the exact port. Calico may apply an
+        // egress policy after Service DNAT; without these, DNS resolution and
+        // in-cluster model/MCP calls time out even though the ClusterIPs are
+        // in allowedCidrs.
+        for (const svc of networkPolicyEgressServices) {
+          if (!svc || !svc.namespace || !Array.isArray(svc.ports) || svc.ports.length === 0) continue
+          const to = { namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': svc.namespace } } }
+          if (svc.podLabels) to.podSelector = { matchLabels: svc.podLabels }
+          egress.push({ to: [to], ports: svc.ports })
+        }
       }
-    }
-    function dindBrokerDeploymentManifest(slug) {
-      const names = dindBrokerNames(slug)
-      // NOT openwork-user-slug: that label means "I am the user's unit" to
-      // the router's discovery paths — a broker must never be mistaken for
-      // the unit. It carries its own openwork-dind-slug for service/policy
-      // selection instead.
-      const labels = {
-        app: '{{ .Chart.Name }}',
-        'openwork-user-managed': 'true',
-        'openwork-dind-broker': 'true',
-        'openwork-dind-slug': slug,
-      }
-      return {
-        apiVersion: 'apps/v1',
-        kind: 'Deployment',
-        metadata: { name: names.deployment, namespace, labels },
-        spec: {
-          replicas: 1,
-          strategy: { type: 'Recreate' },
-          selector: { matchLabels: { 'openwork-dind-broker': 'true', 'openwork-dind-slug': slug } },
-          template: {
-            metadata: {
-              labels,
-              annotations: {
-                'sidecar.istio.io/inject': 'false',
-                'openwork-web-helm/dind-template-version': dindBrokerVersion,
-              },
-            },
-            spec: {
-              containers: [dindContainerSpec()],
-              volumes: [
-                { name: 'docker-data', emptyDir: { sizeLimit: dockerDiskSize } },
-                ...dindCertVolumes,
-              ],
-            },
-          },
-        },
-      }
-    }
-    function dindBrokerServiceManifest(slug) {
-      const names = dindBrokerNames(slug)
-      return {
-        apiVersion: 'v1',
-        kind: 'Service',
-        metadata: {
-          name: names.service,
-          namespace,
-          labels: {
-            app: '{{ .Chart.Name }}',
-            'openwork-user-managed': 'true',
-            'openwork-dind-broker': 'true',
-            'openwork-dind-slug': slug,
-          },
-        },
-        spec: {
-          type: 'ClusterIP',
-          selector: { 'openwork-dind-broker': 'true', 'openwork-dind-slug': slug },
-          ports: [
-            { name: 'docker', protocol: 'TCP', port: 2375, targetPort: 2375 },
-          ],
-        },
-      }
-    }
-    function dindBrokerNetpolManifest(slug, unitNs) {
-      const names = dindBrokerNames(slug)
       return {
         apiVersion: 'networking.k8s.io/v1',
         kind: 'NetworkPolicy',
         metadata: {
-          name: names.netpol,
-          namespace,
+          name: unitNetworkPolicyName(slug),
+          namespace: ns,
           labels: {
             app: '{{ .Chart.Name }}',
             'openwork-user-managed': 'true',
-            'openwork-dind-broker': 'true',
-            'openwork-dind-slug': slug,
+            'openwork-user-slug': slug,
+            'openwork-role': 'unit-network-policy',
           },
         },
         spec: {
-          podSelector: { matchLabels: { 'openwork-dind-broker': 'true', 'openwork-dind-slug': slug } },
-          policyTypes: ['Ingress'],
+          podSelector: { matchLabels: { 'openwork-user-slug': slug } },
+          policyTypes: ['Ingress', 'Egress'],
           ingress: [
             {
-              // Only the owning unit's pod may dial the daemon (2375 is an
-              // UNAUTHENTICATED docker API — treat reachability as root on
-              // the broker pod).
               from: [
                 {
-                  namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': unitNs } },
-                  podSelector: { matchLabels: { 'openwork-user-slug': slug } },
+                  namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': namespace } },
+                  podSelector: { matchLabels: { 'openwork-role': 'router' } },
                 },
               ],
-              ports: [{ port: 2375, protocol: 'TCP' }],
+              ports: [{ protocol: 'TCP', port: 8082 }],
             },
           ],
+          egress,
         },
       }
     }
-    async function ensureDindBroker(slug, unitNs) {
-      if (!dockerEnabled || !dockerBrokerForPlatformUnits) return
-      const names = dindBrokerNames(slug)
+    // Fail CLOSED: when networkPolicy.enabled, a unit must never be created or
+    // reconciled without its NetworkPolicy. A failure here throws so the
+    // caller's request fails; the existing deployment is left untouched and
+    // the next request retries. (When the feature is disabled, a stale policy
+    // is removed best-effort.)
+    async function ensureUnitNetworkPolicy(slug, ns = namespace) {
+      const name = unitNetworkPolicyName(slug)
+      const path = `/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies/${name}`
+      if (!networkPolicyEnabled) {
+        await deleteK8s(`/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies`, name).catch(() => {})
+        return
+      }
+      const manifest = unitNetworkPolicyManifest(slug, ns)
       try {
-        const depManifest = dindBrokerDeploymentManifest(slug)
-        const existing = await k8sRequest('GET', `/apis/apps/v1/namespaces/${namespace}/deployments/${names.deployment}`)
+        const existing = await k8sRequest('GET', path)
         if (existing) {
-          const version = existing.spec?.template?.metadata?.annotations?.['openwork-web-helm/dind-template-version']
-          if (version !== dindBrokerVersion) {
-            await k8sRequest('PATCH', `/apis/apps/v1/namespaces/${namespace}/deployments/${names.deployment}`, { spec: { template: depManifest.spec.template } })
-          }
+          await k8sRequest('PATCH', path, { metadata: { labels: manifest.metadata.labels }, spec: manifest.spec })
         } else {
           try {
-            await k8sRequest('POST', `/apis/apps/v1/namespaces/${namespace}/deployments`, depManifest)
-            console.log(`[dind] broker deployed for ${slug} (unit ns ${unitNs})`)
-          } catch (error) {
-            if (error.statusCode !== 409) throw error
-          }
-        }
-        if (!(await k8sRequest('GET', `/api/v1/namespaces/${namespace}/services/${names.service}`))) {
-          try {
-            await k8sRequest('POST', `/api/v1/namespaces/${namespace}/services`, dindBrokerServiceManifest(slug))
-          } catch (error) {
-            if (error.statusCode !== 409) throw error
-          }
-        }
-        if (!(await k8sRequest('GET', `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies/${names.netpol}`))) {
-          try {
-            await k8sRequest('POST', `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`, dindBrokerNetpolManifest(slug, unitNs))
+            await k8sRequest('POST', `/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies`, manifest)
           } catch (error) {
             if (error.statusCode !== 409) throw error
           }
         }
       } catch (error) {
-        // The broker is an ENHANCEMENT: a failure (RBAC not yet upgraded,
-        // quota, admission) must never break the unit resolve — the unit
-        // simply runs without a reachable daemon.
-        console.error(`[dind] broker ensure failed for ${slug}: ${error.message}`)
+        console.error(`[netpol] ensure failed for ${slug} in ${ns}: ${error.message}`)
+        throw error
       }
     }
-    async function deleteDindBroker(slug) {
-      const names = dindBrokerNames(slug)
-      // Per-delete guards: one failing kind (e.g. an RBAC gap) must not
-      // skip the others.
-      for (const [api, name] of [
-        [`/apis/apps/v1/namespaces/${namespace}/deployments`, names.deployment],
-        [`/api/v1/namespaces/${namespace}/services`, names.service],
-        [`/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`, names.netpol],
-      ]) {
+
+    // Startup migration: delete every legacy DinD broker in the release
+    // namespace (deployments, services, NetworkPolicies), strip Docker
+    // artifacts from any unit Deployment that still carries them, heal
+    // duplicate classic/platform units (platform wins), and ensure unit
+    // NetworkPolicies exist. This is what makes an upgrade from a -dind chart
+    // safe even before users hit the router.
+    async function sweepLegacyDind() {
+      const selector = encodeURIComponent('openwork-dind-broker=true')
+      const resources = [
+        ['/apis/networking.k8s.io/v1', 'networkpolicies'],
+        ['/api/v1', 'services'],
+        ['/apis/apps/v1', 'deployments'],
+      ]
+      for (const [api, resource] of resources) {
+        let items = []
         try {
-          await deleteK8s(api, name)
+          const result = await k8sRequest('GET', `${api}/namespaces/${namespace}/${resource}?labelSelector=${selector}`)
+          items = result?.items || []
         } catch (error) {
-          console.error(`[dind] broker delete failed for ${slug} (${name}): ${error.message}`)
+          if (error.statusCode !== 404) console.error(`[dind-cleanup] list ${resource} failed: ${error.message}`)
+          continue
+        }
+        for (const item of items) {
+          const name = item?.metadata?.name
+          if (!name) continue
+          try {
+            await deleteK8s(`${api}/namespaces/${namespace}/${resource}`, name)
+            console.log(`[dind-cleanup] deleted legacy broker ${resource}/${name}`)
+          } catch (error) {
+            console.error(`[dind-cleanup] delete ${resource}/${name} failed: ${error.message}`)
+          }
+        }
+      }
+      // Also catch broker objects from an older chart that did not carry the
+      // openwork-dind-broker label: broker names are openwork-dind-* and live
+      // only in the release namespace.
+      for (const [api, resource] of resources) {
+        try {
+          const result = await k8sRequest('GET', `${api}/namespaces/${namespace}/${resource}?labelSelector=${encodeURIComponent('openwork-user-managed=true')}`)
+          for (const item of (result?.items || [])) {
+            const name = item?.metadata?.name || ''
+            const labels = item?.metadata?.labels || {}
+            const isBroker = labels['openwork-dind-broker'] === 'true' || name.startsWith('openwork-dind-')
+            if (!isBroker) continue
+            try {
+              await deleteK8s(`${api}/namespaces/${namespace}/${resource}`, name)
+              console.log(`[dind-cleanup] deleted legacy broker ${resource}/${name}`)
+            } catch (error) {
+              console.error(`[dind-cleanup] delete ${resource}/${name} failed: ${error.message}`)
+            }
+          }
+        } catch (error) {
+          if (error.statusCode !== 403 && error.statusCode !== 404) console.error(`[dind-cleanup] list ${resource} (managed) failed: ${error.message}`)
+        }
+      }
+      // Enumerate unit deployments (cluster-wide when RBAC allows, otherwise
+      // release namespace only). Exclude legacy brokers by label.
+      let deployments = []
+      try {
+        const result = await k8sRequest('GET', `/apis/apps/v1/deployments?labelSelector=${encodeURIComponent('openwork-user-managed=true')}`)
+        deployments = result?.items || []
+      } catch (error) {
+        try {
+          const result = await k8sRequest('GET', `/apis/apps/v1/namespaces/${namespace}/deployments?labelSelector=${encodeURIComponent('openwork-user-managed=true')}`)
+          deployments = result?.items || []
+        } catch (inner) {
+          console.error(`[dind-cleanup] list unit deployments failed: ${inner.message}`)
+        }
+      }
+      // Prefer the platform unit when a slug has a platform-project Deployment.
+      // The platform unit is canonical; a classic release-namespace duplicate
+      // is retired (its PVCs are kept for manual data recovery). This runs on
+      // every router start, so a duplicate heals automatically AND orphaned
+      // classic leftovers (Service/NetworkPolicy/Lease/anchor ConfigMap) are
+      // removed even when the classic Deployment is already gone. Previously
+      // cleanup only ran when BOTH deployments were present, so a deleted
+      // classic Deployment left its Service/NP/lease behind forever.
+      const retired = new Set()
+      const unitsBySlug = new Map()
+      for (const dep of deployments) {
+        const labels = dep?.metadata?.labels || {}
+        const depName = dep?.metadata?.name || ''
+        if (labels['openwork-dind-broker'] === 'true' || depName.startsWith('openwork-dind-')) continue
+        const slug = labels['openwork-user-slug']
+        if (!slug) continue
+        const depNs = dep.metadata?.namespace || namespace
+        if (!unitsBySlug.has(slug)) unitsBySlug.set(slug, [])
+        unitsBySlug.get(slug).push({ dep, ns: depNs })
+      }
+      for (const [slug, units] of unitsBySlug) {
+        const classicUnits = units.filter((u) => u.ns === namespace)
+        const platformUnits = units.filter((u) => u.ns !== namespace)
+        if (platformUnits.length === 0) continue
+        const platformNs = [...new Set(platformUnits.map((u) => u.ns))].sort().join(',')
+        if (classicUnits.length > 0) {
+          for (const { dep } of classicUnits) {
+            const name = dep?.metadata?.name
+            if (!name) continue
+            retired.add(`${namespace}/${name}`)
+            try {
+              await retireClassicReleaseUnit(slug, dep, {
+                logTag: 'unit-dedup',
+                reason: `platform unit exists in ${platformNs}; retiring duplicate release-namespace unit ${name}`,
+              })
+            } catch (error) {
+              console.error(`[unit-dedup] ${slug}: cleanup failed: ${error.message}`)
+            }
+          }
+          continue
+        }
+        // Platform unit exists, classic Deployment does not: clean up leftover
+        // release-namespace Service/NetworkPolicy/Lease/anchor from a retired or
+        // deleted classic unit (PVCs are logged, never deleted).
+        await cleanupOrphanedReleaseObjects(slug, platformNs, { logTag: 'unit-heal' })
+      }
+      for (const dep of deployments) {
+        const labels = dep?.metadata?.labels || {}
+        const depName = dep?.metadata?.name || ''
+        if (labels['openwork-dind-broker'] === 'true' || depName.startsWith('openwork-dind-')) continue
+        const ns = dep.metadata?.namespace || namespace
+        const name = dep.metadata?.name
+        if (retired.has(`${ns}/${name}`)) continue
+        const slug = labels['openwork-user-slug']
+        if (slug) {
+          try {
+            await ensureUnitNetworkPolicy(slug, ns)
+          } catch (error) {
+            console.error(`[netpol] sweep ensure failed for ${slug} in ${ns}: ${error.message}`)
+          }
+        }
+        const spec = dep?.spec?.template?.spec || {}
+        const containers = spec.containers || []
+        const hasDind = containers.some((c) => c.name === 'docker-dind')
+        const hasDockerEnv = containers.some((c) => (c.env || []).some((e) => e.name === 'DOCKER_HOST'))
+        const hasDockerVolume = (spec.volumes || []).some((v) => v.name === 'docker-data')
+        const hasDockerAnnotation = 'openwork-web-helm/docker' in (dep?.spec?.template?.metadata?.annotations || {})
+        if (!hasDind && !hasDockerEnv && !hasDockerVolume && !hasDockerAnnotation) continue
+        try {
+          const patch = {
+            spec: {
+              template: {
+                metadata: { annotations: { 'openwork-web-helm/docker': null } },
+                spec: {
+                  containers: containers
+                    .filter((c) => c.name !== 'docker-dind')
+                    .map((c) => ({ ...c, env: (c.env || []).filter((e) => e.name !== 'DOCKER_HOST') })),
+                  volumes: (spec.volumes || []).filter((v) => v.name !== 'docker-data'),
+                },
+              },
+            },
+          }
+          await k8sRequest('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}`, patch)
+          console.log(`[dind-cleanup] stripped legacy DinD fields from deployment ${ns}/${name}`)
+        } catch (error) {
+          console.error(`[dind-cleanup] strip ${ns}/${name} failed: ${error.message}`)
         }
       }
     }
@@ -1311,10 +1300,11 @@ data:
         const candidateNames = namesForSlug(candidate)
         await deleteK8s(`/apis/networking.istio.io/v1/namespaces/${namespace}/virtualservices`, candidateNames.virtualService)
         await deleteK8s(`/apis/coordination.k8s.io/v1/namespaces/${namespace}/leases`, `openwork-user-${candidate}`)
-        // The per-user DinD broker lives in the release namespace (not
-        // owner-anchored — cross-namespace ownerReferences are invalid) and
-        // is therefore deleted explicitly alongside the VS/lease.
-        await deleteDindBroker(candidate)
+        // Per-unit NetworkPolicies are not owner-referenced across namespaces;
+        // delete them explicitly alongside the VS/lease.
+        for (const ns of targetNamespaces) {
+          await deleteK8s(`/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies`, unitNetworkPolicyName(candidate))
+        }
       }
       if (target) {
         const tns = target.ns || namespace
@@ -1420,14 +1410,62 @@ data:
 
     async function loadUserRegistry() {
       const path = `/api/v1/namespaces/${namespace}/secrets/${registrySecretName}`
-      const existing = await k8sRequest('GET', path)
-      if (!existing || !existing.data || !existing.data.users) {
+      // Missing secret (404) or a secret without a users key => empty registry,
+      // exactly as before. API/RBAC/transient read errors are NOT swallowed:
+      // callers must fail CLOSED rather than treat an unreadable registry as
+      // "no SSO users". A non-5xx API error is promoted to 503 so the HTTP
+      // surface always answers 5xx for a registry outage.
+      let existing
+      try {
+        existing = await k8sRequest('GET', path)
+      } catch (error) {
+        console.error(`[registry] read ${namespace}/${registrySecretName} failed: ${error.message}`)
+        if (error.statusCode >= 500 && error.statusCode < 600) throw error
+        const failure = new Error(`user registry unavailable: ${error.message}`)
+        failure.statusCode = 503
+        failure.cause = error
+        throw failure
+      }
+      if (!existing || !existing.data || existing.data.users === undefined || existing.data.users === null) {
         return {}
       }
+      // A corrupt registry payload must THROW, not silently degrade to {}:
+      // {} makes every SSO user look local (isSsoUser=false), skips platform
+      // adoption and can provision a duplicate classic unit.
+      let parsed
       try {
-        return JSON.parse(Buffer.from(existing.data.users, 'base64').toString('utf8')) || {}
-      } catch {
-        return {}
+        parsed = JSON.parse(Buffer.from(existing.data.users, 'base64').toString('utf8'))
+      } catch (error) {
+        const corrupt = new Error(`user registry is corrupt: ${error.message}`)
+        corrupt.statusCode = 503
+        corrupt.corruptRegistry = true
+        console.error(`[registry] corrupt users payload in ${namespace}/${registrySecretName}: ${error.message}`)
+        throw corrupt
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        const corrupt = new Error('user registry is corrupt: expected a JSON object')
+        corrupt.statusCode = 503
+        corrupt.corruptRegistry = true
+        console.error(`[registry] corrupt users payload in ${namespace}/${registrySecretName}: expected a JSON object`)
+        throw corrupt
+      }
+      return parsed
+    }
+
+    function registryErrorStatus(error) {
+      return (error && error.statusCode >= 500 && error.statusCode < 600) ? error.statusCode : 503
+    }
+
+    // Load the registry for an HTTP handler without crashing the router:
+    // errors are logged and answered with a 5xx JSON response. Returns null
+    // when a response has already been written.
+    async function loadRegistryOr503(response, scope) {
+      try {
+        return await loadUserRegistry()
+      } catch (error) {
+        console.error(`[registry] ${scope} failed: ${error.message}`)
+        json(response, registryErrorStatus(error), { error: 'user registry unavailable' })
+        return null
       }
     }
 
@@ -1799,7 +1837,13 @@ data:
     }
 
     function servicePortsMatch(existingPorts, desiredPorts) {
-      const byName = new Map((existingPorts || []).map((port) => [port.name, port]))
+      const existingList = existingPorts || []
+      // Exact match, not a subset: a Service created by an older chart carries
+      // the internal ports too (8080/7681/7682/7683). A subset check would
+      // report "match" and leave them exposed forever; requiring the same
+      // length makes upsertService PATCH the trimmed port list on upgrade.
+      if (existingList.length !== desiredPorts.length) return false
+      const byName = new Map(existingList.map((port) => [port.name, port]))
       return desiredPorts.every((desired) => {
         const existing = byName.get(desired.name)
         return existing
@@ -1837,12 +1881,13 @@ data:
         selector: {
           'openwork-user-slug': 'PLACEHOLDER',
         },
+        // Only the in-pod nginx auth gate (:8082) is exposed by the Service.
+        // ttyd/data-manager/terminal-manager/auth/openwork-server are
+        // loopback-only and reachable only through nginx; the Service itself no
+        // longer advertises the internal ports. (appPort is retained in the
+        // signature for compatibility; nginx proxies to it on loopback.)
         ports: [
-          { name: 'http', protocol: 'TCP', port: 8080, targetPort: appPort },
           { name: 'http-preview', protocol: 'TCP', port: 8082, targetPort: 8082 },
-          { name: 'ttyd', protocol: 'TCP', port: 7681, targetPort: 7681 },
-          { name: 'data-manager', protocol: 'TCP', port: 7682, targetPort: 7682 },
-          { name: 'term-mgr', protocol: 'TCP', port: 7683, targetPort: 7683 },
         ],
       }
     }
@@ -1895,38 +1940,25 @@ data:
         ...matchLabels,
         ...(platformVolumesMounted ? { 'openwork-platform-unit': 'true' } : {}),
       }
-      // Identity env (platform integration): the project's unix attributes
-      // from the platform project-info ConfigMap. Consumed by the init
-      // container (volume chown + installs under the identity) and by the
-      // startup (setpriv drop for the whole service stack). Absent for
-      // classic units — everything then behaves exactly as before.
-      const platformIdentityEnv = platform && platform.identity ? [
-        { name: 'USER_INFO_UID', value: String(platform.identity.uid) },
-        { name: 'USER_INFO_GID', value: String(platform.identity.gid) },
-        { name: 'USER_INFO_USERNAME', value: platform.identity.user || '' },
-        { name: 'USER_INFO_GROUP', value: platform.identity.group || '' },
-        { name: 'USER_INFO_HOMEDIR', value: platform.identity.homedir || '/var/openwork/home' },
-      ] : []
+      // Runtime identity for the unit. The main container and the auth
+      // sidecar run as this NON-ROOT uid/gid; the root init container uses the
+      // same numeric identity for chown/setup. Platform units keep the
+      // project's unix identity; classic units get a fixed 1000:1000. This is
+      // deliberately independent of the session type: every unit is non-root.
+      const runtimeUid = platform && platform.identity ? Number(platform.identity.uid) : 1000
+      const runtimeGid = platform && platform.identity ? Number(platform.identity.gid) : 1000
+      // One identity-env shape for all units so init/startup follow one code
+      // path and a classic unit is never root. (USER_INFO_* also drives the
+      // shell identity/PS1 fallback inside the unit.)
+      const platformIdentityEnv = [
+        { name: 'USER_INFO_UID', value: String(runtimeUid) },
+        { name: 'USER_INFO_GID', value: String(runtimeGid) },
+        { name: 'USER_INFO_USERNAME', value: platform && platform.identity ? (platform.identity.user || '') : slug },
+        { name: 'USER_INFO_GROUP', value: platform && platform.identity ? (platform.identity.group || '') : slug },
+        { name: 'USER_INFO_HOMEDIR', value: platform && platform.identity ? (platform.identity.homedir || '/var/openwork/home') : '/var/openwork/home' },
+      ]
       // Data Manager platform roots: mounted → show; pending/off → hide.
       const platformRootsMode = platform ? (platformVolumesMounted ? 'mounted' : 'pending') : 'off'
-      // DinD placement for THIS unit (see the dockerEnabled note at the top
-      // of the file). SECURITY (2026-10-03 decision): docker is an
-      // SSO-identity capability — the classic login is a SINGLE SHARED
-      // credential (values auth block) and daemon access is node-root-
-      // equivalent (privileged container + unauthenticated API), so units
-      // resolved by a local session NEVER get a daemon:
-      //   - SSO + platform namespace: per-user BROKER pod in the release
-      //     namespace (docker.brokerForPlatformUnits), or the in-pod
-      //     sidecar with the Kyverno PolicyException (onPlatformUnits).
-      //   - SSO + release-namespace fallback unit: in-pod sidecar (loopback,
-      //     reachable solely through the authenticated session).
-      //   - local (shared-credential) session: no daemon anywhere.
-      const unitIsSso = !!platform || !!ssoUnit
-      const dockerSidecarHere = dockerEnabled && unitIsSso && (manifestNs === namespace || dockerOnPlatformUnits)
-      const dockerBrokerHere = dockerEnabled && !dockerSidecarHere && manifestNs !== namespace && dockerBrokerForPlatformUnits
-      const dockerHostForUnit = dockerSidecarHere
-        ? 'tcp://127.0.0.1:2375'
-        : (dockerBrokerHere ? `tcp://${dindBrokerNames(slug).service}.${namespace}.svc.cluster.local:2375` : null)
       // Platform PVC volumes — mounted BY REFERENCE (claimName) into the
       // unit's namespace. Never labeled, never owner-referenced, never
       // deleted by the chart: they belong to the platform (EzProject).
@@ -1946,7 +1978,32 @@ data:
       // a mismatch means the wrong image was deployed and must not silently
       // self-heal into version drift).
       const npmBakedGuardCommand = '$RUN_AS_USER sh -c \'baked="$(opencode --version 2>/dev/null | head -1)"; case "$baked" in v*"${OPENCODE_VERSION}"*|"${OPENCODE_VERSION}"*) : ;; *) echo "FATAL: baked opencode engine $baked != pinned ${OPENCODE_VERSION} - wrong image for this chart version" >&2; exit 1 ;; esac; command -v openwork-server >/dev/null || { echo "FATAL: openwork-server missing from image" >&2; exit 1; }\''
+      // The runtime service launcher. It runs entirely as the non-root runtime
+      // UID (the pod's runAsUser); no apt, no root symlinks, no setpriv. The
+      // image is required to be the baked user image (all toolchain +
+      // openwork-server + opencode + ttyd present); any missing tool is a loud
+      // startup failure rather than a root install at boot.
+      const startupScript = [
+        '#!/bin/bash',
+        'set -e',
+        'export PATH="/var/openwork/bin:$PATH"',
+        'for cmd in bash node python3 ttyd; do',
+        '  command -v "$cmd" >/dev/null 2>&1 || { echo "[startup] required command missing: $cmd" >&2; exit 1; }',
+        'done',
+        'start_services() {',
+        '  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)',
+        '  if [ "$TERMINAL_MODE" = "native" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi',
+        '  /var/openwork/bin/ttyd -p 7681 -i 127.0.0.1 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed="OpenWork Terminal" -t fontSize=14 -t fontFamily="menlo,consolas,dejavu sans mono,monospace" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &',
+        '  node /opt/preview/port_watcher.mjs &',
+        '  node /opt/preview/data_manager.mjs &',
+        '  node /opt/preview/terminal_manager.js &',
+        '  exec node /opt/preview/opencode_supervisor.mjs',
+        '}',
+        'start_services',
+      ].join('\n')
+
       const initCommandParts = [
+        'chmod 1777 /workspace /tmp /init/nginx-cache /init/nginx-logs /init/nginx-tmp',
         'mkdir -p /workspace/personal /workspace/shared /var/openwork/home/.config/opencode/agents /var/openwork/home/.config/opencode/skills /var/openwork/data /var/openwork/state /var/openwork/cache /var/openwork/bin',
         // --- Platform identity (platform integration): when USER_INFO_* is
         // stamped (SSO unit inside the project namespace), all VOLUME content
@@ -1956,7 +2013,7 @@ data:
         // every boot, and NEVER the platform volumes (/mnt/shared, /mnt/user):
         // those keep their platform ownership; access is enforced by unix
         // permissions against the identity, exactly like a notebook.
-        'RUN_AS_USER=""; if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ]; then export HOME=/var/openwork/home; RUN_AS_USER="setpriv --clear-groups --reuid=$USER_INFO_UID --regid=$USER_INFO_GID"; for d in /var/openwork /workspace/personal{{ if not .Values.sharedWorkspace.crossNamespace }} /workspace/shared{{ end }}; do if [ "$(stat -c %u "$d" 2>/dev/null)" != "$USER_INFO_UID" ]; then chown -R "$USER_INFO_UID:$USER_INFO_GID" "$d" || true; fi; done; {{ if .Values.sharedWorkspace.crossNamespace }}if [ -n "$PREVIEW_USER_SLUG" ]; then mkdir -p "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; chown "$USER_INFO_UID:$USER_INFO_GID" "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; fi; {{ end }}fi',
+        'RUN_AS_USER=""; if [ -n "$USER_INFO_UID" ] && [ "$USER_INFO_UID" != "0" ] && [ "$(id -u)" = "0" ]; then export HOME=/var/openwork/home; RUN_AS_USER="setpriv --clear-groups --reuid=$USER_INFO_UID --regid=$USER_INFO_GID"; for d in /var/openwork /workspace/personal{{ if not .Values.sharedWorkspace.crossNamespace }} /workspace/shared{{ end }}; do if [ "$(stat -c %u "$d" 2>/dev/null)" != "$USER_INFO_UID" ]; then chown -R "$USER_INFO_UID:$USER_INFO_GID" "$d" || true; fi; done; chown -R "$USER_INFO_UID:$USER_INFO_GID" /var/openwork/bin 2>/dev/null || true; {{ if .Values.sharedWorkspace.crossNamespace }}if [ -n "$PREVIEW_USER_SLUG" ]; then mkdir -p "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; chown "$USER_INFO_UID:$USER_INFO_GID" "/workspace/shared/$PREVIEW_USER_SLUG" 2>/dev/null || true; fi; {{ end }}fi',
         '$RUN_AS_USER ln -sfn /workspace /var/openwork/home/workspace',
         // Per-user folder in the shared workspace: every real unit creates
         // /workspace/shared/<slug> — named after the login username (SSO or
@@ -1966,7 +2023,6 @@ data:
         // lands in the user's own project namespace; classic units share the
         // release-level PVC.
         `$RUN_AS_USER mkdir -p /workspace/shared/${slug} || true`,
-        'if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*; fi',
         '$RUN_AS_USER sh -c \'if [ ! -d /workspace/personal/.git ]; then git init /workspace/personal >/dev/null; fi\' || true',
         '$RUN_AS_USER sh -c \'mkdir -p /var/openwork/home/.config/openwork && if [ ! -f /var/openwork/home/.config/openwork/server.json ] && [ -f /opt/openwork-defaults/openwork-server.json ]; then cp /opt/openwork-defaults/openwork-server.json /var/openwork/home/.config/openwork/server.json; fi\' || true',
         // Convenience copy for tooling that looks for the engine config under
@@ -2040,7 +2096,6 @@ data:
         // present; only download when neither the state PVC nor the image
         // ships one. Keeps the old install-on-boot behavior as the fallback.
         '$RUN_AS_USER sh -c \'if [ ! -f /var/openwork/bin/uv ] && [ ! -f /opt/openwork/bin/uv ]; then curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/var/openwork/bin sh; fi\' || true',
-        '$RUN_AS_USER sh -c \'ln -sf /var/openwork/bin/uv /usr/local/bin/uv 2>/dev/null || true; ln -sf /var/openwork/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\' || true',
         npmBakedGuardCommand,
         '$RUN_AS_USER sh -c \'if [ ! -x /var/openwork/bin/ttyd ] && [ ! -x /opt/openwork/bin/ttyd ]; then arch="$(uname -m)"; case "$arch" in x86_64|amd64) ttyd_asset=ttyd.x86_64 ;; aarch64|arm64) ttyd_asset=ttyd.aarch64 ;; armv7l|armhf) ttyd_asset=ttyd.armhf ;; arm*) ttyd_asset=ttyd.arm ;; *) echo "unsupported architecture for ttyd: $arch" >&2; exit 1 ;; esac; curl -fsSL --retry 3 -o /var/openwork/bin/ttyd "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/${ttyd_asset}" && chmod 0755 /var/openwork/bin/ttyd; fi\'',
         // Compat symlinks on the state PVC: the startup execs
@@ -2057,15 +2112,12 @@ data:
         '$RUN_AS_USER sh -c \'if [ -f /openwork-shared-seed/seed.sh ]; then sh /openwork-shared-seed/seed.sh /openwork-shared-seed /workspace/shared; fi\' || true',
 {{- end }}
         // The service stack (ttyd, port watcher, data manager, terminal
-        // manager, opencode supervisor) is wrapped in start_services(); the
-        // startup execs it via setpriv under the project identity
-        // (USER_INFO_*), so every user-facing service — and every file it
-        // writes, on the chart volumes AND on the platform volumes — runs as
-        // the platform unix identity, byte-identical to a Kubeflow notebook.
-        // Without identity (classic local units) it runs as root, exactly as
-        // before.
-        "printf '#!/bin/bash\nset -e\nexport DEBIAN_FRONTEND=noninteractive\nexport PATH=\"/var/openwork/bin:$PATH\"\nmissing=0\nfor cmd in bash curl git script tmux; do\n  command -v \"$cmd\" >/dev/null 2>&1 || missing=1\ndone\nif [ \"$missing\" = \"1\" ]; then\n  apt-get update -qq || true\n  apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || {\n    echo \"WARNING: toolchain apt install failed; retrying once in 15s\" >&2\n    sleep 15\n    apt-get update -qq || true\n    apt-get install -y -qq --no-install-recommends {{ .Values.provisioning.aptPackages }} || echo \"WARNING: continuing with degraded toolchain; full install retries on next restart\" >&2\n  }\n  rm -rf /var/lib/apt/lists/* || true\nfi\nrm -f /usr/lib/python*/EXTERNALLY-MANAGED\nln -sf /usr/bin/vi /usr/local/bin/vim 2>/dev/null || true\nln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true\nln -sf /usr/bin/python3 /usr/local/bin/python 2>/dev/null || true\nln -sf /usr/bin/pip3 /usr/local/bin/pip 2>/dev/null || true\nif ! command -v xdg-open >/dev/null 2>&1; then\n  printf \"#!/bin/sh\\nexit 0\\n\" > /usr/local/bin/xdg-open\n  chmod 0755 /usr/local/bin/xdg-open\nfi\nln -sf /var/openwork/bin/uv /usr/local/bin/uv 2>/dev/null || true\nln -sf /var/openwork/bin/uvx /usr/local/bin/uvx 2>/dev/null || true\n# Guarded symlinks: /var/openwork is the state PVC (shadows image content) —\n# recreate the baked tool entries on the PVC if missing (sibling-chart pattern).\n[ -e /var/openwork/bin/ttyd ] || ln -sf /opt/openwork/bin/ttyd /var/openwork/bin/ttyd 2>/dev/null || true\n[ -e /var/openwork/bin/uv ]   || ln -sf /usr/local/bin/uv /var/openwork/bin/uv 2>/dev/null || true\n[ -e /var/openwork/bin/uvx ]  || ln -sf /usr/local/bin/uvx /var/openwork/bin/uvx 2>/dev/null || true\nstart_services() {\n  # native mode: termd.py owns the ptys (a tab survives a reload without tmux)\n  if [ \"$TERMINAL_MODE\" = \"native\" ]; then ( while :; do python3 /opt/preview/termd.py >> /tmp/termd.log 2>&1; sleep 1; done ) & fi\n  /var/openwork/bin/ttyd -p 7681 -i 0.0.0.0 -W -a -T xterm-256color -w /workspace -b /term -t titleFixed=\"OpenWork Terminal\" -t fontSize=14 -t fontFamily=\"menlo,consolas,dejavu sans mono,monospace\" -t scrollback=${TERMINAL_SCROLLBACK:-100000} -t disableLeaveAlert=true bash /opt/preview/tty-attach-session.sh &\n  node /opt/preview/port_watcher.mjs &\n  node /opt/preview/data_manager.mjs &\n  node /opt/preview/terminal_manager.js &\n  exec node /opt/preview/opencode_supervisor.mjs\n}\nif [ -n \"$USER_INFO_UID\" ] && [ \"$USER_INFO_UID\" != \"0\" ] && command -v setpriv >/dev/null 2>&1; then\n  getent group \"$USER_INFO_GID\" >/dev/null 2>&1 || groupadd -g \"$USER_INFO_GID\" \"${USER_INFO_GROUP:-openworkuser}\" || true\n  getent passwd \"$USER_INFO_UID\" >/dev/null 2>&1 || useradd -M -u \"$USER_INFO_UID\" -g \"$USER_INFO_GID\" -d \"${USER_INFO_HOMEDIR:-/var/openwork/home}\" -s /bin/bash \"${USER_INFO_USERNAME:-openworkuser}\" || true\n  export -f start_services\n  exec setpriv --init-groups --reuid=\"$USER_INFO_UID\" --regid=\"$USER_INFO_GID\" /bin/bash -c \"start_services\"\nfi\nstart_services\n' > /var/openwork/bin/openwork-startup.sh",
-        "chmod 0755 /var/openwork/bin/openwork-startup.sh",
+        // manager, opencode supervisor) runs entirely as the non-root runtime
+        // UID (pod runAsUser). No setpriv, no root installs. Every user-facing
+        // service and every file it writes runs as the tenant identity.
+        // Write the service launcher as the runtime UID (base64 avoids any
+        // shell/heredoc quoting issues and keeps the write away from root).
+        `$RUN_AS_USER sh -c 'echo ${Buffer.from(startupScript, 'utf8').toString('base64')} | base64 -d > /var/openwork/bin/openwork-startup.sh && chmod 0755 /var/openwork/bin/openwork-startup.sh'`,
       ]
       const initCommand = initCommandParts.join(' && ')
 
@@ -2099,10 +2151,6 @@ data:
               annotations: {
                 'sidecar.istio.io/inject': 'false',
                 'openwork-web-helm/user-template-version': userTemplateVersion,
-                // Docker placement state (DOCKER_HOST value or 'none'):
-                // flips of docker.enabled / brokerForPlatformUnits /
-                // onPlatformUnits converge here without a marker bump.
-                'openwork-web-helm/docker': dockerHostForUnit || 'none',
                 // Convergence key for the platform mounts: when the
                 // platform state changes (pending -> mounted), the router
                 // re-stamps the unit so the pod restarts with the volumes.
@@ -2111,9 +2159,15 @@ data:
             },
             spec: {
               ...(userPullSecret ? { imagePullSecrets: [{ name: userPullSecret }] } : {}),
+              // Hardened unit pod: never project a Kubernetes ServiceAccount
+              // token into an agent pod (the agent needs no K8s API identity;
+              // the router talks to the API on the unit's behalf).
+              serviceAccountName: 'default',
+              automountServiceAccountToken: false,
               securityContext: {
                 fsGroup: 1000,
                 fsGroupChangePolicy: 'OnRootMismatch',
+                seccompProfile: { type: 'RuntimeDefault' },
               },
               initContainers: [
                 {{- if and .Values.certificatesPolicy .Values.certificatesPolicy.enabled }}
@@ -2125,6 +2179,15 @@ data:
                   // A quota that pins limits.cpu/memory requires them on init
                   // containers too — omitting them rejects the whole pod.
                   resources: unitResources.caBundle,
+                  securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: 1000,
+                    runAsGroup: 1000,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   volumeMounts: [
                     {{- range .Values.certificatesPolicy.initVolumeMounts }}
                     { name: '{{ .name }}', mountPath: '{{ .mountPath }}'{{ if .subPath }}, subPath: '{{ .subPath }}'{{ end }}{{ if hasKey . "readOnly" }}, readOnly: {{ .readOnly }}{{ end }} },
@@ -2135,10 +2198,23 @@ data:
                 {
                   name: 'init-openwork-storage',
                   image: userInitImage,
-                  // Runs apt/npm, so it gets the same ceiling as openwork-web.
                   resources: unitResources.init,
                   imagePullPolicy: '{{ .Values.images.pullPolicy | default "IfNotPresent" }}',
                   command: ['/bin/sh', '-lc', initCommand],
+                  // The only root container in the pod: trusted, short-lived
+                  // setup that chowns the chart-owned volumes and then drops to
+                  // the runtime UID for all user-owned file work. It gets only
+                  // the capabilities needed for chown/setpriv; no SYS_ADMIN,
+                  // no MKNOD, no host namespaces, no writable root filesystem.
+                  securityContext: {
+                    runAsUser: 0,
+                    runAsGroup: 0,
+                    runAsNonRoot: false,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'], add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETUID', 'SETGID'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   env: [
                     { name: 'OPENCODE_VERSION', value: userOpencodeVersion },
                     { name: 'TTYD_VERSION', value: ttydVersion },
@@ -2155,6 +2231,11 @@ data:
                     {{- end }}
                   ],
                   volumeMounts: [
+                    { name: 'workspace-root', mountPath: '/workspace' },
+                    { name: 'tmp', mountPath: '/tmp' },
+                    { name: 'nginx-cache', mountPath: '/init/nginx-cache' },
+                    { name: 'nginx-logs', mountPath: '/init/nginx-logs' },
+                    { name: 'nginx-tmp', mountPath: '/init/nginx-tmp' },
                     { name: 'personal-workspace', mountPath: '/workspace/personal' },
                     { name: 'shared-workspace', mountPath: '/workspace/shared' },
                     { name: 'state', mountPath: '/var/openwork' },
@@ -2176,8 +2257,18 @@ data:
                   command: ['/bin/sh', '-lc', appCommand],
                   stdin: true,
                   tty: true,
+                  // Main agent/terminal container: non-root runtime UID, no
+                  // capabilities, no privilege escalation, RuntimeDefault
+                  // seccomp, read-only root filesystem (writable state lives on
+                  // the PVCs, /workspace and /tmp emptyDirs).
                   securityContext: {
-                    capabilities: { add: ['SYS_PTRACE'] },
+                    runAsNonRoot: true,
+                    runAsUser: runtimeUid,
+                    runAsGroup: runtimeGid,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
                   },
                   env: [
                     { name: 'HOME', value: '/var/openwork/home' },
@@ -2193,16 +2284,12 @@ data:
                     { name: 'TERMINAL_SCROLLBACK', value: '{{ .Values.terminal.scrollback | default 100000 }}' },
                     { name: 'TERMINAL_RING_MB', value: '{{ .Values.terminal.ringMb | default 16 }}' },
                     { name: 'TERMINAL_MAX_SESSIONS', value: '{{ .Values.terminal.maxSessions | default 6 }}' },
+                    { name: 'TERMD_SOCKET', value: '/tmp/openwork-termd.sock' },
+                    { name: 'TERMD_SHELL', value: '/var/openwork/bin/openwork-login-shell' },
                     { name: 'XDG_DATA_HOME', value: '/var/openwork/data' },
                     { name: 'XDG_CONFIG_HOME', value: '/var/openwork/home/.config' },
                     { name: 'XDG_STATE_HOME', value: '/var/openwork/state' },
                     { name: 'XDG_CACHE_HOME', value: '/var/openwork/cache' },
-                    // Docker CLI (baked in the user image) -> the DinD daemon
-                    // for THIS unit: loopback sidecar (release-ns units) or
-                    // the per-user broker pod cross-namespace (platform
-                    // units). The baked `dockerbuild` wrapper is the
-                    // proxy-aware way to run builds (see docker/user/Dockerfile).
-                    ...(dockerHostForUnit ? [{ name: 'DOCKER_HOST', value: dockerHostForUnit }] : []),
                     { name: 'OPENCODE_CONFIG_PATH', value: '/var/openwork/home/.config/opencode/opencode.json' },
                     { name: 'OPENCODE_WATCH_CONFIG_FILES', value: 'opencode.json,config.json,opencode.jsonc' },
                     { name: 'OPENCODE_WATCH_CONFIG_DIRS', value: 'skills,agents' },
@@ -2278,6 +2365,11 @@ data:
                     { name: 'OPENCODE_SERVER_PORT', value: String(userServerPort) },
                     { name: 'PREVIEW_USER_SLUG', value: slug },
                     { name: 'DATA_MANAGER_MAX_UPLOAD_MB', value: String(dataManagerMaxUploadMb) },
+                    // Self-service personal-workspace expansion cap (GiB) for
+                    // the Data Manager UI default/hint. The router enforces the
+                    // same constant on POST /data-manager/api/storage/expand;
+                    // the UI never decides the cap.
+                    { name: 'DATA_MANAGER_MAX_WORKSPACE_GI', value: String(maxWorkspaceGi) },
                     { name: 'TTYD_DOMAIN', value: previewDomainSuffix },
                     { name: 'TTYD_SLUG', value: slug },
 
@@ -2291,6 +2383,11 @@ data:
                     { name: '{{ .name }}', value: '{{ .value }}' },
                     {{- end }}
                     {{- end }}
+                    // Make Node's built-in fetch/undici honor HTTP(S)_PROXY so
+                    // OpenCode webfetch / Node HTTP clients work under the
+                    // proxy-only egress policy. Validated in-cluster with
+                    // NODE_EXTRA_CA_CERTS: fetch('https://example.com') -> 200.
+                    { name: 'NODE_USE_ENV_PROXY', value: '1' },
                     {{- if and .Values.egress .Values.egress.offlineDefaults .Values.egress.offlineDefaults.enabled }}
                     // Phase 0 egress hardening — see agent-egress-sandbox-design.md
                     // and the `egress` block in values.yaml. Drop the engine's
@@ -2343,6 +2440,8 @@ data:
                   },
                   resources: unitResources.web,
                   volumeMounts: [
+                    { name: 'workspace-root', mountPath: '/workspace' },
+                    { name: 'tmp', mountPath: '/tmp' },
                     { name: 'personal-workspace', mountPath: '/workspace/personal' },
                     { name: 'shared-workspace', mountPath: '/workspace/shared' },
                     { name: 'state', mountPath: '/var/openwork' },
@@ -2372,11 +2471,27 @@ data:
                   image: 'nginx:1.27-alpine',
                   imagePullPolicy: 'IfNotPresent',
                   resources: unitResources.proxy,
+                  securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: 1000,
+                    runAsGroup: 1000,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   ports: [
                     { name: 'http-preview', containerPort: 8082, protocol: 'TCP' },
                   ],
                   volumeMounts: [
                     { name: 'preview-config', mountPath: '/etc/nginx/nginx.conf', subPath: 'nginx.conf' },
+                    // Non-root-safe (tr211): the stock image writes its cache and
+                    // logs under root-owned /var/cache/nginx and /var/log/nginx,
+                    // which a tenant-uid nginx cannot create. emptyDirs are
+                    // writable by the container's fsGroup/uid.
+                    { name: 'nginx-cache', mountPath: '/var/cache/nginx' },
+                    { name: 'nginx-logs', mountPath: '/var/log/nginx' },
+                    { name: 'nginx-tmp', mountPath: '/tmp' },
                   ],
                 },
                 {
@@ -2385,6 +2500,15 @@ data:
                   imagePullPolicy: '{{ .Values.images.pullPolicy | default "IfNotPresent" }}',
                   command: ['node', '/opt/preview/auth_validator.mjs'],
                   resources: unitResources.auth,
+                  securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: runtimeUid,
+                    runAsGroup: runtimeGid,
+                    allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
+                    capabilities: { drop: ['ALL'] },
+                    seccompProfile: { type: 'RuntimeDefault' },
+                  },
                   env: [
                     { name: 'SESSION_KEY', value: crypto.createHmac('sha256', sessionSecret).update(slug).digest('hex') },
                     { name: 'USER_SLUG', value: slug },
@@ -2394,23 +2518,25 @@ data:
                   ],
                   volumeMounts: [
                     { name: 'preview-config', mountPath: '/opt/preview/auth_validator.mjs', subPath: 'auth_validator.mjs' },
+                    { name: 'tmp', mountPath: '/tmp' },
                   ],
                 },
-                // ---- Docker-in-Docker sidecar (release-ns units; the spec
-                // lives in dindContainerSpec() so the per-user broker pods
-                // for platform units share the exact same daemon definition).
-                ...(dockerSidecarHere ? [dindContainerSpec()] : []),
               ],
               volumes: [
+                { name: 'workspace-root', emptyDir: {} },
+                { name: 'tmp', emptyDir: {} },
                 { name: 'personal-workspace', persistentVolumeClaim: { claimName: workspaceClaim } },
                 { name: 'shared-workspace', persistentVolumeClaim: { claimName: unitSharedClaim } },
                 { name: 'state', persistentVolumeClaim: { claimName: stateClaim } },
                 { name: 'project-config', configMap: { name: '{{ .Release.Name }}-project-config' } },
                 { name: 'personal-content', configMap: { name: '{{ .Release.Name }}-personal-content' } },
                 { name: 'preview-config', configMap: { name: '{{ .Release.Name }}-preview-config', defaultMode: 365 } },
-                // DinD image store — node-local emptyDir (overlay2 fails on
-                // VAST network volumes; see the docker-dind sidecar note).
-                ...(dockerSidecarHere ? [{ name: 'docker-data', emptyDir: { sizeLimit: dockerDiskSize } }] : []),
+                // Writable cache/log/tmp dirs for the non-root nginx preview
+                // sidecar and the non-root main container (created/chmod'ed by
+                // the init container).
+                { name: 'nginx-cache', emptyDir: {} },
+                { name: 'nginx-logs', emptyDir: {} },
+                { name: 'nginx-tmp', emptyDir: {} },
 {{- if and .Values.sharedContent .Values.sharedContent.enabled }}
                 { name: 'shared-content-seed', configMap: { name: '{{ .Release.Name }}-shared-content' } },
 {{- end }}
@@ -2441,12 +2567,7 @@ data:
         // re-stamped once the platform PVCs become available.
         const mounts = existing.spec?.template?.metadata?.annotations?.['openwork-web-helm/platform-mounts']
         const desiredMounts = manifest.spec.template.metadata.annotations['openwork-web-helm/platform-mounts']
-        // Docker placement (DOCKER_HOST / 'none') is part of the convergence
-        // contract too: docker.enabled / brokerForPlatformUnits /
-        // onPlatformUnits flips roll units like any other key.
-        const dockerHost = existing.spec?.template?.metadata?.annotations?.['openwork-web-helm/docker']
-        const desiredDockerHost = manifest.spec.template.metadata.annotations['openwork-web-helm/docker']
-        if (version !== userTemplateVersion || needsStrategy || mounts !== desiredMounts || dockerHost !== desiredDockerHost) {
+        if (version !== userTemplateVersion || needsStrategy || mounts !== desiredMounts) {
           await k8sRequest('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}`, {
             metadata: { labels: manifest.metadata.labels },
             spec: { strategy: { type: 'Recreate' }, template: manifest.spec.template },
@@ -2464,6 +2585,12 @@ data:
     }
 
     async function ensureDeployment(name, workspaceClaim, stateClaim, slug, options = {}) {
+      const ns = options.unitNs || namespace
+      // Create/refresh the per-unit NetworkPolicy BEFORE the Deployment so a
+      // newly provisioned unit is isolated from its first second. When
+      // networkPolicy.enabled, a failure here throws (fail closed): no unit
+      // is created without its policy.
+      await ensureUnitNetworkPolicy(slug, ns)
       const manifest = await userDeploymentManifest({ name, workspaceClaim, stateClaim, slug, ...options })
       await upsertUserDeployment(name, manifest)
     }
@@ -2603,8 +2730,13 @@ data:
         const users = await loadUserRegistry()
         const recorded = users[userId]?.unitNs
         if (recorded && recorded !== namespace) candidates.push({ name: recorded, wildcard: false })
-      } catch {
-        // Registry unreadable — pattern candidates still apply.
+      } catch (error) {
+        // FAIL CLOSED: an unreadable/corrupt registry means the recorded unitNs
+        // cannot be trusted, and treating it as "no recorded namespace" could
+        // resolve the wrong placement. Surface the failure; the caller returns
+        // a 5xx and leaves the existing deployment untouched.
+        console.error(`[platform] registry read failed while resolving platform context for ${userId}: ${error.message}`)
+        throw error
       }
       candidates.push(...await platformNamespaceCandidates(userId))
       const seen = new Set()
@@ -2633,9 +2765,23 @@ data:
           group: info.data.group || '',
           homedir: info.data.homedir || '',
         }
+        // Only a genuine 404 means "claim absent" (volumes not mounted yet).
+        // A timeout/5xx must NOT be mistaken for a missing claim: doing so
+        // would re-stamp an existing platform unit WITHOUT its platform
+        // volumes (observed when the router NetworkPolicy briefly blocked the
+        // kube-apiserver). Throw instead; the request fails closed and the
+        // existing deployment is left untouched.
+        const fetchPlatformPvc = async (claimName) => {
+          try {
+            return await k8sRequest('GET', `/api/v1/namespaces/${unitNs}/persistentvolumeclaims/${claimName}`)
+          } catch (error) {
+            if (error.statusCode === 404) return null
+            throw error
+          }
+        }
         const [sharedPvc, userPvc] = await Promise.all([
-          k8sRequest('GET', `/api/v1/namespaces/${unitNs}/persistentvolumeclaims/${platformSharedClaim}`).catch(() => null),
-          k8sRequest('GET', `/api/v1/namespaces/${unitNs}/persistentvolumeclaims/${platformUserClaim}`).catch(() => null),
+          fetchPlatformPvc(platformSharedClaim),
+          fetchPlatformPvc(platformUserClaim),
         ])
         const bound = (pvc) => !!pvc && pvc.status?.phase === 'Bound'
         return {
@@ -2651,15 +2797,13 @@ data:
       const cached = platformContextCache.get(userId)
       const now = Date.now()
       if (cached && now - cached.at < 60000) return cached.value
-      let value = null
-      try {
-        value = await fetchPlatformContext(userId)
-      } catch (error) {
-        // 403 (cross-namespace RBAC not granted yet) and transient API
-        // failures degrade to the classic release-namespace unit — the
-        // platform feature must never break a user's request.
-        console.error(`[platform] context fetch failed for ${userId}: ${error.message}`)
-      }
+      // Fail CLOSED on API/RBAC errors. Swallowing them and returning null
+      // would fall through to the classic release-namespace path and could
+      // provision a DUPLICATE unit (without platform volumes) for an SSO user
+      // who already has a platform unit. A transient error must surface as a
+      // failed request; the existing deployment stays untouched and the next
+      // request retries.
+      const value = await fetchPlatformContext(userId)
       platformContextCache.set(userId, { at: now, value })
       return value
     }
@@ -2843,7 +2987,6 @@ data:
         await ensurePersistentVolumeClaim(names.unitSharedClaim, sharedWorkspaceSize, unitNs, null, ['ReadWriteMany'])
         await ensureService(names.service, slug, unitNs, ownerRefs)
         await ensureDeployment(names.deployment, names.workspaceClaim, names.stateClaim, slug, { unitNs, ownerRefs, platform })
-        await ensureDindBroker(slug, unitNs)
         return { slug, names }
       }
       // First provision inside the platform namespace: the unit is BORN here
@@ -2861,7 +3004,6 @@ data:
       await ensurePersistentVolumeClaim(names.unitSharedClaim, sharedWorkspaceSize, unitNs, null, ['ReadWriteMany'])
       await ensureService(names.service, slug, unitNs, ownerRefs)
       await ensureDeployment(names.deployment, names.workspaceClaim, names.stateClaim, slug, { unitNs, ownerRefs, platform })
-      await ensureDindBroker(slug, unitNs)
       try {
         // Persist the unit location so admin listing, conversation clears
         // and the uninstall cleanup find the unit without guessing.
@@ -2876,54 +3018,213 @@ data:
       return { slug, names }
     }
 
+    // --- Classic release-namespace unit retirement / orphan cleanup --------
+    // The platform unit is canonical for an SSO user. A duplicate classic unit
+    // (created before the registry fail-closed fix) leaves release-namespace
+    // Service / NetworkPolicy / Lease / anchor ConfigMap objects behind even
+    // after its Deployment is deleted. These helpers retire them and NEVER
+    // touch PVCs: user data claims survive for manual recovery/purge and are
+    // only logged when present.
+    // A release-namespace anchor ConfigMap is only deleted when its labels
+    // identify THIS slug as an openwork-managed object; anything else is left
+    // alone (and logged). The PLATFORM unit's anchor lives in its project
+    // namespace and is never touched here (deleting it would cascade-delete the
+    // canonical platform compute).
+    async function deleteOwnedReleaseAnchor(slug, tag = 'unit-heal') {
+      const anchorName = `openwork-anchor-${slug}`
+      try {
+        const anchor = await k8sRequest('GET', `/api/v1/namespaces/${namespace}/configmaps/${anchorName}`)
+        if (!anchor) return false
+        const labels = anchor.metadata?.labels || {}
+        if (labels['openwork-user-slug'] !== slug || labels['openwork-user-managed'] !== 'true') {
+          console.warn(`[${tag}] ${slug}: keeping release-namespace ConfigMap ${anchorName}: labels do not identify this slug`)
+          return false
+        }
+        await deleteK8s(`/api/v1/namespaces/${namespace}/configmaps`, anchorName)
+        return true
+      } catch (error) {
+        console.error(`[${tag}] ${slug}: release-namespace anchor cleanup failed: ${error.message}`)
+        return false
+      }
+    }
+
+    // Never auto-delete PVCs. List the release-namespace claims and log the
+    // ones that look like this user's data claims: the current namesForSlug
+    // names, anything ending -ws-<slug>/-st-<slug> (any pvcNameVersion), and
+    // claims mounted by the retired classic Deployment.
+    async function logLeftoverPvcs(slug, classicDep, tag = 'unit-heal') {
+      const names = namesForSlug(slug)
+      let pvcs = null
+      try {
+        const result = await k8sRequest('GET', `/api/v1/namespaces/${namespace}/persistentvolumeclaims`)
+        pvcs = (result && result.items) || []
+      } catch (error) {
+        console.error(`[${tag}] ${slug}: release-namespace PVC list failed: ${error.message}`)
+        return
+      }
+      const wanted = new Set([names.workspaceClaim, names.stateClaim])
+      for (const volume of classicDep?.spec?.template?.spec?.volumes || []) {
+        const claim = volume?.persistentVolumeClaim?.claimName
+        if (claim) wanted.add(claim)
+      }
+      const looksLikeUserClaim = (name) => typeof name === 'string'
+        && (name.endsWith(`-ws-${slug}`) || name.endsWith(`-st-${slug}`))
+      const leftover = pvcs
+        .map((pvc) => pvc?.metadata?.name || '')
+        .filter((name) => name && (wanted.has(name) || looksLikeUserClaim(name)))
+        .sort()
+      if (leftover.length > 0) {
+        console.log(`[${tag}] ${slug}: leftover release-namespace PVCs kept for manual cleanup (never auto-deleted): ${leftover.map((name) => `${namespace}/${name}`).join(', ')}`)
+      } else {
+        console.log(`[${tag}] ${slug}: no leftover release-namespace PVCs found`)
+      }
+    }
+
+    // Retire the classic release-namespace Deployment + Service + NetworkPolicy
+    // + Lease for a slug whose canonical unit lives in a platform namespace.
+    // Throws if a compute/service/NP/lease delete fails so an on-request heal
+    // returns 5xx rather than silently continuing on the classic path; the
+    // startup sweep catches and logs the failure and retries on the next boot.
+    // The anchor delete is label-verified and best-effort. PVCs are never
+    // deleted; matching leftovers are logged for manual cleanup.
+    async function retireClassicReleaseUnit(slug, classicDep, options = {}) {
+      const names = namesForSlug(slug)
+      const tag = options.logTag || 'unit-dedup'
+      const name = classicDep?.metadata?.name || names.deployment
+      console.log(`[${tag}] ${slug}: ${options.reason || 'retiring classic release-namespace unit'} (PVCs kept)`)
+      await deleteK8s(`/apis/apps/v1/namespaces/${namespace}/deployments`, name)
+      await deleteK8s(`/api/v1/namespaces/${namespace}/services`, names.service)
+      await deleteK8s(`/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`, unitNetworkPolicyName(slug))
+      await deleteK8s(`/apis/coordination.k8s.io/v1/namespaces/${namespace}/leases`, `openwork-user-${slug}`)
+      if (await deleteOwnedReleaseAnchor(slug, tag)) {
+        console.log(`[${tag}] ${slug}: deleted release-namespace ownership anchor ConfigMap openwork-anchor-${slug}`)
+      }
+      await logLeftoverPvcs(slug, classicDep, tag)
+    }
+
+    // A platform unit exists for the slug and NO classic Deployment remains:
+    // mop up left-over release-namespace Service/NetworkPolicy/Lease/anchor
+    // from a classic unit that was deleted or retired earlier. Never touches
+    // PVCs and never sweeps other users' objects (names are slug-specific and
+    // the anchor is label-verified).
+    async function cleanupOrphanedReleaseObjects(slug, platformNsList, options = {}) {
+      const tag = options.logTag || 'unit-heal'
+      const names = namesForSlug(slug)
+      console.log(`[${tag}] ${slug}: platform unit exists in ${platformNsList} with no classic release-namespace deployment; cleaning orphaned release-namespace objects (PVCs kept)`)
+      const removed = []
+      const targets = [
+        ['service', `/api/v1/namespaces/${namespace}/services`, names.service],
+        ['networkpolicy', `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`, unitNetworkPolicyName(slug)],
+        ['lease', `/apis/coordination.k8s.io/v1/namespaces/${namespace}/leases`, `openwork-user-${slug}`],
+      ]
+      for (const [kind, apiPath, name] of targets) {
+        try {
+          await deleteK8s(apiPath, name)
+          removed.push(`${kind}/${name}`)
+        } catch (error) {
+          console.error(`[${tag}] ${slug}: failed to delete orphaned ${kind} ${name}: ${error.message}`)
+        }
+      }
+      if (await deleteOwnedReleaseAnchor(slug, tag)) {
+        removed.push(`configmap/openwork-anchor-${slug}`)
+      }
+      console.log(`[${tag}] ${slug}: orphan cleanup done; release-namespace Service/NetworkPolicy/Lease/anchor ensured absent (PVCs kept): ${removed.length ? removed.join(', ') : '(none; 404s are no-ops)'}`)
+      await logLeftoverPvcs(slug, null, tag)
+    }
+
+    // Adopt an EXISTING release-namespace (classic) unit, preserving the claims
+    // it already mounts. Used for local users and for SSO users whose platform
+    // unit does not exist yet (sticky classic).
+    async function adoptClassicReleaseEnvironment(slug, names, existingDedicated, isSsoUser) {
+      // Data-preserving adoption: mount the claims the deployment ALREADY
+      // uses (units provisioned before the VAST-safe claim-name scheme
+      // carry legacy-named claims — renaming would strand the user's data
+      // on the old volumes).
+      const volumeClaims = new Map(
+        (existingDedicated.spec?.template?.spec?.volumes || [])
+          .filter((v) => v.persistentVolumeClaim?.claimName)
+          .map((v) => [v.name, v.persistentVolumeClaim.claimName]),
+      )
+      const workspaceClaim = volumeClaims.get('personal-workspace') || names.workspaceClaim
+      const stateClaim = volumeClaims.get('state') || names.stateClaim
+      await ensureLease(`openwork-user-${slug}`)
+      await ensurePersistentVolumeClaim(workspaceClaim, workspaceSize)
+      await ensurePersistentVolumeClaim(stateClaim, stateSize)
+      await ensurePersistentVolumeClaim(unitSharedClaim, sharedWorkspaceSize, namespace, null, ['ReadWriteMany'])
+      await ensureService(names.service, slug)
+      await ensureDeployment(names.deployment, workspaceClaim, stateClaim, slug, { ssoUnit: isSsoUser })
+      return { slug, names: { ...names, workspaceClaim, stateClaim } }
+    }
+
     async function resolveUserEnvironment(userId) {
       const slug = slugForUser(userId)
       const legacySlug = legacySlugForUser(userId)
       const names = namesForSlug(slug)
-      // Docker is an SSO-identity capability (see the placement note in
-      // userDeploymentManifest): derive the session type from the registry
-      // (SSO logins stamp sso: true). An unreadable registry fails CLOSED —
-      // no daemon.
+      // Derive the session type from the registry (SSO logins stamp sso:
+      // true). FAIL CLOSED: a registry read/API error or a corrupt payload
+      // must NEVER become isSsoUser=false — that would skip platform adoption
+      // and provision a duplicate classic unit for an SSO user. Log and
+      // surface a 5xx; the existing environment (if any) is left untouched and
+      // the next request retries.
       let isSsoUser = false
       try {
         const users = await loadUserRegistry()
         isSsoUser = !!users[userId]?.sso
-      } catch {
-        isSsoUser = false
+      } catch (error) {
+        console.error(`[registry] user registry unavailable while resolving ${userId}: ${error.message}`)
+        const failure = new Error(`user registry unavailable: ${error.message}`)
+        failure.statusCode = (error.statusCode >= 500 && error.statusCode < 600) ? error.statusCode : 503
+        failure.cause = error
+        throw failure
       }
       // Sticky: if the user already has an environment, keep serving them
-      // there rather than re-deriving one.
+      // there rather than re-deriving one — EXCEPT an SSO user whose platform
+      // unit ALSO exists: the platform unit is canonical, so the duplicate
+      // classic unit is retired and the request routes to the platform.
       const existingDedicated = await k8sRequest('GET', `/apis/apps/v1/namespaces/${namespace}/deployments/${names.deployment}`)
-      if (existingDedicated) {
-        // Data-preserving adoption: mount the claims the deployment ALREADY
-        // uses (units provisioned before the VAST-safe claim-name scheme
-        // carry legacy-named claims — renaming would strand the user's data
-        // on the old volumes).
-        const volumeClaims = new Map(
-          (existingDedicated.spec?.template?.spec?.volumes || [])
-            .filter((v) => v.persistentVolumeClaim?.claimName)
-            .map((v) => [v.name, v.persistentVolumeClaim.claimName]),
-        )
-        const workspaceClaim = volumeClaims.get('personal-workspace') || names.workspaceClaim
-        const stateClaim = volumeClaims.get('state') || names.stateClaim
-        await ensureLease(`openwork-user-${slug}`)
-        await ensurePersistentVolumeClaim(workspaceClaim, workspaceSize)
-        await ensurePersistentVolumeClaim(stateClaim, stateSize)
-        await ensurePersistentVolumeClaim(unitSharedClaim, sharedWorkspaceSize, namespace, null, ['ReadWriteMany'])
-        await ensureService(names.service, slug)
-        await ensureDeployment(names.deployment, workspaceClaim, stateClaim, slug, { ssoUnit: isSsoUser })
-        return { slug, names: { ...names, workspaceClaim, stateClaim } }
-      }
-      // Platform integration — only for users WITHOUT an existing
-      // release-namespace unit (sticky semantics preserved: nobody is
-      // silently moved or reset). A fresh install therefore provisions every
-      // SSO user inside their platform project namespace; an upgraded
-      // cluster keeps existing units where they are until they are deleted.
-      if (platformEnabled) {
+      // Platform integration applies to SSO identities only. A local
+      // (admin-created) account with the same name must never take over an
+      // SSO user's project namespace/volumes by name collision, and local
+      // users always stay on the classic release-namespace path.
+      if (platformEnabled && isSsoUser) {
+        // Fail CLOSED: an API/RBAC/transient platform-context error must
+        // surface as a failed request (5xx), never fall through to the classic
+        // path or silently keep a duplicate classic unit running.
         const platform = await platformContextForUser(userId)
         if (platform) {
+          const platformNames = namesForSlug(slug, platform.unitNamespace)
+          const platformDeployment = await k8sRequest('GET', `/apis/apps/v1/namespaces/${platform.unitNamespace}/deployments/${platformNames.deployment}`)
+          if (platformDeployment) {
+            // Both deployments exist: retire the classic compute/service/NP/
+            // lease (PVCs kept) and route to the platform unit. This heals a
+            // duplicate on the request path even if the startup sweep has not
+            // run yet or previously failed.
+            if (existingDedicated) {
+              await retireClassicReleaseUnit(slug, existingDedicated, {
+                logTag: 'unit-heal',
+                reason: `platform unit exists in ${platform.unitNamespace}; retiring classic release-namespace unit and routing to platform`,
+              })
+            }
+            return await resolvePlatformEnvironment(userId, slug, platform)
+          }
+          // Platform project exists but has no platform unit yet: sticky
+          // classic — keep serving the existing release-namespace unit (never
+          // silently move or reset the user). Only users WITHOUT a classic
+          // unit are provisioned inside their platform namespace.
+          if (existingDedicated) {
+            return await adoptClassicReleaseEnvironment(slug, names, existingDedicated, isSsoUser)
+          }
           return await resolvePlatformEnvironment(userId, slug, platform)
         }
+        // Platform context null (project not provisioned / not found): sticky
+        // classic if a classic unit exists; otherwise fall through to the
+        // classic provisioning/migration path below.
+        if (existingDedicated) {
+          return await adoptClassicReleaseEnvironment(slug, names, existingDedicated, isSsoUser)
+        }
+      } else if (existingDedicated) {
+        // Local non-SSO users stay classic.
+        return await adoptClassicReleaseEnvironment(slug, names, existingDedicated, isSsoUser)
       }
       // One-time readable-slug migration: a dedicated environment provisioned
       // by a pre-readable-slug release lives under the legacy hash slug.
@@ -2963,6 +3264,226 @@ data:
       return { slug, names }
     }
 
+    // --- Self-service personal workspace expansion --------------------------
+    // The Data Manager runs inside the hardened user unit: the pod has no
+    // ServiceAccount token and its NetworkPolicy blocks the Kubernetes API, so
+    // it cannot resize its own PVC. The router holds the RBAC and performs the
+    // resize on the user's behalf. The UI posts same-origin to the root-relative
+    // path /data-manager/api/storage/expand; handleHttpRequest intercepts that
+    // exact path BEFORE the session passthrough, so the request never reaches
+    // the in-pod app.
+    //
+    // Security contract:
+    //   - a valid signed-in session is required (readSessionIdentity; 401
+    //     otherwise);
+    //   - the target namespace and claim are derived ONLY from the signed-in
+    //     user's own resolved environment + Deployment ('personal-workspace'
+    //     volume, fallback names.workspaceClaim). The request body is read for
+    //     one integer (`sizeGi`) only: claim/namespace/user/slug or any other
+    //     key is ignored, so a user can never target another user's claim;
+    //   - increase-only: a size at or below the current request is rejected,
+    //     so the endpoint can never shrink, recreate or delete a claim;
+    //   - capped at storage.maxWorkspaceGi (default 50 GiB).
+    const storageExpandPath = '/data-manager/api/storage/expand'
+    const storageByteUnits = {
+      Ki: 1024,
+      Mi: 1024 ** 2,
+      Gi: 1024 ** 3,
+      Ti: 1024 ** 4,
+      K: 1000,
+      M: 1000 ** 2,
+      G: 1000 ** 3,
+      T: 1000 ** 4,
+    }
+    // Parse a Kubernetes storage quantity into bytes. Supports the forms a PVC
+    // request realistically carries: Gi/Mi/G/M and plain bytes, plus Ki/Ti and
+    // decimal values (e.g. 1.5Gi). Returns null for anything unparseable.
+    function parseStorageBytes(quantity) {
+      if (typeof quantity !== 'string') return null
+      const match = /^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]i?)?$/.exec(quantity.trim())
+      if (!match) return null
+      const amount = Number(match[1])
+      if (!Number.isFinite(amount) || amount < 0) return null
+      const suffix = match[2] || ''
+      if (!suffix) return amount
+      const multiplier = storageByteUnits[suffix]
+      return multiplier ? amount * multiplier : null
+    }
+
+    // The expand request is a tiny JSON object ({"sizeGi": N}); cap the body so
+    // an authenticated caller cannot make the router buffer an unbounded body.
+    const storageExpandBodyLimit = 1024
+    function readJsonBodyLimited(request, limitBytes) {
+      return new Promise((resolve, reject) => {
+        const tooLarge = () => {
+          const error = new Error('request body too large')
+          error.statusCode = 413
+          return error
+        }
+        const declared = Number(request.headers && request.headers['content-length'])
+        if (Number.isFinite(declared) && declared > limitBytes) {
+          if (typeof request.resume === 'function') request.resume()
+          reject(tooLarge())
+          return
+        }
+        const chunks = []
+        let size = 0
+        let over = false
+        request.on('data', (chunk) => {
+          size += chunk.length
+          if (size > limitBytes) {
+            over = true
+            chunks.length = 0
+            return
+          }
+          if (!over) chunks.push(chunk)
+        })
+        request.on('end', () => {
+          if (over) {
+            reject(tooLarge())
+            return
+          }
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+          } catch (error) {
+            reject(error)
+          }
+        })
+        request.on('error', reject)
+      })
+    }
+
+    async function handleStorageExpand(request, response) {
+      const identity = readSessionIdentity(request)
+      if (!identity) {
+        json(response, 401, { error: 'authentication required' })
+        return
+      }
+      let body
+      try {
+        body = await readJsonBodyLimited(request, storageExpandBodyLimit)
+      } catch (error) {
+        if (error && error.statusCode === 413) {
+          json(response, 413, { error: 'request body too large' })
+          return
+        }
+        json(response, 400, { error: 'invalid JSON body' })
+        return
+      }
+      // Only an integer `sizeGi` is read from the body. Every other key
+      // (claim, namespace, user, slug, ...) is deliberately ignored: the
+      // target is always the signed-in user's own personal-workspace claim.
+      const sizeGi = body && typeof body === 'object' && !Array.isArray(body) ? body.sizeGi : undefined
+      if (typeof sizeGi !== 'number' || !Number.isInteger(sizeGi) || sizeGi <= 0) {
+        json(response, 400, { error: 'sizeGi must be a whole number of GiB' })
+        return
+      }
+      if (sizeGi > maxWorkspaceGi) {
+        json(response, 400, { error: 'sizeGi exceeds the maximum of ' + maxWorkspaceGi + ' GiB' })
+        return
+      }
+      let environment
+      try {
+        environment = await resolveUserEnvironment(identity)
+      } catch (error) {
+        console.error(`[storage] ${slugForUser(identity)}: could not resolve environment: ${error.message}`)
+        json(response, 502, { error: 'storage expansion failed; try again later' })
+        return
+      }
+      const slug = environment.slug || slugForUser(identity)
+      const unitNs = (environment.names && environment.names.namespace) || namespace
+      const deploymentName = environment.names && environment.names.deployment
+      // Resolve the claim from the user's OWN Deployment: 'personal-workspace'
+      // is the only volume this endpoint may ever touch. The Deployment is
+      // looked up in the namespace resolveUserEnvironment just returned (the
+      // release namespace for classic/local units, the user's project
+      // namespace for platform SSO units). Fallback: the resolved
+      // names.workspaceClaim (e.g. a unit with no explicit volume entry).
+      let claim = null
+      try {
+        const deployment = deploymentName
+          ? await k8sRequest('GET', `/apis/apps/v1/namespaces/${unitNs}/deployments/${deploymentName}`)
+          : null
+        claim = claimForDeploymentVolume(deployment, 'personal-workspace')
+          || (environment.names && environment.names.workspaceClaim)
+          || null
+      } catch (error) {
+        console.error(`[storage] ${slug}: could not read deployment ${unitNs}/${deploymentName}: ${error.message}`)
+        json(response, 502, { error: 'storage expansion failed; try again later' })
+        return
+      }
+      if (!claim) {
+        console.error(`[storage] ${slug}: no personal-workspace claim resolved for ${unitNs}/${deploymentName}`)
+        json(response, 502, { error: 'storage expansion failed; try again later' })
+        return
+      }
+      // Defense in depth: this endpoint may only ever grow the user's own
+      // personal-workspace claim. If a legacy/misconfigured Deployment maps the
+      // 'personal-workspace' volume to a shared or platform-owned claim, refuse
+      // BEFORE reading or patching it — the router must never resize those.
+      const protectedClaims = new Set([unitSharedClaim, sharedWorkspaceClaim, platformSharedClaim, platformUserClaim])
+      if (protectedClaims.has(claim)) {
+        console.error(`[storage] ${slug}: refusing to expand protected claim ${unitNs}/${claim}`)
+        json(response, 403, { error: 'storage expansion is not permitted for this workspace' })
+        return
+      }
+      const claimPath = `/api/v1/namespaces/${unitNs}/persistentvolumeclaims/${claim}`
+      let pvc = null
+      try {
+        pvc = await k8sRequest('GET', claimPath)
+      } catch (error) {
+        console.error(`[storage] ${slug}: could not read PVC ${unitNs}/${claim}: ${error.statusCode || ''} ${error.message}`)
+        if (error.statusCode === 404) {
+          json(response, 404, { error: 'personal workspace claim not found' })
+        } else {
+          json(response, 502, { error: 'storage expansion failed; try again later' })
+        }
+        return
+      }
+      if (!pvc) {
+        json(response, 404, { error: 'personal workspace claim not found' })
+        return
+      }
+      const currentQuantity = pvc.spec?.resources?.requests?.storage
+      const currentBytes = parseStorageBytes(currentQuantity)
+      if (currentBytes === null) {
+        // Unreadable/missing request: fail closed rather than guessing a
+        // current size (guessing could shrink or bypass the cap).
+        console.error(`[storage] ${slug}: unreadable current storage request on ${unitNs}/${claim}: ${JSON.stringify(currentQuantity)}`)
+        json(response, 502, { error: 'storage expansion failed; try again later' })
+        return
+      }
+      if (sizeGi * (1024 ** 3) <= currentBytes) {
+        json(response, 400, { error: 'storage can only be increased' })
+        return
+      }
+      try {
+        const patched = await k8sRequest('PATCH', claimPath, {
+          spec: { resources: { requests: { storage: `${sizeGi}Gi` } } },
+        })
+        if (!patched) {
+          console.error(`[storage] ${slug}: PVC ${unitNs}/${claim} disappeared before the patch`)
+          json(response, 404, { error: 'personal workspace claim not found' })
+          return
+        }
+      } catch (error) {
+        const upstream = error.statusCode
+        // Upstream API text can carry cluster internals; log it server-side
+        // and return only a sanitized message.
+        console.error(`[storage] ${slug}: PVC patch ${unitNs}/${claim} -> ${sizeGi}Gi failed (${upstream || 'error'}): ${error.message}`)
+        if (upstream === 422) {
+          json(response, 422, { error: 'the storage class rejected the resize (it may not support volume expansion)' })
+        } else if (upstream === 404) {
+          json(response, 404, { error: 'personal workspace claim not found' })
+        } else {
+          json(response, 502, { error: 'storage expansion failed; try again later' })
+        }
+        return
+      }
+      const previousGi = Math.round((currentBytes / (1024 ** 3)) * 100) / 100
+      console.log(`[storage] ${slug}: expanded ${unitNs}/${claim} ${currentQuantity} -> ${sizeGi}Gi`)
+      json(response, 200, { ok: true, previousGi, sizeGi, maxGi: maxWorkspaceGi, claim, namespace: unitNs })
+    }
     function targetForUserPath(names, path, prefix) {
       return {
         host: `${names.service}.${names.namespace || namespace}.svc.cluster.local`,
@@ -4032,7 +4553,7 @@ data:
       response.end(adminPageHtml())
     }
 
-    const server = http.createServer(async (request, response) => {
+    async function handleHttpRequest(request, response) {
       const url = new URL(request.url || '/', 'http://internal')
       const pathname = url.pathname
       const method = request.method || 'GET'
@@ -4050,7 +4571,15 @@ data:
           json(response, 400, { error: 'username and password are required' })
           return
         }
-        if (!(await verifyUser(identity, password))) {
+        let verified = false
+        try {
+          verified = await verifyUser(identity, password)
+        } catch (error) {
+          console.error('[auth] login failed: user registry unavailable', error)
+          json(response, registryErrorStatus(error), { error: 'user registry unavailable' })
+          return
+        }
+        if (!verified) {
           json(response, 401, { error: 'invalid username or password' })
           return
         }
@@ -4058,25 +4587,11 @@ data:
         return
       }
 
-      if (pathname === '/__oc_register' && method === 'POST') {
-        const body = await readJsonBody(request).catch(() => null)
-        const identity = (body?.username || '').trim().toLowerCase()
-        const password = body?.password || ''
-        if (!/^[a-z0-9._-]{3,64}$/.test(identity)) {
-          json(response, 400, { error: 'username must be 3-64 chars (lowercase letters, digits, . _ -)' })
-          return
-        }
-        if (password.length < 6) {
-          json(response, 400, { error: 'password must be at least 6 characters' })
-          return
-        }
-        try {
-          await registerUser(identity, password)
-        } catch (error) {
-          json(response, error.statusCode || 500, { error: error.message })
-          return
-        }
-        jsonWithCookie(response, 200, { ok: true, redirect: '/__oc_start' }, sessionCookieHeader(identity, false))
+      if (pathname === '/__oc_register') {
+        // Self-registration is disabled: accounts are created only by an
+        // administrator through the admin console (or by SSO). Returning 403
+        // for every method keeps the old POST endpoint from minting accounts.
+        json(response, 403, { error: 'self-registration is disabled; ask an administrator to create the account' })
         return
       }
 
@@ -4147,8 +4662,16 @@ data:
           json(response, 401, { error: 'unauthorized' })
           return
         }
-        const users = await loadUserRegistry()
-        const deployments = await listUserDeployments()
+        const users = await loadRegistryOr503(response, 'admin users list')
+        if (!users) return
+        let deployments
+        try {
+          deployments = await listUserDeployments()
+        } catch (error) {
+          console.error('[admin] user deployment list failed', error)
+          json(response, registryErrorStatus(error), { error: 'failed to list user environments' })
+          return
+        }
         const list = await Promise.all(Object.keys(users).map(async (username) => {
           const record = users[username] || {}
           const slug = slugForUser(username)
@@ -4269,7 +4792,8 @@ data:
         const body = await readJsonBody(request).catch(() => null)
         const identity = (body?.username || '').trim().toLowerCase()
         const password = body?.password || ''
-        const users = await loadUserRegistry()
+        const users = await loadRegistryOr503(response, 'admin reset-password')
+        if (!users) return
         if (!users[identity]) {
           json(response, 404, { error: 'user not found' })
           return
@@ -4280,7 +4804,13 @@ data:
         }
         const salt = crypto.randomBytes(16).toString('hex')
         users[identity] = { ...users[identity], salt, hash: hashPassword(password, salt), updatedAt: new Date().toISOString() }
-        await saveUserRegistry(users)
+        try {
+          await saveUserRegistry(users)
+        } catch (error) {
+          console.error('[admin] reset-password registry save failed', error)
+          json(response, registryErrorStatus(error), { error: 'user registry unavailable' })
+          return
+        }
         json(response, 200, { ok: true, username: identity })
         return
       }
@@ -4300,7 +4830,8 @@ data:
           json(response, 400, { error: 'new username must be 3-64 chars (lowercase letters, digits, . _ -)' })
           return
         }
-        const users = await loadUserRegistry()
+        const users = await loadRegistryOr503(response, 'admin rename')
+        if (!users) return
         if (!users[oldName]) {
           json(response, 404, { error: 'user not found' })
           return
@@ -4311,7 +4842,13 @@ data:
         }
         users[newName] = users[oldName]
         delete users[oldName]
-        await saveUserRegistry(users)
+        try {
+          await saveUserRegistry(users)
+        } catch (error) {
+          console.error('[admin] rename registry save failed', error)
+          json(response, registryErrorStatus(error), { error: 'user registry unavailable' })
+          return
+        }
         try {
           await resolveUserEnvironment(newName)
         } catch (error) {
@@ -4336,7 +4873,8 @@ data:
         // (/workspace/personal and /workspace/shared/<slug>) and let the unit
         // init re-seed it from the chart templates on the next pod start.
         const resetWorkspace = body?.reset_workspace === true
-        const users = await loadUserRegistry()
+        const users = await loadRegistryOr503(response, 'admin sessions clear')
+        if (!users) return
         let targets = []
         if (username) {
           if (!users[username]) {
@@ -4409,6 +4947,22 @@ data:
         return
       }
 
+      // Self-service personal workspace expansion: the Data Manager inside a
+      // hardened unit cannot reach the Kubernetes API, so the browser posts
+      // here and the router (which holds the PVC patch RBAC) resizes ONLY the
+      // signed-in user's own personal-workspace claim. Intercepted before the
+      // per-user routing and the session passthrough so the request never
+      // reaches the in-pod app. Any other method on the exact path is 405.
+      if (pathname === storageExpandPath) {
+        if (method !== 'POST') {
+          response.writeHead(405, { 'content-type': 'application/json', allow: 'POST' })
+          response.end(JSON.stringify({ error: 'method not allowed' }))
+          return
+        }
+        await handleStorageExpand(request, response)
+        return
+      }
+
       // Path-based per-user routing -> that user's pod nginx (:8082). Two URL
       // forms are served, both only for the signed-in user's own slug:
       //   /{username-slug}/...  readable slug, e.g. /francesco-caliva/
@@ -4473,6 +5027,22 @@ data:
       // the auth page so it reaches the user's environment (see authPageHtml).
       const pendingGrant = url.searchParams.get('grant') || undefined
       serveAuthPage(response, sessionIdentity, pendingGrant)
+    }
+
+    // Never let an uncaught async rejection (e.g. a corrupt user-registry
+    // Secret in a route that calls loadUserRegistry directly) crash the router
+    // process or hang the request. Fail the request with a 4xx/5xx JSON error
+    // when headers are still writable; the request fails closed.
+    const server = http.createServer((request, response) => {
+      handleHttpRequest(request, response).catch((error) => {
+        console.error('unhandled request error', error)
+        if (response.headersSent) {
+          try { response.end() } catch {}
+          return
+        }
+        const status = error && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500
+        json(response, status, { error: (error && error.message) || 'internal error' })
+      })
     })
 
     // WebSocket upgrades for /{slug}/... and legacy /u-{hash}/... (terminal,
@@ -4544,3 +5114,14 @@ data:
     })
 
     setInterval(sweepStaleClearJobs, 60000)
+
+    // One-shot startup migration for upgrades from a -dind chart: remove
+    // legacy privileged brokers, strip Docker artifacts from unit deployments,
+    // heal duplicate units, and ensure unit NetworkPolicies even before a user
+    // hits the router. Runs once, shortly after the listener starts; failures
+    // are logged, never fatal. (A later user request re-runs the unit reconcile
+    // and converges the full pod template.)
+
+    setTimeout(() => {
+      sweepLegacyDind().catch((error) => console.error(`[dind-cleanup] failed: ${error.message}`))
+    }, 1500)

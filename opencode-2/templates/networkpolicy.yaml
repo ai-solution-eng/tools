@@ -1,0 +1,53 @@
+{{- $np := .Values.networkPolicy | default (dict) }}
+{{- $routerNp := $np.router | default (dict) }}
+{{- if and $np.enabled $routerNp.enabled }}
+{{- $egressCidrs := $routerNp.egressCidrs | default (list "10.96.0.0/12" "10.224.0.0/16" "172.28.1.61/32" "172.28.1.62/32" "172.28.1.63/32") }}
+{{- $gwParts := splitList "/" (.Values.ezua.virtualService.istioGateway | default "istio-system/ezaf-gateway") }}
+{{- $gwNs := index $gwParts 0 }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-router-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Release.Name }}
+    hpe-ezua/type: vendor-service
+    hpe-ezua/app: {{ .Chart.Name }}
+    opencode-2-role: router-network-policy
+spec:
+  podSelector:
+    matchLabels:
+      opencode-2-role: router
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Only the Istio ingress gateway (where oauth2-proxy injects the trusted
+    # SSO headers) may reach the router. The podSelector is the ingressgateway
+    # Deployment's `istio=ingressgateway` label. Direct pod-to-pod calls from
+    # user/agent pods are blocked, so a compromised unit cannot forge
+    # x-auth-request-* headers against the router or reach the admin API.
+    # Node CIDRs are intentionally not opened: Calico permits kubelet probes
+    # from the node independently (verified live); if your CNI does not, add
+    # the probe source explicitly here.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gwNs }}
+          podSelector:
+            matchLabels:
+              istio: ingressgateway
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+{{- if $np.allowPublicEgress }}
+    - to: []
+{{- else }}
+    - to:
+{{- range $cidr := $egressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr }}
+{{- end }}
+{{- end }}
+{{- end }}

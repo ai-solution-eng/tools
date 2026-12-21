@@ -119,7 +119,11 @@ the values editor. Full procedure: [documentation/DEPLOYMENT.md](documentation/D
    [`helm/local/values.g2.yaml`](helm/local/values.g2.yaml) (the G2 demo shape:
    3 × 350Gi, 16 GB DRAM per pod, TCP) or
    [`helm/values-examples/values.g2.yaml`](helm/values-examples/values.g2.yaml)
-   (generic template, 3 × 1Ti), plus a transport profile.
+   (generic template, 3 × 1Ti), plus a transport profile. For the RDMA pool use
+   the complete site file `helm/local/values.rdma-scs05.yaml` (three store pods on
+   scs05, where both Mooncake clients currently run; `values.rdma-scs04.yaml` is the
+   standby for when a client runs on scs04) — see
+   [DEPLOYMENT.md §5.0.1](documentation/DEPLOYMENT.md#501-per-node-rdma-pools-two-deployments).
 4. **Apply** — PCAI creates the namespace, renders the templates, substitutes the
    domain, and installs.
 5. **Verify** — pods and PVCs up; the master log shows its storage line; open
@@ -142,13 +146,16 @@ the values editor. Full procedure: [documentation/DEPLOYMENT.md](documentation/D
 |---|---|---|---|
 | A storage class (G2: `gl4f-filesystem`) | the PVC capacity tier | store PVCs stay `Pending`, pods stuck in `ContainerCreating` | `kubectl get sc`; PVCs `Bound` after install |
 | `deploy/kyverno-mlis-mooncake-rdma.yaml` (mutating policy) | injects the per-pod identity fields the client recipe uses | client boots, transfer fails at dial time | server-side dry run — [deploy/README.md](deploy/README.md) |
-| (RDMA only) NVIDIA RDMA shared-device plugin + nodes advertising `rdma/rdma_shared_device_a` + `/dev/infiniband` on the nodes | the device the store and clients register | pod `Pending` on the resource limit, or **silent** TCP fallback — serving with a cache that is never used | `ibv_devices` inside a store pod; set `MC_FORCE_HCA=true` on clients to make a fallback a boot error |
+| (RDMA only) NVIDIA RDMA shared-device plugin + nodes advertising `rdma/rdma_shared_device_a`; a pod sees eight HCAs, so pin `store.rdma.device` / client `MOONCAKE_DEVICE` to `mlx5_0` (gnd0) | the device the store and clients register | pod `Pending` on the resource limit, **silent** TCP fallback, or a wrong-HCA handshake failure | `kubectl -n mooncake exec <store-pod> -- ls -l /dev/infiniband`; logs show `Found N HCAs` / `Using RDMA transport`; `MC_FORCE_HCA=true` makes a fallback a boot error |
 | (clients only) Knative feature gates `kubernetes.podspec-fieldref` and `kubernetes.podspec-securitycontext` **closed** | the Kyverno policy is the only path to per-pod podSpec identity on this platform | — | `kubectl -n knative-serving get cm config-knative-serving` (G2: closed) |
 
 **External dependencies:** model deployments running **SGLang v0.5.22 or newer**
 whose image ships the `mooncake` python module (check:
 `python3 -c "import mooncake; print(mooncake.__version__)"` from inside the
-cluster), reachable at `mooncake-master.<ns>.svc.cluster.local`.
+cluster), reachable at `mooncake-master.<ns>.svc.cluster.local` (or
+`mooncake-scs05-master...` for the active RDMA pool, with
+`mooncake-scs04-master...` as the scs04 standby; see
+[DEPLOYMENT.md §5.0.1](documentation/DEPLOYMENT.md#501-per-node-rdma-pools-two-deployments)).
 
 ## 7. Day-2
 

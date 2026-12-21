@@ -1,0 +1,6 @@
+apiVersion: v2
+name: aie-keywatch
+description: Warns admins before HPE AIE model-endpoint API keys expire (Slack, Teams, email, webhook)
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

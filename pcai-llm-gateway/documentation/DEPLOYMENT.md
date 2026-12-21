@@ -1152,13 +1152,25 @@ All state lives in Postgres; the pod itself is stateless and cheap.
      Metrics API provider (metrics-server or equivalent) on the unit.
      Behavior is deliberately asymmetric: scale-UP at most doubles per
      minute (a fresh pod needs its DB pool and first registry refresh before
-     it is useful, so growth is staged), scale-DOWN sheds at most 25% per
+     it is useful, so growth is staged; `autoscaling.scaleUpStabilizationSeconds`
+     defaults to 60s and G2 runs 120s), scale-DOWN sheds at most 25% per
      minute behind a 5-minute stabilization window (no thrash on bursty
      load). The same connection math as `replicaCount` applies: worst-case
      Postgres demand is `maxReplicas × settings.dbPool.max` — pick them together.
-     CPU (not memory) is the signal on purpose: this pod's per-request work
-     is CPU-visible (TLS, JSON, SSE framing) while memory is flat, and an
-     HPA on memory would autoscale a leak. Note the HPA cannot fix the
+     **What the CPU target actually measures:** utilization is computed against
+     the POD's total CPU request, which includes every injected sidecar — on G2
+     the app's 500m plus the istio-proxy's 100m = 600m, so 70% is a **420m**
+     trigger line (350m only if the pod has no sidecar).
+     CPU (not memory) is the signal because it is the resource metric available
+     without a custom adapter, and live data shows it tracks the relay bursts
+     (two genuine 2→3 scale-ups in 14 days; the 128% peak was rollout churn).
+     The Postgres pool is still the design bottleneck, but in that window it
+     peaked at 7 in-use connections of 100 — a pool-based HPA would not have
+     fired. When a custom-metric provider (prometheus-adapter/KEDA) is installed,
+     the better second metric is **in-flight relay turns per pod** (CPU stays as
+     the guard; the HPA scales on the max). Enable `podDisruptionBudget` alongside
+     autoscaling — the template refuses a single-replica PDB; G2 runs
+     `maxUnavailable: 1`. Note the HPA cannot fix the
      pool-bound case — step 1 stays first, because a new replica only
      multiplies pools when Postgres is the wall.
 - **Ledger growth**: every outcome (including refusals) is a row; the

@@ -7,7 +7,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-ui
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.ui.replicaCount }}
   selector:
@@ -18,7 +18,7 @@ spec:
       labels:
         app: {{ .Values.deployment.name }}-ui
         hpe-ezua/type: vendor-service
-        hpe-ezua/app: {{ .Chart.Name }}
+        hpe-ezua/app: {{ .Release.Name }}
       annotations:
         # Roll the pod whenever the dashboard source changes. Without this a
         # helm upgrade updates the ConfigMap but the running pod keeps the old

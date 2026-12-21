@@ -6,7 +6,7 @@ Chart versions of the `seaweedfs` package for HPE Private Cloud AI. Versions are
 
 ## [next] — unreleased (2026-12 security remediation)
 
-The 2026-12 adversarial-review wave against the chart-side images and scripts. No live-deployment default is flipped except the pre-upgrade login cookie, which by design stops verifying.
+The 2026-12 adversarial-review wave against the chart-side images and scripts, plus the G2 1Ti PVC-expansion note below. No chart default is flipped except the pre-upgrade login cookie, which by design stops verifying.
 
 ### Changed
 
@@ -24,6 +24,10 @@ The 2026-12 adversarial-review wave against the chart-side images and scripts. N
 - **`starlette>=0.40.0` floor** — CVE-2024-47874 (GHSA-f96h-pmfr-66vw): multipart form data was buffered without bound in starlette < 0.40.0, a memory-exhaustion DoS on any endpoint accepting multipart bodies. Pinned in both `mcp/pyproject.toml` and `mcp/Dockerfile` (both were `>=0.37.0`).
 
 None of the new knobs is wired by the chart yet (the helm packaging follow-up is queued): they are read from the environment at process start and ship with the documented defaults.
+
+### Operations
+
+- **G2 volume claims are 1Ti each; the "PVC size is immutable" advice is corrected.** On 2026-12-18 the three `data-seaweedfs-volume-*` claims on SE G2 were expanded in place from 100Gi to 1Ti (`kubectl patch pvc`): `gl4f-filesystem` has `allowVolumeExpansion: true`, and the VAST NFS4 driver (`csi.vastdata.com`, `csi-resizer`) raises the quota online — events `ExternalExpanding → Resizing → VolumeResizeSuccessful`, same PV, `df -h /data` at `1.0T` with used unchanged (~5.4G/server), no pod restarts, and the SeaweedFS master recomputed `Max 303 → 3114` / `Free 171 → 2982` on the volume servers' next heartbeats (`maxVolumes: 0` auto-sizing). The chart default `volume.persistence.size` stays `100Gi`; the G2 site file carries `1Ti`. `volumeClaimTemplates` remain immutable: a Helm upgrade that changes `*.persistence.size` is rejected unless the affected StatefulSet is first deleted with `--cascade=orphan` — or expand the claims in place and leave the values; both paths are supported in [UPGRADE.md](UPGRADE.md). The first PCAI apply (chart 0.3.1, 1Ti values) failed on the immutable template while `seaweedfs-volume` still existed, and `--atomic` rolled the release back; after `kubectl delete statefulset seaweedfs-volume --cascade=orphan`, the retry on chart 0.3.1 recreated `seaweedfs-volume` with the 1Ti template, adopted the three existing pods without a restart (same 17d age, 0 restarts), and restored the volume PDB to 3/2 healthy. The chart remains 0.3.1 — the 0.4.0 chart upgrade is a separate step and needs no orphan-delete now that the templates match. Filer (10Gi) and master (5Gi) claims were left alone. Runbook: [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling); evidence: [VERIFICATION.md § 11](VERIFICATION.md#11-verify-after-a-change).
 
 ## [0.3.0] — unreleased
 
