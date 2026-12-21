@@ -1,0 +1,11 @@
+apiVersion: v2
+name: opencode-2-web-helm
+description: Multi-user OpenCode 2 deployment with the built-in web UI and per-user PVC-backed workspaces
+type: application
+appVersion: "2.5"
+version: "0.2.4"
+keywords:
+  - opencode
+  - opencode-2
+  - AI
+  - coding-agent

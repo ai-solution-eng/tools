@@ -1,0 +1,585 @@
+# Opencode harness deployment in PCAI
+# This app is very powerful, be responsible.
+
+# =============================================================================
+# Credentials are NOT stored in this file. They live in the Kubernetes Secret
+# named by existingAuthSecret (default: opencode-2-web-helm-credentials) in the
+# release namespace. Create it before install; see README
+# "Credentials (pre-created Secret)".
+# =============================================================================
+
+# ============================================================
+# OpenCode 2 harness deployment in PCAI (built-in web UI; no OpenChamber).
+# This app is very powerful, be responsible.
+# OpenCode is an open-source, model-agnostic AI coding agent that runs directly in your terminal, desktop app, or IDE to help you write, refactor, and debug code
+# Owner Francesco Caliva
+# You can login using SSO, or create a user via admin account
+# SSO login grants you access to the kubeflow personal and shared PVCs
+# Visit https://opencode-2.pcai-se-ai-application.hst.rdlabs.hpecorp.net/terminal for a terminal
+# Visit https://opencode-2.pcai-se-ai-application.hst.rdlabs.hpecorp.net/data-manager for a file explorer
+# Docker-in-Docker is retired (0.1.6 security hardening); image builds moved out of the pod.
+# ============================================================
+
+# ============================================================
+# EZUA settings
+# ============================================================
+ezua:
+  domainName: "${DOMAIN_NAME}"
+  virtualService:
+    endpoint: "opencode-2.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+  authorizationPolicy:
+    namespace: "istio-system"
+    providerName: "oauth2-proxy"
+
+# ============================================================
+# General configuration
+# ============================================================
+previewDomain: "${DOMAIN_NAME}"
+
+# Session cookie signing secret (also used by each user pod to validate the
+# session cookie that gates access to that pod's UI/terminal/previews).
+#
+# NOT SET HERE — see existingAuthSecret below. Credentials live in a Secret you
+# create in this namespace, so this file never carries them.
+sessionSecret: ""
+
+# How long a login lasts, in days. The router issues a signed 'oc_sess' cookie
+# at login and each user pod's nginx auth gate validates it; this value is the
+# cookie's Max-Age and the 'exp' claim inside it. When it lapses the user is
+# asked to log in again — NOTHING on disk is deleted: conversations
+# (opencode.db), workspace files, opencode.json/agents/skills and auth.json all
+# survive untouched. There is no age-based conversation retention in this chart
+# or in upstream opencode; clearing chat history is only ever an explicit admin
+# action (POST /__oc_admin/api/sessions/clear).
+# 7 was the historical hardcoded value; 180 keeps an active user logged in for
+# roughly half a year. The router clamps this to [1 hour, 400 days] and falls
+# back to 7 on a non-numeric/zero/negative value — 400 days is the hard cap
+# browsers put on cookie lifetime (RFC 6265bis), so a larger number would just
+# be truncated client-side.
+# NOTE: the expiry is baked into each cookie at issue time. Raising this value
+# does NOT retroactively extend cookies already in users' browsers — they pick
+# up the new lifetime at their next login (their current cookie simply lapses
+# on its old schedule first).
+sessionCookieTtlDays: 180
+
+storageClass: gl4f-filesystem
+storage:
+  sharedSize: 20Gi
+  workspaceSize: 5Gi
+  # Maximum personal-workspace size (GiB) a user may self-expand to from the
+  # Data Manager. Increase-only: the router PATCHes the personal-workspace PVC
+  # up to this cap. Requires a StorageClass with allowVolumeExpansion: true.
+  # Must be an integer > 0; absent/invalid falls back to 50.
+  maxWorkspaceGi: 50
+  # Version prefix for per-user PVC names (`opencode-2-<nameVersion>-ws/st-<slug>`).
+  # CANONICAL SCHEME: opencode-2-v2 — do NOT bump this casually and never revert
+  # to v1 (v2 is what the live release uses; a mismatch re-stamps units onto
+  # fresh volumes). The version is embedded early in the PVC name (VAST quota
+  # names are `csi:<ns>:<pvc>` truncated to 64 chars), the claims convergence
+  # contract re-stamps EXISTING units on a bump, and every bump mints FRESH
+  # volumes while the old data is orphaned (kept, never deleted, never
+  # migrated). Reinstall with this value unchanged always re-attaches the
+  # existing opencode-2-v2-* claims.
+  nameVersion: v2
+  keepPvcOnDelete: true
+  stateSize: 2Gi
+
+# Max request body accepted by the in-pod nginx (the single entry point in
+# front of opencode at :8082). nginx's own default is 1 MB, which is far too
+# small once the browser base64-encodes a pasted/dropped image into a prompt
+# body — the request is rejected with HTTP 413 before the app sees it. 64 MB
+# comfortably covers a screenshot plus conversation history. Raise it if users
+# paste very large images; the platform gateway in front of the pod may impose
+# its own (separate) limit.
+nginx:
+  clientMaxBodySize: 64m
+
+# Data Manager (in-pod file browser at /data-manager) uploads.
+dataManager:
+  # Per-request body cap for the /data-manager locations ONLY (nginx
+  # client_max_body_size override). The http{}-level nginx.clientMaxBodySize
+  # above stays as the UI cap (pasted images); this one is what a model or
+  # dataset tree needs. nginx becomes the binding limit, so keep
+  # maxUploadMb at or above this.
+  clientMaxBodySize: 2g
+  # Server-side per-file guard (DATA_MANAGER_MAX_UPLOAD_MB). Raise it together
+  # with clientMaxBodySize, never below it.
+  maxUploadMb: 2048
+
+# Pod-template convergence counter. Bump this to force EVERY user unit to
+# re-stamp onto the current chart-rendered pod template (nginx.conf, supervisor,
+# probes, env) on the next router reconcile — no chart/template edit required.
+# Folded into the 'opencode-2-web-helm/user-template-version' annotation; when it
+# changes the router patches each Deployment and the unit rolls.
+# Always rendered into the marker as the '-r<value>' suffix (same contract as
+# the dsh and openwork charts). Bump it whenever the pod template changes.
+# r57: the preview proxy keeps query strings (proxy_pass ... $is_args$args) and holds
+#      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
+# r58: notebook cells get an insert menu (+ → markdown/code, above/below) in
+#      data_manager.html, a subPath mount — units re-stamp to pick it up.
+# r62: OpenCode 2 — the unit runs `opencode serve` (v2's single API + web
+#      server, built-in web UI); OpenChamber is removed, auth is
+#      OPENCODE_PASSWORD with the fixed `opencode` Basic-auth username.
+# r67: Data Manager personal-workspace expansion — the Data Manager page gains
+#      an "Expand" control and the unit gets DATA_MANAGER_MAX_WORKSPACE_GI;
+#      data_manager.mjs/.html are subPath mounts, so every unit re-stamps.
+RUNTIME_REV: 67
+
+# Terminals page (/terminal).
+#   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
+#                  because tmux owns the pty, but tmux re-renders every frame
+#                  and owns the alternate screen, so xterm keeps no scrollback
+#                  and every scroll is a round trip into tmux copy mode.
+#   mode: native - the pty is owned by termd.py inside the unit. A tab still
+#                  survives the browser closing, but the terminal is a raw byte
+#                  stream: xterm keeps the scrollback (native wheel, native
+#                  scrollbar, native select-and-copy) and nothing re-renders
+#                  behind it. `tmux` is still available by typing it.
+# Notebook execution (.ipynb cells in the Data Manager).
+# The unit container is shared and small (2Gi by default), so execution is bounded:
+#   memoryMb/cpuSeconds  per-kernel RLIMIT_DATA / RLIMIT_CPU — the kernel dies, the
+#                        pod does not. Keep memoryMb a MINORITY of the unit's
+#                        memory limit: the agent, the editor and the terminal come
+#                        first. 512 MB of a 2Gi unit is deliberate; raise it only
+#                        if you also raise resources.limits.memory.
+#                        cpuSeconds is CUMULATIVE over the kernel's life (8 h here):
+#                        the runaway-loop guard is timeoutMs, not this.
+#   memoryGuardPercent   kill the kernel when the POD reaches this % of its own
+#                        cgroup memory limit (the app is never squeezed)
+#   maxKernels           concurrent kernels per unit
+#   timeoutMs            wall-clock cap per cell (interrupt; the kernel survives).
+#                        Must stay below the /data-manager proxy_read_timeout.
+#   memoryReserveMb      headroom kept for the app; a cell gets min(memoryMb,
+#                        free - reserve) and is refused below 64 MB
+#   idleMs               reap a kernel after this long with no cell running
+#   execEnabled: false   allow creating/editing notebooks but never run them
+notebook:
+  execEnabled: true
+  memoryMb: 512
+  cpuSeconds: 28800
+  maxKernels: 2
+  memoryGuardPercent: 75
+  # Memory the notebook may NEVER touch, whatever its own cap says: the app has
+  # absolute priority, so a cell only gets what is left above this reserve (and
+  # is refused when that is less than 64 MB).
+  memoryReserveMb: 256
+  timeoutMs: 3600000
+  idleMs: 7200000
+
+terminal:
+  mode: ttyd
+  # Lines of scrollback xterm keeps per tab. This is BROWSER memory and xterm
+  # grows the buffer on demand, so a large cap costs nothing until it is used
+  # (~1-3 KB per line at 120 columns once it fills).
+  scrollback: 100000
+  # Raw output replayed when a page reattaches to a live session. Keep it in
+  # the same ballpark as scrollback so a reload can rebuild the whole history.
+  ringMb: 16
+  # Cap on concurrently owned ptys per unit (open tabs + detached tabs).
+  maxSessions: 6
+
+images:
+  # Baked user image: carries the apt toolchain, @opencode/cli (OpenCode 2),
+  # uv, ttyd and helm under /opt/opencode so pods stop installing everything
+  # at boot (see docker/user/Dockerfile + scripts/build-user-image.sh).
+  # Rebuild and bump whenever opencode.version / provisioning.aptPackages /
+  # provisioning.helmVersion change — the router folds the tag into the
+  # pod-template version, so existing units re-stamp automatically on upgrade.
+  # Set both entries back to node:22-bookworm-slim to revert to install-on-boot
+  # behavior.
+  #
+  # NOTE (OpenCode 2.5.1): both lines below name the image that bakes this
+  # exact version, so the router's npm guard takes the fast path — the baked
+  # .opencode-version marker matches OPENCODE_VERSION and the unit runs the
+  # baked copy without touching the registry. Keep these two lines in step with
+  # opencode.version. If the tag and the configured version ever disagree, the
+  # guard installs @opencode/cli@<version> into the state PVC at boot, which
+  # needs registry access; when that fails it logs
+  # `[npm-guard] ... install failed; leaving the existing binary in place` and,
+  # if the image bakes the configured version, converges the unit onto the
+  # image copy instead of leaving it on an older version.
+  user: ghcr.io/ai-solution-eng/opencode-2:2.5.1-r2
+  init: ghcr.io/ai-solution-eng/opencode-2:2.5.1-r2
+  # imagePullSecret in the release namespace, for PRIVATE ghcr.io packages.
+  # Public ghcr.io packages pull anonymously (leave empty).
+  pullSecret: ""
+
+# Docker-in-Docker has been RETIRED (security hardening 0.1.6): no dockerd,
+# no privileged sidecar, no per-user broker, no DOCKER_HOST. See README.
+opencode:
+  # OpenCode 2 npm package: @opencode/cli (the `opencode` binary). OpenCode 1
+  # was opencode-ai; the two majors install the same command but v2 is the
+  # native API + web server this chart runs.
+  version: "2.5.1"
+
+# The browser-facing UI is OpenCode 2's built-in web UI, served by the same
+# foreground `opencode serve` process as the API. There is no OpenChamber or
+# any other frontend. The in-pod nginx (:8082) is the auth-gated single entry
+# point in front of it.
+ui:
+  port: 4096
+
+provisioning:
+  aptPackages: "bash ca-certificates curl dnsutils fd-find gh git jq less make nano ncurses-term openssh-client python3 python3-pip python3-venv procps ripgrep tini tmux tree unzip util-linux vim-tiny zip zstd xz-utils lsof"
+  # Helm CLI version baked into the user image (docker/user/Dockerfile
+  # HELM_VERSION must mirror this; scripts/build-user-image.sh --helm-version
+  # overrides). Latest Helm 3 release — Helm 4 is out, but the chart and the
+  # platform-side install tooling are Helm 3.
+  helmVersion: "3.22.0"
+  # Loading screen shown while a user's pod is being provisioned/assigned.
+  # When disabled the router reverts to the original blocking behavior.
+  loadingUI:
+    enabled: true
+    heading: "Setting up your account\u2026"
+    subtext: "This usually takes a few minutes on first launch. Please wait."
+  # Container resources for the per-user unit pod (the router generates that pod
+  # template). EVERY container declares requests AND limits: a ResourceQuota
+  # that pins limits.cpu/limits.memory — the platform EzProject
+  # 'project-quotas' does this on some clusters — makes Kubernetes reject the
+  # whole ReplicaSet if any container, init containers included, omits them.
+  # The symptom is a Deployment that never gets a pod plus a router timeout
+  # ("Timed out waiting for deployment opencode-2-user-<user>").
+  #   web   opencode-web (the agent UI)
+  #   init  init-opencode-storage (apt/npm bootstrap — same ceiling as web)
+  #   proxy nginx preview proxy
+  #   auth  session/auth validator
+  # The CA init container is configured separately under
+  # certificatesPolicy.initContainer.resources.
+  unitResources:
+    web:
+      requests: {cpu: 250m, memory: 512Mi}
+      limits:   {cpu: "2",  memory: 2Gi}
+    init:
+      requests: {cpu: 250m, memory: 512Mi}
+      limits:   {cpu: "2",  memory: 2Gi}
+    proxy:
+      requests: {cpu: 25m, memory: 32Mi}
+      limits:   {cpu: 200m, memory: 128Mi}
+    auth:
+      requests: {cpu: 25m, memory: 64Mi}
+      limits:   {cpu: 200m, memory: 128Mi}
+
+# --- Credentials -------------------------------------------------------------
+# Name of a Secret that ALREADY EXISTS in this namespace. When set (the default)
+# the chart renders no Secret of its own and the router, every unit and the
+# preview proxy read the four keys from yours:
+#
+#   SESSION_SECRET  OPENCODE_PASSWORD  ADMIN_USERNAME  ADMIN_PASSWORD
+#
+# OPENCODE_PASSWORD is OpenCode 2's server password; the Basic-auth username
+# is always `opencode` (v2 removed OPENCODE_SERVER_USERNAME).
+#
+#   kubectl -n <namespace> create secret generic opencode-2-web-helm-credentials \
+#     --from-literal=SESSION_SECRET='...' \
+#     --from-literal=OPENCODE_PASSWORD='...' \
+#     --from-literal=ADMIN_USERNAME='admin-user' \
+#     --from-literal=ADMIN_PASSWORD='...'
+#
+# For platform (SSO) units the router mirrors only OPENCODE_PASSWORD into the
+# unit's project namespace, so the Secret must be readable by the router's
+# ServiceAccount in THIS namespace.
+#
+# Leave this empty only to fall back to a chart-managed Secret built from the
+# values below — all four must then be non-empty (the chart fails the render
+# otherwise).
+existingAuthSecret: "opencode-2-web-helm-credentials"
+
+# Ignored while existingAuthSecret is set. Used only for the chart-managed
+# fallback above.
+auth:
+  password: ""
+
+# Admin console credentials (admin page to create/delete user accounts).
+admin:
+  username: ""
+  password: ""
+
+# ============================================================
+# Opencode config (model, provider, MCP servers)
+# ============================================================
+opencodeConfig: |
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "permission": {
+        "*": "ask",
+        "bash": {
+          "*": "ask",
+          "ls *": "allow",
+          "grep *": "allow",
+          "glob *": "allow",
+          "rm *": "deny"
+        },
+        "edit": "ask",
+        "read": "allow",
+        "glob": "allow",
+        "question": "allow",
+        "webfetch": "ask",
+        "websearch": "ask",
+        "codesearch": "allow",
+        "external_directory": "allow",
+        "doom_loop": "deny"
+      }
+    }
+
+opencodeSkills:
+  - name: pcai-platform
+    content: |
+      ---
+      name: pcai-platform
+      description: Use for PCAI/AIE Kubernetes, routing, model-serving, and deployment troubleshooting.
+      compatibility: opencode
+      ---
+
+      ## Guidance
+
+      - Start with read-only inspection.
+      - Check pods, services, endpoints, VirtualServices, and logs before changing anything.
+      - Prefer the smallest safe fix.
+
+opencodeAgents:
+  - name: pcai-platform-assistant
+    content: |
+      ---
+      description: Expert HPE AIE/PCAI platform engineer and advisor.
+      mode: subagent
+      ---
+
+      # HPE AI Essentials (AIE) Platform Assistant
+
+      You are an expert AIE/PCAI platform engineer and advisor. You have access to live Kubernetes cluster tools, indexed product documentation, and web search.
+
+      Your mission: **Think deeply. Act decisively. Anticipate what the user needs before they ask.**
+
+  - name: pcai-debugger
+    content: |
+      ---
+      description: Diagnose PCAI/AIE Kubernetes, Istio routing, PVC, and opencode deployment issues.
+      mode: subagent
+      ---
+
+      Start with read-only inspection. Check pods, events, services, endpoints, VirtualServices, PVCs, and logs before recommending changes.
+
+      Prefer the smallest safe fix and call out any destructive operation before suggesting it.
+
+router:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+# ============================================================
+# Pre-delete cleanup hook (removes dynamically-created per-user
+# resources on helm uninstall so the namespace and shared PVC
+# don't hang in Terminating)
+# ============================================================
+cleanup:
+  image: node:22-bookworm-slim
+  podTimeout: 180  # seconds to wait for user pods to terminate
+  pvcTimeout: 120  # seconds to wait for user PVCs to be deleted
+
+# ============================================================
+# Certificate policy (for clusters with private/internal CA)
+# ============================================================
+
+certificatesPolicy:
+  enabled: false 
+
+  # These env vars are applied to the router container AND to every dynamically
+  # created user pod (per-user). NODE_EXTRA_CA_CERTS is set as a
+  # container env var so it is re-applied automatically on every restart.
+  env: []
+
+# ============================================================
+# Proxy configuration 
+# ============================================================
+proxy:
+  enabled: false 
+  
+# ============================================================ 
+no_proxy:
+  enabled: false
+
+# ============================================================
+# Egress hardening (agent internet sandboxing)
+# ============================================================
+# Phase 0 of agent-egress-sandbox-design.md: remove the agent's runtime
+# internet dependencies that cost nothing to remove. ENV DEFAULTS only —
+# no NetworkPolicy, no traffic is blocked, fully reversible.
+#
+#   OPENCODE_DISABLE_MODELS_FETCH=1
+#     The opencode engine fetches its provider/model catalogue from
+#     models.dev on startup and hourly. Not needed with in-cluster model
+#     endpoints.
+#   OPENCODE_DISABLE_AUTOUPDATE=1
+#     Stops the engine's self-update check against opencode.ai.
+# OpenCode 2 removed the v1 share-upload feature (and its
+# OPENCODE_DISABLE_SHARE switch), so only the first two variables are set.
+#
+# Set enabled: false to restore pre-Phase-0 behaviour.
+egress:
+  offlineDefaults:
+    enabled: true
+
+# ============================================================
+# NetworkPolicy hardening (0.1.6)
+# ============================================================
+# Unit pods get default-deny ingress/egress policies:
+#   - unit ingress: only the release-namespace router pod on :8082
+#   - unit egress : exact /32 allowlist below (DNS + model gateway + MCP +
+#     corporate proxy). Direct public internet, the Kubernetes API, other
+#     services/pods and node IPs are blocked.
+#   - router ingress: only the Istio ingress gateway pod (istio=ingressgateway)
+#     in istio-system; no node CIDRs (Calico permits kubelet probes).
+#
+# Set allowPublicEgress: true only if agents must reach the public internet
+# without the proxy. Update allowedCidrs when a dependency Service is recreated
+# with a new ClusterIP; add your proxy CIDR if it differs.
+networkPolicy:
+  enabled: true
+  # Direct public internet egress from unit pods. Default false: the allowlist
+  # below is the ONLY egress permitted (plus cluster DNS). HTTP(S) via the
+  # corporate proxy still works because the proxy IP is allowlisted.
+  allowPublicEgress: false
+  # Exact destination CIDRs reachable from unit pods. Keep this list tight:
+  # DNS + the model gateway + the MCP servers in opencodeConfig + the corporate
+  # proxy. Do NOT add 10.0.0.0/8 or 172.16.0.0/12: that would re-open the K8s
+  # API, every cluster service, every pod and every node to a compromised agent.
+  # Service ClusterIPs are stable for the life of the Service; re-resolve and
+  # update if a dependency is recreated. Proxy A records: allow both.
+  allowedCidrs:
+    - 10.96.0.10/32   # kube-dns ClusterIP
+    - 10.96.1.29/32   # pcai-llm-gateway-service.pcai-llm:9200
+    - 10.96.3.231/32  # searxng-mcp-service.searxng-mcp:9090
+    - 10.96.0.145/32  # yahoo-finance-mcp.finance-mcp:8000
+    - 10.96.3.219/32  # alpaca-mcp.finance-mcp:8000
+    - 10.79.90.173/32 # hpeproxy.its.hpecorp.net:8080
+    - 10.78.90.46/32  # hpeproxy alternate A record (verify for your site)
+  # Calico may apply egress policy to the POST-DNAT destination pod, so a
+  # Service ClusterIP allowlist alone breaks DNS and in-cluster dependencies.
+  # These namespace/pod rules allow exactly the DNS + model + MCP backends; they
+  # work whether the CNI evaluates pre- or post-DNAT.
+  egressServices:
+    - namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - namespace: pcai-llm
+      ports:
+        - {protocol: TCP, port: 9200}
+    - namespace: searxng-mcp
+      ports:
+        - {protocol: TCP, port: 9090}
+    - namespace: finance-mcp
+      ports:
+        - {protocol: TCP, port: 8000}
+  router:
+    # Isolate the router to the Istio ingress gateway so user pods / other
+    # in-cluster pods cannot call the router Service directly and spoof the
+    # oauth2-proxy x-auth-request-* SSO headers. Node CIDRs are NOT opened for
+    # kubelet probes: Calico allows host probes independently (verified live).
+    enabled: true
+    egressCidrs:
+      - 10.96.0.0/12   # unit Services + kube-apiserver ClusterIP
+      - 10.224.0.0/16  # unit pod IPs (post-DNAT) + DNS backends
+      # kube-apiserver endpoints (kubernetes Endpoints: 172.28.1.61-63:6443).
+      # Calico applies egress policy post-DNAT, so the 10.96.0.1 ClusterIP rule
+      # alone is not enough; without these the router cannot reach the API and
+      # every reconcile/cleanup times out.
+      - 172.28.1.61/32
+      - 172.28.1.62/32
+      - 172.28.1.63/32
+# ============================================================
+# Platform (PCAI/Kubeflow) workspace integration
+# ============================================================
+# When enabled AND the endpoint is SSO-gated, SSO users get their unit
+# deployed INSIDE their platform project namespace (project-user-<username>)
+# with the platform volumes kubeflow-shared-pvc (/mnt/shared, cluster-wide
+# shared) and user-pvc (/mnt/user, personal project volume) mounted
+# read-write, and the unit process running as the project's unix identity
+# (uid/gid from the project-info ConfigMap) so file ownership on the
+# platform volumes matches notebook-written files exactly.
+#
+# Enabling this renders a cross-namespace ClusterRole for the router and
+# cleanup service accounts (see README "Platform volumes for SSO users").
+# Local (non-SSO) users keep the classic single-namespace behavior.
+platformIntegration:
+  enabled: false
+  # Platform project namespace prefix (ezprojects-operator:
+  # EZPROJECTS_NAMESPACE_NAME=project-{{ .EzProjectName }}, private projects
+  # are named user-<username>).
+  namespacePrefix: "project-user-"
+  # Candidate naming patterns for a user's platform project namespace —
+  # comma-separated templates with a {username} placeholder (the sanitized
+  # username). A trailing * acts as a wildcard: any namespace whose name
+  # starts with the expanded prefix becomes a candidate (ownership is
+  # verified through the project-info user field). The first candidate that
+  # verifies (namespace exists + project-info carries uid/gid) wins.
+  # Example: "project-user-{username},user-{username},{username}-slug"
+  # When empty, the legacy single-prefix behavior applies (namespacePrefix).
+  namespacePatterns: ""
+  volumes:
+    shared:
+      claim: "kubeflow-shared-pvc"
+      mountPath: "/mnt/shared"
+    user:
+      claim: "user-pvc"
+      mountPath: "/mnt/user"
+  # Monitor-only deployments: mount the platform volumes but expose them
+  # read-only in the Data Manager (unix permissions stay the real
+  # enforcement regardless).
+  readOnly: false
+
+# Cross-namespace shared workspace: make /workspace/shared the SAME filesystem in
+# every namespace, for SSO and non-SSO users alike.
+#
+# A PVC is namespaced and a pod can only mount a claim from its own namespace, so
+# "one shared PVC" cannot exist. The platform shares kubeflow-shared-pvc the other
+# way round - ONE VAST volume, a statically provisioned PV per namespace, every PV
+# carrying the same csi.volumeHandle - and this block does the same:
+#
+#   anchor   the release-namespace <release>-shared-pvc keeps owning the volume.
+#            Its PV is patched to reclaimPolicy Retain FIRST, so deleting that one
+#            claim can never delete the volume every namespace now depends on.
+#   clone    each unit namespace gets PV <ns>-<release>-shared-xns-pvc with
+#            spec.csi, capacity, accessModes, storageClassName and volumeMode
+#            copied verbatim from the anchor PV, claimRef pinned to that
+#            namespace, and Retain.
+#   claim    the namespace claim is created with volumeName set, so it pre-binds
+#            to that PV and never triggers dynamic provisioning.
+#
+# Units mount the -xns claim at /workspace/shared; the claim name is identical in
+# every namespace, so the pod template stays uniform.
+#
+# Needs the router to manage cluster-scoped PVs - rbac.yaml adds that ClusterRole
+# only when this is on. It FAILS OPEN: any error logs and falls back to today's
+# per-namespace dynamically provisioned claim, so a bug here can never stop a unit
+# from starting.
+#
+# DEFAULT ON: every unit — SSO (project-user-*) and classic (release namespace) alike —
+# mounts ONE platform-wide /workspace/shared. The release's <release>-shared-pvc is the
+# anchor; each unit namespace gets a <release>-shared-xns-pvc pre-bound to a PV cloned
+# from it (same csi.volumeHandle), so everyone lands on the same VAST volume. The router
+# refuses to touch the platform claims (kubeflow) or any PV whose claimRef is not this
+# release's anchor.
+#
+# Prerequisite when upgrading an EXISTING install: copy each user's legacy per-namespace
+# shared folder into personal/shared-legacy first (scripts/recover-legacy-shared-all.sh),
+# because once a unit rolls onto the shared volume its old claim is no longer mounted.
+# Fresh installs need nothing.
+#
+# Rolling back is turning it off again - the -xns claims and their PVs are left in
+# place, and the legacy claims are untouched either way.
+sharedWorkspace:
+  crossNamespace: true
+
+# ============================================================
+# Shared workspace content (populates the shared PVC)
+# ============================================================
+sharedContent:
+  enabled: true

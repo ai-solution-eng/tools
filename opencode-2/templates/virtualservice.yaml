@@ -1,0 +1,26 @@
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: {{ .Release.Name }}-vs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    hpe-ezua/type: vendor-service
+    hpe-ezua/app: {{ .Chart.Name }}
+spec:
+  hosts:
+  - {{ .Values.ezua.virtualService.endpoint }}
+  gateways:
+  - {{ .Values.ezua.virtualService.istioGateway }}
+  http:
+  - match:
+    - uri:
+        prefix: /
+    # A notebook cell may run for up to notebook.timeoutMs (1 h). Without an
+    # explicit route timeout the gateway's default (15 s in Envoy) would cut it
+    # long before the in-pod nginx (3900 s) does.
+    timeout: 3900s
+    route:
+    - destination:
+        host: {{ .Release.Name }}-svc.{{ .Release.Namespace }}.svc.cluster.local
+        port:
+          number: 8080

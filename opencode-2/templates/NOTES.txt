@@ -1,0 +1,64 @@
+opencode-2-web-helm {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) — namespace {{ .Release.Namespace }}
+{{- $secretName := include "opencode-2.authSecretName" . }}
+{{- $ns := .Release.Namespace }}
+
+App:    https://{{ .Values.ezua.virtualService.endpoint }}
+Admin:  https://{{ .Values.ezua.virtualService.endpoint }}/__oc_admin
+{{- if .Values.existingAuthSecret }}
+
+==========================================================================
+ ACTION REQUIRED — the credentials live in a Secret you own
+==========================================================================
+
+This release reads its four credential keys from
+
+    Secret "{{ $secretName }}" in namespace "{{ $ns }}"
+
+The chart does not render that Secret, and the router pod will not start
+until it exists. On a first install, create it:
+
+  kubectl -n {{ $ns }} create secret generic {{ $secretName }} \
+    --from-literal=SESSION_SECRET="$(openssl rand -hex 32)" \
+    --from-literal=OPENCODE_PASSWORD='<opencode password>' \
+    --from-literal=ADMIN_USERNAME='admin-user' \
+    --from-literal=ADMIN_PASSWORD='<admin password>'
+
+Required keys (all four):
+    SESSION_SECRET       signs the oc_sess and oc_admin cookies
+    OPENCODE_PASSWORD    OpenCode 2 server password; the in-pod nginx sends
+                         Basic auth as username `opencode` + this password
+    ADMIN_USERNAME       admin console login
+    ADMIN_PASSWORD
+
+  * Already exists? Leave it alone — recreating it rotates SESSION_SECRET and
+    logs every user out. To change a single value:
+      kubectl -n {{ $ns }} patch secret {{ $secretName }} --type merge \
+        -p '{"stringData":{"ADMIN_PASSWORD":"<new>"}}'
+  * Not managed by Helm: it survives helm upgrade and helm uninstall.
+  * ROTATION needs a router restart — the router reads these as env at
+    container start, so a patched Secret alone changes nothing:
+      kubectl -n {{ $ns }} rollout restart deploy/{{ .Release.Name }}
+    Rotating SESSION_SECRET additionally requires bumping RUNTIME_REV: each
+    unit's auth sidecar carries a literal SESSION_KEY derived from it.
+    Rotating OPENCODE_PASSWORD takes effect when each user pod restarts (the
+    unit's nginx sidecar and OpenCode server read it at container start).
+  * Platform (SSO) units get only OPENCODE_PASSWORD mirrored into their
+    project namespace — never SESSION_SECRET.
+  * Router pod stuck in CreateContainerConfigError => the Secret, or one of
+    its keys, is missing.
+{{- else }}
+
+Credentials are rendered by the chart from values.yaml because
+existingAuthSecret is empty. Point it at a Secret you manage to keep the
+passwords out of values.yaml.
+{{- end }}
+
+Verify the rollout
+
+  # every unit should carry the -r{{ .Values.RUNTIME_REV | default 67 }} marker
+  kubectl -n {{ $ns }} get deploy \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.opencode-2-web-helm/user-template-version}{"\n"}{end}'
+
+  # the supervisor log prints the resolved OpenCode 2 version, e.g.
+  #   [opencode] binaries: opencode=/var/opencode/data/npm/bin/opencode (2.5.1)
+  kubectl -n {{ $ns }} logs deploy/{{ .Release.Name }} | head -20
