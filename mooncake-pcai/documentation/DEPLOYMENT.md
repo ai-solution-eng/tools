@@ -245,7 +245,13 @@ unless you check the logs.
   registered segment; without it you get `mlock: cannot allocate memory` at boot).
   It also has a failure mode with no alert: **if no HCA is found the transfer engine
   falls back to TCP silently**, so set `MC_FORCE_HCA=true` on RDMA clients to make a
-  fallback a loud boot error instead.
+  fallback a loud boot error instead. On the G2 workers a pod sees eight host HCAs
+  (`mlx5_0`-`mlx5_7`: `gnd0`-`gnd3` plus storage/service NICs);
+  `rdma/rdma_shared_device_a` is `gnd0` = `mlx5_0` on both workers. The chart's
+  `/dev/infiniband` mount exposes all eight, so pin the same verbs device on both
+  sides: `store.rdma.device: "mlx5_0"` and client `MOONCAKE_DEVICE=mlx5_0`. The store
+  renders `MC_FORCE_HCA=true` by default (`store.rdma.forceHca`); the patch script
+  writes it for clients.
 - **Switching transport is a maintenance-window change.** It touches the store
   *and* every client (repatch all of them with the new `--protocol`), and it is not a
   rolling operation.
@@ -256,6 +262,89 @@ The two profiles in `helm/values-examples/` encode exactly this:
 prerequisites listed in the file). Apply one, last on the command line — a later
 `-f` wins.
 
+### 5.0.1 Per-node RDMA pools (two deployments)
+
+To keep every transfer on one node instead of relying on cross-node RDMA, a Mooncake
+pool can be pinned to each worker. The repo ships two complete values files, one per
+node: `helm/local/values.rdma-scs04.yaml` and `helm/local/values.rdma-scs05.yaml`.
+
+**Current placement (2026-12-21): both Mooncake clients are on scs05.** DeepSeek
+runs on scs05 GPUs 4-7 and Inkling on scs05 GPUs 0-3 (8/8 GPUs used), while scs04
+reports XID 31 on all 8 GPUs (`DCGM_FI_DEV_XID_ERRORS`, max by Hostname: scs04=31,
+scs05=0). Deploy **only the scs05 pool** now, pinned to scs05 with three store
+replicas (48 GB DRAM + 1.05 TiB PVC total, the same capacity as the old three-store
+pool; both models share it). Keep `values.rdma-scs04.yaml` as the standby for when a
+Mooncake client runs on scs04; do not deploy it while both clients are on scs05 and
+scs04 is XID-affected.
+
+**Deploy the scs05 pool via the PCAI frontend (the PCAI path).**
+
+1. Build the chart on the host so it carries the RDMA device pin and force-HCA
+   template changes: `./automation.sh <version>` (writes
+   `mooncake-<version>.tar.gz` through `helm-p`).
+2. AI Essentials -> **Tools & Frameworks -> Import Frameworks -> Upload New Chart**
+   and upload that archive.
+3. **Import Chart**: Framework Name `Mooncake`; **Release Name** `mooncake-scs05`;
+   enable **Use Custom Namespace** = `mooncake`; category Data Science; keep Wait on.
+4. **Review Config**: paste the whole `helm/local/values.rdma-scs05.yaml`; leave
+   AutoHelm off (the chart ships its own VirtualService); Deploy.
+
+If a Mooncake client later runs on scs04, deploy
+`helm/local/values.rdma-scs04.yaml` the same way with Release Name
+`mooncake-scs04` in the same namespace. The two pools are independent (one master
+each) and do not share cache.
+
+**Same namespace and the same chart name are supported when the Release Name
+differs.** PCAI keys the app identity on `<releaseName>-<namespace>`; reusing a
+Release Name in the same namespace is rejected with `Spec.Name: Internal error: app
+release name already in use, UID: <releaseName>-<namespace>` (the live admission
+check was verified with register-only probe CRs). Keep `deployment.name` equal to
+the Release Name - the master DNS is
+`<deployment.name>-master.<namespace>.svc.cluster.local`.
+
+The values files carry `${D}`; PCAI substitutes it (the files also set
+`ezua.domainName`, so the placeholder reaches every value in the document). On a
+plain Helm install (developer path) replace `${D}` by hand. The old shared TCP pool
+remains `helm/local/values.g2.yaml`; do not layer it on these files.
+
+The masters are `mooncake-scs05-master.mooncake.svc.cluster.local:50051` (active)
+and `mooncake-scs04-master.mooncake.svc.cluster.local:50051` (standby).
+
+**Point the MLIS deployments at the scs05 pool.**
+
+Both clients are on scs05: DeepSeek `deepseek-v41-flash-offload`
+(`project-user-andrew-bydlon`) and Inkling `inkling-2-small`
+(`project-user-jeff-oxenberg`). In HPE MLIS -> Deployments, edit (or recreate) both
+deployments with:
+
+- node selector label `kubernetes.io/hostname` = `pcai-se-scs05.hst.lab`;
+- `MOONCAKE_MASTER=mooncake-scs05-master.mooncake.svc.cluster.local:50051`;
+- `MOONCAKE_TE_META_DATA_SERVER=http://mooncake-scs05-master.mooncake.svc.cluster.local:8080/metadata`;
+- `MOONCAKE_PROTOCOL=rdma`, `MOONCAKE_RDMA=true`, `MOONCAKE_DEVICE=mlx5_0`,
+  `MC_FORCE_HCA=true`, `MOONCAKE_GLOBAL_SEGMENT_SIZE=0`,
+  `MOONCAKE_CHECK_SERVER=1`.
+
+Do not set `MOONCAKE_LOCAL_HOSTNAME` / `MOONCAKE_HOST_ID` in MLIS: the Kyverno
+policy injects them, and with `MOONCAKE_RDMA=true` it also adds the
+`rdma/rdma_shared_device_a` limit, `IPC_LOCK` and `/dev/infiniband`. Keep the
+model arguments (`--hicache-storage-backend mooncake
+--hicache-storage-prefetch-policy timeout`).
+
+Both models together occupy all 8 GPUs on scs05, so a rolling edit has no headroom
+(KServe would wait for 2x GPUs). PCAI documents the workaround: **Pause -> Edit
+Deployment -> Resume** — pause one model at a time, which frees its 4 GPUs; if the
+Edit form does not expose environment or node-selector fields, delete and recreate
+the deployment with the same packaged model, environment, arguments and node
+selector. Do not pin either model to scs04 while the scs05 pool is the only pool.
+
+**Retire the old shared pool** only after both models are verified on the scs05
+pool. The existing `mooncake` release does not appear as a PCAI app (no EzAppConfig
+was found for it; the generated artifact name is 404 and the app controller's recent
+logs show no mooncake reconcile), so it is expected to be a plain Helm release:
+remove it with `helm uninstall mooncake -n mooncake`. If the PCAI UI shows a
+Mooncake tile, delete it there instead. Either way the `ssd-mooncake-store-*` PVCs
+are not Helm-owned and must be deleted explicitly.
+
 ### 5.1 The environment (per serving pod)
 
 | Variable | Value | Why |
@@ -263,10 +352,13 @@ prerequisites listed in the file). Apply one, last on the command line — a lat
 | `MOONCAKE_MASTER` | `<master svc>.<ns>.svc.cluster.local:50051` | the store endpoint, host:port, no scheme |
 | `MOONCAKE_TE_META_DATA_SERVER` | `http://<master svc>.<ns>.svc.cluster.local:8080/metadata` | the transfer-engine metadata server — keep the `/metadata` path |
 | `MOONCAKE_PROTOCOL` | `tcp` **or** `rdma` — must equal `store.protocol` | mismatch = silent failure at transfer time (§5.0) |
+| `MOONCAKE_RDMA` | `true` (RDMA) | **Kyverno policy trigger only** — not read by Mooncake or SGLang; when `true` the policy adds the device limit, `IPC_LOCK` and `/dev/infiniband` |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | `0` | **pure client** — this pod contributes no segment; the store pods hold the memory |
 | `MOONCAKE_CHECK_SERVER` | `1` | block boot until the master answers `/get_all_segments` |
 | `MOONCAKE_LOCAL_HOSTNAME` | `valueFrom: fieldRef: status.podIP` | **per-pod** transfer endpoint; a literal breaks peer dialing |
 | `MOONCAKE_HOST_ID` | `valueFrom: fieldRef: spec.nodeName` | node identity, used by `allocationStrategy: local_first` |
+| `MOONCAKE_DEVICE` | `mlx5_0` on G2 | RDMA verbs device pin; must match the store's `store.rdma.device`. Required when the pod sees several HCAs (G2: 8) |
+| `MC_FORCE_HCA` | `true` (RDMA) | a missing HCA fails the transfer-engine install instead of a silent TCP fallback |
 
 ### 5.2 The flags (per InferenceService)
 
@@ -315,17 +407,20 @@ That gap is structural on this platform, and it is why this section exists:
 
 ### 5.4 Apply it
 
+**PCAI path first:** for a model deployed through MLIS, set the environment variables and node selector on the MLIS deployment and use Pause/Edit/Resume (or recreate) — see §5.0.1. The script below is the CLI/developer fallback; it writes the same fields into the InferenceService directly.
+
 ```bash
 # 1. the cluster-wide policy, once
 kubectl apply -f deploy/kyverno-mlis-mooncake-rdma.yaml
 
-# 2. label the model's namespace
-kubectl label namespace <model-ns> mooncake-client=true
+# 2. no namespace-label step: the policy matches the ezprojects.hpe.com/ezproject
+#    label every PCAI project namespace already carries.
 
-# 3. patch the InferenceService (adds env + flags +, for rdma, the device plumbing)
+# 3. patch the InferenceService (adds env + flags; for RDMA the policy adds the
+#    device limit, IPC_LOCK and /dev/infiniband at Pod create)
 python3 scripts/patch-model-mooncake.py --namespace <model-ns> \
-  --name <inferenceservice> --protocol tcp \
-  --master mooncake-master.mooncake.svc.cluster.local:50051
+  --isvc <inferenceservice> --protocol tcp \
+  --master mooncake-master.mooncake.svc.cluster.local
 ```
 
 The script prints the `env`, `args` and (rdma) `resources.limits` / `volumeMounts`
@@ -402,9 +497,11 @@ Practical default: give each *model* its own `MOONCAKE_TENANT` and size
   volumes). Clients see a refill window, not an outage.
 - **Rollback:** point the application back at the previous imported version with the
   same values.
-- **Uninstall:** deletes the pool **including the PVCs**. There is no backup/restore
-  by design — a cache is worth its read-back rate, and resurrecting KV pages from a
-  snapshot is not a supported operation.
+- **Uninstall:** removes the Helm objects; the `ssd-*` PVCs are created by the
+  StatefulSet and are **not** Helm-owned, so they survive uninstall — delete them
+  explicitly when the pool is really gone. There is no backup/restore by design — a
+  cache is worth its read-back rate, and resurrecting KV pages from a snapshot is not
+  a supported operation.
 
 ### 8.2 Plain Helm (developer path — not the PCAI one)
 
@@ -412,7 +509,8 @@ Practical default: give each *model* its own `MOONCAKE_TENANT` and size
 helm upgrade mooncake ./helm -n mooncake -f helm/local/values.g2.yaml \
   -f helm/values-examples/values.transport-tcp.yaml
 helm rollback mooncake -n mooncake
-helm uninstall mooncake -n mooncake        # deletes the pool AND the PVCs
+helm uninstall mooncake -n mooncake        # Helm objects only; ssd-mooncake-store-* PVCs survive
+kubectl -n mooncake delete pvc ssd-mooncake-store-0 ssd-mooncake-store-1 ssd-mooncake-store-2
 ```
 
 ---
@@ -427,7 +525,7 @@ helm uninstall mooncake -n mooncake        # deletes the pool AND the PVCs
 | store PVC stays empty with no errors | `enableOffload` true but `store.persistence.enabled` false (or the `-D` flags absent) |
 | client: `Failed to register buffer, error code: N` | wrong master address / protocol / device |
 | client: `Failed to submit all transfers ... NotSupportedTransport` | **client/store protocol mismatch** — a TCP client against an RDMA store (or reverse) |
-| model serves, cache never reused, no errors | RDMA selected but no HCA — the transfer engine **fell back to TCP silently**. Check for the fallback line, `ibv_devices` in the pod, set `MC_FORCE_HCA=true` on clients to make it a boot error |
+| model serves, cache never reused, no errors | RDMA selected but no HCA — the transfer engine **fell back to TCP silently**. Check the store/client log for the fallback line and `Found N HCAs` / `Using RDMA transport`, check `ls -l /dev/infiniband` in the pod, and set `MC_FORCE_HCA=true` so the fallback is a boot error. On G2 also check `MOONCAKE_DEVICE=mlx5_0` matches on both sides |
 | client: `Failed to register buffer, error code: N` with `Requested address ... not found` | RDMA selected without `/dev/infiniband` in the pod |
 | client: `Launch mooncake store server timeout` | the client cannot reach `":9003/get_all_segments"` (DNS, NetworkPolicy, master down) |
 | client: `Warmup put failed after 10 attempts` | store reachable but unusable — transport again |

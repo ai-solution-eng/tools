@@ -384,8 +384,11 @@ def test_auto_and_an_unregistered_alias_resolve_through_the_profile_ordering(
     assert _row(env.db)[LEDGER_MODEL] == ALPHA
 
     # The boundary is still a 404 (never a 500/503): an alias with no ordering
-    # to resolve through is not a registered model.
+    # to resolve through is not a registered model. In production an admin
+    # profile write invalidates this pod's ordering cache; simulate that after
+    # mutating the fake DB in place.
     env.db.model_order = []
+    cascade_mod.invalidate_profile_order_cache()
     r3 = _post(env, {"model": "another-alias", "input": "hi"})
     assert r3.status_code == 404, r3.text
     assert "no profile ordering" in r3.json()["detail"]["error"]

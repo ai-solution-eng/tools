@@ -10,8 +10,8 @@ description: >-
   behind the PCAI Istio gateway. Benchmarks are restricted to the configured
   endpoint allowlist, one endpoint at a time, gated by an API key.
 type: application
-version: 1.3.2
-appVersion: "v1.3.2"
+version: 1.3.3
+appVersion: "v1.3.3"
 keywords:
   - benchmarking
   - pcai

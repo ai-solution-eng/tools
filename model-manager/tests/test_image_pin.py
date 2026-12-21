@@ -66,6 +66,19 @@ CUSTOM_SGLANG_IMAGES = {
     # Qwen4 support is sgl-project/sglang PR #55182 (open, unreleased), so the
     # Qwen4 entries carry a day-0 tag instead of v1.0.0-cu130.
     "lmsysorg/sglang:qwen4",
+    # Mistral 5 support is sgl-project/sglang PR #59465 (open, unreleased), so
+    # the Mistral 5 entries carry the day-0 mistral5 tag instead of
+    # v1.0.0-cu130 (index digest sha256:2a8851e6..., pushed 2026-12-18).
+    # H200 boot needs the rebuilt tag carrying PR #59565 (still open
+    # 2026-12-20): the pinned digest is the Day-0 build and OOMs at load.
+    "lmsysorg/sglang:mistral5",
+    # Muse Glimmer 1.5 support is sgl-project/sglang PR #59492, merged into
+    # the muse-glimmer-1.5 integration branch (umbrella PR #59635 is open
+    # against main; no SGLang release contains it), so the Muse Glimmer 1.5
+    # entries carry the day-0 dev-muse-glimmer-15 tag instead of
+    # v1.0.0-cu130 (built from 871b8b40; index digest sha256:b3bf08e7...,
+    # pushed 2026-12-18 23:27Z).
+    "lmsysorg/sglang:dev-muse-glimmer-15",
     # Inkling-2-Small is a custom build published by its author, not upstream.
     "jeffoxenberg/sglang:dev-inkling-2-small-pcie1",
 }

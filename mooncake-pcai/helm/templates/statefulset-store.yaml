@@ -6,7 +6,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-store
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 spec:
   # Stable pod identity: each replica keeps its own PVC across restarts and
   # reschedules, which is the point of the capacity tier.
@@ -21,7 +21,7 @@ spec:
       labels:
         app: {{ .Values.deployment.name }}-store
         hpe-ezua/type: vendor-service
-        hpe-ezua/app: {{ .Chart.Name }}
+        hpe-ezua/app: {{ .Release.Name }}
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -92,6 +92,20 @@ spec:
               value: "{{ .Values.store.localBufferSize }}"
             - name: MOONCAKE_PROTOCOL
               value: "{{ .Values.store.protocol }}"
+            {{- if and (eq .Values.store.protocol "rdma") .Values.store.rdma.device }}
+            # Pin the HCA. On G2 a pod can see all 8 host HCAs through the
+            # /dev/infiniband mount, but only gnd0 (mlx5_0) belongs to the
+            # requested rdma/rdma_shared_device_a; an unpinned autodiscovery
+            # can pick a storage or service NIC.
+            - name: MOONCAKE_DEVICE
+              value: "{{ .Values.store.rdma.device }}"
+            {{- end }}
+            {{- if and (eq .Values.store.protocol "rdma") .Values.store.rdma.forceHca }}
+            # A missing HCA then fails the transfer-engine install instead of
+            # silently falling back to TCP.
+            - name: MC_FORCE_HCA
+              value: "true"
+            {{- end }}
             - name: MOONCAKE_LOCAL_HOSTNAME
               valueFrom:
                 fieldRef:
@@ -130,9 +144,10 @@ spec:
               mountPath: {{ .Values.store.persistence.mountPath }}
             {{- end }}
             {{- if and (eq .Values.store.protocol "rdma") .Values.store.rdma.infinibandHostPath }}
-            # The resource request only allocates a device; the character
-            # devices are what open the HCA. Without this the store has no
-            # RDMA and silently falls back to TCP.
+            # Belt-and-braces: the device plugin already injects the allocated
+            # HCA's uverbs0/rdma_cm/umad0 (verified on G2 2026-12-17). Mounting
+            # the directory also exposes the other host HCAs, so pin
+            # store.rdma.device on multi-HCA hosts.
             - name: infiniband
               mountPath: /dev/infiniband
             {{- end }}
@@ -150,7 +165,7 @@ spec:
         labels:
           app: {{ .Values.deployment.name }}-store
           hpe-ezua/type: vendor-service
-          hpe-ezua/app: {{ .Chart.Name }}
+          hpe-ezua/app: {{ .Release.Name }}
       spec:
         accessModes:
           {{- toYaml .Values.store.persistence.accessModes | nindent 10 }}

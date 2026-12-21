@@ -42,8 +42,11 @@ stats must not be readable by every in-cluster caller.
 
 Applied **natively** in every template (no Kyverno): every Deployment, StatefulSet,
 Service, ConfigMap, Role/RoleBinding and ServiceAccount carries
-`hpe-ezua/type: vendor-service` and `hpe-ezua/app: {{ .Chart.Name }}`, and the pod
-templates carry them too so the labels reach the pods.
+`hpe-ezua/type: vendor-service` and `hpe-ezua/app: {{ .Release.Name }}`, and the pod
+templates carry them too so the labels reach the pods. `.Release.Name` is the PCAI
+`_hpe-ezua.tpl` convention and keeps the app label distinct when the same chart is
+deployed more than once - the two per-node RDMA pools are two releases of this chart
+in one namespace, so `.Chart.Name` would give both apps the same label.
 
 ### 2.5 Storage: a PVC per store pod
 

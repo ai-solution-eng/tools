@@ -6,9 +6,14 @@ Combines data from three sources into one deduplicated list:
   3. A short-lived scanner Job that lists model directories on the shared
      PVC (the app pod itself does not mount the models PVC).
 
-A model counts as "downloaded" when a ``config.json`` is present in its
-directory (HF cache layout: ``<model>/models--org--repo/snapshots/<rev>/
-config.json`` or the flat layout ``<model>/config.json``).
+A model root is identified by its metadata marker: ``config.json`` (the
+HuggingFace-transformers convention) or the Mistral-native pair
+``params.json`` + ``tekken.json`` — Mistral-Large-3 and the Mistral 5
+preview repos (e.g. mistralai/NemoChonk-*) ship no ``config.json`` (see
+``MODEL_ROOT_MARKERS``, kept in sync with the downloader Job's completion
+gate in ``helm/templates/configmap-job-template.yaml``). The PVC scanner
+does not depend on either file: it globs ``models--<org>--<Repo>`` cache
+dirs, so it sees whatever checkpoint layout a completed download left.
 """
 
 import asyncio
@@ -17,6 +22,22 @@ import time
 from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
+
+# Basenames that mark a model root in the flat S3 layout (the S3 download
+# Job uploads a repo's files to s3://<bucket>/<prefix>/<org>/<Model>/<file>).
+# config.json is the HuggingFace-transformers convention; Mistral-native
+# checkpoints (Mistral-Large-3, Mistral 5 preview e.g. mistralai/NemoChonk-*)
+# ship NO config.json — the model root carries params.json + tekken.json
+# plus consolidated.safetensors.index.json instead. Keep in sync with the
+# downloader Job's completion gate in helm/templates/configmap-job-template.yaml.
+MODEL_ROOT_MARKERS = frozenset(
+    {
+        "config.json",
+        "params.json",
+        "tekken.json",
+        "consolidated.safetensors.index.json",
+    }
+)
 
 
 @dataclass
@@ -136,6 +157,24 @@ def models_from_job_history(jobs: list) -> list:
 # ---------------------------------------------------------------------------
 
 
+def _s3_model_from_key(key: str, prefix_stripped: str) -> str:
+    """Return ``org/Model`` when *key* is a model-root marker in the S3 layout.
+
+    The S3 download Job uploads the repo's own files flat (no models-- cache
+    dirs) to ``s3://<bucket>/<prefix>/<org>/<Model>/<file>``. The model id is
+    the two segments after the prefix, and a model is present when the
+    basename is in ``MODEL_ROOT_MARKERS`` — either ``config.json`` or a
+    Mistral-native marker (``params.json`` / ``tekken.json`` /
+    ``consolidated.safetensors.index.json``). Anything else (stray files,
+    wrong depth) yields ``""`` instead of a mislabeled model.
+    """
+    relative = key[len(prefix_stripped) :] if prefix_stripped else key
+    parts = relative.split("/")
+    if len(parts) < 3 or not parts[0] or not parts[1] or parts[-1] not in MODEL_ROOT_MARKERS:
+        return ""
+    return f"{parts[0]}/{parts[1]}"
+
+
 def scan_s3(
     bucket: str,
     prefix: str,
@@ -145,10 +184,13 @@ def scan_s3(
 ) -> tuple[list, str]:
     """List model directories in an S3-compatible bucket.
 
-    A model is considered present when a ``config.json`` object exists
-    underneath ``<prefix>/<org>/<Model>/``. Returns ``(models, error)`` where
-    *error* is an empty string on success, so callers can surface why a scan
-    contributed nothing instead of failing silently.
+    A model is considered present when a model-root marker (see
+    ``MODEL_ROOT_MARKERS``: ``config.json``, or the Mistral-native
+    ``params.json`` / ``tekken.json`` /
+    ``consolidated.safetensors.index.json``) exists underneath
+    ``<prefix>/<org>/<Model>/``. Returns ``(models, error)`` where *error* is
+    an empty string on success, so callers can surface why a scan contributed
+    nothing instead of failing silently.
     """
     if not bucket:
         return [], "no bucket configured"
@@ -179,17 +221,11 @@ def scan_s3(
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix_stripped):
             for obj in page.get("Contents", []):
                 key = obj["Key"]
-                if not key.endswith("config.json"):
+                # Marker-based model-root detection; accepts config.json and
+                # the Mistral-native layout (see _s3_model_from_key).
+                model_name = _s3_model_from_key(key, prefix_stripped)
+                if not model_name:
                     continue
-                relative = key[len(prefix_stripped) :] if prefix_stripped else key
-                parts = relative.split("/")
-                # The S3 job uploads the repo's own files (flat — no models--
-                # cache dirs) to <prefix>/<org>/<Model>/<file>. The model id is
-                # therefore the two segments after the prefix; anything else
-                # (stray files, wrong depth) is skipped rather than mislabeled.
-                if len(parts) < 3 or not parts[0] or not parts[1]:
-                    continue
-                model_name = f"{parts[0]}/{parts[1]}"
                 last_mod = obj.get("LastModified")
                 mtime = last_mod.timestamp() if last_mod else 0.0
                 location = f"s3://{bucket}/{key}"
@@ -286,8 +322,9 @@ async def scan_pvc_via_job(
 ) -> tuple[list, str]:
     """Scan a PVC for downloaded models by creating a short-lived k8s Job.
 
-    The Job mounts the PVC read-only at ``mount_path`` and lists model
-    directories (under ``scan_root``) that contain a ``config.json`` file.
+    The Job mounts the PVC read-only at ``mount_path`` and globs
+    ``models--<org>--<Repo>`` cache dirs under ``scan_root`` — no dependency
+    on a ``config.json`` (the Mistral-native snapshots have none).
     Results are returned as ``model_name<TAB>mtime<TAB>cachepath<TAB>manifest``
     lines read from the Job's logs; the trailing manifest column (chart >= 1.6)
     reports whether a provenance ``manifest.json`` sits next to the cache dir.

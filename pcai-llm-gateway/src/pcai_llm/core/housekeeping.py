@@ -9,12 +9,17 @@ lifetime (~1.4M rows/day at 1000 keys), degrading autovacuum and the
 same dependency. effective_prompts prunes piggybacked its own capture write
 (fine — it writes on every model call), so it stays where it is.
 
-CONTRACT (unchanged): the usage LEDGER is never pruned (it is the audit
-AND the budget engine — deleting rows would silently raise every key's
-headroom). Retention deletes ONLY what the operator opted into
-(retention_*_days > 0); rate_windows is pure ephemeral counter state
-(2-minute windows) and is always pruned. Every statement is error-
-swallowed — housekeeping must never fail anything.
+CONTRACT: the usage LEDGER is never pruned (it is the audit AND the budget
+engine — deleting rows would silently raise every key's headroom). Retention
+deletes ONLY what the operator opted into (retention_*_days > 0), with ONE
+deliberate exception: the canonical undistilled age-out
+(retention_canonical_undistilled_days, default 7; 0 = keep forever), added
+2026-12-20 to bound the biggest table — it removes only rows whose CURRENT
+state no marker proves was distilled. Hash-chained audit trails (admin_audit,
+mcp_call_audit — core/chain_audit.py) are never pruned here: an age delete
+would break verification from the first surviving row. rate_windows is pure
+ephemeral counter state (2-minute windows) and is always pruned. Every
+statement is error-swallowed — housekeeping must never fail anything.
 """
 
 from __future__ import annotations
@@ -58,6 +63,11 @@ DEFAULT_TOOL_APPROVAL_RETENTION_DAYS = 30
 # Verdicts are the QUALITY RECORD — the only evidence of what the judge said
 # about a turn — so they are kept far longer than the trace payloads (7d).
 DEFAULT_JUDGE_VERDICT_RETENTION_DAYS = 90
+# Canonical undistilled age-out default (2026-12-20). The knob is declared in
+# config.py (retention_canonical_undistilled_days = 7); the getattr fallback
+# below keeps old fake-Settings test harnesses working, the same shape as the
+# two DEFAULT_* constants above.
+DEFAULT_CANONICAL_UNDISTILLED_RETENTION_DAYS = 7
 
 # The canonical-store prune is throttled: the loop ticks every CADENCE_S, but a
 # delete over the biggest table does not need to run every minute (and the
@@ -236,6 +246,14 @@ async def _sweep_once() -> None:
         # by the last touch — a conversation's head is only worth keeping
         # while the conversation is alive (default 14d; 0 = keep forever).
         ("model_stickiness", settings.retention_stickiness_days, "updated_at"),
+        # agent_eval_verdicts (deterministic turn verdicts, core/agent_eval.py):
+        # one row per verdict per scored turn, JSON evidence — no prune existed.
+        # Operator-opted like the knobs above (0 = keep forever); the getattr
+        # keeps old fake-Settings harnesses working. admin_audit / mcp_call_audit
+        # are DELIBERATELY absent: both are hash-chained + anchor-verified
+        # (core/chain_audit.py), and an age delete would make the chain walk
+        # fail from the first surviving row.
+        ("agent_eval_verdicts", int(getattr(settings, "retention_agent_eval_days", 0)), "ts"),
     ):
         if days <= 0:
             continue
@@ -253,39 +271,80 @@ async def _sweep_once() -> None:
     #    because it is the only prune that can lose input data.
     #
     #    canonical_conversations is the DISTILLER'S INPUT: it holds full message
-    #    history as JSONB and nothing else ever prunes it, so on a busy gateway
-    #    it is the biggest table and grows without bound. The rule here is
-    #    therefore not "delete anything old" but "delete only what has already
-    #    become a memory": a row is deletable ONLY when a canonical_distills
-    #    marker proves a successful write landed for it. Rows still awaiting
-    #    distill are never touched, so enabling this cannot lose an
-    #    un-distilled conversation — the worst case is that storage is not
-    #    reclaimed yet.
+    #    history as JSONB, so on a busy gateway it is the biggest table. Two
+    #    INDEPENDENT prunes bound it (one shared hourly throttle):
     #
-    #    Age is measured from the MARKER's distilled_at, not the row's
-    #    updated_at: the marker is the proof-of-write, and keying off it means
-    #    a conversation that keeps growing is only eligible once its latest
-    #    distill is itself old.
+    #    * DISTILLED-ONLY (retention_canonical_days, default 0 = off): delete a
+    #      row only when a canonical_distills marker proves a memory write
+    #      landed for its CURRENT state. Cannot lose an un-distilled
+    #      conversation; age is measured from the MARKER's distilled_at so a
+    #      conversation that keeps growing is only eligible once its latest
+    #      distill is itself old.
+    #    * UNDISTILLED AGE-OUT (retention_canonical_undistilled_days, default 7;
+    #      0 = off): delete rows with NO current-state marker once older than
+    #      the window — gate-skipped / extraction-gap / abandoned rows that
+    #      would otherwise grow without bound. This CAN discard input no
+    #      memory was written for (owner-approved 2026-12-20); current-state
+    #      marked rows are never touched here (the distilled-only prune owns
+    #      them).
     #
-    #    Deletion cascades to canonical_distills (FK ON DELETE CASCADE), so
-    #    markers do not accumulate as orphans.
+    #    canonical_distills has NO foreign key to canonical_conversations
+    #    (schema.py: PRIMARY KEY only — the old "FK ON DELETE CASCADE" comment
+    #    here was wrong), so a delete does NOT cascade; the undistilled prune
+    #    explicitly removes the orphaned marker rows for what it deleted.
     await _prune_canonical_store()
 
 
 async def _prune_canonical_store() -> None:
-    """Delete distilled canonical rows older than retention_canonical_days.
+    """Run the two INDEPENDENT canonical-store prunes under one hourly throttle.
 
-    Throttled to _CANONICAL_PRUNE_INTERVAL_S and error-swallowed like every
-    other housekeeping step: a prune fault must never fail the sweep."""
+    * retention_canonical_days (0 = off): the original distilled-only prune —
+      delete rows a canonical_distills marker proves were distilled at their
+      CURRENT state (see _prune_distilled_canonical; SQL unchanged).
+    * retention_canonical_undistilled_days (default 7; 0 = off): age out rows
+      with NO current-state marker (see _prune_undistilled_canonical).
+
+    Throttled to _CANONICAL_PRUNE_INTERVAL_S (one run per window; the first
+    tick after boot runs thanks to the None sentinel, audit C8). Each prune is
+    error-swallowed separately, so a fault in one never skips the other and
+    never fails the sweep."""
     global _last_canonical_prune
 
-    days = settings.retention_canonical_days
-    if days <= 0:
+    days = int(getattr(settings, "retention_canonical_days", 0))
+    undistilled_days = int(
+        getattr(
+            settings,
+            "retention_canonical_undistilled_days",
+            DEFAULT_CANONICAL_UNDISTILLED_RETENTION_DAYS,
+        )
+    )
+    if days <= 0 and undistilled_days <= 0:
         return
     now = time.monotonic()
     if _last_canonical_prune is not None and now - _last_canonical_prune < _CANONICAL_PRUNE_INTERVAL_S:
         return
     _last_canonical_prune = now
+    distilled_reclaimed = 0
+    undistilled_reclaimed = 0
+    if days > 0:
+        distilled_reclaimed = await _prune_distilled_canonical(days)
+    if undistilled_days > 0:
+        undistilled_reclaimed = await _prune_undistilled_canonical(undistilled_days)
+    # Orphan GC runs whenever EITHER prune reclaimed rows (review 2 P2-1): the
+    # distilled-only prune also creates marker orphans (no FK/cascade), and in
+    # a healthy steady state the undistilled prune may reclaim 0 every tick.
+    if distilled_reclaimed + undistilled_reclaimed > 0:
+        await _gc_orphan_canonical_markers()
+
+
+async def _prune_distilled_canonical(days: int) -> int:
+    """Delete distilled canonical rows older than `days` (distilled-only).
+
+    The original prune, unchanged: a row is deletable ONLY when a
+    canonical_distills marker proves a memory write landed for its CURRENT
+    state, and the marker's own distilled_at is older than the window. Run by
+    _prune_canonical_store under the shared throttle; error-swallowed like
+    every other housekeeping step: a prune fault must never fail the sweep."""
     try:
         tag = await db.execute(
             """
@@ -325,14 +384,109 @@ async def _prune_canonical_store() -> None:
             """,
             days,
         )
-        if tag and not tag.endswith(" 0"):
+        reclaimed = _reclaimed_rows(tag)
+        if reclaimed > 0:
             log.info(
-                "housekeeping: pruned %s distilled canonical row(s) (>%dd, distilled-only)",
-                tag.split()[-1],
+                "housekeeping: pruned %d distilled canonical row(s) (>%dd, distilled-only)",
+                reclaimed,
                 days,
             )
+        return reclaimed
     except Exception:
         log.warning("housekeeping: canonical-store prune skipped", exc_info=True)
+        return 0
+
+
+async def _prune_undistilled_canonical(days: int) -> int:
+    """Age out canonical rows with NO current-state marker (> `days` old).
+
+    THE UNDISTILLED AGE-OUT (2026-12-20, owner-approved): the bound on
+    canonical_conversations for rows the distilled-only prune can never touch
+    — attachment-gate skips, extraction-shape gaps, title-row backoffs, rows
+    whose key was revoked/rotated out of the due query's join, and abandoned
+    sessions. A row is deletable ONLY when:
+      * its own updated_at is older than the window, AND
+      * NO canonical_distills marker proves its CURRENT state was distilled
+        (distilled_row_state = c.updated_at — the same state-snapshot
+        contract the distilled-only prune uses, so a stale marker or a
+        gate-skip / lease sentinel ('epoch' / '-infinity') counts as
+        UNDISTILLED), AND
+      * it is not under a LIVE sweep lease (lease_until > now(): another pod
+        is distilling it right now; leave it for this tick — if that write
+        lands, the row becomes current-state marked; otherwise a later tick
+        collects it).
+
+    Deleting a canonical row does NOT cascade to canonical_distills:
+    schema.py declares canonical_distills with a PRIMARY KEY and NO foreign
+    key (the old "FK ON DELETE CASCADE" comment was wrong). Orphan marker GC
+    lives in `_gc_orphan_canonical_markers`, called by `_prune_canonical_store`
+    whenever EITHER prune reclaimed rows — that also collects orphans the
+    distilled-only prune leaves behind (an orphan marker is inert for the due
+    query and was the audit-F3 hazard class).
+
+    Returns the number of canonical rows deleted (0 on fault / nothing to do).
+    Error-swallowed like every other housekeeping step: a prune fault must
+    never fail the sweep."""
+    try:
+        tag = await db.execute(
+            """
+            DELETE FROM canonical_conversations c
+            WHERE c.updated_at < now() - make_interval(days => $1)
+              AND NOT EXISTS (
+                    SELECT 1 FROM canonical_distills d
+                    WHERE d.key_id = c.key_id
+                      AND d.thread_id = c.thread_id
+                      -- CURRENT-STATE marker only (same snapshot contract as
+                      -- the distilled-only prune): the state snapshot equals
+                      -- the row's CURRENT updated_at. A marker whose state is
+                      -- stale, or a gate-skip/lease sentinel, proves nothing
+                      -- about the current transcript and leaves it undistilled.
+                      AND d.distilled_row_state = c.updated_at
+              )
+              -- a LIVE sweep lease means a pod is distilling this row right
+              -- now: skip it this tick (lease rows carry distilled_row_state
+              -- '-infinity', so without this guard they count as undistilled)
+              AND NOT EXISTS (
+                    SELECT 1 FROM canonical_distills d
+                    WHERE d.key_id = c.key_id
+                      AND d.thread_id = c.thread_id
+                      AND d.lease_until > now()
+              )
+            """,
+            int(days),
+        )
+        reclaimed = _reclaimed_rows(tag)
+        if reclaimed > 0:
+            log.info(
+                "housekeeping: pruned %d undistilled canonical row(s) (>%dd)",
+                reclaimed,
+                days,
+            )
+        return reclaimed
+    except Exception:
+        log.warning("housekeeping: canonical-store undistilled prune skipped", exc_info=True)
+        return 0
+
+
+async def _gc_orphan_canonical_markers() -> None:
+    """Drop canonical_distills markers whose canonical row no longer exists.
+
+    NO FK/cascade from canonical_distills (schema.py: PK only), so both the
+    distilled-only and the undistilled prunes leave marker orphans. Run by
+    `_prune_canonical_store` whenever either prune reclaimed rows (review 2
+    P2-1: gating only on the undistilled reclaim missed the distilled-only
+    prune and the healthy steady state where every row is marked). An orphan
+    marker is never useful (the due query joins existing rows only) and was
+    the audit-F3 hazard class. Error-swallowed: a GC fault must never fail
+    the sweep."""
+    try:
+        await db.execute(
+            "DELETE FROM canonical_distills d WHERE NOT EXISTS ("
+            "SELECT 1 FROM canonical_conversations c "
+            "WHERE c.key_id = d.key_id AND c.thread_id = d.thread_id)"
+        )
+    except Exception:
+        log.warning("housekeeping: orphan canonical marker GC skipped", exc_info=True)
 
 
 def _reclaimed_rows(tag: str) -> int:

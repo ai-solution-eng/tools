@@ -45,6 +45,11 @@ def _reset_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
     # (StopIteration). Passing locally on a long-lived host and failing in a
     # fresh container is the signature of this bug.
     monkeypatch.setattr(housekeeping, "_last_canonical_prune", -float("inf"))
+    # 2026-12-20: this file pins the DISTILLED-ONLY prune; switch the new
+    # independent undistilled age-out off (defaults ON at 7d) so it does not
+    # add statements to these fixtures. Its own tests live in
+    # tests/test_retention_canonical_undistilled.py.
+    monkeypatch.setattr(settings, "retention_canonical_undistilled_days", 0)
 
 
 def _canonical_stmt(fake: PruneFakeDB) -> str:
@@ -119,6 +124,7 @@ def test_prune_runs_again_after_the_interval(monkeypatch: pytest.MonkeyPatch) ->
     fake = PruneFakeDB()
     monkeypatch.setattr(housekeeping, "db", fake)
     monkeypatch.setattr(settings, "retention_canonical_days", 90)
+    monkeypatch.setattr(settings, "retention_canonical_undistilled_days", 0)
     monkeypatch.setattr(housekeeping, "_last_canonical_prune", 0.0)
     monkeypatch.setattr(housekeeping, "_CANONICAL_PRUNE_INTERVAL_S", 0.0)
 

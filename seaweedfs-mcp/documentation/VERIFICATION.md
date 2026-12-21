@@ -1,6 +1,6 @@
 # SeaweedFS on HPE Private Cloud AI — Verification
 
-Chart `seaweedfs` v0.2.2 (live on SE G2: chart 0.2.2, gate image v0.2.2) · Image `chrislusf/seaweedfs:4.55` · Namespace `seaweedfs` · Site SE G2
+Chart `seaweedfs` v0.4.0 (tree; live on SE G2: chart 0.3.1) · Image `chrislusf/seaweedfs:4.55` · Namespace `seaweedfs` · Site SE G2
 
 How to prove this deployment works, layer by layer, in the order that isolates a failure fastest. Each step is a command plus the output that means "this layer is fine"; the ladder was run against the live deployment on 2026-11-24 (§ 10). A release that installed without error is not evidence that the stack works. Assumes a `kubectl` context on the cluster, namespace `seaweedfs`, release `seaweedfs` ([DEPLOYMENT.md](DEPLOYMENT.md) § 2), and the package root for the render check; steps 6 and 7 also need a copy of the AIE Root CA ([CLIENTS.md](CLIENTS.md) § 4).
 
@@ -52,7 +52,7 @@ kubectl get pods -n seaweedfs -o jsonpath='{range .items[*]}{.metadata.name}{"\t
 | `seaweedfs-master-0`, `-filer-0`, `-s3-<hash>` | one pod each, `1/1 Running`, 0 restarts (site values set `s3.replicas: 1`; the chart default is 2) |
 | `seaweedfs-volume-0`, `-1`, `-2` | three pods, each `1/1 Running`, 0 restarts |
 | `seaweedfs-filer-gate-<hash>`, `-mcp-<hash>` | one pod each, `1/1 Running`, 0 restarts — **observed 2026-11-29**: 8/8 pods on the live deployment. `ImagePullBackOff` means the image tag for this chart version was never pushed (published by `./automation.sh <version>`) |
-| `data-seaweedfs-master-0`, `-filer-0`, `-volume-0/1/2` | all `Bound` on `gl4f-filesystem`: 5Gi, 10Gi, and 100Gi each |
+| `data-seaweedfs-master-0`, `-filer-0`, `-volume-0/1/2` | all `Bound` on `gl4f-filesystem`: 5Gi, 10Gi, and 1Ti each (100Gi at install; the volume claims were expanded in place on 2026-12-18 — § 11) |
 
 A PVC stuck `Pending` with `Quota name must be unique per tenant` is the VAST CSI quota-name collision on reinstall, not a scheduling problem — use a fresh namespace or clear the stale quota ([DEPLOYMENT.md](DEPLOYMENT.md) § 6).
 
@@ -205,7 +205,7 @@ Observed on **2026-11-24**, HPE PCAI SE G2. An observation for this cluster, not
 | Item | Observed 2026-11-24 |
 |---|---|
 | Cluster / domain | `pcai-se-ai-application.hst.rdlabs.hpecorp.net` |
-| Namespace / release / chart / image | `seaweedfs` / `seaweedfs` / `0.1.6` (at the time; the live release is now `0.2.0`) / `chrislusf/seaweedfs:4.55` |
+| Namespace / release / chart / image | `seaweedfs` / `seaweedfs` / `0.1.6` (at the time; the live release is `0.3.1` as of 2026-12-18) / `chrislusf/seaweedfs:4.55` |
 | master, filer, s3 | one replica each, all Running on `scs05` |
 | volume | 3 replicas: `volume-0` on `scs05`, `volume-1` and `volume-2` on `scs04` |
 | Replication | `-defaultReplication=001` — one extra copy on a different volume server in the same rack, 2 copies total |
@@ -223,7 +223,8 @@ The full ladder is for a new deployment. After a change, re-run the subset that 
 
 | Change | Re-run | Why |
 |---|---|---|
-| Values (replicas, sizes, resources, allowList) | 1, 2, 3, 6 | the rendered objects and the S3 path change; the CA and the SSO split do not. `volume.persistence.size` cannot change on an existing StatefulSet — the upgrade is rejected ([DEPLOYMENT.md](DEPLOYMENT.md) § 2) |
+| Values (replicas, sizes, resources, allowList) | 1, 2, 3, 6 | the rendered objects and the S3 path change; the CA and the SSO split do not. A `*.persistence.size` change is rejected on an existing StatefulSet: expand the claims in place instead (`kubectl patch pvc`, see the row below) or orphan-delete the affected StatefulSet before the upgrade ([OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling)) |
+| PVC expansion (`kubectl patch pvc`) | 2, plus `df -h /data` in each affected pod and the master's `/dir/status` | `CAPACITY` and the PV capacity show the new size, the event is `VolumeResizeSuccessful`, `df` shows the new quota with used unchanged, and the master's `Max`/`Free` rise on the volume servers' next heartbeats (`maxVolumes: 0` auto-sizing). No pod restart is needed — [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling) |
 | Image bump (`image.tag`) | 2, 3, 6 | a new image can change the flag set and the filer gRPC behavior; that is what broke the gateway twice ([DEPLOYMENT.md](DEPLOYMENT.md) § 6) |
 | Namespace move | 1-8 | every in-cluster DNS name embeds the namespace, and the AuthorizationPolicy is named after the release but lives in `istio-system` — the same release name in a second namespace collides on it ([authorizationPolicy.yaml](../helm/templates/authorizationPolicy.yaml)) |
 | Key rotation | 5, 6, 7 | the identity is the change; clients and outstanding presigned URLs break at cutover. A Secret edit does not roll the s3 pod, so restart it and confirm the step 5 hashes match |
@@ -232,6 +233,10 @@ The full ladder is for a new deployment. After a change, re-run the subset that 
 | `identityPolicy.*`, `mcp.groupKeys.*` | 1, 2, 3, § 12 | a new mounted ConfigMap (and a new Secret mount) both services re-read per request; the render guards reject the combinations that cannot work, so a bad paste never reaches the cluster. Rows 10-15 are the behavioural checks |
 | `s3.identities`, `s3.iam.*` | 1, 5, § 12 | the identity document or the `-iam.config` mount changes; the STS script is the only check that proves federation works |
 | Gate admin key / MCP key rotation | § 12 | both are file-mounted, so the expected result is the 401/200 flip **without** a pod restart |
+
+**PVC expansion evidence (2026-12-18).** The three `data-seaweedfs-volume-*` claims went 100Gi → 1Ti in place on chart 0.3.1. Events: `ExternalExpanding → Resizing → VolumeResizeSuccessful` (`external-resizer csi.vastdata.com`). `df -h /data` in each pod: `1.0T`, used `5.4G` / `5.4G` / `5.3G` (unchanged), ~1018.6G available. Pods stayed `Running` with 0 restarts and the same age; filer and master were untouched. SeaweedFS master `/dir/status` moved `Max 303 → 3114` and `Free 171 → 2982` as each volume server recomputed its slots from statfs on the next heartbeat (`maxVolumes: 0` auto-sizing); `kubelet_volume_stats_capacity_bytes` and `kube_persistentvolume_capacity_bytes` reached `1.1e12` for all three. The 2026-11-16 `mlops-workspace` 10Gi → 20Gi and 2026-12-01 `logbook/storage-logbook-0` 100Gi → 250Gi resizes are the earlier evidence that `gl4f-filesystem` expands online.
+
+**Template-alignment evidence (2026-12-18, later the same day).** The first PCAI apply (chart 0.3.1, 1Ti values) failed with `cannot patch "seaweedfs-volume" ... updates to statefulset spec ... are forbidden` because the StatefulSet still existed, and `--atomic` rolled the release back — PVCs, pods and data were untouched. After `k -n seaweedfs delete statefulset seaweedfs-volume --cascade=orphan`, the retry on chart 0.3.1 recreated `seaweedfs-volume` at `2026-12-18T21:47:33Z` with a 1Ti `volumeClaimTemplate` (`helm.sh/chart: seaweedfs-0.3.1`, revision `seaweedfs-volume-5fb8cb594f`), adopted the three existing pods (same 17d age, 0 restarts), and restored the volume PDB to 3/2 healthy (`UnmanagedPods` cleared). The chart remains 0.3.1 — the 0.4.0 chart upgrade is a separate step and, with the templates now matching, needs no orphan-delete.
 
 ## 12. Gate, MCP, STS and the identity policy — gate and MCP verified, browser scoping pending a non-admin account
 

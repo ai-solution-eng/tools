@@ -14,18 +14,26 @@ cache tier, never a correctness cost.
 
 RDMA is a supported one-file upgrade (`helm/values-examples/values.transport-rdma.yaml`),
 and it is only half the change — **every client must use the same protocol**, because a TCP
-client cannot transfer to an RDMA segment. Four things have to be true first:
+client cannot transfer to an RDMA segment. For the RDMA pool use
+`helm/local/values.rdma-scs05.yaml` — see DEPLOYMENT.md §5.0.1; it pins the pool to
+scs05 (where both Mooncake clients currently run), with `store.rdma.device` and the
+clients on `mlx5_0` (`gnd0`) so same-node RDMA loopback uses one HCA. The
+`values.rdma-scs04.yaml` file is the standby for a client on scs04. Four things have
+to be true first:
 
-1. **The store pod mounts the device.** The chart mounts `store.rdma.infinibandHostPath`
-   (default `/dev/infiniband`) when `protocol: rdma`. A store pod with the resource limit
-   but no mount finds no HCA and silently falls back to TCP — `ibv_devices` inside the pod
-   is the check.
-2. **Do not rely on the resource limit to produce the device nodes.** The device plugin on
-   this unit is `k8s-rdma-shared-dev-plugin:v1.5.3` with no `--use-cdi` and no CDI
-   directory mounted. Whether it also injects `/dev/infiniband` into the pod is not something
-   to depend on — the `deploy/` policy records a store pod that ran RDMA with no mount, so
-   both outcomes have been seen. The chart mounts the path explicitly, which is correct
-   either way.
+1. **The store pod gets the device.** The device plugin injects the allocated HCA's
+   `uverbs0`/`rdma_cm`/`umad0` nodes (verified on G2 2026-12-17); the chart also mounts
+   `store.rdma.infinibandHostPath` (default `/dev/infiniband`) as belt-and-braces.
+   `ls -l /dev/infiniband` inside the pod is the check — the image has no `ibv_devices`.
+   A pod with the limit but no device nodes finds no HCA and silently falls back to TCP.
+2. **Pin the HCA on a multi-HCA host.** A pod on a G2 worker sees eight HCAs in sysfs
+   (`mlx5_0`-`mlx5_7`): the four `gnd0`-`gnd3` RoCE ports plus storage/service NICs.
+   `rdma/rdma_shared_device_a` is `gnd0` = `mlx5_0` on both workers. The hostPath mount
+   exposes all eight, so set `store.rdma.device: "mlx5_0"` on the store and
+   `MOONCAKE_DEVICE=mlx5_0` on every client; an unpinned autodiscovery can pick a
+   different HCA on each side. `store.rdma.forceHca` (default true) renders
+   `MC_FORCE_HCA=true`, and the patch script sets it on clients, so a missing HCA fails
+   the transfer-engine install instead of falling back silently.
 3. **The client policy is in place and verified.** `deploy/kyverno-mlis-mooncake-rdma.yaml`
    adds the device, `IPC_LOCK` and the mount to client pods, which a Knative revision cannot
    carry itself (DEPLOYMENT.md §4.3). Confirm it fires with the server-side dry-run in
@@ -40,6 +48,8 @@ Store side (the chart does this when `protocol: rdma`):
 | `securityContext.capabilities.add` | `IPC_LOCK` | lifts `RLIMIT_MEMLOCK` so the segment can be mlocked and registered; Kubernetes cannot set the memlock ulimit directly |
 | `/dev/infiniband` hostPath | `store.rdma.infinibandHostPath` | the transfer engine opens the HCA through these device nodes; the chart mounts them rather than relying on the device plugin to inject them |
 | `MOONCAKE_PROTOCOL` | `rdma` | selects the transport |
+| `MOONCAKE_DEVICE` | `store.rdma.device` (`mlx5_0` on G2) | pins the HCA so store and client loop back over the same NIC; empty = autodiscovery |
+| `MC_FORCE_HCA` | `"true"` when `store.rdma.forceHca` | a missing HCA fails the install instead of a silent TCP fallback |
 
 Client side (not expressible in the catalog — run the script):
 
@@ -53,8 +63,8 @@ It adds the same three things to the serving pod (device limit, `IPC_LOCK`,
 ### Verify, don't assume
 
 ```bash
-kubectl -n mooncake exec mooncake-store-0 -- ibv_devices        # a real HCA, not empty
-kubectl -n mooncake logs mooncake-store-0 | grep -iE "tcp_transport|memcpy|infiniband"
+kubectl -n mooncake exec <store-pod> -- ls -l /dev/infiniband   # uverbsN + rdma_cm + umadN
+kubectl -n mooncake logs <store-pod> | grep -iE "HCA|RDMA transport|TCP-only|TcpTransport"
 ```
 
 - **Good**: no `TcpTransport: listen on port ...`, no `TCP-only environment, memcpy enabled`.
@@ -66,6 +76,7 @@ Common RDMA failures and what they mean:
 | Symptom | Cause |
 |---|---|
 | `Requested address ... not found` | the engine tried to register an address the NIC cannot see — usually no `/dev/infiniband` in the pod, or the wrong interface selected |
+| `Failed to modify QP to RTR` | GID/MTU mismatch. v0.3.14 auto-GID ranks IPv4-mapped private GIDs first; read `local_gid` / `peer_gid` / `path_mtu` in the log. Per-node pools keep transfers on one node; pin `MOONCAKE_DEVICE=mlx5_0` on both sides |
 | pod Pending, `rdma/rdma_shared_device_a` | no device plugin on that node, or all devices allocated |
 | `Failed to register buffer` | mlock refused — `IPC_LOCK` missing |
 | transfers hang after a NIC flap | check `dmesg` for RoCE/IB errors on the node; MOFED 25.01 is installed |

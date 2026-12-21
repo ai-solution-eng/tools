@@ -323,3 +323,26 @@ class TestPrometheusRuleExpressions:
         assert 'max(increase(gateway_distill_writes_total{outcome="ok"}[1h]))' in compact, (
             "increase() is per-replica and must be aggregated — a bare == 0 matches the idle replica"
         )
+
+    def test_postgres_pvc_alerts_are_complete(self) -> None:
+        """2026-12-20: the embedded-PG data PVC hit 77% (4.13/5.37 GB) with no
+        alert on it. Both capacity rules must carry the comparison (a bare ratio
+        fires on any use), select the pgdata-* PVCs in the release namespace,
+        read the kubelet volume gauges, and hold an ordered warning/critical
+        pair (>80%/15m, >90%/5m). Raw-text pin so it holds without helm."""
+        text = PROMETHEUS_RULE.read_text(encoding="utf-8")
+        for alert, threshold, duration, severity in (
+            ("GatewayPostgresPVCAlmostFull", r">\s*0\.80", "15m", "warning"),
+            ("GatewayPostgresPVCFull", r">\s*0\.90", "5m", "critical"),
+        ):
+            start = text.find(f"- alert: {alert}")
+            assert start != -1, f"{alert} rule missing"
+            nxt = text.find("- alert:", start + 1)
+            block = text[start : nxt if nxt != -1 else len(text)]
+            assert re.search(threshold, block), f"{alert} has no threshold comparison — a bare ratio fires on any use"
+            assert f"for: {duration}" in block, f"{alert} must hold for {duration}"
+            assert f"severity: {severity}" in block, f"{alert} must be severity {severity}"
+            assert 'persistentvolumeclaim=~"pgdata-.*"' in block, f"{alert} must select the pgdata-* PVCs"
+            assert 'namespace="{{ .Release.Namespace }}"' in block, f"{alert} must scope to the release namespace"
+            assert "kubelet_volume_stats_used_bytes" in block
+            assert "kubelet_volume_stats_capacity_bytes" in block

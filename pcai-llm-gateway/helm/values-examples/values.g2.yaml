@@ -299,11 +299,16 @@ resources:
 
 # ENABLED for G2. maxReplicas 4 x dbPool.max 25 = worst-case Postgres demand; do NOT
 # raise maxReplicas until embedded PG's max_connections is raised too.
+# CPU target reads against the POD request (app 500m + injected istio-proxy 100m =
+# 600m on G2), so 70% = 420m per pod. scaleUp 120s: a 1-minute burst at 60s held a
+# third replica for 14-28 min in the 14-day window. CPU is the guard; in-flight relay
+# turns would be the better second metric once a custom-metrics provider exists.
 autoscaling:
   enabled: true
   minReplicas: 2
   maxReplicas: 4
   targetCPUUtilizationPercentage: 70
+  scaleUpStabilizationSeconds: 120
 
 # minAvailable 1 blocks draining the LAST replica and still allows a rolling update at
 # the 2-replica floor (2 would deadlock: it could never replace one of two).

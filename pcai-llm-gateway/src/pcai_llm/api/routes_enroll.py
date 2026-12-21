@@ -45,6 +45,7 @@ from ..config import settings
 from ..core import enroll_memory, identity, secretbox, teams
 from ..core.audit import audit_action
 from ..core.budgets import MAX_LIMIT_TOKENS, MAX_LIMIT_USD, split_preset_budgets
+from ..core.cascade import invalidate_profile_order_cache
 from ..core.identity import (
     IDP_OAUTH2_PROXY,
     IDP_SELF_ASSERTED,
@@ -58,7 +59,7 @@ from ..core.identity import (
     normalize_subject,
     settings_trust_proxy_identity,
 )
-from ..core.keys import create_key, hash_key
+from ..core.keys import create_key, hash_key, invalidate_auth_cache
 from ..db import db
 from ..routing.router import router as model_router
 from . import auth as auth_mod
@@ -1404,6 +1405,13 @@ async def create_key_for_me(request: Request) -> ForMeKeyCreated:
                     raise HTTPException(503, f"tenant default profile unusable: {exc}") from None
         if bound is None:
             log.warning("keys/for-me: binding failed for subject %r — key issued unbound", subject)
+    # A mint or rotate wrote a key row; a rotate also revoked the old key and
+    # may have re-scoped the user's profile. Drop this pod's auth + ordering
+    # caches so the old plaintext stops authenticating IMMEDIATELY (not after
+    # the short TTL) and profile changes are read fresh. Other pods converge
+    # within the TTLs.
+    invalidate_auth_cache()
+    invalidate_profile_order_cache()
     # AUDIT (sso key creation): a verified-identity mint or rotate,
     # attributed to the caller's OWN subject — never an admin action.
     await _enroll_audit(

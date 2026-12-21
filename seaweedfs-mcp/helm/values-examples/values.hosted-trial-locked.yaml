@@ -8,7 +8,9 @@
 # any edit riding along with the flip silently reverts every key you dropped - and
 # the two that bite are s3.existingConfigSecret (a Secret that does not exist leaves
 # the pod stuck in ContainerCreating on its mount) and volume.persistence.size (-> the
-# upgrade is rejected outright, because volumeClaimTemplates are immutable).
+# upgrade is rejected unless the affected StatefulSet is first deleted with
+# --cascade=orphan; the claims themselves can be expanded in place on a class with
+# allowVolumeExpansion: true (gl4f-filesystem does) - documentation/OPERATIONS.md §3).
 #
 # NO CREDENTIAL IN THIS FILE. The S3 identity lives in the Secret named by
 # s3.existingConfigSecret, created once before the install - step 0 below.
@@ -205,8 +207,11 @@ volume:
   dataCenter: ""
   rack: ""
   persistence:
-    # PVC size is immutable - size it once, correctly. 250Gi per server is 750Gi raw
-    # and ~375Gi usable with 001.
+    # 250Gi per server is 750Gi raw and ~375Gi usable with 001. If the trial outgrows
+    # it, the claim can be expanded in place on a class with allowVolumeExpansion: true
+    # (gl4f-filesystem does): kubectl patch pvc, no pod restart, no data moved.
+    # Changing this Helm value on a live release needs the StatefulSet orphan-delete
+    # first - see repo documentation/OPERATIONS.md §3.
     size: 250Gi
   resources:
     requests:
@@ -244,7 +249,7 @@ filerGate:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-filer-gate
-    tag: "v0.4.0"
+    tag: "v0.4.1"
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080
@@ -371,7 +376,8 @@ s3:
 #      kubectl top pods -n <ns>     # empty or error = no metrics
 #      kubectl get hpa -n <ns>      # TARGETS must not read <unknown>
 # 2. Confirm the storage class provisions 250Gi claims and has ~750Gi of quota.
-#    PVC size is IMMUTABLE: an undersized claim is re-provisioned, not patched.
+#    An undersized claim can be expanded online on a class with allowVolumeExpansion: true
+#    (gl4f-filesystem does): kubectl patch pvc ... (documentation/OPERATIONS.md §3).
 # 3. Both DNS names must exist: seaweedfs.<domain> and seaweedfs-s3.<domain>.
 # 4. Watch capacity during the window:
 #      kubectl exec -n <ns> <fullname>-volume-0 -- df -h /data
@@ -417,7 +423,7 @@ mcp:
   image:
     registry: "ghcr.io/ai-solution-eng"
     repository: seaweedfs-mcp
-    tag: "v0.4.0"
+    tag: "v0.4.1"
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080

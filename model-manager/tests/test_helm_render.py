@@ -69,6 +69,34 @@ class TestProvenanceEnabled:
         _embedded_python(job, "python3 - <<'PROV_EOF'", "PROV_EOF", 10)
 
 
+class TestCompletionGate:
+    """The post-download completion gate (before the provenance/gate steps).
+
+    A snapshot counts as downloaded when it carries model metadata: config.json
+    (HuggingFace-transformers repos) OR the Mistral-native pair params.json +
+    tekken.json (Mistral-Large-3 and the Mistral 5 preview repos, e.g.
+    mistralai/NemoChonk-*, ship NO config.json and must not fail the Job).
+    """
+
+    def test_config_json_layout_accepted(self):
+        job = _job(_render())
+        assert 'if [ -f "${SNAP_DIR}/config.json" ]; then' in job
+        assert "SUCCESS: config.json is now present in the cache." in job
+
+    def test_mistral_native_layout_accepted(self):
+        job = _job(_render())
+        assert 'elif [ -f "${SNAP_DIR}/params.json" ] && [ -f "${SNAP_DIR}/tekken.json" ]; then' in job
+        assert "SUCCESS: Mistral-native snapshot (params.json + tekken.json) is now present in the cache." in job
+
+    def test_missing_both_layouts_still_fails_before_provenance(self):
+        job = _job(_render())
+        failure_pos = job.find("FAILURE: no config.json and no Mistral params.json + tekken.json after download.")
+        assert failure_pos > 0
+        assert job.find("exit 1", failure_pos) > failure_pos
+        # the check exits before the provenance manifest can run
+        assert job.find("exit 1", failure_pos) < job.find("PROV_EOF")
+
+
 class TestRevisionValue:
     def test_custom_revision_propagates(self):
         job = _job(_render("provenance.revision=v2.1"))
@@ -88,6 +116,25 @@ class TestScannerJob:
         # du bytes (MD-B) and the ModelScan verdict (MD-A2).
         assert "'%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n'" in scan
         assert "du -sb" in scan
+
+
+class TestTemplateRollout:
+    def _checksum(self, *sets: str) -> str:
+        docs = _render_docs(*sets)
+        dep = next(d for d in docs if d["kind"] == "Deployment")
+        return dep["spec"]["template"]["metadata"]["annotations"]["checksum/job-template"]
+
+    def test_deployment_pod_template_carries_job_template_checksum(self):
+        """The app caches the job-template ConfigMap at startup; the checksum
+        annotation makes a chart-only ConfigMap change roll the Deployment so
+        the updated completion gate is loaded rather than stale templates."""
+        checksum = self._checksum()
+        assert len(checksum) == 64 and all(c in "0123456789abcdef" for c in checksum)
+
+    def test_checksum_tracks_job_template_content(self):
+        # A value that only changes the job-template ConfigMap must change the
+        # pod-template checksum (and hence roll the app).
+        assert self._checksum() != self._checksum("downloader.backoffLimit=9")
 
 
 class TestOtherTemplatesUnaffected:

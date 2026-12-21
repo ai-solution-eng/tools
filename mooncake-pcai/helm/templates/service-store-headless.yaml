@@ -6,7 +6,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-store
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 spec:
   # Headless: the StatefulSet needs stable per-pod DNS. Clients do not use this
   # service - they reach each store pod at the address it registers with the

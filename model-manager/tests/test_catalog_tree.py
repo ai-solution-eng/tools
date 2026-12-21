@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO / "src" / "model_manager"))
 
 from app.catalog import (  # noqa: E402
     HUGE_PAGES_DOC_URL,
+    TIER_INFO,
     Catalog,
     config_label,
     entry_caveats,
@@ -31,6 +32,7 @@ from app.catalog import (  # noqa: E402
     entry_mooncake,
     entry_quant,
     entry_requires_cuda13,
+    entry_requires_mistral5_hopper_image,
     entry_rust_frontend,
     entry_shared_gpu,
     extract_model_id,
@@ -103,6 +105,15 @@ def test_seed_labs_are_the_expected_families():
     # prefix is what brands the Inkling lab correctly.
     assert "Thinking Machines" in labs
     assert "Thinkingmachines" not in labs
+    # Mistral publishes the Mistral 5 previews as mistralai/NemoChonk-*: the org
+    # fallback would title-case the header to "Mistralai" and the family key
+    # starts with "nemochonk", not "mistral", so the curated prefix covers both.
+    assert "Mistral" in labs
+    assert "Mistralai" not in labs
+    # Meta publishes Muse from "meta-models"; the org fallback would title-case
+    # the lab header to "Meta Models", and the family key starts with "muse".
+    assert "Meta" in labs
+    assert "Meta Models" not in labs
     assert "Inferact" not in labs
     assert "RamManavalan" not in labs
     assert "RedHatAI" not in labs
@@ -190,6 +201,10 @@ def test_tier_labels_cover_every_tier():
         ("pvc://models-pvc/large-models/openai/whisper-large-v3-turbo?x=1", "OpenAI"),
         ("pvc://models-pvc/large-models/fishaudio/s2-pro?x=1", "Fish Audio"),
         ("pvc://models-pvc/large-models/vllm-sr/d3-turbo?x=1", "vLLM Project"),
+        ("pvc://models-pvc/large-models/mistralai/NemoChonk-Flash-422B-A24B-Preview?x=1", "Mistral"),
+        ("pvc://models-pvc/large-models/mistralai/NemoChonk-Nano-95B-A7B-Preview?x=1", "Mistral"),
+        ("pvc://models-pvc/large-models/meta-models/Muse-Glimmer-1.5-30B?x=1", "Meta"),
+        ("pvc://models-pvc/large-models/meta-models/Muse-Glimmer-1.5-30B-NVFP4?x=1", "Meta"),
     ],
 )
 def test_lab_comes_from_model_family_not_uri_org(uri, expected):
@@ -312,6 +327,273 @@ def test_quant_ignores_kv_cache_dtype():
 def test_quant_detected_from_model_path():
     assert entry_quant(_entry(uri="pvc://p/models-pvc/large-models/x/M-NVFP4?x=1")) == "NVFP4"
     assert entry_quant(_entry(uri="pvc://p/large-models/x/M-FP8?x=1")) == "FP8"
+
+
+def test_mxfp4_is_a_quant_level_and_a_variant_token():
+    """Mistral 5's only cookbook quant is MXFP4, so the leaf must say so.
+
+    The trailing-variant regex must strip -MXFP4 whole: the older FP4 token
+    would otherwise match the tail of MXFP4 and leave a stray -MX in the model
+    key, splitting the node (or colliding with a future -MXFP4 variant).
+    """
+    entry = _entry(
+        uri="pvc://models-pvc/large-models/mistralai/NemoChonk-Nano-95B-A7B-Preview?x=1",
+        name="Mistral-5-Nano-sglang-MXFP4",
+    )
+    assert entry_quant(entry) == "MXFP4"
+    assert (
+        model_key(_entry(uri="pvc://p/models-pvc/large-models/x/NemoChonk-Nano-95B-A7B-Preview-MXFP4?x=1"))
+        == "nemochonk-nano-95b-a7b-preview"
+    )
+
+
+def test_mistral5_h200_entries_mirror_the_models_they_replace():
+    """Four H200 rows: Flash/Nano x with/without HiCache, on the SM90 defaults.
+
+    The HiCache rows copy the replaced model's GPU count AND RAM envelope so the
+    swap is a one-slot replacement (Flash -> Inkling-2-Small's 4xH200 /
+    675Gi-835Gi; Nano -> Qwen4-35B-A3B's 1xH200 / 192Gi-256Gi); the no-HiCache
+    rows are their no-host-pool controls.  A future edit that changes one side
+    of a pair without the other breaks the replacement promise, so pin it here.
+
+    2026-12-20: the explicit --attention-backend flashinfer pin was removed from
+    all four rows (and no --moe-runner-backend is pinned) so that a rebuilt
+    mistral5 image carrying sgl-project/sglang PR #59565 resolves the SM90
+    defaults --attention-backend fa3 + --moe-runner-backend humming (W4A8, the
+    MXFP4 experts stay 4-bit).  The pinned digest is still the Day-0 build,
+    which cannot boot these rows; every row carries the derived
+    mistral5-hopper-image caveat until engine.digest is re-pinned.
+    """
+    by_id = {e["catalog_id"]: e for e in SEED}
+    inkling = by_id["seed-h200-inkling-2-small-sglang"]
+    qwen4 = by_id["seed-h200-qwen4-35b-a3b-hicachex3"]
+    flash = by_id["seed-h200-mistral5-flash-hicachex4"]
+    flash_nohc = by_id["seed-h200-mistral5-flash"]
+    nano = by_id["seed-h200-mistral5-nano-hicachex3"]
+    nano_nohc = by_id["seed-h200-mistral5-nano"]
+
+    assert (flash["resource_limit_gpu"], flash["resource_request_memory"], flash["resource_limit_memory"]) == (
+        inkling["resource_limit_gpu"],
+        inkling["resource_request_memory"],
+        inkling["resource_limit_memory"],
+    )
+    assert (nano["resource_limit_gpu"], nano["resource_request_memory"], nano["resource_limit_memory"]) == (
+        qwen4["resource_limit_gpu"],
+        qwen4["resource_request_memory"],
+        qwen4["resource_limit_memory"],
+    )
+    for hi, nohi, ratio in ((flash, flash_nohc, "4"), (nano, nano_nohc, "3")):
+        assert entry_hicache(hi) is True
+        assert entry_hicache(nohi) is False
+        assert config_label(hi) != config_label(nohi)
+        assert hi["resource_limit_gpu"] == nohi["resource_limit_gpu"]
+        assert hi["image"] == nohi["image"] == "lmsysorg/sglang:mistral5"
+        assert (
+            hi["engine"]["digest"]
+            == nohi["engine"]["digest"]
+            == "sha256:2a8851e6d4ebc37acedaa249d0925a0aec593659f161e90671016309179ae690"
+        )
+        assert hi["uri"] == nohi["uri"]
+        assert entry_quant(hi) == "MXFP4"
+        assert entry_lab(hi) == "Mistral"
+        args = hi["arguments"]
+        assert args[args.index("--hicache-ratio") + 1] == ratio
+        assert "--enable-hierarchical-cache" in args
+        for row_args in (args, nohi["arguments"]):
+            # SM90 defaults resolve fa3 + humming on a rebuilt image; an explicit
+            # backend pin would override them ("explicit flags still win").
+            assert "--attention-backend" not in row_args
+            assert "--moe-runner-backend" not in row_args
+            assert row_args[row_args.index("--page-size") + 1] == "64"
+            assert row_args[row_args.index("--mem-fraction-static") + 1] == "0.85"
+        # The pinned Day-0 digest cannot boot these rows: the caveat must be on.
+        assert "mistral5-hopper-image" in {c["id"] for c in entry_caveats(flash)}
+        assert "mistral5-hopper-image" in {c["id"] for c in entry_caveats(nano)}
+    # TP sizes: Flash is the 4-GPU cookbook cell, Nano keeps the 1-GPU slot.
+    for row, tp in ((flash, "4"), (flash_nohc, "4"), (nano, "1"), (nano_nohc, "1")):
+        assert row["arguments"][row["arguments"].index("--tp-size") + 1] == tp
+    assert model_key(flash) == "nemochonk-flash-422b-a24b-preview"
+    assert model_key(nano) == "nemochonk-nano-95b-a7b-preview"
+    # Nano's Hopper dense-BF16 env is on BOTH Nano rows; Flash carries no env override.
+    assert "SGLANG_MISTRAL5_NANO_DENSE_BF16" in nano["environment"]
+    assert "SGLANG_MISTRAL5_NANO_DENSE_BF16" in nano_nohc["environment"]
+    assert "SGLANG_MISTRAL5_NANO_DENSE_BF16" not in flash["environment"]
+    assert "SGLANG_MISTRAL5_NANO_DENSE_BF16" not in flash_nohc["environment"]
+
+
+def test_mistral5_hopper_image_caveat_tracks_the_pinned_digest():
+    """The rebuild-pending caveat is derived from the Day-0 digest, so re-pinning
+    the engine block is what clears it -- the seed merge only adds, so an
+    existing catalog row keeps the caveat until its digest changes."""
+    by_id = {e["catalog_id"]: e for e in SEED}
+    for cid in (
+        "seed-h200-mistral5-flash-hicachex4",
+        "seed-h200-mistral5-flash",
+        "seed-h200-mistral5-nano-hicachex3",
+        "seed-h200-mistral5-nano",
+    ):
+        entry = by_id[cid]
+        assert entry_requires_mistral5_hopper_image(entry) is True
+        caveat = next(c for c in entry_caveats(entry) if c["id"] == "mistral5-hopper-image")
+        assert caveat["chip"] == "H200 needs #59565"
+        assert "PR #59565" in caveat["body"]
+        assert "137.89 GiB" in caveat["body"]
+        assert caveat["link"]["url"] == "https://github.com/sgl-project/sglang/pull/59565"
+        assert "--attention-backend fa3" in caveat["body"]
+        assert "moe_runner_backend=humming" in caveat["body"]
+    # Re-pinning a rebuilt digest clears it; a non-mistral5 image never gets it.
+    rebuilt = dict(by_id["seed-h200-mistral5-nano-hicachex3"])
+    rebuilt["engine"] = dict(rebuilt["engine"], digest="sha256:" + "ab" * 32)
+    assert entry_requires_mistral5_hopper_image(rebuilt) is False
+    assert "mistral5-hopper-image" not in {c["id"] for c in entry_caveats(rebuilt)}
+    other = _entry(
+        image="lmsysorg/sglang:mistral5",
+        engine=dict(by_id["seed-h200-mistral5-nano-hicachex3"]["engine"]),
+    )
+    assert entry_requires_mistral5_hopper_image(other) is True
+    injected = _entry(
+        image="vllm/vllm-openai:latest",
+        engine=dict(by_id["seed-h200-mistral5-nano-hicachex3"]["engine"]),
+    )
+    assert entry_requires_mistral5_hopper_image(injected) is False
+    # A missing/malformed engine block must not crash the render; an unpinned
+    # mistral5 row is treated as Day-0 (still non-bootable).
+    unpinned = _entry(image="lmsysorg/sglang:mistral5")
+    assert entry_requires_mistral5_hopper_image(unpinned) is True
+    assert entry_requires_mistral5_hopper_image({"image": "lmsysorg/sglang:mistral5", "engine": "bad"}) is True
+    assert entry_caveats({"image": "lmsysorg/sglang:mistral5", "engine": "bad"})
+
+
+def test_muse_glimmer15_h200_and_rtx_entries_cover_both_cache_modes():
+    """Four Muse Glimmer 1.5 rows: H200 BF16 and RTX Pro 6000 NVFP4, each with
+    and without HiCache.
+
+    The HiCache rows are the no-HiCache recipe plus --page-size 64 and the six
+    L2 flags; the H200 and RTX rows share one model node under the curated Meta
+    lab (the meta-models org would otherwise render "Meta Models").  The RTX
+    rows pin BF16 KV and the cookbook DFlash cell's 64K context cap.
+    """
+    by_id = {e["catalog_id"]: e for e in SEED}
+    h200_hi = by_id["seed-h200-muse-glimmer15-hicachex3"]
+    h200 = by_id["seed-h200-muse-glimmer15"]
+    rtx_hi = by_id["seed-rtx-muse-glimmer15-hicachex3"]
+    rtx = by_id["seed-rtx-muse-glimmer15"]
+
+    hicache_block = [
+        "--enable-hierarchical-cache",
+        "--hicache-ratio",
+        "3",
+        "--hicache-io-backend",
+        "kernel",
+        "--hicache-mem-layout",
+        "page_first",
+        "--hicache-write-policy",
+        "write_through",
+        "--enable-cache-report",
+    ]
+
+    for hi, nohi, model_id, quant, req_mem, lim_mem in (
+        (
+            h200_hi,
+            h200,
+            "meta-models/Muse-Glimmer-1.5-30B",
+            "BF16",
+            "192Gi",
+            "256Gi",
+        ),
+        (
+            rtx_hi,
+            rtx,
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+            "NVFP4",
+            "192Gi",
+            "224Gi",
+        ),
+    ):
+        assert entry_hicache(hi) is True
+        assert entry_hicache(nohi) is False
+        assert config_label(hi) != config_label(nohi)
+        assert hi["resource_limit_gpu"] == nohi["resource_limit_gpu"] == "1"
+        assert hi["image"] == nohi["image"] == "lmsysorg/sglang:dev-muse-glimmer-15"
+        assert (
+            hi["engine"]["digest"]
+            == nohi["engine"]["digest"]
+            == "sha256:b3bf08e765265b5e5e49a33d1f04e3d335a04dc5b46076f66043c7ab0383e587"
+        )
+        assert hi["uri"] == nohi["uri"]
+        assert model_id in hi["uri"]
+        assert entry_quant(hi) == entry_quant(nohi) == quant
+        assert entry_lab(hi) == entry_lab(nohi) == "Meta"
+        assert model_key(hi) == model_key(nohi) == "muse-glimmer-1.5-30b"
+        assert model_node_name(hi) == model_node_name(nohi) == "Muse-Glimmer-1.5-30B"
+        assert hi["resource_request_memory"] == req_mem
+        assert hi["resource_limit_memory"] == lim_mem
+        assert nohi["resource_request_memory"] == "32Gi"
+        assert nohi["resource_limit_memory"] == "64Gi"
+
+        args = hi["arguments"]
+        nohi_args = nohi["arguments"]
+        assert args[-len(hicache_block) :] == hicache_block
+        assert "--hicache-storage-backend" not in args  # L2 only, no Mooncake
+        assert "--page-size" in args
+        assert args[args.index("--page-size") + 1] == "64"
+        assert "--enable-hierarchical-cache" not in nohi_args
+        assert "--page-size" not in nohi_args
+        # Strip the HiCache block and page-size from the HiCache row: what is
+        # left must be the no-HiCache row's arguments verbatim.
+        stripped = [a for a in args[: -len(hicache_block)] if a not in ("--page-size", "64")]
+        assert stripped == nohi_args
+
+        for entry in (hi, nohi):
+            a = entry["arguments"]
+            assert a[a.index("--speculative-algorithm") + 1] == "DFLASH"
+            assert a[a.index("--speculative-draft-model-path") + 1] == f"{model_id}-assistant"
+            assert a[a.index("--speculative-num-draft-tokens") + 1] == "16"
+            assert a[a.index("--reasoning-parser") + 1] == "muse"
+            assert a[a.index("--tool-call-parser") + 1] == "muse"
+            assert a[a.index("--mem-fraction-static") + 1] == "0.85"
+            assert a[a.index("--swa-full-tokens-ratio") + 1] == "0.1"
+            assert "--trust-remote-code" not in a
+            assert "--hicache-storage-backend" not in a
+            assert "--tool-call-parser-format" not in a
+            assert "--enable-multimodal" not in a
+            assert "--tp" not in a and "--tp-size" not in a
+
+    # H200: BF16 target/assistant, 1M context (no --context-length), KV auto.
+    for entry in (h200_hi, h200):
+        args = entry["arguments"]
+        assert "--kv-cache-dtype" not in args
+        assert "--context-length" not in args
+        # BF16 rows keep the vision tower (image input on); the NVFP4 rows are
+        # text-only via --language-model-only.
+        assert "--language-model-only" not in args
+        assert "--speculative-draft-model-quantization" not in args
+        assert "--speculative-draft-kv-cache-dtype" not in args
+
+    # RTX Pro 6000: NVFP4 assistant, BF16 target KV (load-bearing for DFlash-2),
+    # and the cookbook DFlash cell's 64K context cap.
+    for entry in (rtx_hi, rtx):
+        args = entry["arguments"]
+        assert "--language-model-only" in args
+        assert args[args.index("--kv-cache-dtype") + 1] == "bf16"
+        assert args[args.index("--context-length") + 1] == "65536"
+        assert args[args.index("--speculative-draft-model-quantization") + 1] == "modelopt_fp4"
+        assert args[args.index("--speculative-draft-kv-cache-dtype") + 1] == "bf16"
+
+    # All four land on one model node with four distinct labels.
+    models = {m["key"]: m for lab in _catalog(SEED).tree() for m in lab["models"]}
+    node = models["muse-glimmer-1.5-30b"]
+    assert node["name"] == "Muse-Glimmer-1.5-30B"
+    assert node["superseded"] is None
+    # The H200 tier header must advertise BF16 now that the BF16 Muse rows exist.
+    assert "BF16" in TIER_INFO["h200"]["quants"]
+    assert {c["entry"]["catalog_id"] for c in node["configs"]} == {
+        "seed-h200-muse-glimmer15-hicachex3",
+        "seed-h200-muse-glimmer15",
+        "seed-rtx-muse-glimmer15-hicachex3",
+        "seed-rtx-muse-glimmer15",
+    }
+    assert len({c["label"] for c in node["configs"]}) == 4
 
 
 def test_config_label_carries_the_distinguishing_dimensions():

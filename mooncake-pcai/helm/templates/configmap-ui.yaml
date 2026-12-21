@@ -7,7 +7,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-ui
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 data:
   app.py: |
     {{- .Files.Get "files/app.py" | nindent 4 }}

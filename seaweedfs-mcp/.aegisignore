@@ -1,0 +1,35 @@
+# AEGIS scan scope for SeaweedFS on HPE Private Cloud AI - read by every AEGIS
+# walker, engine and reviewer (aegis core/ignore.py) from the root of the tree
+# being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built - including this
+# package's own seaweedfs-<version>.tar.gz deliverable - so nothing here repeats
+# those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment below says why.
+#
+# Deliberately IN scope: gate/ and mcp/ (both ship as chart-side images and are this
+# package's own code), tests/, the helm templates and values-examples, every
+# dependency manifest and lockfile, and every tracked document.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific site values: helm/local/README.md states the directory
+# "holds per-cluster values that must never leave this machine", and
+# helm/local/mcp-s3-secret.yaml (mode 0600) is the generated Secret carrying the
+# real S3 accessKey/secretKey that helm/local/values.g2.yaml names. Restates the
+# scan config's own helm*/local/ so the scope travels with the repo. The one path
+# this leaves in scope is the tracked helm/local/README.md, which .gitignore
+# deliberately re-includes and which carries no credential - it states the key
+# never goes in the values file, and CONFIGURATION.md keeps the rotation advice.
+helm*/local/
+
+# Not source: a stale 14.0 KiB copy of documentation/ARCHITECTURE.md downloaded
+# from the object store while testing s3_helper.py. documentation/test_script_usage.txt
+# ends with "python3 s3_helper.py get andrew-bucket/SeaweedFSdocumentation/ARCHITECTURE.md
+# ./test.md" then "wrote 14.0 KiB -> ./test.md". Nothing references it, and the
+# live documentation/ARCHITECTURE.md stays in scope.
+/test.md

@@ -129,5 +129,56 @@ spec:
           annotations:
             summary: "distiller memory writes are failing"
             description: "The distiller is attempting writes and they are failing (memory server unreachable, or the attachment gate is down). The conversation is NOT lost - the row stays due and retries - but memories are not being stored."
+        # --- embedded-Postgres PVC capacity (2026-12-20) -------------------
+        # Added after the pgdata-* PVC hit 77% (4.13 / 5.37 GB, ~1.24 GB free)
+        # with ~+1 GB/week growth and NO alert on it: a capacity cliff ~1-2
+        # weeks out with zero signal. kubelet_volume_stats_* is the standard
+        # kubelet volume gauge (kube-prometheus-stack scrapes it by default);
+        # the selector matches the embedded StatefulSet's volumeClaimTemplate
+        # (pgdata-<statefulset>-<ordinal>, e.g. pgdata-pcai-llm-gateway-pg-0)
+        # in this release's namespace. External-Postgres sites have no matching
+        # series, so the rules simply stay inactive there.
+        # max by (namespace, persistentvolumeclaim) collapses any duplicate
+        # per-node series for one volume before dividing; a missing capacity
+        # series yields no result rather than a division artifact.
+        # Two severities give lead time: warning at >80% for 15m (~days of
+        # runway at the observed rate), critical at >90% for 5m (act now —
+        # a full PVC fails checkpoints/WAL writes and takes the gateway down).
+        - alert: GatewayPostgresPVCAlmostFull
+          expr: |
+            (
+              max by (namespace, persistentvolumeclaim) (
+                kubelet_volume_stats_used_bytes{namespace="{{ .Release.Namespace }}", persistentvolumeclaim=~"pgdata-.*"}
+              )
+              /
+              max by (namespace, persistentvolumeclaim) (
+                kubelet_volume_stats_capacity_bytes{namespace="{{ .Release.Namespace }}", persistentvolumeclaim=~"pgdata-.*"}
+              )
+            ) > 0.80
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            # Raw-string passthrough: $labels must reach PROMETHEUS intact —
+            # Helm would otherwise evaluate it as a template variable.
+            summary: {{ `Postgres PVC {{ $labels.persistentvolumeclaim }} is above 80% used (15m)` | quote }}
+            description: "Embedded Postgres data volume is >80% full for 15m. At the observed ~1 GB/week this is roughly 1-2 weeks from full (PG checkpoints slow first). Inspect `kubectl -n {{ .Release.Namespace }} get pvc,events` and grow the PVC: Helm does NOT resize an existing StatefulSet volume — patch the PVC, then raise database.embedded.persistence.size so future installs match. Also check for runaway canonical_conversations / effective_prompts growth."
+        - alert: GatewayPostgresPVCFull
+          expr: |
+            (
+              max by (namespace, persistentvolumeclaim) (
+                kubelet_volume_stats_used_bytes{namespace="{{ .Release.Namespace }}", persistentvolumeclaim=~"pgdata-.*"}
+              )
+              /
+              max by (namespace, persistentvolumeclaim) (
+                kubelet_volume_stats_capacity_bytes{namespace="{{ .Release.Namespace }}", persistentvolumeclaim=~"pgdata-.*"}
+              )
+            ) > 0.90
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: {{ `Postgres PVC {{ $labels.persistentvolumeclaim }} is above 90% used (5m)` | quote }}
+            description: "Embedded Postgres data volume is >90% full for 5m — a full PVC fails checkpoints/WAL writes and takes the gateway down. Expand the PVC NOW in namespace {{ .Release.Namespace }}: patch the PVC's spec.resources.requests.storage directly, then raise database.embedded.persistence.size so future installs match. Check for runaway canonical_conversations / effective_prompts growth and recent retention settings."
         {{- end }}
 {{- end }}

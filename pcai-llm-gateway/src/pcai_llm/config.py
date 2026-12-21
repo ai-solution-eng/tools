@@ -66,7 +66,10 @@ class Settings(BaseSettings):
     # fan into, not "unlimited". 0 keeps the httpx defaults (pre-2.2.2
     # byte-identical behavior).
     upstream_pool_max_connections: int = 0
-    upstream_pool_max_keepalive: int = 20
+    # Keepalive pool 20 -> 64 (2026-12-20) so a 64-stream wave reuses warm
+    # upstream connections instead of re-handshaking ~12 per pod; bounded by
+    # upstream_pool_max_connections (100 by default). Pure perf.
+    upstream_pool_max_keepalive: int = 64
     upstream_pool_keepalive_expiry_s: float = 75.0
     # Per-endpoint circuit breaker: after N consecutive failures an endpoint
     # cools down for this long before being retried.
@@ -257,6 +260,20 @@ class Settings(BaseSettings):
     # policy: a pin that no longer qualifies is discarded on read.
     session_affinity_enabled: bool = False
     session_affinity_ttl_s: int = 3600
+
+    # --- short-TTL in-process caches (pure perf, 2026-12-20) ----------------
+    # Successful bearer-key authentication: saves the per-request api_keys JOIN
+    # that runs BEFORE the handler (it is in client TTFT, not in
+    # gateway_ttft_seconds). Revocation / expiry / scope changes converge within
+    # this TTL; admin key writes invalidate the local cache. Expiry is re-checked
+    # on every hit, so an expired key is never served past expires_at.
+    # 0 = cache disabled (one SELECT per request, pre-2026-12-20 behavior).
+    auth_cache_ttl_s: float = 2.0
+    # A key's profile model_order (cascade.profile_order_for_key): removes one
+    # SELECT per relay/alias request; plain pinned requests already skip it.
+    # Admin profile/key writes invalidate locally; other pods converge within
+    # the TTL. 0 = cache disabled.
+    profile_order_cache_ttl_s: float = 30.0
 
     # --- model groups (load-balanced sets of equivalent models) ------------
     # A named group is a route target whose MEMBER is chosen by live load
@@ -1018,9 +1035,24 @@ class Settings(BaseSettings):
     # else prunes it, so without this it grows without bound. DISTILLED-ONLY
     # by design: a row is deletable only once a marker proves a memory was
     # written for it (see _prune_canonical_store). Rows awaiting distill are
-    # never deleted, so enabling this cannot lose un-distilled conversations.
-    # 0 = disabled (the same opt-in contract as the two knobs above).
+    # never deleted BY THIS KNOB; the separate undistilled age-out below
+    # (default 7d) is the deliberate exception. 0 = disabled (same opt-in
+    # contract as the two knobs above).
     retention_canonical_days: int = 0
+    # Age-out for canonical rows that were NEVER marked distilled (attachment-
+    # gate skips, extraction-shape gaps, abandoned sessions). DISTINCT from the
+    # distilled-only knob above: this one can discard input no memory was
+    # written for — owner-approved 2026-12-20 as the bound on the biggest table.
+    # Default 7 days; 0 = keep forever (old behavior). Distilled rows are pruned
+    # by retention_canonical_days only; the two prunes are independent.
+    retention_canonical_undistilled_days: int = 7
+    # agent_eval_verdicts (one row per relay turn, JSON evidence): no prune
+    # existed; 0 = keep forever (opt-in, like the knobs above).
+    retention_agent_eval_days: int = 0
+    # NOTE: admin_audit and mcp_call_audit are hash-chained (anchor-verified at
+    # GET /admin/audit/chain); an age prune would break verification, so neither
+    # is pruned here. A future anchor-preserving prune is required before they
+    # can be bounded (both are small: admin actions / MCP calls).
     # model_stickiness (load-aware cascade): one row per (key, conversation
     # thread) recording the head model the conversation started on. Unlike
     # the two knobs above this one ships ON (default 14) — sticky rows are
@@ -1217,6 +1249,14 @@ class Settings(BaseSettings):
     # check_budgets headroom) at walk time — a fallback is never a budget
     # bypass. 0 = configured chains are never walked (kill switch).
     model_fallback_max: int = 2
+    # TTL (seconds) for the in-process `chain_for` cache in
+    # core.model_fallbacks: the per-model fallback chain is admin-curated
+    # state read once per request on the hot path, so a short TTL removes
+    # the per-request SELECT while keeping admin edits convergent. Kept
+    # SHORT because the cache is PER-PROCESS (2 gateway pods): the admin PUT
+    # invalidates only the pod that handled it — the other pod converges
+    # within this TTL. 0 disables the cache (DB read every request).
+    model_fallback_cache_ttl_s: float = 30.0
     # TTFT failover budget (the "200-then-queue-stall" defect, 2026-10-04):
     # after a 2xx, _stream_chat waits up to this many seconds for the
     # upstream's first SSE DATA line before declaring the attempt stalled

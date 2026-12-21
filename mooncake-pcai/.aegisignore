@@ -1,0 +1,28 @@
+# AEGIS scan scope for MooncakePCAI (Mooncake KVCache store) - read by every AEGIS
+# walker, engine and reviewer (aegis core/ignore.py) from the root of the scanned tree.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: this repo's .mypy_cache/, .ruff_cache/, .scratch/ and its packaged
+# charts (mooncake-0.3.0.tar.gz, helm/mooncake-0.2.0.tgz) never reach the scan.
+# The repo has no .gitignore and no .dockerignore, so there is no second file-derived
+# scope to read or restate - this file is the whole of it.
+#
+# Deliberately IN scope: helm/ templates, values and files/app.py (the dashboard that
+# ships in a ConfigMap), documentation/, deploy/, ezapp/, and the scripts that ship or
+# are hardlinked into the delivery mirror - a finding there is a finding about code
+# this repo owns and publishes, so it belongs in the triage, not under a rule.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific operator values: the real G2 namespaces, storage class and
+# pool sizing. helm/local/README.md says it outright - "Not packaged ... keep anything
+# site-specific (real domain, real storage class, secrets) here" - and nothing here can
+# ship: the chart packager drops it (helm/.helmignore: local/) and so does the delivery
+# hardlinker (hardlink_ignores.base.json: helm*/local). That makes it operator
+# environment, not code, so a finding in it is unactionable. The scan config already
+# passes helm*/local/; restating it here is deliberate, so the scope travels with the
+# repo instead of depending on how the scan was created.
+helm/local/

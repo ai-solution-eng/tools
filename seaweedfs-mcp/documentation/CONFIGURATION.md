@@ -4,9 +4,9 @@ This chart has exactly one configuration surface: `helm/values.yaml`. Every site
 
 Two values describe files the services read at runtime, and they are not the same kind of object. The **identity policy** is a ConfigMap the chart renders from `identityPolicy.*` — or, with `identityPolicy.existingConfigMap`, one you own and manage by hand (the one caveat to "everything is a value"). The **MCP group keys** are a Secret you own: the chart never renders it and never invents a key, it only mounts the Secret you name in `mcp.groupKeys.existingSecret` (§ 1 `identityPolicy`, § 3).
 
-Two reference points are used below. **Default** is the value in `helm/values.yaml`. **G2** is the site values in `helm/local/values.g2.yaml`, which is what the live SE G2 release runs — chart 0.1.6 rendering image tag `4.55` (`appVersion` reads `4.55` since chart 0.1.7).
+Two reference points are used below. **Default** is the value in `helm/values.yaml`. **G2** is the site values in `helm/local/values.g2.yaml`, which is what the live SE G2 release runs — chart 0.3.1 rendering image tag `4.55` (the tree is chart 0.4.0; `appVersion` reads `4.55` since chart 0.1.7).
 
-Read §1 for the knob, §2 for what the process actually receives, §4 before touching the credential, and §6 before changing anything on a live release.
+Read §1 for the knob, §2 for what the process actually receives, §4 before touching the credential, and [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling) before resizing a claim on a live release.
 
 ---
 
@@ -34,14 +34,14 @@ Read §1 for the knob, §2 for what the process actually receives, §4 before to
 
 | key | default | what it changes | when to change it |
 |---|---|---|---|
-| `nameOverride` | `""` | Replaces the chart name in `app.kubernetes.io/name` and in the computed fullname. | Rarely — it renames every object (§6). |
+| `nameOverride` | `""` | Replaces the chart name in `app.kubernetes.io/name` and in the computed fullname. | Rarely — it renames every object. |
 | `fullnameOverride` | `""` | Replaces the computed fullname outright; Services, StatefulSets, PVC prefixes and the S3 Secret name all follow. | Only before a first install. |
 | `image.registry` | `""` | Prefixes the image reference as `<registry>/<repository>:<tag>`. Empty pulls from Docker Hub. | Air-gapped clusters: the internal mirror (e.g. `172.28.1.64/ezmeral-common`). |
 | `image.repository` | `chrislusf/seaweedfs` | Image path. | Only when mirroring under a different repo path. |
 | `image.tag` | `"4.55"` | Image tag. When empty the helper falls back to `Chart.AppVersion`. | When moving to a new SeaweedFS build; forces a rollout. |
 | `image.pullPolicy` | `IfNotPresent` | Pull policy on every pod. | `Always` when a mutable tag must be re-pulled; `Never` on nodes with the image preloaded. |
 | `imagePullSecrets` | `[]` | List of `{name: ...}` pull secrets applied to **every** pod in the release. A bare string fails the render, because Kubernetes would only reject it at apply time. The GHCR packages are **public**, so anonymous pulls need nothing here. | A mirror that authenticates: `- name: <pull-secret>`. |
-| `storageClass` | `gl4f-filesystem` | `storageClassName` on all three `volumeClaimTemplates` (`ReadWriteOnce`, one PVC per replica). Empty leaves the cluster default. | Before first install; immutable afterwards (§6). |
+| `storageClass` | `gl4f-filesystem` | `storageClassName` on all three `volumeClaimTemplates` (`ReadWriteOnce`, one PVC per replica). Empty leaves the cluster default. | Before first install; a claim's `storageClassName` cannot change afterwards. |
 
 ### master
 
@@ -54,7 +54,7 @@ Read §1 for the knob, §2 for what the process actually receives, §4 before to
 | `master.metricsPort` | `9327` | `-metricsPort` on the master process. Nothing scrapes it (§5). | Only if 9327 collides inside the pod network namespace. |
 | `master.defaultReplication` | `"000"` | `-defaultReplication` on the master **and** `-defaultReplicaPlacement` on the filer: **how many copies of each volume** exist, and where. Independent of `volume.replicas`, which counts servers. | `001` with 3 volume servers in one rack. Digit order is load-bearing (§5). |
 | `master.volumeSizeLimitMB` | `1000` | Size, in MB, at which the master stops filling a volume and allocates a new one. | Larger for fewer, bigger volumes. Existing volumes are not resized. |
-| `master.persistence.size` | `5Gi` | Size of `data-seaweedfs-master-0`, which holds `-mdir=/data`. | Before first install only (§6). |
+| `master.persistence.size` | `5Gi` | Size of `data-seaweedfs-master-0`, which holds `-mdir=/data`. | Rarely needed (0 B used on G2). Expand the claim in place with `kubectl patch pvc`, or change this value with the StatefulSet orphan-deleted first — [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling). |
 | `master.resources` | `{}` | Container requests and limits. `{}` sets none. | Always, for anything beyond a smoke test. |
 
 ### volume
@@ -66,13 +66,13 @@ Read §1 for the knob, §2 for what the process actually receives, §4 before to
 | `volume.port` | `8080` | `-port` and the Service `http` port. | Only to resolve a port conflict; the gRPC port must move with it. |
 | `volume.grpcPort` | `18080` | Service `grpc` port only; never a flag. | Keep at `port + 10000`. |
 | `volume.metricsPort` | `9327` | `-metricsPort`. Nothing scrapes it (§5). | Rarely. |
-| `volume.maxVolumes` | `0` | `-max`: volume slots per server; `0` means unlimited. | Cap volumes per server on small PVCs. |
+| `volume.maxVolumes` | `0` | `-max`: volume slots per server. `0` auto-sizes from the disk (free space above the reserve ÷ volume size; recomputed on each heartbeat in 4.55), not a fixed cap; an explicit number is a hard cap. | Set an explicit cap on small PVCs; leave `0` so a PVC expansion is picked up without a restart. |
 | `volume.minFreeSpacePercent` | `1` | `-minFreeSpacePercent`: a volume server stops accepting writes below this percentage of free space on `/data`. | Raise to leave headroom for compaction; too high strands capacity. |
 | `volume.compactionMBps` | `50` | `-compactionMBps`: throughput cap for needle compaction. | Lower on shared storage so compaction does not starve writes. |
 | `volume.readMode` | `"proxy"` | `-readMode`: how a volume server serves a read for data it does not hold — `proxy` forwards it internally instead of redirecting the client. | Only with a network reason; `proxy` keeps the client on one host. |
 | `volume.dataCenter` | `""` | `-dataCenter`: topology coordinate used by replication placement. Omitted from argv when empty. | Set when the cluster spans data centers and `100`-class replication must place. |
 | `volume.rack` | `""` | `-rack`: the rack coordinate. Omitted from argv when empty. | Set so `010`-class replication can place. |
-| `volume.persistence.size` | `100Gi` | Size of each `data-seaweedfs-volume-N`. | Before first install only (§6). |
+| `volume.persistence.size` | `100Gi` | Size of each `data-seaweedfs-volume-N`. | Site G2 carries `1Ti` (claims expanded in place from 100Gi on 2026-12-18). Grow claims online with `kubectl patch pvc`; changing this value in a Helm upgrade needs the StatefulSet orphan-deleted first — [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling). |
 | `volume.resources` | `{}` | Requests and limits; `{}` sets none. | Always, beyond a smoke test. |
 
 ### filer
@@ -84,7 +84,7 @@ Read §1 for the knob, §2 for what the process actually receives, §4 before to
 | `filer.port` | `8888` | `-port`, the Service `http` port on both filer Services, and the `-filer=` address the S3 gateway dials. | Only to resolve a port conflict; the gRPC port must move with it. |
 | `filer.grpcPort` | `18888` | `grpc` port on both filer Services — the one whose absence hangs the S3 gateway. Never a flag. | Keep at `port + 10000`; never remove it from `filer-client`. |
 | `filer.metricsPort` | `9327` | `-metricsPort`. Nothing scrapes it (§5). | Rarely. |
-| `filer.persistence.size` | `10Gi` | Size of `data-seaweedfs-filer-0`, which holds the LevelDB namespace. | Before first install only (§6). |
+| `filer.persistence.size` | `10Gi` | Size of `data-seaweedfs-filer-0`, which holds the LevelDB namespace. | Rarely needed (11 MiB used on G2; 50–100Gi is ample if metadata grows). Expand the claim in place with `kubectl patch pvc`, or change this value with the StatefulSet orphan-deleted first — [OPERATIONS.md § 3](OPERATIONS.md#3-capacity-and-scaling). |
 | `filer.resources` | `{}` | Requests and limits; `{}` sets none. | Always, beyond a smoke test. |
 
 ### filerGate
@@ -327,7 +327,7 @@ weed volume \
 
 - **`-dir /data` and `-max 0` are two argv items each** — the template passes `-dir` and `/data` separately, same for `-max`. Dropping the `/data` item points the volume store at the container filesystem, which is the one mistake that loses data silently.
 - **`-master=` is the flag name** — not `-mserver=`. The value is the master Service, not a pod name.
-- **`-max`** — quoted by the template, so `0` arrives as a string but still means unlimited.
+- **`-max`** — quoted by the template, so `0` arrives as a string; SeaweedFS reads it as "auto-size from free disk ÷ volume size", not "unlimited" (see `volume.maxVolumes` in § 1).
 - **`-dataCenter` / `-rack`** — omitted when empty. They are the coordinates the master needs to satisfy `100`- and `010`-class replication; leaving them empty is correct for a single rack and fatal for placement that needs them.
 
 ### filer — `helm/templates/filer.yaml`
@@ -363,7 +363,7 @@ weed s3 \
 **The gateway's flag set is the 4.55 one, not the 4.23 one.** 4.23 accepted only `-port`, `-filer` and `-config`; 4.55 defines those plus `-metricsPort`, `-iam.config`, `-iam.readOnly`, `-domainName`, `-port.grpc`, `-externalUrl` and more, so the two extra args above are legal. What has **not** changed: an unknown flag aborts the process during parsing (`flag provided but not defined`) before it binds a socket, which is why the gateway once ran, logged nothing and never listened on 8333. `-ip.bind` is still not an `s3` flag.
 
 - **`-filer` points at the `-filer-client` Service**, not at the headless filer Service: the gateway needs both 8888 and 18888 reachable there.
-- **`-config`** is the mounted Secret file, read when the process starts. Treat a credential change as needing an s3 restart (§6).
+- **`-config`** is the mounted Secret file, read when the process starts. Treat a credential change as needing an s3 restart ([OPERATIONS.md § 5](OPERATIONS.md#5-key-rotation)).
 - **`-metricsPort` is conditional** — rendered only when `metrics.enabled`, because a listener on a port nothing publishes is a knob with no effect.
 - **`-iam.config` is conditional** — rendered only when `s3.iam.enabled`, and it points at the mounted IAM document (`/etc/sw-iam/<s3.iam.existingSecretKey>`). The static identities in `-config` remain valid alongside it.
 

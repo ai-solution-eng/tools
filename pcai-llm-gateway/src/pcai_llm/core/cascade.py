@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -98,6 +99,10 @@ class Resolution:
     # model — the same promotion this module applies at admission when the
     # pinned model has no headroom ("budget exhaustion on the pinned model
     # promotes the request to the ordering"), just discovered later.
+    # EMPTY for a pinned request resolved with `need_order=False` (the plain
+    # fast path never read the ordering): callers that walk this tail — relay
+    # mid-loop failover, alias tail composition, admission candidate
+    # expansion — must not pass `need_order=False`.
     order: list[str] = field(default_factory=list)
 
 
@@ -141,9 +146,81 @@ async def drain_sticky_writes() -> None:
         await asyncio.gather(*pending, return_exceptions=True)
 
 
+# --- profile-order TTL cache (perf round 2, 2026-12-20) -------------------
+# profile_order_for_key used to run the api_keys -> users -> profiles JOIN on
+# every alias/relay admission (and on pinned requests that need the ordering
+# tail). The ordering changes only on an admin profile/user/key write, so a
+# per-process TTL cache removes one SELECT from the request path:
+# key_id -> (monotonic expiry, model_order).
+# `_order_cache_db` remembers WHICH db handle produced each entry, compared by
+# IDENTITY (the core.model_fallbacks pattern): tests swap `cascade.db` for a
+# fake, and a cache keyed on the key id alone would serve one handle's ordering
+# for another's read. In production `db` is the process-wide Database singleton,
+# so this is a constant-time hit.
+_order_cache: dict[uuid.UUID, tuple[float, list[str]]] = {}
+_order_cache_db: dict[uuid.UUID, object] = {}
+# Invalidation generation: bumped by invalidate_profile_order_cache so an
+# in-flight read that started BEFORE the admin write cannot store its
+# (pre-write) ordering afterward and pin it for a full TTL.
+_order_cache_gen = 0
+# Bound on distinct cached key ids: an expired entry is normally replaced by
+# the next read of the same key; the cap + prune only stops a long-lived
+# process from accumulating entries for keys that were deleted/rotated and
+# never read again.
+_ORDER_CACHE_MAX = 4096
+
+
+def _prune_order_cache(now: float) -> None:
+    for stale in [k for k, (expiry, _) in _order_cache.items() if expiry <= now]:
+        _order_cache.pop(stale, None)
+        _order_cache_db.pop(stale, None)
+
+
+def invalidate_profile_order_cache(key_id: uuid.UUID | None = None) -> None:
+    """Drop cached profile ordering(s) for THIS process.
+
+    ``None`` clears every key (use on any admin write that can change a key's
+    ordering: profile upsert/delete, user profile assignment, key create/
+    apply-profile); a key id clears just that entry. REPLICA BEHAVIOR: the
+    cache is per-process, so the admin write that calls this only invalidates
+    the gateway pod that served it — other pods keep their cached ordering
+    until its TTL (``settings.profile_order_cache_ttl_s``, default 30 s)
+    expires. That is the documented convergence bound for the TTL choice.
+    """
+    global _order_cache_gen
+    _order_cache_gen += 1
+    if key_id is None:
+        _order_cache.clear()
+        _order_cache_db.clear()
+    else:
+        _order_cache.pop(key_id, None)
+        _order_cache_db.pop(key_id, None)
+
+
 async def profile_order_for_key(key_id: uuid.UUID) -> list[str]:
-    """The key's profile model_order; empty when unprofiled or no cascade."""
-    row = await db.fetchrow(
+    """The key's profile model_order; empty when unprofiled or no cascade.
+
+    Served from a per-key monotonic TTL cache when fresh
+    (``settings.profile_order_cache_ttl_s``, default 30 s; 0 = cache disabled,
+    one SELECT per call). EMPTY orderings are cached too — "no profile
+    ordering" is a common case and exactly the read worth skipping. Every call
+    returns a FRESH list copy: callers filter/append the ordering, so a shared
+    cached list would corrupt later hits. A DB fault is NEVER cached (it
+    propagates exactly as before, so the next request retries the read).
+    """
+    ttl = float(settings.profile_order_cache_ttl_s)
+    handle = db
+    now = time.monotonic()
+    gen = _order_cache_gen
+    if ttl > 0:
+        entry = _order_cache.get(key_id)
+        if entry is not None and entry[0] > now:
+            # An entry written by profile_order_for_key carries its db handle;
+            # one seeded directly (no _order_cache_db marker) is trusted as-is.
+            cached_handle = _order_cache_db.get(key_id)
+            if cached_handle is None or cached_handle is handle:
+                return list(entry[1])
+    row = await handle.fetchrow(
         """
         SELECT p.model_order FROM api_keys k
         JOIN users u ON u.id = k.user_id
@@ -152,7 +229,14 @@ async def profile_order_for_key(key_id: uuid.UUID) -> list[str]:
         """,
         key_id,
     )
-    return list(row["model_order"]) if row else []
+    order = list(row["model_order"]) if row else []
+    if ttl > 0 and gen == _order_cache_gen:
+        store_now = time.monotonic()
+        if len(_order_cache) >= _ORDER_CACHE_MAX:
+            _prune_order_cache(store_now)
+        _order_cache[key_id] = (store_now + ttl, order)
+        _order_cache_db[key_id] = handle
+    return list(order)
 
 
 def classify_request(model: str, registered: set[str], allowed: list[str]) -> str:
@@ -519,6 +603,8 @@ async def resolve_cascade(
     allowed_models: list[str],
     est_tokens: int,
     thread_key: str | None = None,
+    *,
+    need_order: bool = True,
 ) -> Resolution:
     """Pick the serving model: pinned direct, else first candidate with headroom.
 
@@ -533,35 +619,54 @@ async def resolve_cascade(
     seed, non-chat caller) leaves the resolution byte-for-byte as it was
     before the feature existed, as does the feature being off
     (settings.load_aware_cascade).
+
+    ``need_order`` (keyword-only, default True) is a hot-path perf contract
+    for a PINNED request with budget headroom: when False the pinned fast
+    path does NOT read the key's profile ordering and returns
+    ``Resolution.order == []``. Callers that consume ``Resolution.order``
+    (relay mid-loop budget failover, the alias ordering tail, admission
+    candidate expansion) must pass True; a plain pinned request does not use
+    it. Aliases ALWAYS read the ordering (it is the resolution itself), and a
+    pinned request whose gate REFUSES still reads it — budget exhaustion
+    promotes into the cascade walk, so that branch ignores ``need_order``.
     """
-    order = await profile_order_for_key(key_id)
     kind = classify_request(requested, registered, allowed_models)
 
     if kind == "forbidden":
         return Resolution(False, reason=f"key is not allowed to use model {requested!r}")
 
-    # No cascade ordering → 0.1 direct semantics (pinned serves as-is;
-    # alias without an ordering is a 404).
-    if not order:
-        if kind == "pinned":
-            return Resolution(True, model=requested)
-        return Resolution(
-            False,
-            reason=f"model {requested!r} is not registered and key has no profile ordering",
-        )
-
-    # Pinned + ordering: the pinned model serves whenever it has headroom —
-    # pinning is an explicit choice ("I need THIS model"). Only budget
-    # exhaustion on the pinned model promotes the request to the ordering
-    # (the pinned model itself is re-walked first; with a fresh gate this
-    # deterministically falls through to the next candidate).
+    # PINNED: the pinned model serves whenever it has headroom — pinning is
+    # an explicit choice ("I need THIS model"). Only budget exhaustion on the
+    # pinned model promotes the request to the ordering (the pinned model
+    # itself is re-walked first; with a fresh gate this deterministically
+    # falls through to the next candidate), so the ordering is fetched
+    # LAZILY below: with headroom it is only needed when the caller asked for
+    # it (``need_order``); when the gate refuses it is always needed.
     #
     # PINNED NEVER TOUCHES STICKINESS — no read, no write: the client named
     # a model, so there is no head to pick (brief rule 3, first bullet).
     if kind == "pinned":
         gate = await check_budgets(key_id, requested, est_tokens)
         if gate.ok:
+            order = await profile_order_for_key(key_id) if need_order else []
             return Resolution(True, model=requested, gate=gate, order=order)
+        order = await profile_order_for_key(key_id)
+        if not order:
+            # No cascade ordering → 0.1 direct semantics: a pinned model on an
+            # unprofiled key serves as-is (the pre-restructure code decided
+            # this BEFORE the budget check, so a refused pin without an
+            # ordering is still not terminal).
+            return Resolution(True, model=requested)
+    else:
+        # ALIAS: the ordering IS the resolution (and the relay's ordering
+        # tail), so it is always read regardless of ``need_order``. No
+        # ordering → 0.1 direct semantics for an alias is a 404.
+        order = await profile_order_for_key(key_id)
+        if not order:
+            return Resolution(
+                False,
+                reason=f"model {requested!r} is not registered and key has no profile ordering",
+            )
 
     # Cascade walk: candidates in profile order, intersected with the key's
     # allowed_models (an ordering entry the key can't use is skipped, not a
@@ -610,8 +715,8 @@ async def resolve_cascade(
             # ONLY on this path, so stickiness is consulted only here — the
             # pinned / legacy-auto / feature-off paths keep their "never
             # touches stickiness" contract exactly. The ordering itself stays
-            # the one plain read at the top of resolve_cascade (no second
-            # profile round-trip, no two-read consistency question).
+            # the one plain read in resolve_cascade (no second profile
+            # round-trip, no two-read consistency question).
             candidates = await _reorder_head(key_id, thread_key, candidates, registered)
         except Exception:  # pragma: no cover - _reorder_head is fail-open by construction
             log.warning("cascade: load-aware head failed — using the profile order", exc_info=True)

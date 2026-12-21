@@ -6,7 +6,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-master
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.master.replicaCount }}
   selector:
@@ -17,7 +17,7 @@ spec:
       labels:
         app: {{ .Values.deployment.name }}-master
         hpe-ezua/type: vendor-service
-        hpe-ezua/app: {{ .Chart.Name }}
+        hpe-ezua/app: {{ .Release.Name }}
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}

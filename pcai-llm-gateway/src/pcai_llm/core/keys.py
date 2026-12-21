@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from ..config import settings
 from ..db import db
 
 KEY_BYTES = 32
@@ -217,13 +219,102 @@ async def create_key(
     return plaintext, row["id"]
 
 
+# --- short-TTL auth cache (perf round 2, 2026-12-20) ----------------------
+# authenticate() runs the api_keys JOIN on every data-plane request (REST and
+# /mcp), BEFORE the handler — inside client TTFT. Cache SUCCESSFUL lookups for
+# a few seconds:
+# sha256(plaintext) -> (monotonic expiry, KeyRecord).
+# The cache key is the sha256 the DB lookup already uses; the PLAINTEXT is
+# never stored in the cache (or anywhere else in this module).
+# `_auth_cache_db` remembers WHICH db handle produced each entry, compared by
+# IDENTITY (the core.model_fallbacks pattern): tests swap `keys.db` for a fake,
+# and a cache keyed on the hash alone would serve one handle's record for
+# another's read. In production `db` is the process-wide Database singleton.
+_auth_cache: dict[str, tuple[float, KeyRecord]] = {}
+_auth_cache_db: dict[str, object] = {}
+# Invalidation generation: bumped by invalidate_auth_cache so an in-flight
+# authenticate() that read its row BEFORE a revoke/patch cannot store the
+# stale record afterward and serve it for a full TTL.
+_auth_cache_gen = 0
+# Bound on distinct cached hashes (successful auths only — failures are NEVER
+# cached, so an unknown-key probe cannot grow the dict). The cap + prune only
+# stops a long-lived process from accumulating entries for rotated/revoked
+# keys that are never presented again.
+_AUTH_CACHE_MAX = 4096
+
+
+def _prune_auth_cache(now: float) -> None:
+    for stale in [h for h, (expiry, _) in _auth_cache.items() if expiry <= now]:
+        _auth_cache.pop(stale, None)
+        _auth_cache_db.pop(stale, None)
+
+
+def _copy_record(rec: KeyRecord) -> KeyRecord:
+    """A caller-owned copy of a cached record.
+
+    ``scopes`` / ``allowed_models`` are lists: returning the SAME KeyRecord to
+    every request would let one handler mutate the next request's authorization
+    anchor. The copy keeps the cache's private record untouched.
+    """
+    return replace(rec, scopes=list(rec.scopes), allowed_models=list(rec.allowed_models))
+
+
+def invalidate_auth_cache() -> None:
+    """Drop every cached bearer-key record for THIS process.
+
+    Clear-all by design: admin write endpoints know the key ID, not the
+    plaintext, and any key write (revoke/patch/rotate/apply-profile) can change
+    the cached row's scopes/limits/expiry. REPLICA BEHAVIOR: the cache is
+    per-process, so the admin write that calls this only invalidates the pod
+    that served it — other pods keep their cached record until its TTL
+    (``settings.auth_cache_ttl_s``, default 2 s) expires; that short TTL is the
+    convergence bound, so a revocation reaches every pod within it.
+    """
+    global _auth_cache_gen
+    _auth_cache_gen += 1
+    _auth_cache.clear()
+    _auth_cache_db.clear()
+
+
 async def authenticate(plaintext: str) -> KeyRecord | None:
     """Resolve a bearer key to its record, enforcing revocation/expiry.
 
     Returns None for unknown/revoked/expired keys — callers MUST treat that
     as 401 (fail closed; the AgentBuilder audit lesson: never default-open).
+
+    Served from a short-TTL per-process cache of SUCCESSFUL lookups when fresh
+    (``settings.auth_cache_ttl_s``, default 2.0 s; 0 = cache disabled, one
+    SELECT per call). FAILURES ARE NEVER CACHED (unknown/revoked/expired keys
+    are re-read from the DB every time, and an unknown-key probe cannot grow
+    the cache). On a cache hit the record's ``expires_at`` is re-checked
+    against NOW: an expired key is dropped from the cache and treated as
+    unauthenticated (never served past its expiry), and a cached entry's TTL
+    is never extended past ``expires_at``. A DB fault propagates and is never
+    cached.
     """
-    row = await db.fetchrow(
+    key_hash = hash_key(plaintext)
+    ttl = float(settings.auth_cache_ttl_s)
+    handle = db
+    now = time.monotonic()
+    gen = _auth_cache_gen
+    if ttl > 0:
+        entry = _auth_cache.get(key_hash)
+        if entry is not None and entry[0] > now:
+            # An entry written by authenticate carries its db handle; one
+            # seeded directly (no _auth_cache_db marker) is trusted as-is.
+            cached_handle = _auth_cache_db.get(key_hash)
+            if cached_handle is None or cached_handle is handle:
+                cached_rec = entry[1]
+                # NEVER serve an expired key from cache: re-check expiry on
+                # EVERY hit (the row's expires_at could have passed since the
+                # record was cached, and an admin PATCH moving it earlier may
+                # only have invalidated another pod).
+                if cached_rec.expires_at is not None and cached_rec.expires_at <= datetime.now(UTC):
+                    _auth_cache.pop(key_hash, None)
+                    _auth_cache_db.pop(key_hash, None)
+                    return None
+                return _copy_record(cached_rec)
+    row = await handle.fetchrow(
         """
         SELECT k.id, k.user_id, k.name, k.key_prefix, k.scopes, k.allowed_models,
                k.rate_limit_rpm, k.rate_limit_tpm, k.max_concurrent,
@@ -234,10 +325,30 @@ async def authenticate(plaintext: str) -> KeyRecord | None:
         LEFT JOIN profiles p ON p.id = u.profile_id
         WHERE k.key_hash = $1
         """,
-        hash_key(plaintext),
+        key_hash,
     )
     # Revocation + expiry are enforced INSIDE the shared mapper (audit C2).
-    return key_record_from_row(row)
+    rec = key_record_from_row(row)
+    if rec is None:
+        # Failures (unknown / revoked / expired) are NEVER cached.
+        return None
+    if ttl > 0:
+        now_utc = datetime.now(UTC)
+        if rec.expires_at is not None and rec.expires_at <= now_utc:
+            # Expired between the mapper's check and here: fail closed, do not
+            # cache.
+            return None
+        if gen == _auth_cache_gen:
+            store_now = time.monotonic()
+            expiry = store_now + ttl
+            if rec.expires_at is not None:
+                # Never extend past expires_at.
+                expiry = min(expiry, store_now + (rec.expires_at - now_utc).total_seconds())
+            if len(_auth_cache) >= _AUTH_CACHE_MAX:
+                _prune_auth_cache(store_now)
+            _auth_cache[key_hash] = (expiry, _copy_record(rec))
+            _auth_cache_db[key_hash] = handle
+    return rec
 
 
 async def load_key_record(key_id: uuid.UUID) -> KeyRecord | None:
@@ -277,6 +388,11 @@ async def revoke_key(key_id: uuid.UUID) -> bool:
         "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
         key_id,
     )
+    # Any revoke door (admin DELETE, team-leader DELETE, self-service revoke)
+    # must not leave the local auth cache serving the just-revoked credential:
+    # drop every cached record on this pod. Other pods converge within
+    # settings.auth_cache_ttl_s.
+    invalidate_auth_cache()
     return tag == "UPDATE 1"
 
 

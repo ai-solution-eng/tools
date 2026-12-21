@@ -6,7 +6,7 @@ metadata:
   labels:
     app: {{ .Values.deployment.name }}-master
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ .Chart.Name }}
+    hpe-ezua/app: {{ .Release.Name }}
 spec:
   type: ClusterIP
   selector:

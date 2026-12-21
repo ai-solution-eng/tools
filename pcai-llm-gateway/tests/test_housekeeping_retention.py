@@ -116,6 +116,12 @@ def _fake_settings(**overrides: Any) -> SimpleNamespace:
         "retention_conversation_days": 0,
         "retention_stickiness_days": 0,
         "retention_canonical_days": 0,
+        # 2026-12-20: the canonical undistilled age-out (default 7) and the
+        # agent_eval prune are off in this fixture so the recorded statements
+        # are only the tool-approval/judge ones (own tests live in
+        # test_retention_canonical_undistilled.py).
+        "retention_canonical_undistilled_days": 0,
+        "retention_agent_eval_days": 0,
     }
     base.update(overrides)
     return SimpleNamespace(**base)
