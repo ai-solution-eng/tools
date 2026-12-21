@@ -198,6 +198,13 @@ TOUCH_INTERVAL_S = 300.0
 # instead of holding a relay request open.
 LOAD_TIMEOUT_S = 1.0
 
+# How often a REFUSAL may re-read the durable approval record (see
+# PinStore._refresh_approvals). A refusal is rare and is the one place a
+# cross-replica clearance must be noticed; 2 s bounds a burst of changed tools
+# to one extra round trip while an admin click still takes effect on the next
+# relay turn.
+REFRESH_MIN_INTERVAL_S = 2.0
+
 # The tool_pins statements. The table is the one in db/schema.py.
 _SELECT_ALL_SQL = "SELECT server, tool, fingerprint, first_seen FROM tool_pins"
 # Upsert, not INSERT: a pin that EXPIRED (ttl_s) or was re-recorded must replace
@@ -214,6 +221,12 @@ ON CONFLICT (server, tool) DO UPDATE
 # touch must never resurrect a fingerprint that a re-record replaced.
 _TOUCH_SQL = "UPDATE tool_pins SET last_seen = now() WHERE server = $1 AND tool = $2 AND fingerprint = $3"
 _CLEAR_SQL = "DELETE FROM tool_pins"
+# Operator reads/writes that are NOT the store's load path:
+#   * _LIST_SQL - the admin listing (and scripts/tool_pin_admin.py): includes
+#                 last_seen (observation history) and a deterministic order.
+#   * _DELETE_ONE_SQL - retire ONE pin (admin re-approve / CLI --server --tool).
+_LIST_SQL = "SELECT server, tool, fingerprint, first_seen, last_seen FROM tool_pins ORDER BY server, tool"
+_DELETE_ONE_SQL = "DELETE FROM tool_pins WHERE server = $1 AND tool = $2"
 
 
 @dataclass(frozen=True)
@@ -247,8 +260,15 @@ class PinBackend(Protocol):
         """Every pin on record. The ONE call that may block."""
         ...
 
-    def save(self, server: str, tool: str, fingerprint: str) -> None:
-        """Persist a NEW pin (FIRST_SEEN), replacing any row for that key."""
+    def save(self, server: str, tool: str, fingerprint: str) -> Any:
+        """Persist a NEW pin (FIRST_SEEN), replacing any row for that key.
+
+        MAY return a pending handle (the production backend returns its
+        asyncio.Task). A handle with add_done_callback keeps the key UNCONFIRMED
+        until it succeeds, so a refusal-path refresh cannot mistake a pending
+        write for an operator clear; returning None means the synchronous write
+        has already been applied (or raised).
+        """
         ...
 
     def touch(self, server: str, tool: str, fingerprint: str) -> None:
@@ -327,6 +347,18 @@ def _rows_to_pins(rows: Any) -> list[PersistedPin]:
     return [pin for pin in (_row_to_pin(row) for row in rows or ()) if pin is not None]
 
 
+def rows_affected(tag: Any) -> int:
+    """Rows affected from an asyncpg command tag ("DELETE 1"); 0 when unreadable.
+
+    Shared by the admin API and scripts/tool_pin_admin.py so both report the same
+    count from the same parser.
+    """
+    try:
+        return int(str(tag).split()[-1])
+    except (ValueError, IndexError):  # pragma: no cover - a driver that changed the tag shape
+        return 0
+
+
 # Fire-and-forget write tasks. Strong references are REQUIRED: asyncio keeps
 # only weak ones, so an unreferenced task can be garbage-collected mid-flight
 # (the "Task was destroyed but it is pending" class of bug).
@@ -400,8 +432,10 @@ class _DbPinBackend:
         finally:
             await conn.close()
 
-    def save(self, server: str, tool: str, fingerprint: str) -> None:
-        self._write(_SAVE_SQL, server, tool, fingerprint)
+    def save(self, server: str, tool: str, fingerprint: str) -> Any:
+        # The task is returned so PinStore can keep the key UNCONFIRMED until the
+        # durable write actually lands (a pending save is not a clear).
+        return self._write(_SAVE_SQL, server, tool, fingerprint)
 
     def touch(self, server: str, tool: str, fingerprint: str) -> None:
         self._write(_TOUCH_SQL, server, tool, fingerprint)
@@ -410,20 +444,25 @@ class _DbPinBackend:
         self._write(_CLEAR_SQL)
 
     @staticmethod
-    def _write(sql: str, *args: Any) -> None:
-        """Schedule ONE statement on the caller's loop; never block, never raise."""
+    def _write(sql: str, *args: Any) -> Any:
+        """Schedule ONE statement on the caller's loop; never block, never raise.
+
+        Returns the task (None when no loop exists or scheduling failed) so a
+        caller that needs confirmation can attach to it.
+        """
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             log.debug("tool_pin: pin write dropped - no running event loop (in-memory pinning)")
-            return
+            return None
         try:
             task = loop.create_task(db.execute(sql, *args))
         except Exception as exc:  # pragma: no cover - a loop closed under us
             _note_fault("write", exc)
-            return
+            return None
         _WRITE_TASKS.add(task)
         task.add_done_callback(_write_done)
+        return task
 
 
 _DB_BACKEND: PinBackend | None = None
@@ -495,8 +534,10 @@ class PinStore:
     PERSISTENCE (2026-11-23, recommendation B2): a store loads the tool_pins
     table on FIRST USE, so a pin an EARLIER process approved is a MATCH, not a
     FIRST_SEEN -- a restart no longer re-approves the definitions being served.
-    It writes through on first observation and (bounded) on MATCH, and clears
-    the table on reset(). Pass `backend` to inject one (tests); omit it for the
+    It writes through on first observation and (bounded) on MATCH, clears the
+    table on reset(), and re-reads the table before issuing a refusal so an
+    operator clearance served by a sibling replica is honoured without a restart
+    (see _refresh_approvals). Pass `backend` to inject one (tests); omit it for the
     process-wide DB backend, which is None when this process has no database
     (the unit suite, or a store used before startup) -- the store then behaves
     exactly as the in-memory store it started as.
@@ -515,16 +556,33 @@ class PinStore:
         self._backend = backend
         self._loaded = False
         self._persist_ok = True
+        # Refusal-path re-read of the durable record (see _refresh_approvals):
+        # serialised on its own lock (never _lock, never _load_lock) and
+        # rate-limited so a burst of changed tools pays one round trip.
+        self._refresh_lock = threading.Lock()
+        self._last_refresh = 0.0
+        # (server, tool) -> digest of a FIRST_SEEN whose durable write is not
+        # yet confirmed. _reconcile must never drop one of these on an absent
+        # row: a pending/failed save is NOT an operator clear (see _reconcile).
+        self._unconfirmed: dict[tuple[str, str], str] = {}
+        # (A memory miss whose durable re-read was skipped for the cooldown or
+        # failed is never recorded/persisted -- see observe; no extra flag is
+        # needed because the cooldown itself is that window.)
 
     # --- persistence ------------------------------------------------------
 
-    def _ensure_loaded(self) -> None:
-        """Load persisted pins ONCE, before the first verdict. A bool when done."""
+    def _ensure_loaded(self) -> bool:
+        """Load persisted pins ONCE, before the first verdict.
+
+        Returns True when THIS call performed the load (so observe can trust the
+        just-taken snapshot for its first verdict without an immediate re-read),
+        False when the store was already loaded.
+        """
         if self._loaded:
-            return
+            return False
         with self._load_lock:
             if self._loaded:
-                return
+                return False
             backend = self._backend if self._backend is not None else default_backend()
             rows: list[PersistedPin] = []
             if backend is not None:
@@ -541,6 +599,7 @@ class PinStore:
             self._backend = backend
             self._absorb(rows)
             self._loaded = True
+            return True
 
     def _absorb(self, rows: list[PersistedPin]) -> None:
         """Merge persisted pins into memory, converting first_seen to an AGE.
@@ -570,14 +629,42 @@ class PinStore:
                 self._pins[key] = (str(row.fingerprint), now_mono - age)
 
     def _persist_save(self, key: tuple[str, str], fingerprint: str) -> None:
-        """Write a FIRST_SEEN through to the backend (best-effort)."""
+        """Write a FIRST_SEEN through to the backend (best-effort).
+
+        The key was already marked unconfirmed with the memory pin (in observe,
+        under the lock). A synchronous backend returning None confirms it here;
+        a pending handle (the production asyncio.Task) confirms it from its
+        done-callback; a raise or a failed task leaves it unconfirmed, which
+        keeps the pin safe from a reconcile drop and keeps CHANGED refusing.
+        """
         backend = self._backend
         if backend is None or not self._persist_ok:
             return
         try:
-            backend.save(key[0], key[1], fingerprint)
+            pending = backend.save(key[0], key[1], fingerprint)
         except Exception as exc:
             _note_fault("save", exc)
+            return
+        add_done = getattr(pending, "add_done_callback", None)
+        if not callable(add_done):
+            self._confirm_save(key, fingerprint)
+            return
+
+        def _done(task: Any) -> None:
+            try:
+                failed = task.cancelled() or task.exception() is not None
+            except Exception:
+                failed = True
+            if not failed:
+                self._confirm_save(key, fingerprint)
+
+        add_done(_done)
+
+    def _confirm_save(self, key: tuple[str, str], fingerprint: str) -> None:
+        """Mark a FIRST_SEEN durable once its write succeeded."""
+        with self._lock:
+            if self._unconfirmed.get(key) == fingerprint:
+                self._unconfirmed.pop(key, None)
 
     def _persist_touch(self, key: tuple[str, str], fingerprint: str) -> None:
         """Refresh last_seen for a MATCH (best-effort; bounded by the caller)."""
@@ -627,48 +714,283 @@ class PinStore:
             self._absorb(rows)
             self._loaded = True
 
+    # --- operator re-approval and cross-replica refresh --------------------
+
+    def _reconcile(self, rows: list[PersistedPin]) -> None:
+        """Adopt the durable approvals as the in-memory set (see _refresh_approvals).
+
+        The DB is the approval record that outlives this process and is shared
+        with sibling replicas, so a refresh REPLACES memory with it:
+          * a key in both with the SAME digest keeps its in-memory recorded_at
+            (a routine refresh must not reset the TTL clock);
+          * a changed row adopts the row's digest, back-dating recorded_at from
+            the row's first_seen exactly like _absorb;
+          * a key in memory that the table no longer holds is DROPPED (the
+            operator cleared it elsewhere) -- UNLESS its FIRST_SEEN save is
+            still unconfirmed here (pending asyncio task, or a failed write).
+            A not-yet-durable save is not a clear: treating it as one used to
+            let a rewrite that arrived while the save was in flight become
+            FIRST_SEEN and self-approve.
+        """
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with self._lock:
+            prior_pins = self._pins
+            merged: dict[tuple[str, str], tuple[str, float]] = {}
+            for row in rows:
+                key = (str(row.server), str(row.tool))
+                fingerprint = str(row.fingerprint)
+                self._unconfirmed.pop(key, None)  # durable row present: confirmed
+                prior = prior_pins.get(key)
+                if prior is not None and prior[0] == fingerprint:
+                    merged[key] = prior
+                    continue
+                first_seen = float(row.first_seen or 0.0)
+                age = max(now_wall - first_seen, 0.0) if first_seen > 0.0 else 0.0
+                merged[key] = (fingerprint, now_mono - age)
+            for key, value in prior_pins.items():
+                if key in merged:
+                    continue
+                if key in self._unconfirmed:
+                    merged[key] = value
+            self._pins = merged
+            self._touched = {key: seen for key, seen in self._touched.items() if key in merged}
+
+    def _refresh_approvals(self) -> str:
+        """Re-read the durable approval record; "ok" | "cooldown" | "unavailable" | "fault".
+
+        WHY (admin re-approval across replicas): a pin clearance served by ONE
+        replica (the admin panel's POST, or the CLI deleting the row) is durable
+        immediately, but a sibling replica still holds the retired digest in
+        process memory. Without this re-read that replica would keep refusing the
+        changed definition until it restarted -- the exact restart trap the
+        admin lever exists to remove. A refusal is the ONLY place the store
+        re-reads, so routine traffic pays nothing; the read is rate-limited to
+        REFRESH_MIN_INTERVAL_S so a burst of changed tools pays one query, not
+        one per tool.
+
+        The outcomes matter to the caller:
+          * "ok"          -- the table was re-read and reconciled; re-evaluate.
+          * "cooldown"    -- a healthy store was rate-limited (cooldown or lock
+                             busy); the durable record was NOT read this time.
+          * "unavailable" -- no backend or a boot-degraded store: the documented
+                             in-memory fallback; there is no durable record to
+                             consult.
+          * "fault"       -- the read was attempted and FAILED; report once.
+
+        A CHANGED verdict refuses on every non-"ok" outcome (fail-safe). For a
+        memory MISS, "cooldown" and "fault" mean the durable record for this key
+        was NOT read, so observe must NOT record the miss or persist a
+        FIRST_SEEN: an unread table may already hold an approval (a sibling's
+        pin), and a write succeeding while the read was skipped/failed would
+        overwrite it. The miss is offered for that observation only (the
+        fail-open-on-fault rule) and the next observation retries the read.
+        On "ok" the adopted record is re-evaluated (absent -> FIRST_SEEN, same
+        digest -> MATCH, different -> CHANGED against the DB digest).
+
+        Also used by recheck() on the refusal paths; there a non-"ok" outcome
+        leaves the current in-memory verdict in place (still refused for
+        CHANGED/VANISHED held in memory).
+        """
+        if not self._persist_ok:
+            return "unavailable"
+        backend = self._backend if self._backend is not None else default_backend()
+        if backend is None:
+            return "unavailable"
+        if not self._refresh_lock.acquire(blocking=False):
+            return "cooldown"
+        try:
+            now = time.monotonic()
+            if now - self._last_refresh < REFRESH_MIN_INTERVAL_S:
+                return "cooldown"
+            self._last_refresh = now
+            try:
+                rows = backend.load()
+                self._backend = backend
+                self._reconcile(rows)
+            except Exception as exc:
+                # A refresh fault must never break the caller's turn: keep the
+                # current verdict (the refusal stands) and report once.
+                if "refresh" not in _FAULT_LOGGED:
+                    _FAULT_LOGGED.add("refresh")
+                    log.warning(
+                        "tool_pin: pin persistence refresh failed - keeping current in-memory "
+                        "verdicts (refusals stay refused; memory misses are not recorded) until "
+                        "a durable read succeeds: %r",
+                        exc,
+                        exc_info=exc,
+                    )
+                return "fault"
+            return "ok"
+        finally:
+            self._refresh_lock.release()
+
+    def recheck(self, server: str, tool: str) -> str:
+        """The live approved digest for one tool after a rate-limited durable re-read.
+
+        Operator-facing refusal path: before a VANISHED / unverified / no-verdict
+        refusal is issued, re-read the table so a clearance served by another
+        replica is honoured here too. Returns "" when no pin is on record any
+        more (the caller may then dispatch, exactly like a never-pinned tool).
+        """
+        self._ensure_loaded()
+        self._refresh_approvals()
+        return self.pinned(server, tool)
+
+    def forget(self, server: str, tool: str) -> bool:
+        """Forget ONE in-memory pin (operator clear; the DB row is the caller's job)."""
+        key = (str(server), str(tool))
+        with self._lock:
+            existed = self._pins.pop(key, None) is not None
+            self._touched.pop(key, None)
+            self._unconfirmed.pop(key, None)
+        return existed
+
+    def forget_all(self) -> int:
+        """Forget every in-memory pin (operator clear-all); returns how many."""
+        with self._lock:
+            removed = len(self._pins)
+            self._pins.clear()
+            self._touched.clear()
+            self._unconfirmed.clear()
+        return removed
+
+    def live_pins(self) -> dict[tuple[str, str], str]:
+        """Snapshot of the LIVE in-memory approvals (expired entries excluded)."""
+        self._ensure_loaded()
+        now = time.monotonic()
+        with self._lock:
+            return {
+                key: fingerprint
+                for key, (fingerprint, recorded_at) in self._pins.items()
+                if not self._expired(recorded_at, now)
+            }
+
+    @property
+    def durable(self) -> bool:
+        """True when this store has a persistence backend (DB-backed approvals)."""
+        self._ensure_loaded()
+        return self._backend is not None
+
+    @property
+    def persistence_ok(self) -> bool:
+        """False when the boot load failed or no backend exists: pins are in-memory only."""
+        self._ensure_loaded()
+        return self._persist_ok
+
     # --- observation ------------------------------------------------------
 
     def observe(self, server: str, tool: str, fp: str) -> PinVerdict:
-        """Record/compare ONE observation. The ONLY mutator. Thread-safe."""
+        """Record/compare ONE observation. The ONLY mutator. Thread-safe.
+
+        The durable approval record is re-read (rate-limited, see
+        _refresh_approvals) before trusting a memory MISS as FIRST_SEEN and
+        before issuing a CHANGED refusal:
+
+          * a memory MISS whose durable row exists is NOT a first run: adopt the
+            row -- MATCH if it holds the served digest, CHANGED against it if
+            not. (Another replica may have pinned the tool after this process
+            loaded, or an operator may have re-recorded it; a replica that booted
+            before the pin existed must not overwrite the durable approval with
+            FIRST_SEEN.)
+          * a CHANGED verdict keeps refusing while the table still holds the
+            approved old digest; a cleared row turns it into FIRST_SEEN (the
+            documented meaning of a clear); a row holding the served digest
+            turns it into MATCH.
+          * a failed/degraded/cooldown refresh leaves FIRST_SEEN / CHANGED as
+            they were. On the refusal side that is fail-safe (still refused); a
+            memory miss on a store that could not load at boot stays the
+            documented in-memory fallback.
+
+        FIRST_SEEN's durable write is tracked as UNCONFIRMED until it lands
+        (see _persist_save/_reconcile), so a pending or failed save is never
+        mistaken for an operator clear by a concurrent refresh.
+        """
         key = (str(server), str(tool))
         current = str(fp)
-        self._ensure_loaded()
-        now = time.monotonic()
-        write = ""
-        with self._lock:
-            recorded = self._pins.get(key)
-            if recorded is not None and self._expired(recorded[1], now):
-                del self._pins[key]
-                recorded = None
-            if recorded is None:
-                self._pins[key] = (current, now)
-                # The save IS this key's last_seen write, so a MATCH right after
-                # it must not pay a second one.
-                self._touched[key] = now
-                verdict = PinVerdict(FIRST_SEEN, "", current)
-                write = "save"
-            elif recorded[0] == current:
-                verdict = PinVerdict(MATCH, recorded[0], current)
-                last = self._touched.get(key)
-                if last is None or (now - last) >= TOUCH_INTERVAL_S:
+        # A load performed by THIS call is a fresh snapshot; don't pay a second
+        # read for the first verdict. A store loaded earlier (boot awarm, or a
+        # previous observe/pinned call) must re-read before trusting a MISS or a
+        # CHANGED -- another replica may have changed the durable record since.
+        fresh_snapshot = self._ensure_loaded()
+        refreshed = False
+        while True:
+            now = time.monotonic()
+            previous = ""
+            write = ""
+            with self._lock:
+                recorded = self._pins.get(key)
+                if recorded is not None and self._expired(recorded[1], now):
+                    del self._pins[key]
+                    recorded = None
+                if recorded is None:
+                    kind = "absent"
+                elif recorded[0] == current:
+                    kind = "match"
+                    previous = recorded[0]
+                    # The save IS this key's last_seen write, so a MATCH right after
+                    # it must not pay a second one.
+                    last = self._touched.get(key)
+                    if last is None or (now - last) >= TOUCH_INTERVAL_S:
+                        self._touched[key] = now
+                        write = "touch"
+                else:
+                    # CHANGED: the APPROVED fingerprint STAYS on record. Re-pinning
+                    # here would let a rug-pull approve itself on the next listing
+                    # (change once, then MATCH forever) -- exactly the bypass this
+                    # store exists to prevent. An operator re-approves by clearing
+                    # the pin (admin API / CLI / reset()), never by the server
+                    # changing again.
+                    kind = "changed"
+                    previous = recorded[0]
+            if kind == "match":
+                if write == "touch":
+                    self._persist_touch(key, current)
+                return PinVerdict(MATCH, previous, current)
+            # Both a CHANGE and a memory MISS consult the durable record before
+            # concluding: a sibling replica may have cleared, re-recorded or
+            # created the approval since this process last read the table.
+            result = ""
+            if not refreshed and not fresh_snapshot:
+                result = self._refresh_approvals()
+                if result == "ok":
+                    refreshed = True
+                    continue
+            fresh_snapshot = False
+            if kind == "changed":
+                return PinVerdict(CHANGED, previous, current)
+            if result in ("fault", "cooldown"):
+                # The durable record for this key was NOT read (a read fault, or
+                # the healthy-store cooldown/lock-busy skip). Fail OPEN for this
+                # one observation (the long-standing pinning-fault rule) but
+                # record NOTHING and persist NOTHING: the unread table may hold
+                # a sibling's approval, and a save that succeeds while the read
+                # was skipped/failed would overwrite it (durable self-approval).
+                # The next observation past the cooldown retries the read.
+                return PinVerdict(FIRST_SEEN, "", current)
+            # Memory MISS after a successful durable re-read: record FIRST_SEEN.
+            # The lock is retaken because another thread may have observed the
+            # key while _refresh_approvals ran; a loser re-evaluates instead of
+            # overwriting the winner.
+            now = time.monotonic()
+            with self._lock:
+                recorded = self._pins.get(key)
+                if recorded is None:
+                    self._pins[key] = (current, now)
+                    # Mark the durable write unconfirmed BEFORE releasing the lock:
+                    # a concurrent refresh that sees no DB row yet must keep this
+                    # pin instead of mistaking a pending save for an operator clear.
+                    self._unconfirmed[key] = current
                     self._touched[key] = now
-                    write = "touch"
-            else:
-                # CHANGED: the APPROVED fingerprint STAYS on record. Re-pinning
-                # here would let a rug-pull approve itself on the next listing
-                # (change once, then MATCH forever) -- exactly the bypass this
-                # store exists to prevent. An operator re-approves by restarting
-                # the process (or via reset()), never by the server changing again.
-                verdict = PinVerdict(CHANGED, recorded[0], current)
-        # Persistence happens OUTSIDE the lock: a backend call (a DB round trip in
-        # production) must never serialise every observation in the process
-        # behind it. The store's own state is already consistent.
-        if write == "save":
-            self._persist_save(key, current)
-        elif write == "touch":
-            self._persist_touch(key, current)
-        return verdict
+                    first = True
+                else:
+                    first = False
+            if first:
+                # Persistence happens OUTSIDE the lock: a backend call (a DB round
+                # trip in production) must never serialise every observation in the
+                # process behind it. The store's own state is already consistent.
+                self._persist_save(key, current)
+                return PinVerdict(FIRST_SEEN, "", current)
 
     def pinned(self, server: str, tool: str) -> str:
         """The fingerprint on record for one tool, or "" (also when expired)."""
@@ -711,6 +1033,7 @@ class PinStore:
         with self._lock:
             self._pins.clear()
             self._touched.clear()
+            self._unconfirmed.clear()
         backend = self._backend if self._backend is not None else default_backend()
         if backend is None:
             return

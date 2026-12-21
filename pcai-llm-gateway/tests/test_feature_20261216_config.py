@@ -19,7 +19,7 @@ suites. This file pins the slice the docs/config/helm zone owns:
 4. DOCUMENTATION — FEATURES / API / DEPLOYMENT describe the cached levels,
    live refresh, the on-demand history endpoint and the new env names; the
    the CHANGELOG keeps the 2026-12-16 wave entry (pinned below the newer
-   2026-12-17 playbook-emission entry, which is the current top entry).
+   2026-12-17 playbook/freeze entries and the 2026-12-18 tool-pin entry).
 """
 
 from __future__ import annotations
@@ -43,10 +43,22 @@ DEPLOYMENT_MD = REPO_ROOT / "documentation" / "DEPLOYMENT.md"
 CHANGELOG_MD = REPO_ROOT / "documentation" / "CHANGELOG.md"
 
 CHANGELOG_TOP = "## 2026-12-17 — playbook emission: reusable-procedure prompt + deterministic quality gate"
+# The LATER same-day entry (frozen relay prompt prefix + relay TTFT/cache
+# observability, 2026-12-17 evening) sits ABOVE the playbook wave entry; the
+# changelog is newest-first and multiple same-day entries are normal (see the
+# five 2026-12-04 entries).
+CHANGELOG_TOP_FREEZE = (
+    "## 2026-12-17 — frozen relay prompt prefix, relay TTFT/cache observability, already_present fix (G2)"
+)
 #: The 2026-12-16 wave is no longer the newest entry (the 2026-12-17 playbook
 #: release landed on top of it) but its entry and content pins stay checked so
 #: that wave's documentation cannot silently rot.
 CHANGELOG_PREVIOUS = "## 2026-12-16 — console read cache, on-demand off-peak history, 1 h promotion TTL"
+#: The 2026-12-18 tool-definition pin entry sits on top (admin-console re-approval +
+#: cross-replica DB recheck); the two 2026-12-17 entries are directly below it.
+CHANGELOG_TOP_PINS_20261218 = (
+    "## 2026-12-18 — tool-definition pins: admin-console re-approval and cross-replica DB recheck (G2)"
+)
 
 helm_skip = pytest.mark.skipif(
     shutil.which("helm") is None,
@@ -359,27 +371,57 @@ class TestDeploymentDocs:
 
 
 class TestChangelog:
-    def test_top_entry_is_the_2026_12_17_playbook_wave(self) -> None:
+    def test_top_entries_are_the_2026_12_18_pin_entry_then_the_2026_12_17_waves(self) -> None:
         text = _md(CHANGELOG_MD)
-        assert CHANGELOG_TOP in text, "CHANGELOG.md is missing the 2026-12-17 top entry"
+        assert CHANGELOG_TOP_PINS_20261218 in text, "CHANGELOG.md is missing the 2026-12-18 tool-pin entry"
+        assert CHANGELOG_TOP_FREEZE in text, "CHANGELOG.md is missing the later 2026-12-17 freeze entry"
+        assert CHANGELOG_TOP in text, "CHANGELOG.md is missing the 2026-12-17 playbook-wave entry"
         headings = re.findall(r"^## .*$", text, re.MULTILINE)
-        assert headings[0] == CHANGELOG_TOP, f"the 2026-12-17 entry must be the newest; got {headings[0]!r}"
-        top = _norm(text.split(CHANGELOG_TOP, 1)[1].split("\n## ", 1)[0])
+        # Relative order, not fixed indices: other same-day entries legitimately land
+        # between these (e.g. the 2026-12-18 diagram pass), and newest-first still
+        # requires the pin entry above the freeze wave above the playbook wave.
+        for needed in (CHANGELOG_TOP_PINS_20261218, CHANGELOG_TOP_FREEZE, CHANGELOG_TOP):
+            assert needed in headings, f"heading missing from CHANGELOG: {needed!r}"
+        assert (
+            headings.index(CHANGELOG_TOP_PINS_20261218)
+            < headings.index(CHANGELOG_TOP_FREEZE)
+            < headings.index(CHANGELOG_TOP)
+        ), f"newest-first order broken: {headings[:6]!r}"
+        pins = _norm(text.split(CHANGELOG_TOP_PINS_20261218, 1)[1].split("\n## ", 1)[0])
+        for token in (
+            "/admin/tool-pins",
+            "tool_pin.clear",
+            "REFRESH_MIN_INTERVAL_S = 2.0",
+            "FIRST_SEEN",
+        ):
+            assert token in pins, f"the 2026-12-18 pin CHANGELOG entry is missing {token!r}"
+        top = _norm(text.split(CHANGELOG_TOP_FREEZE, 1)[1].split("\n## ", 1)[0])
+        for token in (
+            "prefix_freezes",
+            "prefixFreeze",
+            "gateway_relay_ttft_seconds",
+            "gateway_relay_cache_reuse_ratio",
+            "already_present",
+            "_content_bound_token",
+        ):
+            assert token in top, f"the freeze CHANGELOG entry is missing {token!r}"
+        playbook = _norm(text.split(CHANGELOG_TOP, 1)[1].split("\n## ", 1)[0])
         for token in (
             "playbook_quality_errors",
             "dsh-2026-12-17",
             "PLAYBOOK_KEYS",
             "inherited evidence",
         ):
-            assert token in top, f"the 2026-12-17 CHANGELOG entry is missing {token!r}"
+            assert token in playbook, f"the 2026-12-17 playbook CHANGELOG entry is missing {token!r}"
 
     def test_2026_12_16_wave_entry_is_retained_below_it(self) -> None:
-        """The previous wave's entry stays directly below the new top entry (never deleted)."""
+        """The previous wave's entry stays below the newer 2026-12-18 / 2026-12-17 entries (never deleted)."""
         text = _md(CHANGELOG_MD)
         assert CHANGELOG_PREVIOUS in text, "CHANGELOG.md is missing the 2026-12-16 wave entry"
         headings = re.findall(r"^## .*$", text, re.MULTILINE)
-        assert len(headings) > 1 and headings[1] == CHANGELOG_PREVIOUS, (
-            f"the 2026-12-16 entry must remain the second heading; got {headings[1] if len(headings) > 1 else None!r}"
+        assert CHANGELOG_PREVIOUS in headings, "the 2026-12-16 entry heading is missing"
+        assert headings.index(CHANGELOG_PREVIOUS) > headings.index(CHANGELOG_TOP), (
+            f"the 2026-12-16 entry must stay below the newer 2026-12-17/18 entries; got headings {headings[:6]!r}"
         )
         entry = _norm(text.split(CHANGELOG_PREVIOUS, 1)[1].split("\n## ", 1)[0])
         for token in (

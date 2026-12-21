@@ -113,10 +113,21 @@ data:
               SNAP_DIR="${CACHE_ROOT}/${CACHE_ID}/snapshots/${AFTER_REV}"
               echo "=== Verifying resolved snapshot: ${SNAP_DIR} (refs/${PROV_REV}=${AFTER_REV}) ==="
               ls -la "${SNAP_DIR}"
+              # A completed download must leave the model's config behind.
+              # Two checkpoint layouts are accepted:
+              #   * config.json — HuggingFace-transformers repos (the
+              #     original check; Mistral-Small-4 ships this alongside
+              #     params.json).
+              #   * Mistral-native (Mistral-Large-3, Mistral 5 preview e.g.
+              #     mistralai/NemoChonk-*): NO config.json; the snapshot
+              #     carries params.json + tekken.json + consolidated-*.
+              #     safetensors + consolidated.safetensors.index.json.
               if [ -f "${SNAP_DIR}/config.json" ]; then
                 echo "SUCCESS: config.json is now present in the cache."
+              elif [ -f "${SNAP_DIR}/params.json" ] && [ -f "${SNAP_DIR}/tekken.json" ]; then
+                echo "SUCCESS: Mistral-native snapshot (params.json + tekken.json) is now present in the cache."
               else
-                echo "FAILURE: config.json still missing after download."
+                echo "FAILURE: no config.json and no Mistral params.json + tekken.json after download."
                 exit 1
               fi
               {{- if .Values.provenance.enabled }}
@@ -218,6 +229,8 @@ data:
                       files.append(entry)
 
               # ---- license: config.json first, then the model card front matter ----
+              # (Mistral-native snapshots have no config.json; their README
+              # front matter carries the license, so the fallback covers them.)
               license_id = ""
               config_path = os.path.join(snap_dir, "config.json")
               if os.path.isfile(config_path):
@@ -904,8 +917,9 @@ data:
             persistentVolumeClaim:
               claimName: {{ .Values.debugPod.pvcName | default .Values.downloader.pvcName }}
   # Short-lived scanner Job used to list model directories on the PVC.
-  # Runs a simple shell script that finds directories containing a config.json
-  # and prints "model_name<TAB>mtime" to stdout.
+  # Runs a simple shell script that globs models--<org>--<Repo> cache dirs
+  # (no dependency on a checkpoint layout: config.json is NOT required) and
+  # prints "model_name<TAB>mtime<TAB>cachepath..." to stdout.
   scan-job.yaml: |
     apiVersion: batch/v1
     kind: Job

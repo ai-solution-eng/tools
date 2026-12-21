@@ -87,10 +87,32 @@ def test_derive_task_signature_rejects_text_too_short() -> None:
     assert playbook.derive_task_signature(None) == ""  # type: ignore[arg-type]
 
 
-def test_derive_task_signature_bounds_to_the_field_contract() -> None:
-    signature = playbook.derive_task_signature("word " * 200)
-    assert len(signature) <= playbook.SIGNATURE_MAX_CHARS
-    assert len(signature) >= playbook.SIGNATURE_MIN_CHARS
+def test_derive_task_signature_caps_at_the_recall_query_bound() -> None:
+    """The 8..200 SIGNATURE bound is for STORED signatures; the recall QUERY is
+    the full opening ask, capped at RECALL_TASK_MAX_CHARS (2000) since 2026-12-18."""
+    assert playbook.RECALL_TASK_MAX_CHARS == 2000
+    assert playbook.RECALL_TASK_MAX_CHARS > playbook.SIGNATURE_MAX_CHARS
+    # a ~300-char ask is NOT cut at the stored-signature bound (200) any more
+    mid = playbook.derive_task_signature("word " * 60)
+    assert len(mid) > playbook.SIGNATURE_MAX_CHARS
+    assert mid.startswith("word word")
+    # the long ask is capped at the query bound, not left unbounded
+    assert len(playbook.derive_task_signature("x" * 2500)) == playbook.RECALL_TASK_MAX_CHARS
+    # and the 8-char minimum is unchanged
+    assert playbook.derive_task_signature("short") == ""
+
+
+def test_recall_query_reaches_the_store_beyond_the_signature_bound() -> None:
+    """The store's relevance scoring must see more than the first 200 chars:
+    recall_playbooks receives the full (collapsed, <=2000) opening ask as task."""
+    long_ask = "recover a stuck pod " + "detail " * 60
+    assert len(long_ask) > 400
+    recall = _Recall(_envelope([RECORD]))
+    asyncio.run(playbook.recall_playbook_block(long_ask, recall=recall))
+    assert recall.calls, "the store was never called"
+    assert recall.calls[0][0] == playbook.derive_task_signature(long_ask)
+    assert len(recall.calls[0][0]) > 200
+    assert "detail" in recall.calls[0][0]
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +165,32 @@ def test_parse_records_caps_at_k() -> None:
     rows = [{**RECORD, "playbook_key": "k" + str(i), "task_signature": "task number " + str(i)} for i in range(5)]
     assert len(playbook.parse_recall_records(_envelope(rows), k=2)) == 2
     assert playbook.parse_recall_records(_envelope(rows), k=0) == []
+
+
+def test_parse_records_carries_store_relevance_fields_without_rendering_them() -> None:
+    """2026-12-18: the store's matched/relevance/confidence/project ride on the
+    parsed record for require_match + diagnostics; the block stays byte-identical."""
+    row = {**RECORD, "matched": True, "relevance": 0.82, "confidence": 0.61, "project": "pcai-llm-gateway"}
+    (parsed,) = playbook.parse_recall_records(_envelope([row]))
+    assert parsed["matched"] is True
+    assert parsed["relevance"] == 0.82
+    assert parsed["confidence"] == 0.61
+    assert parsed["project"] == "pcai-llm-gateway"
+    # absent or junk fields read None / "" (NEVER coerced to False/0), and
+    # nothing new is rendered: same block as the bare record
+    junk = {**RECORD, "matched": "yes", "relevance": True, "confidence": None, "project": None}
+    (bare,) = playbook.parse_recall_records(_envelope([junk]))
+    assert bare["matched"] is None
+    assert bare["relevance"] is None
+    assert bare["confidence"] is None
+    assert bare["project"] == ""
+    assert playbook.render_playbook_block([parsed]) == playbook.render_playbook_block(
+        playbook.parse_recall_records(_envelope([RECORD]))
+    )
+    # out-of-range store numbers are clamped, not echoed
+    (clamped,) = playbook.parse_recall_records(_envelope([{**RECORD, "relevance": 7.5, "confidence": -2}]))
+    assert clamped["relevance"] == 1.0
+    assert clamped["confidence"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -617,12 +665,62 @@ def test_records_matching_keeps_only_a_real_token_overlap() -> None:
 
 
 def test_records_matching_reads_applies_when_too() -> None:
-    """The store matches task_signature + applies_when; a playbook whose signature
-    says nothing but whose PRECONDITION names the task is still a match."""
-    record = {**RECORD, "task_signature": "handle the incident", "applies_when": ["a pod is Terminating"]}
+    """The store matches task_signature + applies_when; a fallback record whose
+    signature says nothing but whose PRECONDITION names the task can still match
+    on the shared CONTENT tokens (>=2 distinct here)."""
+    record = {
+        **RECORD,
+        "task_signature": "handle the incident",
+        "applies_when": ["a pod is Terminating on a stuck finalizer"],
+    }
     parsed = playbook.parse_recall_records(_envelope([record]))
     assert "pod" not in record["task_signature"]
+    # TASK content tokens: recover, stuck, pod, terminate; the precondition
+    # shares pod + stuck -> 2 distinct content tokens.
     assert playbook.records_matching(TASK, parsed)
+
+
+def test_records_matching_refuses_a_stopword_only_overlap() -> None:
+    """2026-12-18: the old >=1-raw-token fallback matched on 'the'/'in' - a
+    stopword overlap is NOT a match when the store omitted matched."""
+    record = {**RECORD, "task_signature": "inspect the pod logs", "applies_when": []}
+    parsed = playbook.parse_recall_records(_envelope([record]))
+    # raw token overlap exists ("the"), content-token overlap does not
+    assert playbook._task_tokens("fix the failing test") & playbook._task_tokens(record["task_signature"])
+    assert playbook.records_matching("fix the failing test", parsed) == []
+    # content tokens really are stopword-filtered
+    assert playbook.content_tokens("fix the failing test") == {"failing", "test"}
+    assert playbook.content_tokens("inspect the pod logs") == {"inspect", "pod", "logs"}
+
+
+def test_records_matching_fallback_content_token_coverage_and_shared_count() -> None:
+    """Fallback rule (no store matched): coverage >= 0.34 OR >=2 shared content tokens."""
+    (two_of_six,) = playbook.parse_recall_records(
+        _envelope([{**RECORD, "task_signature": "alpha beta", "applies_when": []}])
+    )
+    # 2 of 6 content tokens = 0.333 < 0.34, but >=2 distinct shared tokens -> match
+    assert playbook.records_matching("alpha beta gamma delta epsilon zeta", [two_of_six])
+    (one_of_four,) = playbook.parse_recall_records(
+        _envelope([{**RECORD, "task_signature": "alpha", "applies_when": []}])
+    )
+    # 1 of 4 content tokens = 0.25, only 1 shared -> no match
+    assert playbook.records_matching("alpha beta gamma delta", [one_of_four]) == []
+    # 1 of 2 content tokens = 0.5 >= 0.34 -> match
+    assert playbook.records_matching("alpha omega", [one_of_four])
+
+
+def test_records_matching_trusts_a_store_supplied_matched_flag() -> None:
+    """2026-12-18: the store's matched flag is authoritative. matched=True wins
+    even with no lexical overlap (semantic match); matched=False loses even with
+    an overlap; once ANY record carries the flag, unflagged records are not kept."""
+    semantic = {**OTHER_RECORD, "memory_id": "m-sem", "matched": True}
+    rejected = {**RECORD, "matched": False}
+    omitted = {**RECORD, "memory_id": "m-omit", "playbook_key": "k-omit"}
+    records = playbook.parse_recall_records(_envelope([semantic, rejected, omitted]), k=5)
+    assert [r["memory_id"] for r in playbook.records_matching(TASK, records)] == ["m-sem"]
+    # no matched flag anywhere -> the mirrored content-token fallback applies
+    fallback = playbook.parse_recall_records(_envelope([RECORD, OTHER_RECORD]), k=5)
+    assert [r["memory_id"] for r in playbook.records_matching(TASK, fallback)] == ["m1"]
 
 
 def test_require_match_refuses_the_whole_store_fallback() -> None:
@@ -654,6 +752,42 @@ def test_require_match_still_renders_the_matching_records() -> None:
     assert "recover a stuck pod" in block
     assert "rotate a database password" not in block, "the off-signature record was injected"
     assert outcomes == [playbook.INJECTION_INJECTED], "one outcome per attempt"
+
+
+def test_require_match_refuses_a_stopword_only_fallback_record() -> None:
+    """Store omitted matched; the record shares only stopwords ('the') with the
+    ask -> no injection, no_match. (Before 2026-12-18 this was injected.)"""
+    record = {**OTHER_RECORD, "task_signature": "inspect the pod logs", "applies_when": []}
+    outcomes: list[str] = []
+    block = asyncio.run(
+        playbook.recall_playbook_block(
+            "fix the failing test",
+            recall=_Recall(_envelope([record])),
+            require_match=True,
+            on_outcome=outcomes.append,
+        )
+    )
+    assert block == ""
+    assert outcomes == [playbook.INJECTION_NO_MATCH]
+
+
+def test_require_match_trusts_the_store_matched_flag() -> None:
+    """A semantic match (matched=True, no lexical overlap) IS injected; a
+    matched=False record with overlap is not."""
+    semantic = {**OTHER_RECORD, "memory_id": "m-sem", "matched": True}
+    rejected = {**RECORD, "matched": False}
+    outcomes: list[str] = []
+    block = asyncio.run(
+        playbook.recall_playbook_block(
+            TASK,
+            recall=_Recall(_envelope([semantic, rejected])),
+            require_match=True,
+            on_outcome=outcomes.append,
+        )
+    )
+    assert "rotate a database password" in block
+    assert "recover a stuck pod" not in block
+    assert outcomes == [playbook.INJECTION_INJECTED]
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +834,7 @@ def test_ids_follow_the_FINAL_block_not_the_candidate_list() -> None:
         playbook.recall_playbook_block(TASK, recall=_Recall(_envelope(rows)), k=6, max_chars=260, ids_out=ids)
     )
     assert playbook.TRUNCATION_MARKER in block
-    assert ids, "at least the first record must survive a 200-char cap"
+    assert ids, "at least the first record must survive the char cap"
     assert ids == playbook.extract_playbook_ids(block), "ids must be the RENDERED ids"
     assert len(ids) < len(rows), "the cap did not cut any record out of this block (test is blind)"
 

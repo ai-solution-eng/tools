@@ -1055,8 +1055,19 @@ def test_tool_pin_admin_clear_one_key_is_narrow() -> None:
     assert params == ("logsearch", "search_logs")
     assert "DELETE FROM tool_pins" in sql
     assert "WHERE server = $1 AND tool = $2" in sql
-    # and it strips whitespace, so a pasted name with a newline still matches
-    assert module._clear_plan(" logsearch\n", " search_logs ", False, False)[1] == ("logsearch", "search_logs")
+    # Names are matched EXACTLY as pinned (padding included): stripping would make
+    # a padded pin impossible to clear. Whitespace-only is still a bad ask; NUL
+    # is refused (PostgreSQL text cannot store it, so it can never be a pin).
+    assert module._clear_plan(" logsearch\n", " search_logs ", False, False)[1] == (
+        " logsearch\n",
+        " search_logs ",
+    )
+    with pytest.raises(module.CommandError) as caught:
+        module._clear_plan("   ", "search_logs", False, False)
+    assert caught.value.code == 2
+    with pytest.raises(module.CommandError) as caught:
+        module._clear_plan("s", "a" + chr(0) + "b", False, False)
+    assert caught.value.code == 2
 
 
 def test_tool_pin_admin_refuses_all_without_yes() -> None:
@@ -1095,11 +1106,11 @@ def test_tool_pin_admin_list_end_to_end(monkeypatch: pytest.MonkeyPatch, capsys:
     assert conn.closed is True
 
 
-def test_tool_pin_admin_clear_deletes_and_names_the_restart(
+def test_tool_pin_admin_clear_deletes_and_explains_reapproval(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A clear deletes the durable row and says the running gateway must be
-    restarted - otherwise the operator thinks the lever worked when it did not."""
+    """A clear deletes the durable row and says the next observation re-reads the
+    durable record (no restart on current builds; an older replica still needs one)."""
     module = _load_script("tool_pin_admin")
     conn = _FakeAdminConn(tag="DELETE 1")
     _install_conn(monkeypatch, module, conn)
@@ -1108,7 +1119,8 @@ def test_tool_pin_admin_clear_deletes_and_names_the_restart(
     out = capsys.readouterr().out
     assert "cleared 1 pin(s)" in out
     assert "logsearch__search_logs" in out
-    assert "RESTARTED" in out
+    assert "re-reads" in out
+    assert "restart" in out
     assert conn.closed is True
 
 
@@ -1159,6 +1171,22 @@ def test_tool_pin_admin_without_a_database_fails_loudly(
     assert "PCAI_LLM_DATABASE_URL" in err
 
 
+def test_tool_pin_admin_invalid_dsn_is_a_clean_config_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The gateway HTTP URL is not a Postgres DSN: exit 2 with the DSN hint, never
+    a raw asyncpg ClientConfigurationError traceback (it is a ValueError, which
+    the original OSError/PostgresError handler missed)."""
+    module = _load_script("tool_pin_admin")
+    for field in ("db_host", "db_port", "db_user", "db_password", "db_name"):
+        monkeypatch.setattr(settings, field, "")
+    monkeypatch.setattr(settings, "database_url", "https://pcai-llm-gateway.example/admin")
+    assert module.main(["list"]) == 2
+    err = capsys.readouterr().err
+    assert "Postgres DSN" in err
+    assert "Traceback" not in err
+
+
 def test_tool_pin_admin_validates_the_target_before_connecting(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1182,6 +1210,26 @@ def test_tool_pin_admin_names_a_missing_table(
     assert module.main(["list"]) == 1
     assert "tool_pins table does not exist" in capsys.readouterr().err
     assert conn.closed is True, "a failed read must still close the connection"
+
+
+def test_tool_pin_admin_runs_against_an_older_installed_core(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The script is piped into gateway pods via `kubectl exec -i <pod> -- python -`,
+    and the pod's installed pcai_llm can predate core.tool_pin's _LIST_SQL /
+    _DELETE_ONE_SQL / rows_affected. The local fallbacks must keep it runnable:
+    an older replica is the one that most needs the offline lever."""
+    from pcai_llm.core import tool_pin
+
+    monkeypatch.delattr(tool_pin, "_LIST_SQL", raising=False)
+    monkeypatch.delattr(tool_pin, "_DELETE_ONE_SQL", raising=False)
+    monkeypatch.delattr(tool_pin, "rows_affected", raising=False)
+
+    module = _load_script("tool_pin_admin")
+    assert "last_seen" in module._LIST_SQL and "ORDER BY server, tool" in module._LIST_SQL
+    sql, params = module._clear_plan("logsearch", "search_logs", False, False)
+    assert params == ("logsearch", "search_logs")
+    assert "DELETE FROM tool_pins" in sql and "WHERE server = $1 AND tool = $2" in sql
+    assert module._deleted("DELETE 2") == 2
+    assert module._deleted("not-a-tag") == 0
 
 
 class _FakeReportConn:

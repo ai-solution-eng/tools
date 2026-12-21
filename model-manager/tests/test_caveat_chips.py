@@ -363,3 +363,36 @@ def test_api_serves_the_marker_on_the_model_node_not_in_the_entry(client):
         for model in lab["models"]:
             for cfg in model["configs"]:
                 assert "superseded" not in cfg["entry"]
+
+
+def test_mistral5_supersedes_inkling_and_qwen4_with_human_labels():
+    """The Mistral 5 H200 rows are the declared successors of the two families
+    they are sized to replace.  "by" stays the model key the tree validates
+    against; "by_label" is what the user reads, and the successor grep matches
+    what a deployed ISVC/pod is actually called (the repo key would not)."""
+    models = _models()
+    inkling = models["inkling-2-small"]["superseded"]
+    assert inkling["by"] == "nemochonk-flash-422b-a24b-preview"
+    assert inkling["by_label"] == "Mistral 5 Flash"
+    assert inkling["since"] == "2026-12-19"
+    assert "Mistral 5 Flash" in inkling["title"]
+    assert "nemochonk-flash-422b-a24b-preview" not in inkling["title"]
+    assert "mistral-5-flash" in inkling["commands"][1]["command"]
+    qwen4 = models["qwen4-35b-a3b"]["superseded"]
+    assert qwen4["by"] == "nemochonk-nano-95b-a7b-preview"
+    assert qwen4["by_label"] == "Mistral 5 Nano"
+    assert qwen4["since"] == "2026-12-19"
+    assert "Mistral 5 Nano" in qwen4["title"]
+    assert "mistral-5-nano" in qwen4["commands"][1]["command"]
+    # The successors are current, not superseded themselves.
+    assert models["nemochonk-flash-422b-a24b-preview"]["superseded"] is None
+    assert models["nemochonk-nano-95b-a7b-preview"]["superseded"] is None
+
+
+def test_api_serves_the_mistral5_superseded_markers(client):
+    data = client.get("/api/catalog").json()
+    models = {model["key"]: model for lab in data["tree"] for model in lab["models"]}
+    assert models["inkling-2-small"]["superseded"]["by"] == "nemochonk-flash-422b-a24b-preview"
+    assert models["qwen4-35b-a3b"]["superseded"]["by"] == "nemochonk-nano-95b-a7b-preview"
+    assert models["nemochonk-flash-422b-a24b-preview"]["superseded"] is None
+    assert models["nemochonk-nano-95b-a7b-preview"]["superseded"] is None

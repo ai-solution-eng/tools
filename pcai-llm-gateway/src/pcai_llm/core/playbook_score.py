@@ -25,7 +25,22 @@ class of turn succeed. It was injected because it claimed to apply, and the turn
 then did not finish cleanly (a denied tool, a tool error, a loop, a blown step
 budget). Treating that as "no signal" would let a bad procedure keep its 0/0
 ranking forever; the store is built to down-rank what fails. Only an
-unrecognisable verdict set (neither clean nor a KNOWN failure) is skipped.
+unrecognisable verdict set (neither clean nor a KNOWN failure) is skipped -
+as is a clean verdict with no tool evidence (see below).
+
+WHY A CLEAN TURN NEEDS TOOL EVIDENCE (2026-12-18): agent_eval's verdict is
+computed from ONE REQUEST's trace rows, not from the whole logical turn. In the
+DSH harness the client executes the tools (handed_back rows) and replays, so the
+request that ENDS a turn is often a final-answer-only call with zero executed
+tool calls. Its verdict is clean BY CONSTRUCTION, not because the procedure
+helped; scoring it as success inflated the counters (7 d live: 2395 success /
+226 fail, with 3 records taking 96.5% of 484 increments). So a clean verdict
+counts as SUCCESS only when its detail JSON reports at least one tool call
+(agent_eval's clean detail is {"steps": N, "tool_calls": M}); a tool-call-free
+clean turn is NO USABLE SIGNAL and is skipped. Fail verdicts (tool_error /
+not_granted / loop / step_budget) are unchanged - they name a real observed
+failure. ROLLBACK: settings.playbook_score_require_tool_evidence=False restores
+clean -> success exactly.
 
 INVARIANTS (same discipline as core.playbook):
   - the MCP call is INJECTED (toolrelay binds it); this module owns no I/O and
@@ -49,13 +64,16 @@ window (a few extra scores, never a lost one).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
 from ..config import settings
 from . import metrics as _metrics
+from . import playbook_evidence_store
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +101,7 @@ SCORE_TOOL_DEFAULT = "record_playbook_outcome"
 # signature, memory id or key id: the label is a closed enum (design rule 3).
 SCORE_SUCCESS = "success"  # the turn finished cleanly: evidence FOR the procedure
 SCORE_FAIL = "fail"  # the turn did not finish cleanly: evidence AGAINST it
-SCORE_SKIPPED = "skipped"  # no usable verdict (neither clean nor a known failure)
+SCORE_SKIPPED = "skipped"  # no usable verdict, or a clean verdict with no tool evidence
 SCORE_DUPLICATE = "duplicate"  # suppressed by the per-thread dedupe window
 SCORE_NO_CLIENT = "no_client"  # no usable memory server: nothing to score through
 SCORE_ERROR = "error"  # the store write failed (fail open: the turn is unaffected)
@@ -103,6 +121,12 @@ SCORE_OUTCOMES = (
 # here rather than silently flipping to "no signal".
 FAIL_VERDICTS = frozenset({"tool_error", "not_granted", "loop", "step_budget"})
 CLEAN = "clean"
+
+# Minimum tool calls a clean verdict's detail must report before the turn counts
+# as SUCCESS evidence for a procedure (2026-12-18). See the module docstring:
+# a clean verdict with zero executed tool calls is the typical final-answer-only
+# terminal request and proves nothing about the injected procedure.
+CLEAN_DETAIL_REQUIRED_TOOL_CALLS = 1
 
 # Bound on the note stored beside the counter (the store truncates at 500 too).
 NOTE_MAX_CHARS = 500
@@ -159,26 +183,93 @@ def _verdict_names(verdicts: Iterable[Any] | None) -> list[str]:
     return names
 
 
-def outcome_for_verdicts(verdicts: Iterable[Any] | None) -> str | None:
+def _require_tool_evidence() -> bool:
+    """Whether a clean verdict must show tool evidence before it scores success.
+
+    Default True (2026-12-18). ROLLBACK: settings.playbook_score_require_tool_
+    evidence=False restores the old clean -> success rule exactly. A missing
+    attribute reads True - the safe default - so a partial settings object
+    cannot silently re-enable the inflation the gate exists to stop.
+    """
+    return bool(getattr(settings, "playbook_score_require_tool_evidence", True))
+
+
+def _clean_tool_calls(verdict: Any) -> int | None:
+    """The tool_calls count in a clean verdict's detail JSON; None when unusable.
+
+    agent_eval writes detail as canonical JSON text ({"steps": N,
+    "tool_calls": M}); a dict detail is tolerated for replay/report callers,
+    like _field. Only a finite, non-bool number is trusted; a missing, blank or
+    unparseable detail, or a non-numeric tool_calls, reads None (no evidence)
+    rather than 0 or a guess.
+    """
+    detail = _field(verdict, "detail")
+    if isinstance(detail, str):
+        if not detail.strip():
+            return None
+        try:
+            detail = json.loads(detail)
+        except Exception:
+            return None
+    if not isinstance(detail, dict):
+        return None
+    value = detail.get("tool_calls")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if math.isnan(value) or math.isinf(value):
+        return None  # NaN / inf: junk, not a count
+    return int(value)
+
+
+def _clean_has_tool_evidence(verdicts: Iterable[Any]) -> bool:
+    """True when a clean verdict's detail reports >= CLEAN_DETAIL_REQUIRED_TOOL_CALLS."""
+    for verdict in verdicts:
+        if _verdict_name(verdict) != CLEAN:
+            continue
+        calls = _clean_tool_calls(verdict)
+        if calls is not None and calls >= CLEAN_DETAIL_REQUIRED_TOOL_CALLS:
+            return True
+    return False
+
+
+def outcome_for_verdicts(
+    verdicts: Iterable[Any] | None,
+    *,
+    require_tool_evidence: bool | None = None,
+) -> str | None:
     """success | fail | None (None = no usable signal, skip) for one turn's verdicts.
 
     THE RULE: any FAIL_VERDICTS member -> fail (a turn that did not finish
     cleanly is evidence against the procedure that was supposed to help it);
-    EXACTLY {"clean"} -> success; anything else (empty, unknown names, or a mix
-    of clean with something unrecognised) -> None, because inferring an outcome
-    from a verdict vocabulary this module does not understand would invent
-    evidence. Multi-verdict turns are normal (loop + tool_error), and fail wins:
-    the procedure was injected to prevent exactly that failure.
+    EXACTLY {"clean"} -> success ONLY when the clean verdict's detail reports at
+    least one executed tool call (CLEAN_DETAIL_REQUIRED_TOOL_CALLS). A clean
+    verdict with tool_calls == 0 - the typical final-answer-only terminal
+    request - is no usable signal -> None (skipped), because it is clean by
+    construction and proves nothing about the procedure. require_tool_evidence
+    defaults to settings.playbook_score_require_tool_evidence; False restores
+    the old clean -> success rule exactly. anything else (empty, unknown names,
+    or a mix of clean with something unrecognised) -> None, because inferring an
+    outcome from a verdict vocabulary this module does not understand would
+    invent evidence. Multi-verdict turns are normal (loop + tool_error), and
+    fail wins: the procedure was injected to prevent exactly that failure.
     NEVER raises.
     """
     try:
-        names = set(_verdict_names(verdicts))
+        # Materialise ONCE: the verdict parameter is an Iterable, and a caller
+        # that hands in a generator would otherwise be consumed by the name
+        # scan and read as empty by the tool-evidence check below.
+        items = list(verdicts) if verdicts is not None else []
+        names = set(_verdict_names(items))
     except Exception:  # pragma: no cover - defensive: a scorer fault is a log line
         return None
     if names & FAIL_VERDICTS:
         return SCORE_FAIL
     if names == {CLEAN}:
-        return SCORE_SUCCESS
+        if require_tool_evidence is None:
+            require_tool_evidence = _require_tool_evidence()
+        if not require_tool_evidence or _clean_has_tool_evidence(items):
+            return SCORE_SUCCESS
+        return None
     return None
 
 
@@ -299,6 +390,7 @@ async def score_injected(
     score: PlaybookScore | None,
     request_id: str,
     thread_id: str = "",
+    key_id: Any = None,
 ) -> None:
     """Score the playbooks injected into one turn; NEVER raises (FAIL OPEN).
 
@@ -311,11 +403,14 @@ async def score_injected(
         the NEXT id is still attempted (one bad id must not lose the others);
       - the store accepted it -> observe "success"/"fail" (the turn's outcome).
     A no-client binding observes "no_client"; a verdict set with no usable
-    signal observes "skipped" and writes nothing. Zero ids is not an outcome
-    (there was nothing to score) and reports nothing.
+    signal (including a clean verdict with no tool evidence) observes "skipped"
+    and writes nothing. Zero ids is not an outcome (there was nothing to score)
+    and reports nothing.
 
     The cap (playbook_score_max_ids) is applied AFTER the within-turn dedupe, so
-    a duplicated id cannot consume a slot that a distinct one needs.
+    a duplicated id cannot consume a slot that a distinct one needs. A cap of 0
+    is the operator's inert rollback: it returns BEFORE any outcome is computed
+    or reported, so NO metric ticks at all (not even "skipped").
     """
     try:
         if score is None:
@@ -326,15 +421,18 @@ async def score_injected(
         ids = _unique_ids(memory_ids)
         if not ids:
             return
-        outcome = outcome_for_verdicts(verdicts)
-        if outcome is None:
-            _metrics.observe_playbook_score(SCORE_SKIPPED)
-            return
         cap = _max_ids()
         if cap <= 0:
             # 0 is the operator's "score nothing" rollback, not a fault: no id is
             # eligible and there is no outcome to report (a deliberate no-op must
             # not pollute the counter an operator reads during the rollback).
+            # Checked BEFORE the verdict/outcome report (review 2026-12-18): a
+            # tool-call-free clean verdict must not tick SCORE_SKIPPED while the
+            # call site is documented as inert.
+            return
+        outcome = outcome_for_verdicts(verdicts)
+        if outcome is None:
+            _metrics.observe_playbook_score(SCORE_SKIPPED)
             return
         note = _note(verdicts, request_id)
         scope = _scope(thread_id, request_id)
@@ -379,6 +477,14 @@ async def score_injected(
             # when the write actually LANDED (a slow write must not shorten it).
             _remember(key, _now())
             _metrics.observe_playbook_score(outcome)
+            if key_id is not None and thread_id and bool(getattr(settings, "playbook_tail_updates_enabled", True)):
+                # Fresh evidence for a FROZEN recalled block (2026-12-18): the
+                # block keeps its first-turn counters (re-rendering it would
+                # bust the upstream prefix cache); queue the landed outcome for
+                # the conversation's NEXT turn, which delivers it as a TAIL
+                # note after the conversation. Advisory + fail-open: the store
+                # counter remains the source of truth.
+                await playbook_evidence_store.record(key_id, thread_id, memory_id, outcome)
     except Exception:  # pragma: no cover - the ONE guarantee: never raise
         log.warning("playbook scoring failed open (request=%s)", request_id or "-", exc_info=True)
 
@@ -390,6 +496,7 @@ async def _run_scoring(
     client_factory: ClientFactory,
     request_id: str,
     thread_id: str,
+    key_id: Any = None,
 ) -> None:
     """Bind the writer, then score - the background half of schedule_injected.
 
@@ -400,7 +507,12 @@ async def _run_scoring(
     try:
         score = await client_factory()
         await score_injected(
-            memory_ids, verdicts, score=score, request_id=request_id, thread_id=thread_id
+            memory_ids,
+            verdicts,
+            score=score,
+            request_id=request_id,
+            thread_id=thread_id,
+            key_id=key_id,
         )
     except Exception:  # pragma: no cover - score_injected never raises; the binder might
         log.warning("playbook scoring task failed open (request=%s)", request_id or "-", exc_info=True)
@@ -413,6 +525,7 @@ def schedule_injected(
     client_factory: ClientFactory,
     request_id: str,
     thread_id: str = "",
+    key_id: Any = None,
 ) -> bool:
     """Score one turn's playbooks in the BACKGROUND; True when a task started.
 
@@ -429,9 +542,7 @@ def schedule_injected(
         # "never awaited" RuntimeWarning, and noise in every sync test).
         asyncio.get_running_loop()
     except RuntimeError:
-        log.warning(
-            "playbook scoring not scheduled (no running loop, request=%s)", request_id or "-"
-        )
+        log.warning("playbook scoring not scheduled (no running loop, request=%s)", request_id or "-")
         return False
     try:
         task = asyncio.create_task(
@@ -441,15 +552,14 @@ def schedule_injected(
                 client_factory=client_factory,
                 request_id=request_id,
                 thread_id=thread_id,
+                key_id=key_id,
             )
         )
     except RuntimeError:
         # The loop can close between the check above and create_task (shutdown
         # racing a last turn). Same answer as "no loop": the score is skipped, the
         # turn is untouched - this function never raises.
-        log.warning(
-            "playbook scoring not scheduled (loop closing, request=%s)", request_id or "-"
-        )
+        log.warning("playbook scoring not scheduled (loop closing, request=%s)", request_id or "-")
         return False
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)

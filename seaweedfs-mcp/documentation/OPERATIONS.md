@@ -93,17 +93,70 @@ Notes that matter before running `-apply`:
 | More raw space and more replica targets | `volume.replicas: 3 → 4` (or more) | StatefulSet scales; one new PVC per new replica; no data is rebalanced automatically |
 | More S3 throughput | `s3.replicas` up | Stateless gateway — safe at any time |
 | Bigger volumes (fewer per server) | `master.volumeSizeLimitMB` | Applies to newly allocated volumes only |
-| Bigger PVCs | **Not an in-place change** | `volumeClaimTemplates` are immutable; a Helm upgrade that changes `volume.persistence.size` fails outright. Grow the PVCs out of band (if the storage class supports expansion) or re-provision |
+| Bigger PVCs | **In-place, online** — expand the claims with `kubectl patch pvc` (§ *Growing the PVCs* below) | Same PV, same data, no pod restart; `gl4f-filesystem` has `allowVolumeExpansion: true`. Changing `*.persistence.size` in a Helm upgrade additionally needs the affected StatefulSet orphan-deleted first |
 
-**Capacity arithmetic:** usable payload ≈ (sum of volume PVCs) / 2 with `001`, minus the 1% free-space reserve and compaction headroom. Three 100Gi claims are ~150Gi of usable data, not 300Gi. Compaction headroom matters most for delete-heavy workloads: compaction rewrites a volume to reclaim deleted needles, and a volume being rewritten needs temporary space.
+**Capacity arithmetic:** usable payload ≈ (sum of volume PVCs) / 2 with `001`, minus the 1% free-space reserve and compaction headroom. The three 1Ti claims are ~1.5Ti of usable data, not 3Ti (the original 100Gi layout gave ~150Gi). At 2026-12-18 kubelet reports ~16GiB raw used across the three servers (16.1GiB; ~8GiB logical at `001` — the raw figure is measured, the logical is half of it) — ~5% of the former 150Gi layout, ~0.5% of the 1.5Ti one. Compaction headroom matters most for delete-heavy workloads: compaction rewrites a volume to reclaim deleted needles, and a volume being rewritten needs temporary space.
 
 Adding a volume server does not rebalance existing data. To spread it, use `volume.balance` from `weed shell` (dry run first) — that is a data-moving operation and belongs in a maintenance window.
+
+### Growing the PVCs
+
+Verified on SE G2, 2026-12-18: the three `data-seaweedfs-volume-*` claims went 100Gi → 1Ti in place, online, with no pod restart and no data moved.
+
+**Preconditions.**
+- The storage class allows expansion. On `gl4f-filesystem`:
+
+  ```fish
+  k get sc gl4f-filesystem -o jsonpath='{.allowVolumeExpansion}{"\n"}'   # expect: true
+  ```
+
+  The driver is `csi.vastdata.com`; the claims are NFS4 views backed by a VAST quota, so expansion raises the quota on the same PV — no block device, no NodeExpand, no re-provision. Other storage classes may differ.
+- Enough VAST tenant quota. A quota-cap refusal is non-destructive: the event is `VolumeResizeFailed` and the claim stays at its old size; fix the quota and the resizer retries.
+
+**Expand a claim.**
+
+```fish
+k -n seaweedfs patch pvc data-seaweedfs-volume-0 --type=merge -p '{"spec":{"resources":{"requests":{"storage":"1Ti"}}}}'
+```
+
+Repeat for the other claims (one at a time is easiest to watch). Expected within seconds:
+
+- `kubectl describe pvc` shows `ExternalExpanding → Resizing → VolumeResizeSuccessful` from `external-resizer csi.vastdata.com`;
+- `kubectl get pvc` shows the new `CAPACITY`, and the PV's `spec.capacity` follows;
+- the pod keeps running; `kubectl exec seaweedfs-volume-0 -- df -h /data` shows the new quota (`1.0T`, used unchanged);
+- `kubelet_volume_stats_capacity_bytes` can lag one scrape on the other node — `df` inside the pod is the ground truth.
+
+**SeaweedFS needs no restart.** `volume.maxVolumes: 0` makes each volume server auto-sized: on every heartbeat the store recomputes its slot count from statfs (`MaybeAdjustVolumeMax`) and reports it to the master, which updates `Max`/`Free`. In the 2026-12-18 run `Max` went `303 → 3114` and `Free` `171 → 2982` (1,038 slots/server vs 101) within a heartbeat. Existing 1Gi volumes are untouched and new volumes allocate into the added space; no rebalance, compaction change or `master.volumeSizeLimitMB` change is needed for a PVC resize. Verify with the master API:
+
+```fish
+k -n seaweedfs port-forward svc/seaweedfs-master 9333:9333
+# from a second shell:
+curl -s 'http://127.0.0.1:9333/dir/status?pretty=y'
+```
+
+**Which claims to grow.** Grow the three volume claims — they hold the bytes. `data-seaweedfs-filer-0` holds the LevelDB namespace (11 MiB used at 2026-12-18) and `data-seaweedfs-master-0` holds the rebuildable volume index (0 B used); 1Ti on those is quota without benefit. If metadata growth is a concern, 50–100Gi on the filer is ample. They expand the same way if you do need it.
+
+**Aligning the values / template.** `volumeClaimTemplates` are immutable, so changing `volume.persistence.size` (or `filer.*` / `master.*`) in the values cannot be applied to an existing StatefulSet by `helm upgrade`. Either:
+
+- leave the values at the old size — the expanded PVCs stay as they are (Logbook runs this way: 250Gi claim, 100Gi template); or
+- delete the affected StatefulSet with `--cascade=orphan` first, then run the upgrade with the new values:
+
+  ```fish
+  k -n seaweedfs delete statefulset seaweedfs-volume --cascade=orphan
+  # then: helm upgrade / PCAI apply with volume.persistence.size: 1Ti
+  ```
+
+  Pods and PVCs stay; the recreated StatefulSet adopts them by name. If the pod template is unchanged (same chart version, only size values changed) the pods are adopted without a restart; a chart-version bump changes the `helm.sh/chart` pod label and rolls them one at a time as usual. Do not change a size value and run `helm upgrade` without the orphan-delete — the API rejects the StatefulSet update and the release fails. Never delete the PVCs: the PVs are `persistentVolumeReclaimPolicy: Delete`.
+
+If you are also raising `volume.replicas`, expand the existing claims first (`kubectl patch pvc`), then orphan-delete and apply the new replicas + size together: a new replica created under the old template is allocated at the old size (e.g. 100Gi) and would need its own in-place expansion.
+
+**Current G2 state (2026-12-18):** the three volume claims are 1Ti; `helm/local/values.g2.yaml` carries `volume.persistence.size: 1Ti`; and after the values-only apply on chart 0.3.1 the live `seaweedfs-volume` StatefulSet also carries the 1Ti template — it was recreated via `--cascade=orphan` and adopted its three pods without a restart. A deploy that keeps 1Ti (e.g. the 0.3.1 → 0.4.0 chart upgrade) needs no orphan-delete; only a changed `*.persistence.size` value does. Filer/master claims and values remain 10Gi/5Gi.
 
 ## 4. Upgrades
 
 ### Values-only change
 
-Edit the values in the PCAI *Helm Values* editor (or `helm upgrade -f`) and apply. The pods that consume the changed values roll; the PVCs are untouched.
+Edit the values in the PCAI *Helm Values* editor (or `helm upgrade -f`) and apply. The pods that consume the changed values roll; the PVCs are untouched. The exception is `*.persistence.size`: its StatefulSet update is rejected unless the affected StatefulSet is orphan-deleted first (see § 3, *Growing the PVCs*).
 
 ### Image / chart version change
 

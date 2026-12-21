@@ -705,7 +705,7 @@
       </button>
       <div class="navitems">
         <button class="navitem" data-tab="agents" data-kw="agents tool surface prompt pin model"><span class="ico" data-icon="bot"></span><span class="lbl">Agents</span></button>
-        <button class="navitem" data-tab="mcp" data-kw="mcp servers federation tools acl grants register"><span class="ico" data-icon="plug"></span><span class="lbl">MCP servers</span></button>
+        <button class="navitem" data-tab="mcp" data-kw="mcp servers federation tools acl grants register pin pins fingerprint reapprove definition"><span class="ico" data-icon="plug"></span><span class="lbl">MCP servers</span></button>
       </div>
     </div>
     <div class="navsec" data-sec="obs" data-name="Observability">
@@ -979,6 +979,28 @@
     <table id="mcp-table"><thead>
       <tr><th>Name</th><th>URL</th><th>Auth secret</th><th>Policy</th><th>Priority</th><th>Enabled</th><th>Test</th></tr>
     </thead><tbody></tbody></table>
+    <!-- Tool-definition pins (2026-12-18): the operator lever over durable
+         tool_pin approvals. In block mode a definition that changed since
+         approval is withheld until the pin is cleared here; the clear is
+         durable and propagated to the in-process store, and every replica
+         re-reads the durable approval before refusing, so one clear covers
+         the fleet without a restart. The card renders its own muted
+         'unavailable' row on an older backend (404) — opening the MCP tab on
+         a mixed-version fleet must not pop an error banner. -->
+    <div class="card" id="tool-pins-card">
+      <h2>Tool-definition pins</h2>
+      <p class="hint" style="margin:0 0 8px">Pins remember the definition each grant approved. In <b>block</b> mode a tool whose definition changed is withheld until an operator re-approves it. <b>Re-approving</b> clears the stored pin and the <b>next observation</b> approves the definition then served — it never approves a future change. <b>check live definitions</b> fetches fresh listings (a snapshot; the next relay observation may use a listing cached for up to ~2 min). Clearing also drops this replica's cached listings. On current builds the clear reaches every replica without a restart; an older replica (or one whose pin store degraded at boot) still needs a restart. Existing conversations keep a frozen offered-tool list — verify the re-approved tool in a new conversation.</p>
+      <div class="row" style="align-items:center;margin-bottom:8px">
+        <button class="ghost mini" id="tp-refresh" title="Re-read GET /admin/tool-pins (no upstream calls)">↻ refresh</button>
+        <button class="ghost mini" id="tp-live" title="Fetch each pinned server's live tool list and compare fingerprints (GET /admin/tool-pins?check_live=1)">check live definitions</button>
+        <button class="danger mini" id="tp-clear-all" title="Clear every stored tool-definition pin — the next observation approves whatever each server serves then">Re-approve all…</button>
+        <span id="tp-status" class="muted"></span>
+      </div>
+      <div id="tp-notes"></div>
+      <table id="tool-pins-table"><thead>
+        <tr><th>Server</th><th>Tool</th><th>Approved fingerprint</th><th>First seen</th><th>Last seen</th><th title="Only populated by 'check live definitions'">Served now</th><th>State</th><th>Actions</th></tr>
+      </thead><tbody><tr><td colspan="8" class="muted">not loaded yet — open this tab or press refresh</td></tr></tbody></table>
+    </div>
   </section>
 
   <!-- ============ MODELS ============ -->
@@ -1857,7 +1879,11 @@ const key = () => $('adminkey').value.trim();
 // whole selection — the exact destructive-by-omission hazard the server's
 // three-state `agents` field exists to prevent (cross-validation 2026-10-29).
 const state = { profiles: [], models: [], mcpServers: [], agents: [], agentsLoaded: false,
-                tenants: [], users: [], traceUsers: [], guardrails: [], modelGroups: [] };
+                tenants: [], users: [], traceUsers: [], guardrails: [], modelGroups: [],
+                // Tool-definition pins (MCP tab): last GET /admin/tool-pins
+                // payload, loaded flag (failed/404 => false), and whether the
+                // last load ran a live check (status/served-now honesty).
+                toolPins: [], toolPinsLoaded: false, toolPinsLive: false };
 
 function banner(msg, cls = '', timeout, html = false) {
   // w6 F1 (REPRODUCED): msg goes through esc() UNLESS the caller composes
@@ -1997,9 +2023,16 @@ async function api(path, opts = {}) {
     reportWarn(`[slow] ${opts.method || 'GET'} ${path} took ${ms}ms`);
   }
   if (r.status === 401) throw new Error('401 — wrong or rotated admin key');
-  if (r.status === 503) throw new Error('503 — admin API disabled (Secret empty?)');
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(`${r.status} — ${typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail || j)}`);
+  const detail = typeof j.detail === 'string' ? j.detail : '';
+  // 503 is NOT only "admin API disabled": DB-backed admin actions (the pin
+  // clear, etc.) return 503 with a specific detail on a database fault. Only
+  // the fail-closed admin-gate message keeps the old hint; every other 503
+  // shows the server's own reason instead of masking it as an empty Secret.
+  if (r.status === 503 && detail === 'admin API disabled') {
+    throw new Error('503 — admin API disabled (Secret empty?)');
+  }
+  if (!r.ok) throw new Error(`${r.status} — ${detail || JSON.stringify(j.detail || j)}`);
   return j;
 }
 
@@ -3907,6 +3940,246 @@ window.testMcp = async btn => {
       `<span class="pill off" title="${esc(e.message)}">fail — ${esc(e.message)}</span>`;
   } finally { btn.disabled = false; }
 };
+
+// ---- tool-definition pins (2026-12-18) ----------------------------------
+// Admin lever over durable tool-definition approvals (tool_pins). In block
+// mode a tool whose definition changed since approval is withheld until an
+// operator re-approves it. Re-approving CLEARS the stored pin; the NEXT
+// observation then approves the definition served at that moment — never a
+// future change. The clear deletes the durable row and forgets the in-process
+// pin, and each replica re-reads the durable approval before refusing a
+// changed definition, so one clear covers the fleet with no restart.
+//
+// The card lives in the MCP tab after Registered servers and lazy-loads on
+// tab activation. GET /admin/tool-pins is newer than the rest of the
+// surface: an older backend 404s, so activation degrades to a muted
+// 'unavailable' line (tpPaintUnavailable) and must NOT pop an error banner.
+//
+// Pure helpers first — payload object in, HTML string out, no DOM — so the
+// node test drives the badge/escaping rules directly. tpRowHtml is the one
+// row renderer and passes every dynamic value through esc(); the re-approve
+// target rides data-* attributes (never an inline onclick string — esc() is
+// HTML escaping, not JS escaping).
+const TP_STATE_META = {
+  synced: { cls: 'on', label: 'synced',
+            title: 'the durable pin and the in-process pin hold the same digest' },
+  memory_only: { cls: 'warn', label: 'memory only',
+                 title: 'no durable row — held only in this process and lost on restart' },
+  db_only: { cls: 'warn', label: 'db only',
+             title: 'durable row only — not held in this process (another replica, or not observed here yet)' },
+  diverged: { cls: 'off', label: 'diverged',
+              title: 'durable and in-process pins disagree on the digest — the durable approval wins' },
+};
+const TP_LIVE_META = {
+  match: { cls: 'on', label: 'match',
+           title: 'the live definition matches the approved fingerprint' },
+  changed: { cls: 'off', label: 'changed — re-approve to accept',
+             title: 'the live definition differs from the approved fingerprint; in block mode this tool is withheld until the pin is cleared' },
+  vanished: { cls: 'off', label: 'vanished',
+              title: 'the server answered but this pinned tool is absent from its listing' },
+  unavailable: { cls: 'warn', label: 'unavailable',
+                 title: 'the live listing could not be fetched for this server' },
+  unregistered: { cls: 'warn', label: 'unregistered',
+                  title: 'the server is not in the enabled MCP registry' },
+};
+function tpFmtTs(v) {
+  if (v == null || v === '') return '—';
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return String(v);
+  return d.toLocaleString();
+}
+function tpStateBadge(state) {
+  const m = TP_STATE_META[state];
+  if (!m) return '<span class="pill">' + esc(state == null ? 'unknown' : String(state)) + '</span>';
+  return '<span class="pill ' + esc(m.cls) + '" title="' + esc(m.title) + '">' + esc(m.label) + '</span>';
+}
+function tpLiveBadge(pin) {
+  const p = pin || {};
+  const st = p.current_state;
+  if (!st) return '';
+  const m = TP_LIVE_META[st];
+  const base = m ? m.title : String(st);
+  const title = (st === 'unavailable' && p.current_error) ? base + ' — ' + String(p.current_error) : base;
+  return '<span class="pill ' + esc(m ? m.cls : '') + '" title="' + esc(title) + '">' +
+    esc(m ? m.label : String(st)) + '</span>';
+}
+function tpFingerprintCell(fp) {
+  if (fp == null || fp === '') return '<span class="muted">—</span>';
+  return '<span class="mono" title="' + esc(String(fp)) + '">' + esc(String(fp)) + '</span>';
+}
+function tpServedNow(pin) {
+  const p = pin || {};
+  const cur = p.current_fingerprint;
+  if (cur != null && cur !== '') {
+    return '<span class="mono" title="' + esc(String(cur)) + '">' + esc(String(cur)) + '</span>';
+  }
+  if (p.current_error) return '<span class="muted" title="' + esc(String(p.current_error)) + '">—</span>';
+  return '<span class="muted">—</span>';
+}
+function tpRowHtml(pin) {
+  const p = pin || {};
+  const server = p.server == null ? '' : String(p.server);
+  const tool = p.tool == null ? '' : String(p.tool);
+  const live = tpLiveBadge(p);
+  return '<tr>' +
+    '<td class="mono">' + esc(server) + '</td>' +
+    '<td class="mono">' + esc(tool) + '</td>' +
+    '<td>' + tpFingerprintCell(p.approved_fingerprint) + '</td>' +
+    '<td class="muted">' + esc(tpFmtTs(p.first_seen)) + '</td>' +
+    '<td class="muted">' + esc(tpFmtTs(p.last_seen)) + '</td>' +
+    '<td>' + tpServedNow(p) + '</td>' +
+    '<td>' + tpStateBadge(p.state) + (live ? ' ' + live : '') + '</td>' +
+    '<td><div class="rowacts"><button type="button" class="ghost mini wide" data-server="' + esc(server) +
+      '" data-tool="' + esc(tool) + '" onclick="reApproveToolPin(this)" title="re-approve ' +
+      esc(server + '__' + tool) + ' — clears the stored pin; the next observation approves the definition served then">re-approve</button></div></td>' +
+    '</tr>';
+}
+function tpNotesHtml(d) {
+  const p = d || {};
+  const out = [];
+  if (p.persistence_ok === false) {
+    const why = p.db_error ? ' (' + String(p.db_error) + ')' : '';
+    out.push('<div class="hint" style="margin:0 0 6px;color:var(--warn)"><b>Persistence degraded</b> — ' +
+      'this process is pinning in memory only' + esc(why) +
+      '; pins are lost on restart, and a re-approval only clears a durable row if the database is reachable.</div>');
+  } else if (p.db_ok === false) {
+    out.push('<div class="hint" style="margin:0 0 6px;color:var(--warn)"><b>Durable pins unreadable</b> — ' +
+      esc(String(p.db_error || 'the pin table could not be read')) +
+      '; only pins held in this process are listed.</div>');
+  }
+  const mode = p.mode == null ? '' : String(p.mode);
+  if (mode && mode !== 'block') {
+    out.push('<div class="hint" style="margin:0 0 6px;color:var(--warn)"><b>Mode: ' + esc(mode) + '</b> — ' +
+      (mode === 'off'
+        ? 'pin enforcement is off; changed definitions are not being blocked.'
+        : 'a changed definition is logged but NOT withheld; changes are not being blocked until toolPinMode is set to block.') +
+      '</div>');
+  }
+  return out.join('');
+}
+function tpStatusText(d, live) {
+  const p = d || {};
+  const pins = Array.isArray(p.pins) ? p.pins : [];
+  const parts = [pins.length + ' pin' + (pins.length === 1 ? '' : 's')];
+  if (p.mode != null && p.mode !== '') parts.push('mode: ' + String(p.mode));
+  if (live) {
+    const counts = {};
+    for (const pin of pins) {
+      const st = pin && pin.current_state;
+      if (st) counts[st] = (counts[st] || 0) + 1;
+    }
+    const bits = ['match', 'changed', 'vanished', 'unavailable', 'unregistered']
+      .filter(k => counts[k]).map(k => counts[k] + ' ' + k);
+    parts.push(bits.length ? 'live: ' + bits.join(', ') : 'live checked');
+  } else {
+    parts.push('live not checked');
+  }
+  return parts.join(' · ');
+}
+
+function tpPaintUnavailable(e) {
+  const msg = e && e.message ? e.message : String(e || 'unknown error');
+  const body = $('tool-pins-table') && $('tool-pins-table').querySelector('tbody');
+  if (body) body.innerHTML = '<tr><td colspan="8" class="muted">tool pins unavailable — ' + esc(msg) + '</td></tr>';
+  const st = $('tp-status');
+  if (st) st.textContent = 'unavailable';
+  const notes = $('tp-notes');
+  if (notes) notes.innerHTML = '';
+  state.toolPins = [];
+  state.toolPinsLoaded = false;
+  state.toolPinsLive = false;
+}
+function tpRenderToolPins(d, live) {
+  const pins = Array.isArray(d && d.pins) ? d.pins : [];
+  state.toolPins = pins;
+  state.toolPinsLoaded = true;
+  state.toolPinsLive = !!live;
+  const body = $('tool-pins-table') && $('tool-pins-table').querySelector('tbody');
+  if (body) {
+    body.innerHTML = pins.length
+      ? pins.map(tpRowHtml).join('')
+      : '<tr><td colspan="8" class="muted">no tool-definition pins recorded</td></tr>';
+  }
+  const st = $('tp-status');
+  if (st) st.textContent = tpStatusText(d, !!live);
+  const notes = $('tp-notes');
+  if (notes) notes.innerHTML = tpNotesHtml(d);
+}
+// Sequence guard: refresh and check-live can overlap; the LAST-STARTED load
+// wins, so a slow live check cannot overwrite a newer refresh (or vice versa).
+let tpLoadSeq = 0;
+async function loadToolPins(checkLive) {
+  const seq = ++tpLoadSeq;
+  const live = !!checkLive;
+  const st = $('tp-status');
+  if (st) st.textContent = live ? 'checking live definitions…' : 'loading…';
+  let d;
+  try {
+    // check_live=1 fans out to every pinned MCP server (15s listing timeout
+    // each, bounded concurrency), so it gets a longer leash than api()'s 20s.
+    d = await api('/tool-pins' + (live ? '?check_live=1' : ''), live ? { timeoutMs: 60000 } : {});
+    if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('malformed payload');
+  } catch (e) {
+    if (seq !== tpLoadSeq) return;   // superseded by a newer load
+    tpPaintUnavailable(e);
+    throw e;
+  }
+  if (seq !== tpLoadSeq) return;
+  tpRenderToolPins(d, live);
+}
+function reApproveToolPin(btn) {
+  const d = btn && btn.dataset ? btn.dataset : {};
+  return clearToolPin(d.server || '', d.tool || '', btn);
+}
+function clearToolPin(server, tool, btn) {
+  return withBtn(btn, async () => {
+    const s = server == null ? '' : String(server);
+    const t = tool == null ? '' : String(tool);
+    if (!s || !t) { banner('tool-pin target missing — reload the tab and retry', 'error', 5000); return; }
+    const name = s + '__' + t;
+    if (!confirm('Re-approve tool-definition pin "' + name + '"?\n\n' +
+        'This clears the stored pin for ' + name + '. The definition served at the NEXT observation will be approved — not a future change. ' +
+        'Applies to all replicas on current builds; no restart needed there. An older or degraded replica must be restarted.')) return;
+    try {
+      const r = await api('/tool-pins/clear', { method: 'POST', body: { server: s, tool: t } });
+      const dbN = r && r.db_rows_deleted != null ? r.db_rows_deleted : '?';
+      const memN = r && r.memory_removed != null ? r.memory_removed : '?';
+      banner((r && r.cleared ? 'cleared ' : 'no stored pin matched ') + name + ' (' + dbN + ' durable row(s), ' + memN +
+        ' in-memory) — the next observation approves the definition served then', '', 6000);
+      await loadToolPins(false);
+    } catch (e) { banner(e.message, 'error', 7000); }
+  });
+}
+function clearAllToolPins(btn) {
+  return withBtn(btn || $('tp-clear-all'), async () => {
+    const n = (state.toolPins || []).length;
+    if (state.toolPinsLoaded && !n) {
+      banner('no tool-definition pins recorded — nothing to re-approve', '', 3500);
+      return;
+    }
+    const ask = state.toolPinsLoaded
+      ? 'Re-approve all ' + n + ' tool-definition pin' + (n === 1 ? '' : 's') + '?'
+      : 'Re-approve every tool-definition pin? (the list is not loaded, so the count is unknown)';
+    if (!confirm(ask + '\n\n' +
+        'This clears EVERY stored pin; it does not approve a future change. The definition each server serves at its NEXT observation will be approved. ' +
+        'Applies to all replicas on current builds; no restart needed there. An older or degraded replica must be restarted.')) return;
+    try {
+      const r = await api('/tool-pins/clear', { method: 'POST', body: { all: true, confirm: true } });
+      const dbN = r && r.db_rows_deleted != null ? r.db_rows_deleted : '?';
+      const memN = r && r.memory_removed != null ? r.memory_removed : '?';
+      banner('re-approved all — cleared ' + dbN + ' durable pin row(s) and ' + memN +
+        ' in-memory pin(s); the next observation approves the definition each server serves then', '', 6000);
+      await loadToolPins(false);
+    } catch (e) { banner(e.message, 'error', 7000); }
+  });
+}
+$('tp-refresh').onclick = guarded('tp-refresh', async () => {
+  try { await loadToolPins(false); } catch (e) { banner(e.message, 'error', 6000); }
+});
+$('tp-live').onclick = guarded('tp-live', async () => {
+  try { await loadToolPins(true); } catch (e) { banner(e.message, 'error', 7000); }
+});
+$('tp-clear-all').onclick = () => clearAllToolPins($('tp-clear-all'));
 
 // ---- Edit flow: a row's edit button loads the FULL registration into the
 // top form — one edit surface for register + edit, tool_weight included.
@@ -8797,6 +9070,12 @@ function activateTab(name) {
     gApplyEngineUI();   // (re)fit the create form's hint + config template
     loadGuardrails().catch(e => banner(e.message, 'error', 5000));
   }
+  // MCP tab: the tool-definition pins card lazy-loads alongside the table
+  // refreshAll already filled. Older backends 404 on /admin/tool-pins —
+  // loadToolPins paints the card's muted 'unavailable' row, and the catch
+  // repeats that (never a banner): opening or restoring this tab must not
+  // fail on a mixed-version fleet.
+  if (name === 'mcp') loadToolPins(false).catch(e => tpPaintUnavailable(e));
   // Off-peak: the 30s auto-refresh lives ONLY while its tab is visible —
   // stopped on every switch-away, restarted (with an immediate load) on return.
   stopOffpeakAuto();
@@ -9089,6 +9368,7 @@ Object.assign(window, {
   rotateKey, probeModel, testMcp, editMcp, editKey, propagateLimits,
   showCreds, delCred, revokeEnrollment,
   editGuardrail, attachGuardrail, deleteGuardrail,
+  reApproveToolPin, clearToolPin, clearAllToolPins,
 });
 
 // F4: boot read uses the SAME store the write above uses (sessionStorage via

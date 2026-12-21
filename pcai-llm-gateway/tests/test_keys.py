@@ -63,6 +63,10 @@ def _row(**over: Any) -> dict[str, Any]:
 def patched_db(monkeypatch: pytest.MonkeyPatch):
     def _install(row: dict[str, Any] | None) -> FakeDB:
         fake = FakeDB(row)
+        # The auth cache is module-global: clear it on every install so no
+        # entry from another test / handle can satisfy this fake's read (the
+        # db-handle identity check protects too; this is belt and braces).
+        keys.invalidate_auth_cache()
         monkeypatch.setattr(keys, "db", fake)
         return fake
 

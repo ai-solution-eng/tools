@@ -66,7 +66,10 @@ class Settings(BaseSettings):
     # fan into, not "unlimited". 0 keeps the httpx defaults (pre-2.2.2
     # byte-identical behavior).
     upstream_pool_max_connections: int = 0
-    upstream_pool_max_keepalive: int = 20
+    # Keepalive pool 20 -> 64 (2026-12-20) so a 64-stream wave reuses warm
+    # upstream connections instead of re-handshaking ~12 per pod; bounded by
+    # upstream_pool_max_connections (100 by default). Pure perf.
+    upstream_pool_max_keepalive: int = 64
     upstream_pool_keepalive_expiry_s: float = 75.0
     # Per-endpoint circuit breaker: after N consecutive failures an endpoint
     # cools down for this long before being retried.
@@ -258,6 +261,20 @@ class Settings(BaseSettings):
     session_affinity_enabled: bool = False
     session_affinity_ttl_s: int = 3600
 
+    # --- short-TTL in-process caches (pure perf, 2026-12-20) ----------------
+    # Successful bearer-key authentication: saves the per-request api_keys JOIN
+    # that runs BEFORE the handler (it is in client TTFT, not in
+    # gateway_ttft_seconds). Revocation / expiry / scope changes converge within
+    # this TTL; admin key writes invalidate the local cache. Expiry is re-checked
+    # on every hit, so an expired key is never served past expires_at.
+    # 0 = cache disabled (one SELECT per request, pre-2026-12-20 behavior).
+    auth_cache_ttl_s: float = 2.0
+    # A key's profile model_order (cascade.profile_order_for_key): removes one
+    # SELECT per relay/alias request; plain pinned requests already skip it.
+    # Admin profile/key writes invalidate locally; other pods converge within
+    # the TTL. 0 = cache disabled.
+    profile_order_cache_ttl_s: float = 30.0
+
     # --- model groups (load-balanced sets of equivalent models) ------------
     # A named group is a route target whose MEMBER is chosen by live load
     # (power-of-two over queue depth, then KV%), then the conversation is
@@ -382,6 +399,29 @@ class Settings(BaseSettings):
     # every request (load_grants is uncached), so a remembered server that was
     # de-granted simply contributes no tools.
     tool_promote_ttl_s: float = 3600.0
+    # --- frozen prompt prefix (2026-12-17) -------------------------------
+    # INVARIANT: the gateway-authored prompt prefix for a relay conversation
+    # is FROZEN on its first turn and reused byte-for-byte on every later
+    # turn. The prefix is everything the gateway puts in front of the
+    # conversation: the agent profile prompt, the recalled-playbook block
+    # and the relay-surface hint (plus the offered gateway tool set, which
+    # the chat template renders into the prompt). It is persisted per
+    # (key, thread) in prefix_freezes; the first turn's render wins and a
+    # frozen scope is never re-rendered. WHY: an upstream prefix cache
+    # (SGLang/vLLM APC) matches from token 0, so ANY byte drift inside the
+    # prefix re-prefills the whole 100k-400k-token conversation on every
+    # turn. The 2026-12-15/17 cache collapse was one such drift (a random
+    # nonce in the tool-result screen header, fixed in core.tool_injection);
+    # the playbook block's evidence counters/order and the hint's offered
+    # tool set are the OTHER per-turn mutators, and freezing removes them by
+    # construction. Promotions discovered mid-conversation still dispatch
+    # (the ACL gate reads grants, not the offer) and are remembered for the
+    # NEXT conversation; they simply do not rewrite this conversation's
+    # prompt. False restores the pre-change per-request rendering exactly.
+    tool_prefix_freeze_enabled: bool = True
+    # Frozen rows are refreshed on every hit; housekeeping reclaims rows idle
+    # longer than this (7 days). 0 = never prune.
+    tool_prefix_freeze_ttl_s: float = 604800.0
     # --- relay-surface hint (2026-12-02) ---------------------------------
     # In "hybrid" the harness prompt devotes hundreds of lines to teaching its
     # own `run_code` program entry (a generated SDK section) and says NOTHING
@@ -555,6 +595,16 @@ class Settings(BaseSettings):
     # default, so this is belt-and-braces); 0 disables scoring entirely, which
     # is the documented rollback for a site that wants the call site inert.
     playbook_score_max_ids: int = 3
+    # Require TOOL evidence before a clean turn counts as SUCCESS (2026-12-18):
+    # agent_eval's clean verdict comes from the request's own trace rows, and in
+    # DSH the request that ENDS a turn is often a final-answer-only call with
+    # zero executed tool calls (client tools are handed_back and end earlier
+    # requests). Scoring that clean as success inflated the counters (7 d live:
+    # 2395 success / 226 fail). True = a clean verdict scores success only when
+    # its detail JSON reports tool_calls >= 1; a tool-call-free clean turn is no
+    # usable signal and is skipped. Fail verdicts are unchanged.
+    # ROLLBACK: false restores the pre-2026-12-18 clean -> success rule exactly.
+    playbook_score_require_tool_evidence: bool = True
     # In-PROCESS dedupe window (seconds), keyed by (thread id, memory id). The
     # store counter INCREMENTS, so a handback continuation replaying the same
     # prefix would double-score the same procedure; this suppresses the repeat.
@@ -563,15 +613,33 @@ class Settings(BaseSettings):
     # inflation (a corrupted ranking signal). 0 disables dedupe - single-replica
     # only. ROLLBACK: raise it (less data loss) or 0 (no suppression).
     playbook_score_dedupe_ttl_s: int = 3_600
-    # Refuse to inject a record that did not LEXICALLY match the task (the
-    # store's own token rule). WHY: when nothing matches, mm-rag recall_playbooks
-    # deliberately falls back to the WHOLE store - right for an agent that asked,
-    # wrong for a preamble, and with scoring ON it is worse than wrong: an
-    # unrelated procedure riding a clean turn would be recorded as a FALSE
-    # SUCCESS. Scoring therefore EXPECTS this ON; enabling score without it
-    # manufactures evidence. Default false = byte-identical pre-2026-12-12
-    # behaviour. ROLLBACK: false. FAILURE: a useful but off-signature procedure
-    # is no longer injected - injection goes quieter, never wrong.
+    # --- playbook evidence TAIL updates for frozen prefixes (2026-12-18) ---
+    # The frozen relay prefix keeps the recalled block at its first-turn
+    # evidence counters; re-rendering the block to show new counters would
+    # invalidate the upstream prefix cache. Instead the evidence loop queues
+    # each recorded outcome (playbook_evidence_updates, key+thread) and the
+    # conversation's NEXT turn delivers them as a compact TAIL note - a
+    # trailing user-role message AFTER the conversation, never in the prefix.
+    # True = queue on recorded outcomes + claim/deliver on the next turn;
+    # false = the pre-2026-12-18 snapshot-only behaviour (the block keeps its
+    # first-turn counters and the store still updates for future recalls).
+    playbook_tail_updates_enabled: bool = True
+    # Refuse to inject a record the store did not match (2026-12-12; the store's
+    # decision is authoritative since 2026-12-18). WHY: when nothing matches,
+    # mm-rag recall_playbooks deliberately falls back to the WHOLE store - right
+    # for an agent that asked, wrong for a preamble, and with scoring ON it is
+    # worse than wrong: an unrelated procedure riding a clean turn would be
+    # recorded as a FALSE SUCCESS. Since 2026-12-18 the store returns a
+    # per-record "matched" flag (IDF-weighted content-token coverage + semantic
+    # score) and the gateway trusts it; only when the store omits "matched" does
+    # the gateway fall back to an APPROXIMATION of the store's lexical lane
+    # (STOPWORDS; unweighted coverage >= 0.34 or >=2 shared content tokens - the
+    # store has no >=2 clause and IDF-weights its coverage), which still refuses
+    # stopword-only overlaps. Scoring therefore EXPECTS this ON; enabling score
+    # without it manufactures evidence. Default false = byte-identical
+    # pre-2026-12-12 behaviour. ROLLBACK: false. FAILURE: a useful but
+    # off-signature procedure is no longer injected - injection goes quieter,
+    # never wrong.
     playbook_inject_require_match: bool = False
 
     # --- agent trace payloads (2026-11-23) --------------------------------
@@ -967,9 +1035,24 @@ class Settings(BaseSettings):
     # else prunes it, so without this it grows without bound. DISTILLED-ONLY
     # by design: a row is deletable only once a marker proves a memory was
     # written for it (see _prune_canonical_store). Rows awaiting distill are
-    # never deleted, so enabling this cannot lose un-distilled conversations.
-    # 0 = disabled (the same opt-in contract as the two knobs above).
+    # never deleted BY THIS KNOB; the separate undistilled age-out below
+    # (default 7d) is the deliberate exception. 0 = disabled (same opt-in
+    # contract as the two knobs above).
     retention_canonical_days: int = 0
+    # Age-out for canonical rows that were NEVER marked distilled (attachment-
+    # gate skips, extraction-shape gaps, abandoned sessions). DISTINCT from the
+    # distilled-only knob above: this one can discard input no memory was
+    # written for — owner-approved 2026-12-20 as the bound on the biggest table.
+    # Default 7 days; 0 = keep forever (old behavior). Distilled rows are pruned
+    # by retention_canonical_days only; the two prunes are independent.
+    retention_canonical_undistilled_days: int = 7
+    # agent_eval_verdicts (one row per relay turn, JSON evidence): no prune
+    # existed; 0 = keep forever (opt-in, like the knobs above).
+    retention_agent_eval_days: int = 0
+    # NOTE: admin_audit and mcp_call_audit are hash-chained (anchor-verified at
+    # GET /admin/audit/chain); an age prune would break verification, so neither
+    # is pruned here. A future anchor-preserving prune is required before they
+    # can be bounded (both are small: admin actions / MCP calls).
     # model_stickiness (load-aware cascade): one row per (key, conversation
     # thread) recording the head model the conversation started on. Unlike
     # the two knobs above this one ships ON (default 14) — sticky rows are
@@ -1166,6 +1249,14 @@ class Settings(BaseSettings):
     # check_budgets headroom) at walk time — a fallback is never a budget
     # bypass. 0 = configured chains are never walked (kill switch).
     model_fallback_max: int = 2
+    # TTL (seconds) for the in-process `chain_for` cache in
+    # core.model_fallbacks: the per-model fallback chain is admin-curated
+    # state read once per request on the hot path, so a short TTL removes
+    # the per-request SELECT while keeping admin edits convergent. Kept
+    # SHORT because the cache is PER-PROCESS (2 gateway pods): the admin PUT
+    # invalidates only the pod that handled it — the other pod converges
+    # within this TTL. 0 disables the cache (DB read every request).
+    model_fallback_cache_ttl_s: float = 30.0
     # TTFT failover budget (the "200-then-queue-stall" defect, 2026-10-04):
     # after a 2xx, _stream_chat waits up to this many seconds for the
     # upstream's first SSE DATA line before declaring the attempt stalled

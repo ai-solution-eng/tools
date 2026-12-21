@@ -41,7 +41,7 @@ three fields normally.
 
 ## What a model needs
 
-Everything that is expressible goes in the MLIS catalog entry — two arguments and five
+Everything that is expressible goes in the MLIS catalog entry — two arguments and the
 literal environment variables:
 
 ```
@@ -49,7 +49,17 @@ arguments:   --hicache-storage-backend mooncake --hicache-storage-prefetch-polic
 environment: MOONCAKE_MASTER, MOONCAKE_TE_META_DATA_SERVER, MOONCAKE_PROTOCOL,
              MOONCAKE_GLOBAL_SEGMENT_SIZE=0, MOONCAKE_CHECK_SERVER=1
              MOONCAKE_RDMA=true          # RDMA only; omit for a TCP store
+             MOONCAKE_DEVICE=mlx5_0      # RDMA only; same HCA as store.rdma.device (G2)
+             MC_FORCE_HCA=true           # RDMA only; missing HCA = loud boot error
 ```
+
+The policy does not add the last two: they are literal env values (the patch script
+writes them). `MOONCAKE_DEVICE=mlx5_0` is `gnd0`, the HCA behind
+`rdma/rdma_shared_device_a` on both G2 workers; the policy's `/dev/infiniband` mount
+exposes all eight host HCAs, so the pin keeps store and client on the same device. For
+the two per-node pools (DEPLOYMENT.md §5.0.1), `MOONCAKE_MASTER` and
+`MOONCAKE_TE_META_DATA_SERVER` point at that node's master
+(`mooncake-scs04-master...` / `mooncake-scs05-master...`).
 
 The policy supplies the rest:
 
@@ -59,7 +69,9 @@ The policy supplies the rest:
 | `add-mooncake-rdma` | the pod has `MOONCAKE_RDMA=true` | `rdma/rdma_shared_device_a: 1`, `IPC_LOCK`, `/dev/infiniband` |
 
 Rule 1 applies to **both** transports — the per-pod transfer endpoint is needed even over
-TCP. Rule 2 is RDMA only.
+TCP. Rule 2 is RDMA only. The policy does not pin the node; the patch script's `--node`
+writes `spec.predictor.nodeSelector` (Knative's nodeselector gate is enabled on G2).
+A model on a per-node pool must be pinned to that pool's node.
 
 ## Verify the policy before you trust it
 

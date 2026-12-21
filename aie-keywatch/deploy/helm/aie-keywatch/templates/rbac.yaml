@@ -1,0 +1,97 @@
+{{- if .Values.rbac.create }}
+# 1) Read ONE Secret: the AIE token of the user whose identity the watcher uses.
+#    (AIE's token-service keeps it fresh, so there is no long-lived credential to store.)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "keywatch.name" . }}-read-token
+  namespace: {{ include "keywatch.tokenNamespace" . }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ .Values.config.TOKEN_SECRET_NAME | default "access-token" | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "keywatch.name" . }}-read-token
+  namespace: {{ include "keywatch.tokenNamespace" . }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "keywatch.name" . }}-read-token
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "keywatch.name" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# 2) Remember what was already notified, in one ConfigMap in this release's namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "keywatch.name" . }}-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]          # create cannot be limited by resourceNames
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["aie-keywatch-state"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "keywatch.name" . }}-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "keywatch.name" . }}-state
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "keywatch.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.web.enabled }}
+---
+# 3) The status page may only READ that one ConfigMap (the summary of the last run).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "keywatch.name" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["aie-keywatch-state"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "keywatch.name" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "keywatch.name" . }}-web
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "keywatch.name" . }}-web
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

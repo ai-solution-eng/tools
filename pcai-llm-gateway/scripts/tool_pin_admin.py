@@ -22,19 +22,27 @@ WHAT IT DOES (read one table, delete rows -- nothing else):
   clear --all --yes        delete EVERY pin (a fleet-wide re-approval). Requires
                            --yes: it is the one irreversible operation here.
 
-WHAT IT DOES NOT DO: it cannot touch a RUNNING gateway's in-memory copy of the pins
-(a separate process owns that memory), so `block` mode keeps refusing a changed
-definition until the gateway that holds the pin is RESTARTED. Restart it after a
-clear. It also never re-approves anything itself: deleting the row means "the next
-observation is a first observation", and the operator's lever is that restart, not a
-silent grant -- a rewritten definition must never be able to approve itself.
+PREFER THE ADMIN PANEL: on a healthy gateway, MCP servers -> Tool-definition pins in
+the admin console can list pins, check the live definitions and re-approve one or all
+without a database URL, a checkout or a restart. This script remains the offline /
+break-glass lever (and the only lever for an older build without those routes).
+
+WHAT IT DOES NOT DO: it never re-approves anything itself: deleting the row means
+"the next observation is a first observation". A running gateway re-reads the durable
+approval record before issuing a pin refusal (core/tool_pin.py
+PinStore._refresh_approvals), so on current builds the cleared pin is approved on the
+next observation without a restart. A replica running an OLDER build that does not
+re-read pins must be restarted after a clear -- there is no way for this separate
+process to reach its memory.
 
 FAIL LOUD: a missing database configuration, an unreachable database and a missing
 `tool_pins` table (a cluster whose gateway never booted, so the schema was never
 created) each print the reason and exit non-zero. An empty listing is never used to
 mean "the database was not consulted".
 
-USAGE (from a checkout, or `kubectl exec` into the gateway pod so it sees the same env):
+USAGE (from a checkout that can reach the database; scripts/ is NOT baked into the
+gateway image). PCAI_LLM_DATABASE_URL must be a POSTGRES DSN (postgresql://...), NOT
+the gateway's HTTP URL:
 
   python scripts/tool_pin_admin.py list
   python scripts/tool_pin_admin.py clear --server logsearch --tool search_logs
@@ -66,14 +74,19 @@ from pcai_llm.db import Database  # noqa: E402
 # behind a wedged endpoint (the same reasoning as tool_pin.LOAD_TIMEOUT_S).
 CONNECT_TIMEOUT_S = 10.0
 
-# The admin LIST read. tool_pin._SELECT_ALL_SQL is the store's LOAD query and cannot
-# serve this command: it does not select last_seen (observation history -- the column
-# that tells an operator a tool is still being served from one that vanished) and it
-# carries no ordering. Nothing else is copied: --all deletes with
-# tool_pin._CLEAR_SQL VERBATIM, and the one-key delete has no constant to reuse (the
-# store only ever clears the whole table, so there is no narrower statement in it).
-_LIST_SQL = "SELECT server, tool, fingerprint, first_seen, last_seen FROM tool_pins ORDER BY server, tool"
-_DELETE_ONE_SQL = "DELETE FROM tool_pins WHERE server = $1 AND tool = $2"
+# The operator statements live in core.tool_pin so the script and the admin API
+# cannot drift: _LIST_SQL carries last_seen (observation history, which the store's
+# load query omits) and an order; --all reuses _CLEAR_SQL; one key reuses
+# _DELETE_ONE_SQL. The getattr fallbacks keep this script runnable when piped into
+# an OLDER gateway pod (kubectl exec -i <pod> -- python - ...): the installed
+# pcai_llm package there predates those two constants, and the statements are
+# identical to what the old store used, so the literal is a compatible fallback.
+_LIST_SQL = getattr(
+    tool_pin,
+    "_LIST_SQL",
+    "SELECT server, tool, fingerprint, first_seen, last_seen FROM tool_pins ORDER BY server, tool",
+)
+_DELETE_ONE_SQL = getattr(tool_pin, "_DELETE_ONE_SQL", "DELETE FROM tool_pins WHERE server = $1 AND tool = $2")
 
 _COLUMNS = ("server", "tool", "fingerprint", "first_seen", "last_seen")
 
@@ -100,10 +113,13 @@ def _connection_kwargs() -> dict[str, Any]:
     except RuntimeError as exc:
         raise CommandError(
             f"the database is not configured: {exc}\n"
-            "Set PCAI_LLM_DATABASE_URL (the gateway's own URL) or every PCAI_LLM_DB_* "
-            "variable, then re-run. NOTE: scripts/ is NOT baked into the gateway image, so this\n"
-            "cannot be run with kubectl exec inside the pod -- run it from a checkout that can\n"
-            "reach the database (or copy it into the pod yourself).",
+            "Set PCAI_LLM_DATABASE_URL to a Postgres DSN (postgresql://user:pass@host:5432/db) -- "
+            "the gateway's HTTP URL is not a DSN -- or set every PCAI_LLM_DB_* "
+            "variable, then re-run. NOTE: scripts/ is NOT baked into the gateway image. Run it from "
+            "a checkout that can reach the DB, OR pipe it into a gateway pod that already has the DB "
+            "env: kubectl exec -i <pod> -- python - list < scripts/tool_pin_admin.py. On a healthy "
+            "gateway no DB access is needed: admin console -> MCP servers -> Tool-definition pins "
+            "lists and re-approves pins.",
             code=2,
         ) from exc
 
@@ -113,6 +129,15 @@ async def _open() -> asyncpg.Connection:
     kwargs = _connection_kwargs()
     try:
         return await asyncpg.connect(timeout=CONNECT_TIMEOUT_S, **kwargs)
+    except ValueError as exc:
+        # asyncpg.ClientConfigurationError is a ValueError, not an OSError: an
+        # http(s) URL here is a CONFIGURATION mistake (exit 2), not a connection
+        # failure, and must not dump a raw traceback.
+        raise CommandError(
+            f"invalid database configuration: {exc}. PCAI_LLM_DATABASE_URL must be a Postgres "
+            "DSN (postgresql://user:pass@host:5432/db) -- the gateway's HTTP URL is not one.",
+            code=2,
+        ) from exc
     except (OSError, asyncpg.PostgresError) as exc:
         raise CommandError(f"cannot connect to the database: {exc}", code=1) from exc
 
@@ -164,11 +189,18 @@ def _format_rows(rows: Sequence[Any]) -> str:
 
 
 def _clear_plan(server: str | None, tool: str | None, all_pins: bool, yes: bool) -> tuple[str, tuple[str, ...]]:
-    """Decide WHAT to delete. PURE: (sql, params), or a CommandError for a bad ask."""
-    server = (server or "").strip()
-    tool = (tool or "").strip()
+    """Decide WHAT to delete. PURE: (sql, params), or a CommandError for a bad ask.
+
+    Names are matched EXACTLY as pinned (only empty/whitespace-only is refused):
+    a pinned server or tool name may carry surrounding padding, and stripping it
+    here would make that pin impossible to clear. The admin API uses the same
+    rule; there is no artificial length cap because the table stores whatever
+    the server declared.
+    """
+    raw_server = server or ""
+    raw_tool = tool or ""
     if all_pins:
-        if server or tool:
+        if server is not None or tool is not None:
             raise CommandError("--all clears every pin; do not also pass --server/--tool.", code=2)
         if not yes:
             raise CommandError(
@@ -178,16 +210,25 @@ def _clear_plan(server: str | None, tool: str | None, all_pins: bool, yes: bool)
             )
         # The store's own "forget everything" statement, verbatim.
         return tool_pin._CLEAR_SQL, ()
-    if not server or not tool:
+    if not raw_server.strip() or not raw_tool.strip():
         raise CommandError(
             "clear needs a target: --server S --tool T for one pin, or --all --yes for every pin.",
             code=2,
         )
-    return _DELETE_ONE_SQL, (server, tool)
+    if "\x00" in raw_server or "\x00" in raw_tool:
+        raise CommandError("server and tool names cannot contain NUL characters.", code=2)
+    return _DELETE_ONE_SQL, (raw_server, raw_tool)
 
 
 def _deleted(tag: Any) -> int:
-    """Rows affected from a command tag ("DELETE 1"); 0 when it is unreadable."""
+    """Rows affected from a command tag ("DELETE 1"); 0 when it is unreadable.
+
+    Shared with the admin API where available; the local parse keeps this script
+    runnable against an older installed core.tool_pin (see _LIST_SQL above).
+    """
+    parser = getattr(tool_pin, "rows_affected", None)
+    if parser is not None:
+        return int(parser(tag))
     try:
         return int(str(tag).split()[-1])
     except (ValueError, IndexError):  # pragma: no cover - a driver that changed the tag shape
@@ -230,9 +271,10 @@ async def _cmd_clear(conn: asyncpg.Connection, sql: str, params: tuple[str, ...]
         return 0
     print(f"cleared {deleted} pin(s): {target}")
     print(
-        "The running gateway still holds the retired digest in MEMORY, so `block` mode keeps "
-        "refusing the changed definition until it is RESTARTED. Restart it now; the next "
-        "observation after the restart is FIRST_SEEN and the definition being served is approved.",
+        "On current builds each running gateway replica re-reads the durable approval record "
+        "before refusing, so the next observation of the tool is FIRST_SEEN and the definition "
+        "being served is approved without a restart. A replica running an older build that does "
+        "not re-read pins must be restarted.",
     )
     return 0
 
@@ -261,8 +303,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="tool_pin_admin.py",
         description="List or clear tool-definition pins (the operator's re-approval lever).",
         epilog=(
-            "A clear deletes the DURABLE record; the running gateway must be restarted before the "
-            "definition being served is approved again."
+            "A clear deletes the DURABLE record; the next observation records the served definition "
+            "as approved. Current replicas re-read the record before refusing (no restart); an older "
+            "replica must be restarted."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

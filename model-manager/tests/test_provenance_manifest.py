@@ -184,6 +184,25 @@ def test_license_card_fallback():
     assert _manifest(root)["license"] == "other"
 
 
+def test_mistral_native_snapshot_without_config_json():
+    """Mistral-Large-3 / Mistral 5 preview snapshots ship NO config.json
+    (params.json + tekken.json instead). The provenance pass still runs — the
+    completion gate above accepts the layout — and the license comes from the
+    README front matter fallback."""
+    commit = hashlib.sha256(b"mistral-native").hexdigest()
+    root = WORK / "t_mistral_native"
+    snap = _build_cache(root, commit)
+    (snap / "config.json").unlink()
+    (snap / "params.json").write_text(json.dumps({"dim": 3072, "n_layers": 72}))
+    (snap / "tekken.json").write_text("{}")
+    assert _run(_env(root, snap)).returncode == 0
+    manifest = _manifest(root)
+    assert manifest["license"] == "other"
+    paths = {f["path"] for f in manifest["files"]}
+    assert "config.json" not in paths
+    assert {"params.json", "tekken.json", "model.safetensors"} <= paths
+
+
 def test_revision_pinning_variants():
     commit = hashlib.sha256(b"pin").hexdigest()
     root = WORK / "t_pin"

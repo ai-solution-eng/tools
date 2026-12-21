@@ -4,9 +4,9 @@
 
 | | |
 |---|---|
-| Chart | `seaweedfs` `0.2.2` (appVersion `4.55`, running image `4.55`). `0.2.0` is the version live on SE G2; `0.2.2` is cut but not deployed (§ 6, § 7) |
+| Chart | `seaweedfs` `0.4.0` (appVersion `4.55`, running image `4.55`). `0.3.1` is the version live on SE G2; `0.4.0` is cut but not deployed (§ 6, § 7) |
 | Source | **Scaffolded from scratch.** Not ported from the upstream chart — see *Why scaffolded* below. Plus **two chart-side service images** built from this tree (`gate/`, `mcp/`) — the one deviation from "upstream image only" (§ 7) |
-| Packaged | `seaweedfs-0.2.2.tar.gz` — built from this tree by `./automation.sh 0.2.2`. The previous artifact, `seaweedfs-0.1.7.tar.gz`, predates the 0.2.0 work (see § 6) |
+| Packaged | `seaweedfs-0.4.0.tar.gz` — built from this tree by `./automation.sh 0.4.0`. Older 0.1.x artifacts (e.g. `seaweedfs-0.1.7.tar.gz`) predate the 0.2.0 work (see § 6) |
 | Date | `2026-11-24` |
 | Docs | [../README.md](../README.md), [../documentation/ARCHITECTURE.md](../documentation/ARCHITECTURE.md), [../documentation/CONFIGURATION.md](../documentation/CONFIGURATION.md) |
 
@@ -230,7 +230,7 @@ Then set `filerGate.image.registry` and `mcp.image.registry` to the same mirror 
    - `filerGate.enabled` / `mcp.enabled` — **both default to `true`** and both need images that are not
      built yet; set them to `false` for an install that has to work today.
    - `filerGate.auth.mode` — `key` (default) or `oidc`; the postures are in [../documentation/AUTH.md](../documentation/AUTH.md).
-   - `volume.replicas` / `volume.persistence.size` — capacity planning.
+   - `volume.replicas` / `volume.persistence.size` — capacity planning. Claims can be expanded in place; changing the Helm value on a live release needs the affected StatefulSet orphan-deleted first ([../documentation/OPERATIONS.md](../documentation/OPERATIONS.md#3-capacity-and-scaling) § 3).
    - `master.defaultReplication` — `000` is no replication; use `001` with 3+ volume servers in one rack.
    - `ezua.s3VirtualService.allowList.*` — strongly recommended if the gateway is internet-facing.
 4. Resulting URLs:

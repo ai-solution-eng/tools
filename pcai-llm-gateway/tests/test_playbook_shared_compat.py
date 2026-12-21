@@ -202,6 +202,26 @@ def test_success_rate_and_store_order_are_unaffected_by_provenance_fields() -> N
     ]
 
 
+def test_store_relevance_and_project_are_carried_not_rendered() -> None:
+    """2026-12-18: matched/relevance/confidence/project ride on the parsed record
+    (require_match trusts matched; project is provenance); the block is unchanged
+    and a store matched=True record is injected even without lexical overlap."""
+    row = {**SHARED_ROW, "matched": True, "relevance": 0.91, "confidence": 0.74, "project": "multimodalrag"}
+    records = playbook.parse_recall_records(_envelope([row]))
+    assert records[0]["matched"] is True
+    assert records[0]["relevance"] == 0.91
+    assert records[0]["confidence"] == 0.74
+    assert records[0]["project"] == "multimodalrag"
+    bare = playbook.parse_recall_records(_envelope([_strip([row])[0]]))
+    assert playbook.render_playbook_block(records) == playbook.render_playbook_block(bare)
+    # the store's matched=True wins require_match even for an unrelated ask
+    kept = playbook.records_matching("rotate a vault secret", records)
+    assert [r["memory_id"] for r in kept] == ["0f7d3c1a-1111-4222-8333-444455556666"]
+    # matched=False drops it even though its signature overlaps the ask
+    rejected = playbook.parse_recall_records(_envelope([{**SHARED_ROW, "matched": False}]))
+    assert playbook.records_matching(TASK, rejected) == []
+
+
 def test_distinct_variants_for_one_task_signature_both_survive_from_two_scopes() -> None:
     """Conflict semantics: a shared and a personal procedure for the same task
     class with different steps (and keys) are a real state - the parser must
@@ -310,7 +330,10 @@ def test_scoring_path_scores_the_shared_memory_ids_unchanged(verdict_name: str, 
     ids = _ids_from_shared_envelope()
     assert ids == ["0f7d3c1a-1111-4222-8333-444455556666", "1a2b3c4d-2222-4333-8444-555566667777"]
     score = _Score()
-    verdict = agent_eval.Verdict(verdict_name, "reason", "{}")
+    # a clean verdict carries agent_eval's real detail: tool_calls >= 1 (the
+    # 2026-12-18 tool-evidence gate skips a tool-call-free clean).
+    detail = '{"steps": 3, "tool_calls": 2}' if verdict_name == "clean" else "{}"
+    verdict = agent_eval.Verdict(verdict_name, "reason", detail)
     asyncio.run(playbook_score.score_injected(ids, [verdict], score=score, request_id="rid-1", thread_id="thread-1"))
     assert [call[0] for call in score.calls] == [
         "0f7d3c1a-1111-4222-8333-444455556666",
@@ -332,7 +355,10 @@ def test_scoring_path_with_shared_only_scope_scores_one_id() -> None:
     score = _Score()
     asyncio.run(
         playbook_score.score_injected(
-            ids, [agent_eval.Verdict("clean", "reason", "{}")], score=score, request_id="rid-2"
+            ids,
+            [agent_eval.Verdict("clean", "reason", '{"steps": 3, "tool_calls": 2}')],
+            score=score,
+            request_id="rid-2",
         )
     )
     assert score.calls == [

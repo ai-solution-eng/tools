@@ -1028,17 +1028,134 @@ def _log_request(
     status: str,
     latency_ms: int,
     request_id: str,
+    *,
+    pre_upstream_ms: float | None = None,
+    upstream_first_data_ms: float | None = None,
+    stream_ms: float | None = None,
+    settle_ms: float | None = None,
+    pin_ms: float | None = None,
+    total_ms: float | None = None,
+    endpoint_id: str | None = None,
 ) -> None:
-    """One structured line per request. Never logs the bearer key."""
+    """One structured line per request. Never logs the bearer key.
+
+    Plain-stream timing split (2026-12-20): the streaming finish() passes the
+    optional keyword fields below; each is appended to the SAME line, and ONLY
+    when provided, so every existing (non-stream / error-path) call site keeps
+    producing a byte-identical line. All values are milliseconds:
+      pre_upstream_ms          handler start -> first upstream send
+      upstream_first_data_ms   first upstream send -> first SSE data byte
+      stream_ms                first SSE data byte -> before settle
+      settle_ms                settle() wall time
+      pin_ms                   post-stream pin refresh wall time (0 = none)
+      total_ms                 handler start -> after settle + pin refresh
+      endpoint_id              serving endpoint id (the streaming path's
+                               endpoint= slot stays '-'; this names it)
+    """
+    extra_fmt = ""
+    extra_args: list[Any] = []
+    for name, value in (
+        ("pre_upstream_ms", pre_upstream_ms),
+        ("upstream_first_data_ms", upstream_first_data_ms),
+        ("stream_ms", stream_ms),
+        ("settle_ms", settle_ms),
+        ("pin_ms", pin_ms),
+        ("total_ms", total_ms),
+    ):
+        if value is not None:
+            extra_fmt += f" {name}=%d"
+            extra_args.append(round(value))
+    if endpoint_id:
+        extra_fmt += " endpoint_id=%s"
+        extra_args.append(endpoint_id)
     log.info(
-        "proxy request_id=%s key_prefix=%s model=%s endpoint=%s status=%s latency_ms=%d",
+        "proxy request_id=%s key_prefix=%s model=%s endpoint=%s status=%s latency_ms=%d" + extra_fmt,
         request_id,
         key_prefix,
         model,
         ep.id if ep is not None else "-",
         status,
         latency_ms,
+        *extra_args,
     )
+
+
+def _observe_relay_turn(
+    model: str,
+    request_id: str,
+    key_prefix: str,
+    started: float,
+    turn_started: float,
+    telemetry: dict[str, Any],
+    iterations: int,
+    outcome: str,
+) -> None:
+    """Metrics + ONE structured INFO access line for a relay turn (2026-12-17).
+
+    Reads the telemetry_out dict filled by toolrelay.relay_stream:
+    first_call_monotonic, first_token_monotonic, prompt_tokens, cached_tokens,
+    prefix_sha256, prefix_frozen, prefix_outcome, offered_tools_sha256,
+    offered_tool_count. Monotonic clocks are compared with each other; started
+    is the request's monotonic start (the same clock the settle latency uses).
+    This is the read that separates gateway pre-work (pre_upstream_ms),
+    user-visible first-token latency (ttft_ms), turn wall time, and upstream
+    prefix-cache reuse (cache_reuse_pct) - none of which the relay path
+    exposed before. NEVER logs prompt text and never raises: telemetry must
+    never break a turn. The prefix is named only by its sha256.
+    """
+    now = time.monotonic()
+    try:
+        first_call = telemetry.get("first_call_monotonic")
+        first_token = telemetry.get("first_token_monotonic")
+        if isinstance(first_call, (int, float)):
+            _metrics.observe_relay_pre_upstream(model, float(first_call) - started)
+        if isinstance(first_token, (int, float)):
+            _metrics.observe_relay_ttft(model, float(first_token) - started)
+        _metrics.observe_relay_turn(model, now - turn_started)
+        usage_raw = telemetry.get("usage_seen")
+        usage_calls = int(usage_raw) if isinstance(usage_raw, (int, float)) else 0
+        prompt_raw = telemetry.get("prompt_tokens")
+        cached_raw = telemetry.get("cached_tokens")
+        prompt = int(prompt_raw) if usage_calls and isinstance(prompt_raw, (int, float)) else 0
+        cached = int(cached_raw) if usage_calls and isinstance(cached_raw, (int, float)) else 0
+        # No upstream usage reported => the cache-reuse ratio is UNKNOWN, not
+        # zero: skip the observation (a 0 would read as a cache miss) and log
+        # "-" with usage_calls=0 so the gap is explicit, never a false miss.
+        if prompt > 0:
+            _metrics.observe_relay_cache(model, prompt, cached)
+
+        def _ms(key: str) -> int:
+            value = telemetry.get(key)
+            return int((float(value) - started) * 1000) if isinstance(value, (int, float)) else -1
+
+        reuse_pct = round(100.0 * min(cached, prompt) / prompt) if prompt > 0 else -1
+        prefix_sha = str(telemetry.get("prefix_sha256") or "-")
+        offered_sha = str(telemetry.get("offered_tools_sha256") or "-")
+        log.info(
+            "relay turn request_id=%s key_prefix=%s model=%s status=%s iterations=%d"
+            " usage_calls=%d pre_upstream_ms=%d ttft_ms=%d turn_ms=%d"
+            " prompt_tokens=%s cached_tokens=%s cache_reuse_pct=%d prefix_sha=%s"
+            " prefix_frozen=%s prefix_outcome=%s offered_tools=%s offered_sha=%s",
+            request_id,
+            key_prefix,
+            model,
+            outcome,
+            int(iterations or 0),
+            usage_calls,
+            _ms("first_call_monotonic"),
+            _ms("first_token_monotonic"),
+            int((now - turn_started) * 1000),
+            prompt if usage_calls else "-",
+            cached if usage_calls else "-",
+            reuse_pct,
+            prefix_sha[:16],
+            telemetry.get("prefix_frozen", "-"),
+            telemetry.get("prefix_outcome", "-"),
+            telemetry.get("offered_tool_count", "-"),
+            offered_sha[:16],
+        )
+    except Exception:
+        log.debug("relay telemetry failed (request_id=%s)", request_id, exc_info=True)
 
 
 def _is_2xx(status_code: int) -> bool:
@@ -2360,6 +2477,20 @@ async def _group_pin_drop_if_dead(key: KeyRecord, affinity_session: str | None, 
         log.warning("model_groups: grp pin drop failed", exc_info=True)
 
 
+def _multi_endpoint(pool: Pool) -> bool:
+    """Does this pool hold more than ONE endpoint?
+
+    Endpoint-affinity pins are a pure no-op for a single-endpoint pool: pick()
+    returns the only endpoint regardless of the pin, so the pre-upstream SELECT
+    and the post-stream UPSERT/DELETE write a row no future pick can act on.
+    The chat/responses paths skip the endpoint-pin DB calls when this is False
+    (2026-12-20 hygiene: 3 DB round trips per plain stream on the common
+    one-endpoint pool, measured as gateway pre-upstream time at u=64). Group
+    pins are NEVER gated here — they are not endpoint-affinity state.
+    """
+    return len(pool.endpoints) > 1
+
+
 async def _pins_after_serve(
     key: KeyRecord,
     affinity_session: str | None,
@@ -2368,6 +2499,7 @@ async def _pins_after_serve(
     endpoint_id: str,
     model: str,
     fallback_from: str = "",
+    multi_endpoint: bool = True,
 ) -> None:
     """Refresh the conversation ep:/grp: pins after a SUCCESSFUL serve.
 
@@ -2378,10 +2510,15 @@ async def _pins_after_serve(
     and the group pin follows the member that answered. Best-effort: any
     fault is logged and forgotten — a pin store must never surface into a
     stream that already delivered its content.
+
+    `multi_endpoint=False` (single-endpoint pool) skips the endpoint-pin
+    refresh/drop: it is a no-op for selection there (see _multi_endpoint).
+    The group-pin commit is unchanged. Default True preserves every existing
+    caller/test contract.
     """
     try:
         stick = _stick_module()
-        if stick is not None and affinity_session and settings.session_affinity_enabled:
+        if stick is not None and affinity_session and settings.session_affinity_enabled and multi_endpoint:
             if fallback_from:
                 await stick.drop_endpoint_pin(key.id, affinity_session)
             else:
@@ -2513,6 +2650,10 @@ class _StreamLedger:
         pre_events: list[dict[str, Any]] | None = None,
         route: model_routing.RouteDecision | None = None,
         on_complete: Callable[[], Awaitable[None]] | None = None,
+        endpoint_id: str = "",
+        send_started: float | None = None,
+        pre_upstream_ms: float | None = None,
+        first_data_at: float | None = None,
     ) -> None:
         self._key = key
         self._model = model
@@ -2520,6 +2661,16 @@ class _StreamLedger:
         self._request_id = request_id
         self._started = started
         self._off_base = off_base
+        # Plain-path timing split (2026-12-20): the streaming finish() emits
+        # ONE access line carrying gateway pre-work vs upstream TTFT vs stream
+        # vs settle vs pin refresh. Every field is optional so bare ledgers /
+        # failed-before-send paths still finish without inventing a number.
+        self._endpoint_id = endpoint_id
+        self._send_started = send_started
+        self._pre_upstream_ms = pre_upstream_ms
+        # First SSE data byte: stamped by _stream_chat when the TTFT peek sees
+        # it, else by _observe_ttft on the first replayed/fresh byte batch.
+        self._first_data_at = first_data_at
         # Complexity-routing decision (chat path): rides the settled row as
         # the routing_* audit columns (core.model_routing.ledger_stamp).
         self._route = route
@@ -2591,7 +2742,14 @@ class _StreamLedger:
             return 0
 
     async def finish(self) -> None:
-        """Write the ledger row. Safe to call from a finally block."""
+        """Write the ledger row. Safe to call from a finally block.
+
+        Plain-stream timing split (2026-12-20): settle() and the post-stream
+        pin refresh are timed separately and ALL of it lands on ONE INFO
+        access line, written AFTER both. Previously the line was written
+        before settle/pin, so a slow settle/pin was invisible and there was no
+        split between gateway pre-work, upstream TTFT, and stream time.
+        """
         status = self.override_status or ("ok" if self.completed else "error")
         latency = _latency_ms(self._started)
         # Real usage when the stream completed (ok OR a post-call policy
@@ -2602,6 +2760,7 @@ class _StreamLedger:
         else:
             prompt, completion = self._est, 0
         events = [*self.pre_events, *self.extra_events] or None
+        settle_started = time.monotonic()
         await settle(
             self._key.id,
             self._model,
@@ -2624,6 +2783,25 @@ class _StreamLedger:
             guardrail_events=events,
             **model_routing.ledger_stamp(self._route, self._model),
         )
+        settle_ms = (time.monotonic() - settle_started) * 1000.0
+        # A COMPLETED stream is a served turn: refresh the conversation's
+        # pins (the streaming half of the non-streaming commit block). A
+        # disconnect or an upstream error leaves them as they were.
+        pin_started = time.monotonic()
+        if self.completed and self._on_complete is not None:
+            try:
+                await self._on_complete()
+            except Exception:
+                log.warning("affinity: post-stream pin refresh failed", exc_info=True)
+        pin_ms = (time.monotonic() - pin_started) * 1000.0
+        total_ms = (time.monotonic() - self._started) * 1000.0
+        first_data = self._first_data_at
+        stream_ms = (settle_started - first_data) * 1000.0 if first_data is not None else None
+        upstream_first_data_ms = (
+            (first_data - self._send_started) * 1000.0
+            if first_data is not None and self._send_started is not None
+            else None
+        )
         _log_request(
             self._key.key_prefix,
             self._model,
@@ -2631,15 +2809,14 @@ class _StreamLedger:
             status,
             latency,
             self._request_id,
+            pre_upstream_ms=self._pre_upstream_ms,
+            upstream_first_data_ms=upstream_first_data_ms,
+            stream_ms=stream_ms,
+            settle_ms=settle_ms,
+            pin_ms=pin_ms,
+            total_ms=total_ms,
+            endpoint_id=self._endpoint_id or None,
         )
-        # A COMPLETED stream is a served turn: refresh the conversation's
-        # pins (the streaming half of the non-streaming commit block). A
-        # disconnect or an upstream error leaves them as they were.
-        if self.completed and self._on_complete is not None:
-            try:
-                await self._on_complete()
-            except Exception:
-                log.warning("affinity: post-stream pin refresh failed", exc_info=True)
 
 
 # Cross-request identical-call loop guard (per key). The relay's IN-LOOP
@@ -3029,6 +3206,7 @@ def _relay_headers(
     served_model: str = "",
     endpoint_id: str = "",
     fallback_from: str = "",
+    upstream_ttft_ms: float | None = None,
 ) -> dict[str, str]:
     """Caller headers worth relaying on the response (request id + budget
     warning + rate-limit counters). Upstream headers are NOT forwarded
@@ -3056,7 +3234,17 @@ def _relay_headers(
     Fallback visibility (X-PCAI-Fallback, review §4a): `fallback_from` names
     the model that FAILED and was failed over FROM (the primary when a chain
     hop answered, or the admission-time failed-over-from). Empty = the
-    primary answered (no header)."""
+    primary answered (no header).
+
+    Upstream TTFT visibility (X-PCAI-Upstream-TTFT-Ms, 2026-12-20):
+    `upstream_ttft_ms` is the plain streaming path's first-upstream-send ->
+    first-SSE-data-byte time (the upstream's own share of
+    gateway_ttft_seconds, excluding gateway pre-work; the pre-work half is
+    gateway_plain_pre_upstream_seconds). Emitted as an integer ms so a client
+    can compare its own TTFT against the server-side split. None adds NO
+    header: non-stream responses and pre-first-byte error branches have no
+    streamed first byte to time, and the TTFT gate being disabled (budget <=
+    0) means there was no peek to time."""
     out = {k: v for k, v in headers.items() if k.startswith(("X-Request-ID", "X-Budget-Warning", "X-RateLimit-"))}
     out.setdefault("X-Request-ID", request_id)
     eff = eff_fraction
@@ -3070,6 +3258,8 @@ def _relay_headers(
         out["X-PCAI-Endpoint"] = endpoint_id
     if fallback_from:
         out["X-PCAI-Fallback"] = fallback_from
+    if upstream_ttft_ms is not None:
+        out["X-PCAI-Upstream-TTFT-Ms"] = str(round(max(0.0, upstream_ttft_ms)))
     return out
 
 
@@ -3177,9 +3367,20 @@ async def _relay_sse(
         if ttft_done:
             return
         ttft_done = True
+        _now = time.monotonic()
+        # Plain-stream timing split (2026-12-20): stamp the first-data clock
+        # the access line reads (send_started -> first data, first data ->
+        # before settle). _stream_chat already stamps it at the TTFT peek's
+        # return when that gate ran; this is the fallback for the gate-off
+        # (budget <= 0) path and bare test ledgers.
+        try:
+            if getattr(ledger, "_first_data_at", None) is None:
+                ledger._first_data_at = _now
+        except Exception:
+            pass
         _started = getattr(ledger, "_started", None)
         if _started is not None:
-            _metrics.observe_ttft(getattr(ledger, "_model", ""), time.monotonic() - _started)
+            _metrics.observe_ttft(getattr(ledger, "_model", ""), _now - _started)
 
     # --- OTLP: one generation span per streamed model call -------------------
     # Opened here and closed in the finally below, so it covers the WHOLE
@@ -3867,6 +4068,7 @@ async def _stream_chat(
     fallback_chain: list[str] | None = None,
     affinity_session: str | None = None,
     group_name: str | None = None,
+    send_started: float | None = None,
 ) -> Response:
     """Open an upstream SSE stream and wrap it for pass-through relay.
 
@@ -3912,6 +4114,17 @@ async def _stream_chat(
     pin after the TTL just because its turns streamed. The refresh runs in
     the ledger's finish (shielded, after settle), only when the stream
     actually completed; a disconnect leaves the pins untouched.
+
+    Plain-path timing split (2026-12-20): `send_started` is the monotonic
+    clock of the request's FIRST upstream send. None (the normal entry from
+    chat_completions) stamps it just before this invocation's first send and
+    observes gateway_plain_pre_upstream_seconds ONCE; the recursive
+    pre-first-byte error failover passes the original value so the histogram
+    stays one sample per plain stream and the access line's pre_upstream_ms
+    stays the gateway's own pre-work. `upstream_ttft_ms` (first send -> first
+    SSE data byte) is computed when the TTFT peek returns and rides the stream
+    headers as X-PCAI-Upstream-TTFT-Ms. The ledger carries both clocks plus
+    the serving endpoint id into the ONE rich access line.
     """
     off_base = offpeak.key_fraction(key)  # profile fraction ?? env default
     # Ask the upstream for REAL usage so the ledger settles facts, not
@@ -3927,6 +4140,11 @@ async def _stream_chat(
     # iterator to continue reading them (httpx2 streams are one-shot).
     peeked = b""
     peek_chunks: AsyncIterator[bytes] | None = None
+    # Plain-path timing split (2026-12-20): send_started = first upstream send
+    # (stays put across failover hops); first_data_at / upstream_ttft_ms = the
+    # serving attempt's first SSE data byte. See the docstring.
+    first_data_at: float | None = None
+    upstream_ttft_ms: float | None = None
     while True:
         send_body = body if body.get("stream_options") else {**body, "stream_options": {"include_usage": True}}
         # Per-model max_tokens ceiling: clamp the body we actually SEND. It is
@@ -3944,6 +4162,13 @@ async def _stream_chat(
         if send_body.get("model") != cur_model:
             send_body = {**send_body, "model": cur_model}
         req = model_router.client.build_request("POST", cur_url, json=send_body, headers=cur_headers)
+        if send_started is None:
+            # FIRST upstream send of this request (the inner while-loop failover
+            # hops and the recursive error-hop below keep the original clock):
+            # observe the plain-path pre-work histogram ONCE, labelled by the
+            # model being served by the first attempt.
+            send_started = time.monotonic()
+            _metrics.observe_plain_pre_upstream(cur_model, send_started - started)
         try:
             resp = await model_router.client.send(req, stream=True)
         except httpx2.HTTPError:
@@ -4019,6 +4244,14 @@ async def _stream_chat(
                     # expiry: the upstream delivered nothing and no client
                     # byte was sent.
                     peeked, peek_chunks = b"", None
+                if peek_chunks is not None and send_started is not None:
+                    # First SSE DATA line has ARRIVED: the upstream-side TTFT
+                    # split (first upstream send -> first data byte) is now a
+                    # fact. It rides the stream header and the access line;
+                    # gateway pre-work is pre_upstream_ms, so the two sum to
+                    # gateway_ttft_seconds (modulo the header-send delay).
+                    first_data_at = time.monotonic()
+                    upstream_ttft_ms = (first_data_at - send_started) * 1000.0
                 if peek_chunks is None:
                     await resp.aclose()
                     latency = _latency_ms(started)
@@ -4092,6 +4325,10 @@ async def _stream_chat(
                     # turns that moved models. Threaded through unchanged.
                     affinity_session=affinity_session,
                     group_name=group_name,
+                    # Same reason for the timing split: the first upstream
+                    # send already happened in THIS invocation, so the retry
+                    # must not re-observe pre_upstream or reset its clock.
+                    send_started=send_started,
                 )
         if release_slot is not None:
             release_slot()
@@ -4126,8 +4363,14 @@ async def _stream_chat(
             endpoint_id=cur_ep.id,
             model=cur_model,
             fallback_from=fallback_from,
+            # Single-endpoint pool: the ep: pin read/refresh is a no-op for
+            # selection, so skip the DB round trips (group pin is unchanged).
+            multi_endpoint=_multi_endpoint(cur_pool),
         )
 
+    # send_started is always set here (a 2xx response was sent to get past the
+    # loop); pre_upstream_ms is the gateway's own pre-work before that send.
+    pre_upstream_ms = (send_started - started) * 1000.0 if send_started is not None else None
     ledger = _StreamLedger(
         key,
         cur_model,
@@ -4138,6 +4381,10 @@ async def _stream_chat(
         pre_events=pre_events,
         route=route,
         on_complete=_refresh_pins if (affinity_session or group_name is not None) else None,
+        endpoint_id=cur_ep.id,
+        send_started=send_started,
+        pre_upstream_ms=pre_upstream_ms,
+        first_data_at=first_data_at,
     )
     stream_headers = _relay_headers(
         cur_headers,
@@ -4147,6 +4394,9 @@ async def _stream_chat(
         served_model=cur_model,
         endpoint_id=cur_ep.id,
         fallback_from=fallback_from,
+        # Upstream-side TTFT split (first send -> first SSE data byte). None
+        # when the TTFT gate is disabled or the attempt came back non-2xx.
+        upstream_ttft_ms=upstream_ttft_ms,
     )
     stream_headers["Cache-Control"] = "no-cache"
     if post_guards:
@@ -5249,8 +5499,20 @@ async def chat_completions(
         and _eligible_members(groups[model], key)
     ):
         _resolve_allowed = [*key.allowed_models, model]
+    # Pinned plain requests skip the profile-ordering read (2026-12-20 hygiene):
+    # resolve_cascade's order is consumed only when the request resolves through
+    # the ordering (alias / agent-named requests) or when relay mid-loop budget
+    # failover walks it. A plain request naming a registered+allowed model is
+    # the one path that never reads it; everything else keeps need_order=True.
+    _need_order = relay_requested or classify_request(requested_model, registered, key.allowed_models) == "alias"
     resolution = await resolve_cascade(
-        key.id, model, registered, _resolve_allowed, est_tokens, thread_key=_cascade_thread
+        key.id,
+        model,
+        registered,
+        _resolve_allowed,
+        est_tokens,
+        thread_key=_cascade_thread,
+        need_order=_need_order,
     )
     if not resolution.ok:
         detail: dict[str, Any] = {"error": resolution.reason}
@@ -5848,7 +6110,9 @@ async def chat_completions(
         # may exist for a group request while ep pins stay off.
         ep_session: str | None = affinity_session if settings.session_affinity_enabled and not relay_requested else None
         preferred_ep: str | None = None
-        if ep_session:
+        # Single-endpoint pool: the pin cannot change pool.pick()'s answer, so
+        # skip the pre-upstream SELECT (and the drop below) entirely.
+        if ep_session and _multi_endpoint(pool):
             from ..core import stickiness as _stick
 
             preferred_ep = await _stick.get_endpoint_pin(key.id, ep_session, settings.session_affinity_ttl_s)
@@ -5856,7 +6120,7 @@ async def chat_completions(
         if ep is None:
             # No healthy endpoint at all: the pinned one (if any) is dead
             # with the rest — drop the pin so the next turn re-picks fresh.
-            if ep_session:
+            if ep_session and _multi_endpoint(pool):
                 from ..core import stickiness as _stick
 
                 await _stick.drop_endpoint_pin(key.id, ep_session)
@@ -6254,6 +6518,12 @@ async def chat_completions(
             async def relay_gen():
                 iteration_depth = 0  # observed in finally — see below
                 relay_iterations: list[int] = []  # C-8 out-param (see below)
+                # Relay telemetry (2026-12-17): filled by relay_stream, emitted
+                # in the finally below as TTFT / pre-upstream / turn / cache-
+                # reuse metrics plus ONE INFO access line per turn.
+                relay_telemetry: dict[str, Any] = {}
+                relay_turn_started = time.monotonic()
+                relay_turn_outcome = "ok"
                 # Playbook EVIDENCE-loop out-params (2026-12-12), beside the other
                 # out-params above: the memory ids of the playbooks RENDERED into
                 # this request's block (never the parsed candidates — the char cap
@@ -6363,6 +6633,7 @@ async def chat_completions(
                         playbook_ids_out=injected_playbooks,
                         thread_id_out=relay_thread,
                         handback_out=handback_seen,
+                        telemetry_out=relay_telemetry,
                     ):
                         # C-8 (audit 2026-10-29): the depth now comes from the
                         # relay's own counter (iterations_out, above), so this
@@ -6444,6 +6715,9 @@ async def chat_completions(
                                 client_factory=lambda: _playbook_score_client(key.id if key else None),
                                 request_id=request_id,
                                 thread_id=relay_thread[0] if relay_thread else "",
+                                # scopes the playbook_evidence_updates queue that
+                                # feeds the NEXT turn's tail note (2026-12-18)
+                                key_id=key.id if key else None,
                             )
                         except Exception:
                             log.warning(
@@ -6461,6 +6735,9 @@ async def chat_completions(
                             "playbook scoring skipped (request_id=%s): no verdicts / no traced steps",
                             request_id,
                         )
+                except BaseException:
+                    relay_turn_outcome = "error"
+                    raise
                 finally:
                     # Every exit path (done, guard, disconnect) observes the
                     # depth reached; histogram in [0..max_iterations]. The
@@ -6469,6 +6746,19 @@ async def chat_completions(
                     if relay_iterations:
                         iteration_depth = relay_iterations[0]
                     _metrics.observe_relay_iterations(model, iteration_depth)
+                    # Telemetry runs on every exit path too: a client disconnect
+                    # still measured a TTFT and a turn duration, and a turn that
+                    # never got a first token is itself the signal (ttft_ms=-1).
+                    _observe_relay_turn(
+                        model,
+                        request_id,
+                        key.key_prefix,
+                        started,
+                        relay_turn_started,
+                        relay_telemetry,
+                        iteration_depth,
+                        "handback" if handback_seen else relay_turn_outcome,
+                    )
                     if compress_stats:
                         # Honest accounting: only entries that actually
                         # REWROTE the text count as savings. A store failure
@@ -6636,7 +6926,8 @@ async def chat_completions(
         # Transport failure / chain exhausted: the pinned endpoint just
         # proved dead — drop the pin so the next turn re-picks fresh, then
         # re-raise untouched (the slot-leak release below still runs).
-        if ep_session:
+        # Single-endpoint pool: there is no pin to drop (it was never read).
+        if ep_session and _multi_endpoint(pool):
             from ..core import stickiness as _stick
 
             await _stick.drop_endpoint_pin(key.id, ep_session)
@@ -6661,7 +6952,7 @@ async def chat_completions(
             # The admission walk may have failed over to a SIBLING member:
             # pin what actually served, not the provisional pick.
             await _group_pin_commit(key, affinity_session, group_name, model)
-    if ep_session:
+    if ep_session and _multi_endpoint(pool):
         from ..core import stickiness as _stick
 
         if (
@@ -7479,11 +7770,22 @@ def _clamp_responses_output(body: dict[str, Any], model: str, est_prompt: int) -
     return {**body, "max_output_tokens": cap}
 
 
-async def _responses_pin_after_serve(key: KeyRecord, ep_session: str | None, endpoint_id: str, ok: bool) -> None:
+async def _responses_pin_after_serve(
+    key: KeyRecord,
+    ep_session: str | None,
+    endpoint_id: str,
+    ok: bool,
+    *,
+    multi_endpoint: bool = True,
+) -> None:
     """Endpoint affinity after one Responses attempt: refresh on a 2xx, drop on
     a failure. Fail-open - a pin is routing STATE, never policy, so a store
-    fault must cost the pin and nothing else (the chat path's contract)."""
-    if not ep_session:
+    fault must cost the pin and nothing else (the chat path's contract).
+
+    `multi_endpoint=False` (single-endpoint pool) skips the DB write: the pin
+    is a no-op for selection there (see _multi_endpoint). Default True keeps
+    every existing caller/test contract."""
+    if not ep_session or not multi_endpoint:
         return
     from ..core import stickiness as _stick
 
@@ -7838,7 +8140,7 @@ async def _responses_relay_turn(
     if masked_by:
         out_headers["X-PCAI-Guardrail-Modified"] = ",".join(masked_by)
     await pool.report(ep, True)
-    await _responses_pin_after_serve(key, ep_session, ep.id, True)
+    await _responses_pin_after_serve(key, ep_session, ep.id, True, multi_endpoint=_multi_endpoint(pool))
     _p, _c, _ch, _est = _settle_usage()
     await settle(
         key.id,
@@ -7940,7 +8242,7 @@ async def _forward_responses_json(
             await pool.report(cur_ep, False, error="HTTPError")
             # A transport failure proves the pin cannot serve: drop it so the
             # next turn re-picks instead of retrying a dead endpoint first.
-            await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
+            await _responses_pin_after_serve(key, ep_session, cur_ep.id, False, multi_endpoint=_multi_endpoint(pool))
             await settle(
                 key.id,
                 model,
@@ -7966,7 +8268,9 @@ async def _forward_responses_json(
                 _responses_self_heal_served_id(cur_ep, headers)
             elif _is_breaker_failure(resp.status_code, resp.content, model):
                 await pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
-                await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
+                await _responses_pin_after_serve(
+                    key, ep_session, cur_ep.id, False, multi_endpoint=_multi_endpoint(pool)
+                )
             await settle(
                 key.id,
                 model,
@@ -8049,7 +8353,7 @@ async def _forward_responses_json(
             # estimate, exactly like the chat path's token_estimate rows.
             prompt_tokens, completion_tokens, cached_tokens = est_prompt, 0, 0
         await pool.report(cur_ep, True)
-        await _responses_pin_after_serve(key, ep_session, cur_ep.id, True)
+        await _responses_pin_after_serve(key, ep_session, cur_ep.id, True, multi_endpoint=_multi_endpoint(pool))
         # Exact-match response cache: the FINAL bytes this caller receives,
         # under the model that served. Best-effort - a store fault never
         # affects the caller (core.response_cache swallows it).
@@ -8129,7 +8433,7 @@ async def _forward_responses_stream(
             await pool.report(cur_ep, False, error="HTTPError")
             # A transport failure proves the pin cannot serve: drop it so the
             # next turn re-picks instead of retrying a dead endpoint first.
-            await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
+            await _responses_pin_after_serve(key, ep_session, cur_ep.id, False, multi_endpoint=_multi_endpoint(pool))
             await settle(
                 key.id,
                 model,
@@ -8156,7 +8460,9 @@ async def _forward_responses_stream(
                 _responses_self_heal_served_id(cur_ep, headers)
             elif _is_breaker_failure(resp.status_code, raw, model):
                 await pool.report(cur_ep, False, error=f"upstream status {resp.status_code}")
-                await _responses_pin_after_serve(key, ep_session, cur_ep.id, False)
+                await _responses_pin_after_serve(
+                    key, ep_session, cur_ep.id, False, multi_endpoint=_multi_endpoint(pool)
+                )
             await settle(
                 key.id,
                 model,
@@ -8215,7 +8521,9 @@ async def _forward_responses_stream(
                 await pool.report(served_ep, breaker_ok)
             # Affinity follows the outcome: a completed stream refreshes the
             # pin, a failed one drops it (routing state, never policy).
-            await _responses_pin_after_serve(key, ep_session, served_ep.id, status == "ok")
+            await _responses_pin_after_serve(
+                key, ep_session, served_ep.id, status == "ok", multi_endpoint=_multi_endpoint(pool)
+            )
             # A streamed answer is stored too: the terminal event carries the
             # whole response object, so store:true is honoured on both paths.
             if body.get("store") and isinstance(parser.response, dict) and parser.response.get("id"):
@@ -8958,7 +9266,9 @@ async def responses_passthrough(
     # to the normal pick.
     ep_session: str | None = affinity_session if settings.session_affinity_enabled else None
     preferred_ep: str | None = None
-    if ep_session:
+    # Single-endpoint pool: the pin cannot change pool.pick()'s answer, so
+    # skip the pre-upstream SELECT (and the drop below) entirely.
+    if ep_session and _multi_endpoint(pool):
         from ..core import stickiness as _stick_pin
 
         preferred_ep = await _stick_pin.get_endpoint_pin(key.id, ep_session, settings.session_affinity_ttl_s)
@@ -8971,8 +9281,9 @@ async def responses_passthrough(
         # The pin goes too (the chat path drops it at the same seam): a whole
         # pool with no healthy endpoint is the one failure a pin cannot
         # recover from, so the next turn must re-pick fresh instead of
-        # preferring a dead endpoint again.
-        if ep_session:
+        # preferring a dead endpoint again. Single-endpoint pool: no pin was
+        # read and none can steer pick(), so there is nothing to drop.
+        if ep_session and _multi_endpoint(pool):
             from ..core import stickiness as _stick_dead
 
             await _stick_dead.drop_endpoint_pin(key.id, ep_session)

@@ -33,7 +33,7 @@ What this package adds on top of upstream SeaweedFS is the PCAI contract: a scaf
 |---|---|---|
 | Ingress | Istio `ezaf-gateway` + oauth2-proxy | Renders **two** VirtualServices by default (filer UI, S3 API; a third for MCP is opt-in) and a `CUSTOM` AuthorizationPolicy that covers the **UI host only**. The UI route terminates at the filer gate, not the filer |
 | Catalog | PCAI catalog + `hpe-ezua` vendor labels | Applied **natively** in `helm/templates/_helpers.tpl`, so the chart needs no Kyverno ClusterPolicy and no post-install patching |
-| Storage | VAST `gl4f-filesystem` (ReadWriteOnce) | Owns five PVCs: master 5Gi, filer 10Gi, and one 100Gi claim per volume server |
+| Storage | VAST `gl4f-filesystem` (ReadWriteOnce) | Owns five PVCs: master 5Gi, filer 10Gi, and one 1Ti claim per volume server (expanded in place from 100Gi on 2026-12-18) |
 | Identity | Keycloak `UA` realm | A **client** of it for the filer UI: the oauth2-proxy policy, and — in `filerGate.auth.mode: oidc` — the gate's own authorization-code flow and admin-group check. The S3 host uses static SigV4 keys from the `s3-config` Secret, or STS temporary credentials once `s3.iam` is on |
 | Object store consumers | Apps, Spark, backup jobs, PCAI Data Sources | Provides the S3 endpoint; optionally registered as a PCAI *Object Store Data* source so in-cluster apps get JWT + OPA auth through the platform proxy |
 
@@ -58,7 +58,7 @@ What this package adds on top of upstream SeaweedFS is the PCAI contract: a scaf
 | Workload | Kind | Replicas | Ports | PVC | Holds |
 |---|---|---|---|---|---|
 | `seaweedfs-master` | StatefulSet | 1 | 9333 / 19333 | `data-seaweedfs-master-0` (5Gi) | Volume registry and raft metadata |
-| `seaweedfs-volume` | StatefulSet | **3** | 8080 / 18080 | `data-seaweedfs-volume-{0,1,2}` (100Gi each) | **The bytes** |
+| `seaweedfs-volume` | StatefulSet | **3** | 8080 / 18080 | `data-seaweedfs-volume-{0,1,2}` (1Ti each) | **The bytes** |
 | `seaweedfs-filer` | StatefulSet | 1 | 8888 / 18888 | `data-seaweedfs-filer-0` (10Gi) | Namespace + LevelDB metadata |
 | `seaweedfs-s3` | Deployment | 1 (chart default 2) | 8333 / 9327 | none | Nothing — stateless translator |
 | `seaweedfs-filer-gate` | Deployment | 1 | 8080 | none | Nothing — the authenticated proxy in front of the filer UI |
@@ -83,8 +83,8 @@ Each line carries the decision, because the decision is the feature. The full re
 
 - **Three volume servers, `001` placement, two copies per volume** — the digits are `x` = other data centers, `y` = other racks, `z` = other servers in the same rack, so `001` is "one extra copy on a different server in this rack" and it is the strongest placement a single-rack cluster can satisfy. *Why:* `010` needs a second rack and `100` a second data center; both fail to place on a one-rack PCAI cluster and then **writes fail**. See [OPERATIONS.md § Replication](documentation/OPERATIONS.md#2-replication).
 - **Existing data is not retro-replicated.** `defaultReplication` is applied when a volume is created; volumes written before the change keep their old placement until you run `volume.configure.replication` + `volume.fix.replication`. *Why:* the runbook is in [OPERATIONS.md](documentation/OPERATIONS.md#2-replication) precisely because "I set 001" and "my data has two copies" are different statements.
-- **Volume sizing is a storage decision, not a performance one** — a new volume is allocated each time one reaches `volumeSizeLimitMB` (1000 MB), `maxVolumes: 0` means unlimited, and `minFreeSpacePercent: 1` stops writes before the PVC fills. *Why:* 1 GiB volumes keep `volume.fix.replication` cheap; the cost is more volumes in the master's index.
-- **RWO PVC per replica, immutable claim templates** — every volume server gets its own claim from `gl4f-filesystem`. *Why:* RWO is what the platform storage class offers; the consequence (a rescheduled pod waits for the old node to detach) is documented rather than worked around.
+- **Volume sizing is a storage decision, not a performance one** — a new volume is allocated each time one reaches `volumeSizeLimitMB` (1000 MB), `maxVolumes: 0` auto-sizes the slot count from the disk (free space above the reserve ÷ volume size, recomputed on each heartbeat in 4.55 — not a fixed cap; this is why a PVC expansion raises the master's `Max` without a restart), and `minFreeSpacePercent: 1` stops writes before the PVC fills. *Why:* 1 GiB volumes keep `volume.fix.replication` cheap; the cost is more volumes in the master's index.
+- **RWO PVC per replica; claims grow online, the template does not** — every volume server gets its own claim from `gl4f-filesystem`. Claim sizes expand in place (`kubectl patch pvc`; VAST raises the NFS quota online, no pod restart, no data moved), while `volumeClaimTemplates` are immutable — changing a `*.persistence.size` value in a Helm upgrade needs the affected StatefulSet orphan-deleted first ([OPERATIONS.md § 3](documentation/OPERATIONS.md#3-capacity-and-scaling)). *Why:* RWO is what the platform storage class offers; the consequence (a rescheduled pod waits for the old node to detach) is documented rather than worked around.
 
 ### The S3 gateway
 
@@ -136,7 +136,7 @@ Two of these are packaged as paste-ready files for a customer trial: [helm/value
 
 The lab row is the minimum that works. The replicated row is what runs on SE G2 today and is the recommended floor for anything whose data matters. The HA row requires an external metadata store and a second/third master, which this chart does not wire up — see [ROADMAP.md](documentation/ROADMAP.md).
 
-**Raising the replication level on a live release is two edits and one runbook:** `volume.replicas: 3` + `master.defaultReplication: 001`, then `volume.fix.replication` for the data that already exists. Do **not** change `volume.persistence.size` in the same update — `volumeClaimTemplates` are immutable and the release fails outright.
+**Raising the replication level on a live release is two edits and one runbook:** `volume.replicas: 3` + `master.defaultReplication: 001`, then `volume.fix.replication` for the data that already exists. Do **not** change `volume.persistence.size` without the orphan-delete — `volumeClaimTemplates` are immutable and a plain `helm upgrade` fails outright. To grow storage and add replicas together: expand the existing claims in place first (`kubectl patch pvc`; [OPERATIONS.md § 3](documentation/OPERATIONS.md#3-capacity-and-scaling)), then orphan-delete the StatefulSet and apply the new replicas + size in one update — a replica created before the size change is allocated at the old template size.
 
 ## Deploy on PCAI (one screen)
 
@@ -220,7 +220,9 @@ Observed on the SE G2 deployment (`namespace seaweedfs`, chart 0.1.6 at the time
 | Replication | master running `-defaultReplication=001`; per-volume placement is checked with `volume.list` ([OPERATIONS.md](documentation/OPERATIONS.md#2-replication)) |
 | Chart render | `helm lint` 0 failed; `helm template` with the site values → 15 objects **on the day** (18 today, after the gate and MCP were added) |
 
-**The tree is chart `0.2.2` and `seaweedfs-0.2.2.tar.gz` is built from it** — `automation.sh` keeps the artifact, the image tags and `Chart.yaml` in lockstep. Chart `0.2.0` is the version live on SE G2; `0.2.2` is cut but not deployed. The 0.1.7 artifact predates the gate and MCP and contains **none** of the 0.2.0 work: no `filer-gate`, no `mcp`, no `s3.identities`/`s3.iam`, no S3 metrics port, no `ezua.virtualService.timeout` ([CHANGELOG.md](documentation/CHANGELOG.md)). The superseded **0.1.5/0.1.6 artifacts pin image 4.23, predate every feature added since (PDBs, HPA, securityContext, metrics ports, network policy, backup), and contain `local/values.g2.yaml` including the S3 key** — do not import them, and if one has left the machine rotate that key ([OPERATIONS.md § 5](documentation/OPERATIONS.md#5-key-rotation)).
+Since that record the volume claims were expanded in place from 100Gi to 1Ti each (2026-12-18; no pod restarts, no data moved) — `kubectl get pvc -n seaweedfs` now shows 5Gi, 10Gi and 3×1Ti. See [VERIFICATION.md § 11](documentation/VERIFICATION.md#11-verify-after-a-change).
+
+**The tree is chart `0.4.0` and `seaweedfs-0.4.0.tar.gz` is built from it** — `automation.sh` keeps the artifact, the image tags and `Chart.yaml` in lockstep. Chart `0.3.1` is the version live on SE G2 (deployed 2026-12-01); `0.4.0` is cut but not deployed as of 2026-12-18. The 0.1.7 artifact predates the gate and MCP and contains **none** of the 0.2.0 work: no `filer-gate`, no `mcp`, no `s3.identities`/`s3.iam`, no S3 metrics port, no `ezua.virtualService.timeout` ([CHANGELOG.md](documentation/CHANGELOG.md)). The superseded **0.1.5/0.1.6 artifacts pin image 4.23, predate every feature added since (PDBs, HPA, securityContext, metrics ports, network policy, backup), and contain `local/values.g2.yaml` including the S3 key** — do not import them, and if one has left the machine rotate that key ([OPERATIONS.md § 5](documentation/OPERATIONS.md#5-key-rotation)).
 
 ## Known failures worth remembering
 
@@ -237,7 +239,7 @@ Every field-tested failure mode, with causes and fixes, is in [DEPLOYMENT.md § 
 ## Day-2
 
 - **Health** — pods Ready, `filer-client` 8888 + 18888, `volume.list` shows every volume with the expected `ReplicaPlacement`. The metrics listeners are published on the component Services (`metrics.enabled`); scraping is opt-in via `metrics.serviceMonitor.enabled` or your own Prometheus.
-- **Scale** — raise `volume.replicas` to add capacity and replication targets (one new PVC per replica); raise `s3.replicas` freely. Never change `volume.persistence.size` in place.
+- **Scale** — raise `volume.replicas` to add capacity and replication targets (one new PVC per replica); raise `s3.replicas` freely. Grow storage by expanding the claims in place (`kubectl patch pvc`; [OPERATIONS.md § 3](documentation/OPERATIONS.md#3-capacity-and-scaling)); changing `*.persistence.size` in the values additionally needs the affected StatefulSet orphan-deleted first — never just paste a bigger size.
 - **Repair replication** — after losing a volume server: `volume.configure.replication` then `volume.fix.replication -apply` from `weed shell`. Runbook: [OPERATIONS.md § 2](documentation/OPERATIONS.md#2-replication).
 - **Rotate the S3 key** — edit the `s3-config` Secret (or your `existingConfigSecret`) and roll the gateway; every client must be updated in the same window. [OPERATIONS.md § 5](documentation/OPERATIONS.md#5-key-rotation).
 - **Backup** — there is none built in. The volume and filer PVCs are the only copy of the truth; see [ROADMAP.md](documentation/ROADMAP.md) for the intended shape and [OPERATIONS.md § 6](documentation/OPERATIONS.md#6-backup-and-restore) for what to snapshot today.

@@ -6,7 +6,14 @@ Run with the repo's app sources importable (no package install needed):
 
 - `test_helm_render.py` — renders the chart with `helm template` and asserts
   the provenance manifest step / revision env appear when `provenance.enabled`
-  (default) and disappear entirely when it is false; embedded python compiles.
+  (default) and disappear entirely when it is false; embedded python compiles;
+  the post-download completion gate accepts `config.json` OR the Mistral-native
+  `params.json` + `tekken.json` layout (Mistral-Large-3 and the Mistral 5
+  preview repos ship no `config.json`).
+- `test_storage_markers.py` — the Downloaded-models inventory's S3 model-root
+  markers: `config.json` and the Mistral-native `params.json` / `tekken.json` /
+  `consolidated.safetensors.index.json` are recognized in the flat S3 layout;
+  non-markers and wrong depth are skipped.
 - `test_provenance_manifest.py` — extracts the provenance python block from a
   live render and executes it against a synthetic HF cache (blobs + symlinked
   snapshots + refs): revision pinning variants, per-file sha256/size, LFS

@@ -10,12 +10,16 @@
 #   PoolUnavailable -> 503 fail-fast), so extra replicas only ADD capacity;
 #   they do not queue behind a shared bottleneck.
 #
-# Scaling signal choice: CPU is the honest default for this gateway. Its
-# per-request work is I/O-shaped (Postgres gate/settle + streaming pipe);
-# CPU is what actually saturates under load (TLS, JSON, SSE framing), and
-# it is measurable without a custom adapter. Memory is deliberately NOT a
-# target: the process holds few long-lived allocations, so an OOM here
-# signals a leak, and autoscaling a leak multiplies it.
+# Scaling signal choice: CPU is the honest *available* default for this
+# gateway (only metrics-server Resource metrics exist here; there is no
+# prometheus-adapter or KEDA on G2). Per-request work is I/O-shaped (Postgres
+# gate/settle + streaming pipe) with bursty CPU cost (TLS, JSON, SSE framing,
+# MCP relay fan-out); live 14d evidence: two genuine 2->3 scale-ups were
+# CPU-triggered, while the Postgres pool — the documented design bottleneck —
+# peaked at 7 in-use of 100 connections. Memory is deliberately NOT a target:
+# the process holds few long-lived allocations, so an OOM here signals a leak,
+# and autoscaling a leak multiplies it. When a custom-metric provider exists,
+# add in-flight relay turns per pod alongside CPU (HPA scales on the max).
 #
 # `maxReplicas` bounds spend and, more importantly for a shared-DB gateway,
 # bounds aggregate Postgres connection demand (settings.dbPool.max per replica).
@@ -40,7 +44,10 @@ spec:
     # and its first registry refresh before it is truly useful), fast DOWN
     # prevention (thrash protection: scale-down stabilization window).
     scaleUp:
-      stabilizationWindowSeconds: 60
+      # Tunable: autoscaling.scaleUpStabilizationSeconds (default 60 = the old
+      # hardcoded value; G2 runs 120 so a 1-minute burst does not hold a third
+      # replica for 14-28 min).
+      stabilizationWindowSeconds: {{ .Values.autoscaling.scaleUpStabilizationSeconds | default 60 }}
       policies:
         - type: Percent
           value: 100        # at most double per 60s

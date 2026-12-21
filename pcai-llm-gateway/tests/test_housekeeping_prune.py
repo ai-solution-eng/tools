@@ -94,6 +94,11 @@ def _marker(
 
 def _clear_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(housekeeping, "_last_canonical_prune", None)
+    # 2026-12-20: this file pins the DISTILLED-ONLY prune; switch the new
+    # undistilled age-out off (it defaults ON at 7d) so its independent
+    # DELETE does not change these fixtures. Its own tests live in
+    # tests/test_retention_canonical_undistilled.py.
+    monkeypatch.setattr(settings, "retention_canonical_undistilled_days", 0)
 
 
 def test_f3_prune_requires_the_marker_to_describe_the_current_row(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,7 +173,7 @@ def test_c8_first_prune_runs_on_a_freshly_booted_host(monkeypatch: pytest.Monkey
     monkeypatch.setattr(housekeeping, "db", fake)
     monkeypatch.setattr(settings, "retention_canonical_days", 90)
     monkeypatch.setattr(housekeeping, "time", _Clock(5.0))
-    monkeypatch.setattr(housekeeping, "_last_canonical_prune", None)  # fresh process
+    _clear_throttle(monkeypatch)  # fresh process + undistilled age-out off
 
     # the pre-fix arithmetic, emulated: 5.0 - 0.0 < 3600 -> early return
     assert 5.0 - 0.0 < housekeeping._CANONICAL_PRUNE_INTERVAL_S
@@ -186,7 +191,7 @@ def test_c8_throttle_still_applies_within_the_process(monkeypatch: pytest.Monkey
     monkeypatch.setattr(housekeeping, "db", fake)
     monkeypatch.setattr(settings, "retention_canonical_days", 90)
     monkeypatch.setattr(housekeeping, "time", _Clock(5.0))
-    monkeypatch.setattr(housekeeping, "_last_canonical_prune", None)
+    _clear_throttle(monkeypatch)  # fresh process + undistilled age-out off
 
     asyncio.run(housekeeping._prune_canonical_store())
     asyncio.run(housekeeping._prune_canonical_store())

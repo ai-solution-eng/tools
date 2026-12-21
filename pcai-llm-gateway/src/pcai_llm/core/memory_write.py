@@ -112,6 +112,11 @@ async def _overlay_emit_playbook(
     that fails is OMITTED exactly like an ineligible session: the section is
     still stripped from the summary and no kind="playbook" write happens. The
     shape contract (validate_playbook / PLAYBOOK_KEYS) is unchanged.
+
+    PROJECT PROVENANCE (2026-12-18): the summary's [MEMORY INDEX | project:
+    <slug>] header is read and its slug written to metadata["project"] when
+    present. Optional: an absent or malformed header leaves the key out and
+    never blocks or alters the playbook write.
     """
     from datetime import UTC, datetime
 
@@ -126,6 +131,7 @@ async def _overlay_emit_playbook(
             playbook_evidence_ref,
             playbook_key,
             playbook_quality_errors,
+            project_from_memory_index,
             strip_playbook_section,
         )
     except ImportError:  # pragma: no cover - overlay module removed
@@ -173,6 +179,11 @@ async def _overlay_emit_playbook(
             outcome_source = OUTCOME_UNVERIFIED
         playbook["outcome"] = outcome
         signature = str(playbook.get("task_signature") or "")
+        # Project provenance (2026-12-18): copied from the summary's
+        # [MEMORY INDEX | project: <slug>] header when present. Optional: an
+        # absent/malformed header leaves the metadata key out and never blocks
+        # the write.
+        project = project_from_memory_index(body)
         args = build_add_memory_arguments(
             format_playbook_section(playbook),
             session_id,
@@ -201,6 +212,8 @@ async def _overlay_emit_playbook(
                 "evidence_ref": playbook_evidence_ref(session_id, request_id),
             }
         )
+        if project:
+            args["metadata"]["project"] = project
         try:
             ok, detail = await mcp_call(args)
             if not ok:

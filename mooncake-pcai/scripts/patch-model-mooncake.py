@@ -15,8 +15,11 @@ to be injected at the POD level instead - by the Kyverno policy in deploy/.
 This script therefore writes only the catalog-expressible part into the ISVC:
 
   * the two serve flags
-  * the five static env vars
-  * MOONCAKE_RDMA=true          (a literal - the policy keys on it)
+  * the static env vars
+  * MOONCAKE_RDMA=true          (a literal - the Kyverno policy keys on it)
+  * MC_FORCE_HCA=true           (RDMA; a missing HCA becomes a startup error)
+  * MOONCAKE_DEVICE=<verbs>     (RDMA, --device; pins the HCA)
+  * nodeSelector pin            (--node; per-node pools need it)
 
 and, in Knative-safe mode, REMOVES anything a previous run may have written
 that Knative will reject, so a half-applied patch cannot wedge the controller.
@@ -40,10 +43,23 @@ previous revision, which is the only thing that actually removes its pod. Both
 revisions hold a pod until then - that is the price of not taking the endpoint
 down. --keep-old-revision leaves the old one in place.
 
+A pinned 4-GPU model may not fit twice on its node: the new revision stays
+Pending until the old pod is gone. Then the wait below times out and prints the
+delete command; run that (or delete the old revision first, with brief downtime).
+
+NODE PINNING AND PER-NODE POOLS
+-------------------------------
+--node writes spec.predictor.nodeSelector kubernetes.io/hostname=<node>
+(Knative's nodeselector gate is enabled on G2). A model using a per-node
+Mooncake pool must be pinned to that pool's node; otherwise a reschedule puts it
+on the other node, talking to the wrong master or across the fabric.
+
 Usage:
   export KUBECONFIG=~/SSH/G2/g2_kubeconfig.yaml
   export https_proxy=socks5://127.0.0.1:1080
-  python3 scripts/patch-model-mooncake.py --isvc deepseek-v41-flash-offload --protocol rdma --dry-run
+  python3 scripts/patch-model-mooncake.py --isvc deepseek-v41-flash-offload \
+    --protocol rdma --master mooncake-scs04-master.mooncake.svc.cluster.local \
+    --node pcai-se-scs04.hst.lab --device mlx5_0 --dry-run
 """
 import argparse
 import json
@@ -209,7 +225,7 @@ def delete_revision(ns, revision):
     run(KUBE + ["-n", ns, "delete", "revision", revision, "--ignore-not-found=true"])
 
 
-def plan(container, predictor, protocol, master, raw):
+def plan(container, predictor, protocol, master, raw, node="", device=""):
     """Decide every change and explain it. Returns (patches, notes).
 
     Env, volumeMounts, volumes and securityContext are written as whole-list
@@ -247,6 +263,9 @@ def plan(container, predictor, protocol, master, raw):
     ]
     if protocol == "rdma":
         want.append({"name": "MOONCAKE_RDMA", "value": "true"})
+        want.append({"name": "MC_FORCE_HCA", "value": "true"})
+        if device:
+            want.append({"name": "MOONCAKE_DEVICE", "value": device})
     if raw:
         want.append({"name": "MOONCAKE_LOCAL_HOSTNAME",
                      "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}})
@@ -277,15 +296,26 @@ def plan(container, predictor, protocol, master, raw):
         env = kept
 
     if protocol != "rdma":
-        kept = [e for e in env if e.get("name") != "MOONCAKE_RDMA"]
-        if len(kept) != len(env):
-            notes.append("removed env MOONCAKE_RDMA (tcp)")
+        rdma_only = {"MOONCAKE_RDMA", "MC_FORCE_HCA", "MOONCAKE_DEVICE"}
+        removed = [e.get("name") for e in env if e.get("name") in rdma_only]
+        if removed:
+            notes.append("removed RDMA-only env: " + ", ".join(removed) + " (tcp)")
+            env = [e for e in env if e.get("name") not in rdma_only]
             changed = True
-        env = kept
 
     if changed:
         patches.append({"op": "replace" if had_env else "add",
                         "path": CONTAINER + "/env", "value": env})
+
+    # ---- node pin (per-node pools)
+    if node:
+        selector = dict(predictor.get("nodeSelector") or {})
+        if selector.get("kubernetes.io/hostname") != node:
+            selector["kubernetes.io/hostname"] = node
+            patches.append({"op": "replace" if predictor.get("nodeSelector") is not None
+                            else "add",
+                            "path": PREDICTOR + "/nodeSelector", "value": selector})
+            notes.append(f"pinned to node {node} (nodeSelector kubernetes.io/hostname)")
 
     # ---- rdma plumbing
     limits = dict(((container.get("resources") or {}).get("limits") or {}))
@@ -363,6 +393,16 @@ def main():
     ap.add_argument("--isvc", required=True)
     ap.add_argument("--namespace", default="project-user-andrew-bydlon")
     ap.add_argument("--store-namespace", default="mooncake")
+    ap.add_argument("--master", default="",
+                    help="master service host only (no scheme, no port), e.g. "
+                         "mooncake-scs04-master.mooncake.svc.cluster.local; default "
+                         "<store-namespace>-master.<store-namespace>.svc.cluster.local")
+    ap.add_argument("--node", default="",
+                    help="pin the serving pod to this node (nodeSelector "
+                         "kubernetes.io/hostname); required when it uses a per-node pool")
+    ap.add_argument("--device", default="",
+                    help="RDMA verbs device(s) for MOONCAKE_DEVICE (e.g. mlx5_0); "
+                         "only valid with --protocol rdma")
     ap.add_argument("--protocol", choices=["tcp", "rdma"], default="tcp")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--raw-deployment", action="store_true",
@@ -399,13 +439,36 @@ def main():
     if args.poll_interval <= 0:
         print(f"ERROR: --poll-interval must be a positive number of seconds (got {args.poll_interval}).")
         return 2
+    if args.master and not is_rfc1123_subdomain(args.master):
+        print(f"ERROR: --master {args.master!r} is not a bare DNS host.")
+        print("       Pass the service host only (no http://, no :port, no path), e.g.")
+        print("       mooncake-scs04-master.mooncake.svc.cluster.local")
+        return 2
+    if args.node and (not is_rfc1123_subdomain(args.node) or len(args.node) > 63):
+        print(f"ERROR: --node {args.node!r} is not a valid node name (RFC 1123, <=63 chars).")
+        return 2
+    if args.device and args.protocol != "rdma":
+        print("ERROR: --device is only used with --protocol rdma.")
+        return 2
+    if args.device and re.fullmatch(r"[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)*", args.device) is None:
+        print(f"ERROR: --device {args.device!r} must be comma-separated verbs device names (e.g. mlx5_0).")
+        return 2
 
-    master = "%s-master.%s.svc.cluster.local" % (args.store_namespace, args.store_namespace)
+    master = (args.master or
+              "%s-master.%s.svc.cluster.local" % (args.store_namespace, args.store_namespace))
     obj = get_isvc(args.namespace, args.isvc)
     predictor = obj["spec"]["predictor"]
     container = predictor["containers"][0]
 
     raw = args.raw_deployment
+
+    if args.protocol == "rdma" and not args.device:
+        print("WARNING: --device not given; MOONCAKE_DEVICE stays unset. On a multi-HCA")
+        print("         host (G2 exposes 8 HCAs) pass --device mlx5_0 so both sides use gnd0.")
+    if (args.protocol == "rdma" and not args.node
+            and not (predictor.get("nodeSelector") or {}).get("kubernetes.io/hostname")):
+        print("WARNING: --node not given; the serving pod is not pinned. A per-node pool")
+        print("         needs its client on that pool's node; pass --node <hostname>.")
 
     if args.protocol == "rdma" and not raw:
         present = policy_present()
@@ -420,7 +483,8 @@ def main():
             print("WARNING: could not read ClusterPolicy mlis-mooncake-rdma (no cluster-scoped")
             print("         RBAC for this identity); assuming it is installed.")
 
-    patches, notes = plan(container, predictor, args.protocol, master, raw)
+    patches, notes = plan(container, predictor, args.protocol, master, raw,
+                          node=args.node, device=args.device)
 
     if not patches:
         print("nothing to do: %s already carries the Mooncake client config" % args.isvc)
@@ -474,8 +538,13 @@ def main():
     print("Success is BOTH lines:")
     print("    Mooncake store setup successfully.")
     print("    Mooncake store warmup successfully.")
+    if args.node:
+        print(f"    Pod pinned to node {args.node} (nodeSelector kubernetes.io/hostname).")
     if args.protocol == "rdma":
         print("and 'Found 1 HCAs' / 'Using RDMA transport', never 'TCP-only environment'.")
+        if args.device:
+            print(f"and the client pinned to MOONCAKE_DEVICE={args.device}; the store's "
+                  "store.rdma.device must name the same device(s).")
         if not raw:
             print("")
             print("The RDMA device and IPC_LOCK come from the Kyverno policy at pod create.")

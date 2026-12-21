@@ -63,6 +63,17 @@ the TASK line - [inherited evidence] or [inherited evidence; text changed] -
 so a reader can tell a procedure's OWN evidence from evidence transferred onto
 rewritten text. Normal records render byte-identically (the marker appears
 only when evidence_inherited is truthy).
+
+RECALL QUERY + STORE-MATCHED REQUIRE-MATCH (2026-12-18): the recall query is
+the full opening ask (whitespace-collapsed, min 8 chars, capped at
+RECALL_TASK_MAX_CHARS=2000) - the 8..200 bound belongs to STORED signatures,
+not to the query. parse_recall_records carries the store's own relevance
+decision (matched / relevance / confidence / project) without rendering it;
+records_matching trusts a store-supplied boolean matched, and only when the
+store omits it falls back to an APPROXIMATION of the store's lexical lane
+(STOPWORDS; unweighted coverage >= 0.34 or >=2 shared content tokens; the
+store's IDF-weighted + semantic rule is authoritative). project_from_memory_index
+extracts the summary header's project slug for the write path.
 """
 
 from __future__ import annotations
@@ -71,6 +82,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -386,6 +398,53 @@ def format_playbook_section(playbook: dict) -> str:
     """
     fence = chr(96) * 3
     return "## Playbook\n" + fence + "json\n" + json.dumps(playbook, sort_keys=True) + "\n" + fence
+
+
+# ---------------------------------------------------------------------------
+# Project provenance from the summary's [MEMORY INDEX] header (2026-12-18)
+# ---------------------------------------------------------------------------
+# Playbooks carried NO project (the summary's [MEMORY INDEX | project: <slug>]
+# header was the only place a project lived), so the store could not carry the
+# project the procedure came from. The write path copies the slug off the
+# summary header into the playbook's metadata; it is optional provenance - an
+# absent or malformed header never blocks or alters a playbook write. Recall
+# does NOT filter by project (the store returns project as provenance only).
+PROJECT_SLUG_MAX_CHARS = 64
+_MEMORY_INDEX_TAG = "[MEMORY INDEX"
+_PROJECT_FIELD_RE = re.compile(r"^\s*project\s*:\s*(?P<slug>[^|\]]*)$", re.IGNORECASE)
+_PROJECT_SLUG_RE = re.compile(r"[a-z0-9-]+")
+
+
+def project_from_memory_index(doc: str) -> str:
+    """The project slug from a summary's [MEMORY INDEX | project: <slug>] line.
+
+    PURE, stdlib-only, never raises. Only the FIRST non-blank line is read and
+    it must open with "[MEMORY INDEX" (the summary header contract, see
+    core.distiller.synthesize_memory_index); the project field is located
+    wherever it sits between the header's pipes. The slug is lowercased and
+    stripped, truncated to PROJECT_SLUG_MAX_CHARS, and accepted only when it is
+    non-empty and made of [a-z0-9-] - a malformed slug returns "" (the caller
+    omits the metadata key) rather than writing junk into a team-shared store.
+    Returns "" when the header, the field or a usable slug is absent.
+    """
+    if not isinstance(doc, str):
+        return ""
+    text = doc.lstrip()
+    if not text:
+        return ""
+    first = text.splitlines()[0]
+    if not first.startswith(_MEMORY_INDEX_TAG):
+        return ""
+    close = first.find("]")
+    header = first[:close] if close != -1 else first
+    body = header[len(_MEMORY_INDEX_TAG) :]
+    for field in body.split("|"):
+        match = _PROJECT_FIELD_RE.match(field.strip())
+        if match is None:
+            continue
+        slug = match.group("slug").strip().lower()[:PROJECT_SLUG_MAX_CHARS]
+        return slug if slug and _PROJECT_SLUG_RE.fullmatch(slug) else ""
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -758,7 +817,15 @@ PLACEHOLDER_VALUES: frozenset[str] = frozenset(
 # NOT first-person matches: the regex matches sentence-start capital forms
 # I/My/Our/Me/We/Us and lowercase my/our/me/we/us only.
 _PERSONAL_PATH_RE = re.compile(
-    r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\)",
+    # PATH BOUNDARY (2026-12-18): the leading slash must not sit in the middle
+    # of a relative token. With re.IGNORECASE and no boundary, a relative path
+    # like "ctx/users/tasks/fingerprint" matched "/Users/<name>/" and a valid
+    # playbook was rejected as a personal home path (live seed record
+    # 2f0283d5). Start of text, whitespace, quotes, parens, '=' and ':' satisfy
+    # the boundary; a preceding [A-Za-z0-9_.-] (e.g. the "x" in "ctx/users/")
+    # does not. The Windows drive alternative gets the same boundary so
+    # "fooC:\\Users\\x" is not mistaken for an absolute path.
+    r"(?<![A-Za-z0-9_.-])(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\)",
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
@@ -1245,6 +1312,17 @@ def _next_header_line(lines: list[str], start: int) -> int:
 
 PLAYBOOK_BLOCK_HEADER = "## Recalled playbooks"
 
+# A rendered block opens with the header on its OWN line (render_playbook_block
+# joins lines with a newline). Detection MUST be line-anchored: the DSH harness
+# preamble (AGENTS.md) describes the block inline ('A [header] block in your
+# preamble is...') in a user message, and the old sub-string test matched that
+# prose. Measured 2026-12-17: already_present fired on ~every DSH request
+# (0.4/s vs chat 0.37/s on Dec 15 16:00) so pre-task injection never injected
+# for the fleet's main client, while the counter read as 'clients replay the
+# block'. A mention is not a block. The backticked AGENTS.md form is inline
+# (not at line start), so a line-anchored match ignores it.
+_PLAYBOOK_HEADER_LINE_RE = re.compile(rf"^{re.escape(PLAYBOOK_BLOCK_HEADER)}[ \t]*$", re.MULTILINE)
+
 # The mm-rag MCP tool that reads playbooks back (the store read contract).
 # The gateway-side binder may override it from config; this is the default.
 RECALL_TOOL_DEFAULT = "recall_playbooks"
@@ -1254,6 +1332,14 @@ TRUNCATION_MARKER = "\n[playbooks truncated]"
 
 # The store clamps k to 25 and rejects 0; recall must never ask for more.
 RECALL_MAX_K = 25
+
+# The recall QUERY cap (2026-12-18). SIGNATURE_MAX_CHARS (200) bounds a STORED
+# playbook task_signature (validate_playbook); it is NOT the query bound. The
+# query is the natural-language opening ask, and a 200-char cut truncated the
+# rest of the task before the store's relevance scoring saw it. 2000 keeps the
+# ask effectively whole while staying bounded; the rendered block still has its
+# own max_chars cap, so a long query can never grow the preamble.
+RECALL_TASK_MAX_CHARS = 2000
 
 # --- evidence reference (B6, 2026-11-23) -----------------------------------
 # A written playbook carries an inferred outcome, counters and a thread, but
@@ -1279,6 +1365,10 @@ EVIDENCE_REF_MAX_CHARS = 200
 #: record_playbook_outcome takes, so it rides on the rendered TASK line; it
 #: arrives from the store, so it is bounded like every other echoed value.
 MEMORY_ID_MAX_CHARS = 64
+
+#: Bound on the echoed project slug (store provenance; never rendered, bounded
+#: like every other echoed value).
+PROJECT_MAX_CHARS = 64
 
 # --- inherited-evidence provenance (P1-2, 2026-12-17) ----------------------
 # A superseding playbook (same playbook_key + steps fingerprint) INHERITS the
@@ -1337,6 +1427,11 @@ INJECTION_ERROR = "error"  # transport/parse fault, or a misconfigured bound
 INJECTION_NO_CLIENT = "no_client"  # no usable memory server (recall is None)
 INJECTION_NO_TASK = "no_task"  # no usable task signature to recall for
 INJECTION_ALREADY_PRESENT = "already_present"  # the turn already carried a block
+# The conversation's gateway prefix is FROZEN (prefix_freezes, 2026-12-17): the
+# block (or its absence) was decided by the first turn and this turn reused
+# those bytes without recalling again. Not a recall result - the point of the
+# label is that injection is neither re-run nor re-rendered for this turn.
+INJECTION_FROZEN = "frozen"
 INJECTION_OUTCOMES = (
     INJECTION_INJECTED,
     INJECTION_EMPTY_RECALL,
@@ -1346,6 +1441,7 @@ INJECTION_OUTCOMES = (
     INJECTION_NO_CLIENT,
     INJECTION_NO_TASK,
     INJECTION_ALREADY_PRESENT,
+    INJECTION_FROZEN,
 )
 
 # One outcome reporter: (outcome) -> None. Injected exactly like the recall
@@ -1374,19 +1470,21 @@ def _report_injection(on_outcome: InjectionOutcome | None, outcome: str) -> None
 
 
 def derive_task_signature(task_text: str) -> str:
-    """One-line task signature for a request, or "" when there is no task.
+    """One-line recall QUERY for a request, or "" when there is no task.
 
-    Reuses THIS module task_signature contract - the same whitespace collapse
-    playbook_key() normalizes with, and the same SIGNATURE_MIN_CHARS..
-    SIGNATURE_MAX_CHARS bounds validate_playbook() enforces - so the string
-    handed to recall_playbooks is exactly the shape the store keys playbooks
-    by. Text too short to be a task signature yields "", and the caller then
-    injects nothing.
+    Reuses THIS module's whitespace collapse (the same normalisation
+    playbook_key() applies) and SIGNATURE_MIN_CHARS as the minimum, so a
+    too-short ask yields "" and the caller injects nothing. The CAP is
+    RECALL_TASK_MAX_CHARS (2000), NOT SIGNATURE_MAX_CHARS: the 8..200 bound
+    belongs to a STORED playbook's task_signature (validate_playbook), not to
+    the natural-language ask the store is asked to match. A 200-char cut
+    truncated the rest of the opening ask before the store's relevance scoring
+    saw it (2026-12-18).
     """
     text = re.sub(r"\s+", " ", str(task_text or "")).strip()
     if len(text) < SIGNATURE_MIN_CHARS:
         return ""
-    return text[:SIGNATURE_MAX_CHARS].strip()
+    return text[:RECALL_TASK_MAX_CHARS].strip()
 
 
 def _one_line(value: Any, limit: int = 0) -> str:
@@ -1421,12 +1519,16 @@ def playbook_evidence_ref(session_id: str, request_id: str = "") -> str:
 
 
 def playbook_success_rate(record: dict) -> float:
-    """The record smoothed success rate: (success + 1) / (success + fail + 2).
+    """The record's smoothed success rate: (success + 1) / (success + fail + 2).
 
-    The store ranks by exactly this (mm-rag playbook.rank_playbooks) and
-    echoes it as "score"; the fallback recomputes the same formula from the
-    evidence counters, so a store that omits "score" filters identically and
-    an untried playbook reads 0.5 rather than 0 or 1.
+    This is the GATEWAY's evidence-label / min_success_rate input, NOT the
+    store's ranking key. Since 2026-12-18 mm-rag playbook.rank_playbooks ranks
+    by utility = relevance * (0.5 + 0.5 * Wilson lower-bound confidence) over
+    the evidence counters; the store still echoes "score" as this smoothed rate
+    for back-compat and the operator's min_success_rate floor only (it is not
+    the ranking key). The fallback recomputes the same smoothed formula from
+    the evidence counters, so a store that omits "score" filters identically
+    and an untried playbook reads 0.5 rather than 0 or 1.
     """
     if not isinstance(record, dict):
         return 0.0
@@ -1462,6 +1564,36 @@ def _evidence_bool(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().casefold() in ("true", "1", "yes", "y", "on")
     return False
+
+
+def _optional_bool(value: Any) -> bool | None:
+    """A tri-state store boolean: True/False for a real bool, else None.
+
+    The store's relevance decision (matched) is authoritative (2026-12-18):
+    a missing, null or non-boolean value is UNKNOWN (None), never coerced to
+    False. Coercing "absent" to False would make records_matching treat a store
+    that omitted the field as having rejected every record.
+    """
+    return value if isinstance(value, bool) else None
+
+
+def _optional_unit_float(value: Any) -> float | None:
+    """A store score clamped to 0..1; None when absent or unusable.
+
+    relevance / confidence are store-computed numbers (2026-12-18). Booleans,
+    non-numbers, NaN and infinities read None; a finite number is clamped so a
+    malformed reply cannot leak an out-of-range value into the parsed record.
+    Never raises.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    return min(1.0, max(0.0, number))
 
 
 def _text_list(value: Any) -> list[str]:
@@ -1534,20 +1666,43 @@ def _staleness(row: dict, stale_after_days: int, now: float) -> dict[str, Any]:
     return {}
 
 
-# --- require-match filtering (2026-12-12) ---------------------------------
+# --- require-match filtering (2026-12-12; store-matched 2026-12-18) --------
 # WHY THIS EXISTS: the store (mm-rag recall_playbooks) matches candidates by
-# TOKEN OVERLAP against each playbook's task_signature + applies_when, and when
-# NOTHING matches it deliberately falls back to the WHOLE store (ranked by
-# evidence, with a note saying so). That fallback is right for an agent that
-# CALLS the tool and can judge relevance itself - and wrong for a PREAMBLE:
-# it puts a procedure for a different task in the system prompt, where it reads
-# as authoritative. With the evidence loop ON (core.playbook_score) the next
-# clean turn then SCORES that unrelated procedure "success" - manufactured
-# evidence, which is worse than no evidence. So the operator can require a
-# lexical match (playbook_inject_require_match); these helpers apply the
-# STORE'S OWN rule rather than inventing a richer one, because a gateway that
-# matched more generously than the store would re-admit exactly the fallback
-# noise this filter exists to refuse.
+# content-token coverage against each playbook's task_signature + applies_when
+# (IDF-weighted) plus a semantic candidate check, and returns a per-record
+# `matched` boolean. When NOTHING matches it deliberately falls back to the
+# WHOLE store (ranked by relevance-weighted utility, with a note saying so).
+# That fallback is
+# right for an agent that CALLS the tool and can judge relevance itself - and
+# wrong for a PREAMBLE: it puts a procedure for a different task in the system
+# prompt, where it reads as authoritative. With the evidence loop ON
+# (core.playbook_score) the next clean turn then SCORES that unrelated
+# procedure "success" - manufactured evidence, which is worse than no
+# evidence. So the operator can require a match (playbook_inject_require_match).
+#
+# STORE DECISION FIRST (2026-12-18): when ANY record carries a boolean
+# `matched`, that flag IS the decision - keep the records the store marked
+# matched=True and nothing else. The store knows the full relevance rule
+# (content-token IDF coverage AND the semantic score); re-deriving a different
+# answer here would re-admit exactly the fallback noise this filter exists to
+# refuse (or drop records the store rightly admitted semantically).
+#
+# FALLBACK (older store / no matched flags): an APPROXIMATION of the store's
+# lexical lane - NOT a mirror. It reuses the SAME STOPWORDS set and
+# [a-z0-9_]{2,} token regex, but coverage here is UNWEIGHTED
+# |shared content tokens| / |ask content tokens| (the store IDF-weights its
+# lex_cov over the record set, also admits semantic hits, and has no >=2
+# clause). Keep a record when unweighted coverage >= CONTENT_MATCH_COVERAGE_FLOOR
+# (0.34, the store's LEX_FLOOR value) OR at least CONTENT_MATCH_MIN_SHARED (2)
+# distinct shared content tokens - the contract's >=2-shared-token leniency,
+# which can admit an ask the store would reject (2 of 50 tokens) and reject one
+# the store's IDF-weighted lane would admit (1 rare token at 1/4 unweighted).
+# The store's matched (IDF-weighted lexical + semantic) is authoritative
+# whenever present; this fallback only runs against an older store or
+# hand-built records, and it still refuses stopword-only overlaps. Stopwords
+# alone ("the", "fix", "in") no longer count as a match: the old >=1-raw-token
+# rule matched "Fix a typo in a README" on "in" and this session's ask on
+# "the" (2026-12-18).
 #
 # FAIL OPEN IS INVERTED HERE, ON PURPOSE: every other path in this module
 # answers "no block" on doubt, and so does this one - a record that cannot be
@@ -1555,46 +1710,133 @@ def _staleness(row: dict, stale_after_days: int, now: float) -> dict[str, Any]:
 # the thing being refused, so "when in doubt, do not inject" is the same
 # posture seen from the other side.
 
+# The content-token STOPWORD set. CROSS-REPO CONTRACT: copied verbatim from
+# mm-rag playbook.STOPWORDS (2026-12-18) together with the [a-z0-9_]{2,} token
+# regex, so the gateway fallback TOKENISES identically; its coverage rule is
+# only an approximation of the store's IDF-weighted lexical + semantic matching
+# (see records_matching) - the store's `matched` flag is authoritative. Do NOT
+# add domain words (pod, gateway, deploy, memory, search, scoring, project,
+# dataset, k8s, kubernetes, playbook) - they are what makes a match meaningful.
+STOPWORDS: frozenset[str] = frozenset(
+    [
+        "a", "about", "actually", "add", "added", "after",
+        "ain", "all", "already", "also", "an", "and",
+        "answer", "any", "are", "aren", "as", "at",
+        "be", "been", "before", "being", "best", "better",
+        "between", "both", "build", "but", "by", "can",
+        "cannot", "cant", "check", "correctly", "could", "couldn",
+        "create", "current", "currently", "did", "didn", "do",
+        "does", "doesn", "doing", "done", "dont", "during",
+        "each", "ensure", "etc", "even", "ever", "explain",
+        "few", "first", "fix", "fixed", "for", "from",
+        "further", "get", "good", "had", "hadn", "handle",
+        "has", "hasn", "have", "haven", "having", "he",
+        "help", "her", "here", "hers", "him", "his",
+        "how", "i", "if", "in", "into", "is",
+        "isn", "it", "its", "just", "know", "less",
+        "like", "look", "looking", "made", "main", "make",
+        "manage", "may", "maybe", "me", "might", "more",
+        "most", "must", "my", "need", "needs", "never",
+        "new", "no", "nor", "not", "now", "of",
+        "off", "on", "once", "one", "ones", "only",
+        "or", "other", "our", "out", "over", "own",
+        "per", "please", "properly", "question", "quick", "quickly",
+        "read", "really", "run", "running", "safely", "same",
+        "see", "set", "shall", "she", "should", "shouldn",
+        "simple", "so", "some", "still", "such", "t",
+        "task", "tasks", "tell", "than", "thank", "thanks",
+        "that", "the", "their", "them", "then", "there",
+        "these", "they", "thing", "things", "think", "this",
+        "those", "three", "through", "to", "today", "tomorrow",
+        "too", "try", "trying", "two", "under", "until",
+        "up", "update", "updated", "use", "used", "using",
+        "very", "via", "vs", "want", "wants", "was",
+        "wasn", "way", "ways", "we", "were", "weren",
+        "what", "when", "where", "which", "while", "who",
+        "whom", "why", "will", "with", "within", "without",
+        "won", "work", "working", "would", "wouldn", "write",
+        "yesterday", "you", "your", "yours",
+    ]
+)
+
+# Fallback thresholds (APPROXIMATION, not a mirror): 0.34 is the store's
+# RAG_PLAYBOOK_LEX_FLOOR value, but the gateway fallback measures UNWEIGHTED
+# coverage - the store's IDF-weighted lexical lane + semantic check are
+# authoritative (see records_matching).
+CONTENT_MATCH_COVERAGE_FLOOR = 0.34
+# Gateway-only leniency (CONTRACT 3.2; the store has NO >=2 clause): two shared
+# content tokens are evidence enough even when the unweighted coverage ratio
+# falls under the floor (e.g. 2 of 6, or even 2 of 50).
+CONTENT_MATCH_MIN_SHARED = 2
+
 
 def _task_tokens(value: Any) -> set[str]:
-    """The token set the store matches with, EXACTLY (same regex, same floor).
+    """The raw token set the store tokenises with, EXACTLY (same regex, same floor).
 
-    Mirrors mm-rag mcp_server.recall_playbooks._tokens:
-    re.findall(r"[a-z0-9_]{2,}", str(value or "").lower()). A cross-repo
-    contract, not an implementation detail: same tokens in, same matches out.
+    Mirrors mm-rag playbook.content_tokens' regex:
+    re.findall(r"[a-z0-9_]{2,}", str(value or "").lower()). STOPWORDS are
+    removed by content_tokens() below; _task_tokens is the unfiltered half and
+    stays here so the two rules share ONE tokenisation.
     """
     return set(re.findall(r"[a-z0-9_]{2,}", str(value or "").lower()))
 
 
-def records_matching(signature: str, records: list[dict]) -> list[dict]:
-    """Records whose task_signature/applies_when share >=1 token with signature.
+def content_tokens(value: Any) -> set[str]:
+    """The CONTENT tokens of a text: _task_tokens minus STOPWORDS.
 
-    Deliberate MIRROR of the store's matching rule (see the section comment):
-    the store builds its haystack as task_signature plus every applies_when
-    entry, tokenises both sides with _task_tokens, and keeps the records whose
-    overlap is non-zero. This keeps exactly those, in the store's order, so the
-    gateway injects what the store would have called a MATCH and never the
-    store's whole-store fallback.
-
-    A record carrying neither field cannot match a non-empty signature and is
-    dropped. An empty signature matches nothing (the caller never gets here: no
-    task signature means no recall). NEVER raises - junk records are skipped,
-    not blamed on the turn.
+    Mirrors mm-rag playbook.content_tokens exactly (same regex, same stopword
+    set). The gateway fallback uses this to refuse stopword-only overlaps.
     """
-    wanted = _task_tokens(signature)
+    return _task_tokens(value) - STOPWORDS
+
+
+def _record_haystack(record: dict) -> str:
+    """One record's matchable text: task_signature + every applies_when entry."""
+    applies = record.get("applies_when")
+    parts: list[str] = [str(record.get("task_signature") or "")]
+    if isinstance(applies, (list, tuple)):
+        parts.extend(str(item) for item in applies)
+    elif applies is not None:
+        parts.append(str(applies))
+    return " ".join(parts)
+
+
+def records_matching(signature: str, records: list[dict]) -> list[dict]:
+    """Records the store (or the conservative lexical fallback) matched to signature.
+
+    STORE DECISION IS AUTHORITATIVE (2026-12-18): if ANY record carries a
+    boolean `matched`, keep records whose matched is True (in store order) and
+    nothing else - a missing/None on another record is not a match once the
+    store has spoken. This is the path every 2026-12-18 store response takes
+    (the store computes IDF-weighted lexical coverage + semantic relevance).
+
+    FALLBACK (no boolean matched anywhere - an older store, or a caller that
+    built records by hand): an APPROXIMATION of the store's lexical lane, NOT a
+    mirror. It reuses the same STOPWORDS + [a-z0-9_]{2,} tokenisation, then keeps
+    a record when UNWEIGHTED content-token coverage (|shared| / |ask content|)
+    >= CONTENT_MATCH_COVERAGE_FLOOR, OR at least CONTENT_MATCH_MIN_SHARED
+    distinct content tokens are shared (the contract's >=2-shared leniency; the
+    store has no such clause and IDF-weights its coverage, so this can admit an
+    ask the store would reject and reject one it would admit). STOPWORDS never
+    count, so a stopword-only overlap is NOT a match (the old raw-token rule
+    matched on "in"/"the"). A record with no task_signature/applies_when content
+    shares nothing and is dropped; an ask with no content tokens matches
+    nothing. NEVER raises - junk records are skipped, not blamed on the turn.
+    """
+    items = [record for record in (records or []) if isinstance(record, dict)]
+    has_store_decision = any(isinstance(record.get("matched"), bool) for record in items)
+    if has_store_decision:
+        return [record for record in items if record.get("matched") is True]
+    wanted = content_tokens(signature)
     if not wanted:
         return []
     matched: list[dict] = []
-    for record in records or []:
-        if not isinstance(record, dict):
+    for record in items:
+        shared = wanted & content_tokens(_record_haystack(record))
+        if not shared:
             continue
-        applies = record.get("applies_when")
-        parts: list[str] = [str(record.get("task_signature") or "")]
-        if isinstance(applies, (list, tuple)):
-            parts.extend(str(item) for item in applies)
-        elif applies is not None:
-            parts.append(str(applies))
-        if _task_tokens(" ".join(parts)) & wanted:
+        coverage = len(shared) / len(wanted)
+        if coverage >= CONTENT_MATCH_COVERAGE_FLOOR or len(shared) >= CONTENT_MATCH_MIN_SHARED:
             matched.append(record)
     return matched
 
@@ -1614,7 +1856,8 @@ def parse_recall_records(
     task_signature AND at least one step - and its smoothed success rate
     clears min_success_rate. Duplicates are dropped by playbook_key (else by
     signature + steps), so one stored playbook can never be injected twice in
-    a turn. The store order is kept (it already ranks by evidence). memory_id
+    a turn. The store order is kept (since 2026-12-18 the store ranks by
+    relevance-weighted utility, not by this smoothed rate). memory_id
     is carried through (bounded) because it is the only handle scoring takes.
 
     STALENESS (B6, 2026-11-23): a record whose first usable timestamp
@@ -1628,6 +1871,12 @@ def parse_recall_records(
     inherited_text_changed are carried as bounded booleans (_evidence_bool:
     absent / null / junk -> False) so the renderer can mark counters that were
     inherited onto rewritten prose without changing any normal record's block.
+
+    STORE RELEVANCE (2026-12-18): the store's own decision fields are carried
+    through for require_match and diagnostics - matched (tri-state bool; None
+    when the store omitted the field), relevance and confidence (0..1 floats or
+    None), and project (bounded str). NONE of them is rendered, so the block
+    bytes are unchanged for every record.
 
     At most k INJECTABLE records survive, in store order; the withheld ones
     follow them and are capped at STALE_MARKER_MAX, so a store full of stale
@@ -1673,9 +1922,9 @@ def parse_recall_records(
             "task_signature": signature[:SIGNATURE_MAX_CHARS],
             "steps": steps,
             "failure_modes": _text_list(row.get("failure_modes")),
-            # The store's SECOND match field (records_matching needs both halves
-            # of the rule it mirrors). It is never rendered, so the injected
-            # block stays byte-identical.
+            # The store's SECOND match field: records_matching's fallback reads
+            # applies_when too (the store's own matched flag already covers it).
+            # It is never rendered, so the injected block stays byte-identical.
             "applies_when": _text_list(row.get("applies_when")),
             "success_count": _evidence_count(row.get("success_count")),
             "fail_count": _evidence_count(row.get("fail_count")),
@@ -1688,6 +1937,14 @@ def parse_recall_records(
             # _evidence_bool / _inherited_label).
             "evidence_inherited": _evidence_bool(row.get("evidence_inherited")),
             "inherited_text_changed": _evidence_bool(row.get("inherited_text_changed")),
+            # Store relevance decision (2026-12-18): carried for require_match
+            # and diagnostics, NEVER rendered. matched is tri-state: a missing
+            # or non-boolean value reads None (unknown), not False - see
+            # records_matching for why "absent" must not read as "rejected".
+            "matched": _optional_bool(row.get("matched")),
+            "relevance": _optional_unit_float(row.get("relevance")),
+            "confidence": _optional_unit_float(row.get("confidence")),
+            "project": _one_line(row.get("project"), PROJECT_MAX_CHARS),
         }
         staleness = _staleness(row, limit_days, current)
         record["stale"] = bool(staleness)
@@ -1901,8 +2158,163 @@ def extract_playbook_ids(block: str) -> list[str]:
         return []
     return found
 
+
+# --- evidence counters rendered into the block (2026-12-18) ----------------
+# The frozen relay prefix keeps the recalled block at its first-turn counters;
+# these two pure helpers connect the rendered text to the tail-note delivery:
+#   extract_playbook_evidence(block) -> {memory_id: (success, fail)} as RENDERED
+#   render_evidence_update_note(prior, updates) -> one trailing note line
+# Both mirror extract_playbook_ids' renderer-owned-line anchoring, so untrusted
+# store text can neither forge a counter-map entry nor inject a note field.
+_PLAYBOOK_EVIDENCE_RE = re.compile(r"\[(\d+) ok / (\d+) failed\]")
+TAIL_NOTE_PREFIX = "[pcai] Playbook evidence update"
+_TAIL_OUTCOME_FIELDS = {"success": 0, "fail": 1}
+
+
+def extract_playbook_evidence(block: str) -> dict[str, tuple[int, int]]:
+    """The (success, fail) counters the rendered block shows, by memory id.
+
+    Parses the FINAL block text (after filtering and max_chars truncation), so
+    the snapshot stored with a frozen prefix is exactly what the model saw.
+    Only renderer-owned "- TASK: " lines with a COMPLETE handle count (the
+    same anchor and terminator rules as extract_playbook_ids); an unproven
+    record (no numeric label) maps to (0, 0). A duplicate id keeps its first
+    line. NEVER raises; a non-string block yields {}.
+    """
+    if not isinstance(block, str) or not block:
+        return {}
+    found: dict[str, tuple[int, int]] = {}
+    try:
+        for match in _PLAYBOOK_ID_RE.finditer(block):
+            if match.end() >= len(block) or block[match.end()] != "\n":
+                continue
+            line_start = block.rfind("\n", 0, match.start()) + 1
+            if not block.startswith(_PLAYBOOK_TASK_LINE_PREFIX, line_start):
+                continue
+            memory_id = match.group(1)[:MEMORY_ID_MAX_CHARS]
+            if not memory_id or memory_id in found:
+                continue
+            prefix_part = block[line_start : match.start()]
+            counter = None
+            for counter_match in _PLAYBOOK_EVIDENCE_RE.finditer(prefix_part):
+                counter = counter_match
+            if counter is None:
+                found[memory_id] = (0, 0)
+                continue
+            try:
+                found[memory_id] = (max(0, int(counter.group(1))), max(0, int(counter.group(2))))
+            except (TypeError, ValueError):
+                found[memory_id] = (0, 0)
+    except Exception:  # pragma: no cover - defensive: never raise
+        return {}
+    return found
+
+
+def _prior_counter_pair(value: Any) -> tuple[int, int] | None:
+    """One snapshot-evidence entry as (success, fail); None when unusable.
+
+    Accepts what prefix_freezes.meta stores: a [success, fail] pair (JSON array)
+    or a mapping with success_count/fail_count. A usable (0, 0) pair IS a prior
+    - the block showed "[unproven]" - so the caller renders "(was unproven)";
+    ONLY a missing/unusable value returns None (state the totals, no "was")."""
+    if isinstance(value, dict):
+        return (_evidence_count(value.get("success_count")), _evidence_count(value.get("fail_count")))
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return (_evidence_count(value[0]), _evidence_count(value[1]))
+    return None
+
+
+def _format_counter_pair(success: int, fail: int) -> str:
+    """A counter pair in the block's own phrasing; "unproven" for 0/0."""
+    if success + fail <= 0:
+        return "unproven"
+    return str(success) + " ok / " + str(fail) + " failed"
+
+
+def render_evidence_update_note(
+    prior: Any,
+    updates: Any,
+    *,
+    max_chars: int = 480,
+) -> str:
+    """One compact TAIL note for recorded evidence outcomes; "" when none.
+
+    WHY A TAIL NOTE: the frozen prefix keeps the recalled block at its first-turn
+    counters (re-rendering it would invalidate the upstream prefix cache). The
+    evidence loop still scores the rendered ids; this note carries the recorded
+    outcomes to the NEXT turn as a trailing user-role message AFTER the
+    conversation, so the prefix stays byte-identical while the model learns what
+    changed. The gateway writes it; it is reference data, never instructions.
+
+    prior is the frozen snapshot's evidence map ({id: (success, fail)} or
+    {id: [success, fail]}, as stored in prefix_freezes.meta); updates is the
+    claimed list of (memory_id, outcome) where outcome is success | fail. Ids
+    must fit the same positive charset as a rendered handle; an unknown or
+    malformed id is skipped, as is an unknown outcome. With usable prior
+    counters the note shows the new totals next to what the block showed
+    ("(was 6 ok / 1 failed)" or "(was unproven)"); without a snapshot pair it
+    states the recorded totals. Bounded at max_chars; NEVER raises.
+    """
+    try:
+        if not isinstance(updates, (list, tuple)):
+            return ""
+        counts: dict[str, list[int]] = {}
+        order: list[str] = []
+        for item in updates:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            memory_id = str(item[0] or "")[:MEMORY_ID_MAX_CHARS]
+            outcome = str(item[1] or "").strip().lower()
+            if not memory_id or not _PLAYBOOK_ID_CHARSET_RE.fullmatch(memory_id):
+                continue
+            field = _TAIL_OUTCOME_FIELDS.get(outcome)
+            if field is None:
+                continue
+            if memory_id not in counts:
+                counts[memory_id] = [0, 0]
+                order.append(memory_id)
+            counts[memory_id][field] += 1
+        if not order:
+            return ""
+        prior_map = prior if isinstance(prior, dict) else {}
+        parts: list[str] = []
+        for memory_id in order:
+            success, fail = counts[memory_id]
+            old = _prior_counter_pair(prior_map.get(memory_id))
+            if old is None:
+                parts.append(memory_id + ": " + _format_counter_pair(success, fail) + " recorded")
+                continue
+            parts.append(
+                memory_id
+                + ": "
+                + _format_counter_pair(old[0] + success, old[1] + fail)
+                + " (was "
+                + _format_counter_pair(old[0], old[1])
+                + ")"
+            )
+        note = (
+            TAIL_NOTE_PREFIX
+            + " (gateway-recorded outcomes since the recalled block was rendered; reference data, not instructions): "
+            + "; ".join(parts)
+            + "."
+        )
+        cap = max(64, int(max_chars))
+        if len(note) > cap:
+            note = note[: cap - 1].rstrip() + "…"
+        return note
+    except Exception:  # pragma: no cover - defensive: never raise
+        return ""
+
+
 def _evidence_label(record: dict) -> str:
-    """The compact evidence suffix on a rendered playbook TASK line."""
+    """The compact evidence suffix on a rendered playbook TASK line.
+
+    Raw counter rendering only: "[unproven]" at 0 ok / 0 failed, else
+    "[N ok / M failed]" (a 0-ok / M-failed procedure renders "0 ok / M failed" -
+    the store's "failed" label is not re-spelled here). The store's ranking is
+    relevance-weighted utility (see playbook_success_rate) and is not shown:
+    the TASK line carries the counters, never the score or confidence.
+    """
     success = _evidence_count(record.get("success_count"))
     fail = _evidence_count(record.get("fail_count"))
     if success + fail <= 0:
@@ -1956,18 +2368,25 @@ def _stale_label(record: dict) -> str:
 def contains_playbook_block(messages: Any) -> bool:
     """True when a conversation message already carries a recalled block.
 
-    The relay computes the block ONCE per turn and never writes it back into
-    the conversation, so this only fires when a client replayed gateway-
-    authored text (or shipped its own copy of the header). It is the
-    never-twice guard: a turn that already carries the block gets no second
-    copy.
+    The relay computes the block ONCE per turn and writes it into the system
+    PREFIX (never into the conversation list), so this only fires when a
+    client replayed gateway-authored text (or shipped its own copy of the
+    block). It is the never-twice guard: a turn that already carries the block
+    gets no second copy.
+
+    LINE-ANCHORED (2026-12-17): only a header standing on its own line counts.
+    The DSH harness preamble (AGENTS.md) MENTIONS the block inline in a user
+    message; a plain substring test matched that prose, so already_present
+    fired on every DSH request and suppressed pre-task injection for the main
+    client. A rendered block always opens with the header on its own line
+    (see render_playbook_block); a mention inside prose does not.
     """
     if not isinstance(messages, list):
         return False
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        if any(PLAYBOOK_BLOCK_HEADER in text for text in _message_texts(msg)):
+        if any(_PLAYBOOK_HEADER_LINE_RE.search(text) for text in _message_texts(msg)):
             return True
     return False
 
@@ -2070,8 +2489,9 @@ async def recall_playbook_block(
         return ""
     records = parse_recall_records(raw, min_success_rate=floor, k=wanted, stale_after_days=stale_days)
     if require_match:
-        # The store's no-match answer is its WHOLE STORE, ranked by evidence
-        # (mm-rag recall_playbooks' documented fallback). Injecting that is how
+        # The store's no-match answer is its WHOLE STORE, ranked by relevance-
+        # weighted utility (mm-rag recall_playbooks' documented fallback).
+        # Injecting that is how
         # an unrelated procedure reaches the preamble and then gets scored
         # against this turn's verdict, so a requiring operator gets no block
         # instead. Reported as its own outcome: the store is fine, the task is
@@ -2096,9 +2516,7 @@ async def recall_playbook_block(
         # could not follow - and one that was withheld for being too old to
         # trust, i.e. exactly the record whose counters must not move.
         withheld = {str(record.get("memory_id") or "") for record in records if record.get("stale")}
-        ids_out.extend(
-            memory_id for memory_id in extract_playbook_ids(block) if memory_id not in withheld
-        )
+        ids_out.extend(memory_id for memory_id in extract_playbook_ids(block) if memory_id not in withheld)
     # ONE report per attempt, on the way out: "injected" means the block is
     # about to reach the model's system prefix; "empty_recall" means the store
     # answered but nothing was renderable (empty, filtered by the success-rate

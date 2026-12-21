@@ -11,7 +11,7 @@ metadata:
   labels:
     app: {{ $.Values.deployment.name }}-ui
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ $.Chart.Name }}
+    hpe-ezua/app: {{ $.Release.Name }}
 rules:
   # Read-only pod discovery: the dashboard finds Mooncake clients by looking
   # for pods that carry a MOONCAKE_MASTER env var, then scrapes their /metrics.
@@ -32,7 +32,7 @@ metadata:
   labels:
     app: {{ $.Values.deployment.name }}-ui
     hpe-ezua/type: vendor-service
-    hpe-ezua/app: {{ $.Chart.Name }}
+    hpe-ezua/app: {{ $.Release.Name }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

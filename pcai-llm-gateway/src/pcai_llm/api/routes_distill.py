@@ -48,7 +48,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ..config import settings
-from ..core import conversations, distiller_config, enroll_memory, memory_write, traces
+from ..core import conversations, distiller_config, enroll_memory, memory_write, metrics, traces
 from ..core.budgets import check_budgets, settle
 from ..core.cascade import resolve_cascade
 from ..core.distiller import (
@@ -831,6 +831,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
     key = await load_key_record(key_id)
     if key is None:
         await distill_schedule.mark_distilled(cid, key_id, 0)  # gone: stop retrying
+        metrics.observe_distill_skip("conversations", "key_gone")
         log.info(
             "scheduled distill conv=%s: key %s gone since selection - marked and skipping",
             cid,
@@ -842,6 +843,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # so no distilled marker -- but the row must leave the oldest-first
         # window or a broken gate pins the sweep forever.
         await distill_schedule.mark_gate_skip(cid, key_id)
+        metrics.observe_distill_skip("conversations", "gate_not_attached")
         if row.get("gate_failed_at") is None:
             log.warning(
                 "scheduled distill conv=%s: key %s NOT memory-attached - deferring %ss "
@@ -862,6 +864,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # re-selected the same row every pass (head-of-line starvation, audit
         # P1-1). Drop any marker row explicitly and warn once.
         await distill_schedule.drop_marker(cid)
+        metrics.observe_distill_skip("conversations", "conversation_gone")
         log.warning("scheduled distill conv=%s: conversation gone/purged - marker row dropped (stop retrying)", cid)
         return False
     transcript = build_transcript(conv.get("messages") or [], str(conv.get("title") or ""))
@@ -871,6 +874,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # the BODY: the `# Session History - <title>` header must never
         # satisfy the floor (2026-10-20 title-stub leak).
         await distill_schedule.mark_gate_skip(cid, key_id)
+        metrics.observe_distill_skip("conversations", "transcript_too_short")
         if row.get("gate_failed_at") is None:
             log.warning(
                 "scheduled distill conv=%s: transcript collapsed to %d body chars - deferring %ss",
@@ -894,6 +898,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # no backoff (the row is healthy, the PASS ran out of time) and no
         # raw-transcript degrade (this is not a model failure - writing a
         # partially-mapped transcript would be noise). The next pass resumes.
+        metrics.observe_distill_skip("conversations", "budget_exhausted")
         log.info("scheduled distill conv=%s: sweep budget exhausted mid-row - deferred", cid)
         return False
     except DistillUnavailable:
@@ -903,6 +908,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # gate_failed_at mechanism exists to prevent. Safe since P0-1: the
         # skip marker keeps the row due once the backoff lapses.
         await distill_schedule.mark_gate_skip(cid, key_id)
+        metrics.observe_distill_skip("conversations", "model_unavailable")
         return False
     except Exception:
         if not _raw_fallback_enabled():
@@ -922,6 +928,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
             # distilled marker -- the row returns to the due set when the
             # window lapses.
             await distill_schedule.mark_gate_skip(cid, key_id)
+            metrics.observe_distill_skip("conversations", "raw_fallback_disabled")
             return False
         log.warning("scheduled distill failed (conv=%s); degrading to raw transcript", cid, exc_info=True)
         doc = transcript
@@ -933,6 +940,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # the map-reduce already spent, and without a marker the sweep
         # re-spends it every pass until the server returns.
         await distill_schedule.mark_gate_skip(cid, key_id)
+        metrics.observe_distill_skip("conversations", "memory_unavailable")
         return False
     verdict: list[str] = []
     ok, detail = await memory_write.write_memory(
@@ -968,6 +976,7 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # successful distill (the due predicate is "message count >
         # distilled_seq", so a conversation that CONTINUES re-becomes due).
         await distill_schedule.mark_distilled(cid, key_id, int(row.get("msg_count") or 0))
+        metrics.observe_distill_skip("conversations", "suppressed")
         log.info(
             "scheduled distill conv=%s: write suppressed as a near-duplicate - marked so it stops re-distilling",
             cid,
@@ -979,11 +988,15 @@ async def distill_due_conversation(row: dict[str, Any], *, deadline: float | Non
         # backoff keeps the row DUE (distilled_seq is preserved), so a later
         # sweep that produces a real summary still writes it.
         await distill_schedule.mark_gate_skip(cid, key_id)
+        metrics.observe_distill_skip("conversations", "floored")
         log.warning(
             "scheduled distill conv=%s: summary body under the floor - backed off %ss (not marked distilled)",
             cid,
             int(distill_schedule.gate_backoff_seconds()),
         )
+    else:
+        # failed/empty write: the row stays due for retry (transient RAG outage)
+        metrics.observe_distill_skip("conversations", "write_failed")
     log.info("scheduled distill conv=%s ok=%s detail=%s", cid, ok, detail[:80])
     return bool(ok)
 
@@ -1018,6 +1031,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
     # one-shot SDK calls) are never distilled.
     if len(messages) < 4:
         await distill_schedule.mark_canonical_distilled(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "short")
         return False
 
     # FULL attachment gate (capability probe) before any model spend - the
@@ -1030,6 +1044,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
         # written) so it stops consuming the oldest-first window: without a
         # marker it is re-selected every pass forever.
         await distill_schedule.mark_canonical_distilled(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "key_gone")
         log.info(
             "canonical distill thread=%s: key %s gone since selection - marked and skipping",
             thread_id[:16],
@@ -1045,6 +1060,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
         # the backoff window so newer rows get their turn; it returns to the
         # due set automatically once the gate recovers.
         await distill_schedule.mark_canonical_gate_skip(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "gate_not_attached")
         if row.get("gate_failed_at") is None:
             # First skip of this row in the current streak: say so loudly.
             # Repeat skips are silent (one line per backoff window, not per
@@ -1068,6 +1084,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
         # defer with the same bounded backoff as the gate skip: the row
         # leaves the oldest-first window, stays unmarked, and comes back.
         await distill_schedule.mark_canonical_gate_skip(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "transcript_too_short")
         if row.get("gate_failed_at") is None:
             log.warning(
                 "canonical distill thread=%s: transcript collapsed to %d body chars from %d messages "
@@ -1104,6 +1121,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
     _content_hash = hashlib.sha256(transcript.encode()).hexdigest()
     if row.get("distilled_content_hash") == _content_hash:
         await distill_schedule.mark_canonical_distilled(key_id, thread_id, row.get("updated_at"), _content_hash)
+        metrics.observe_distill_skip("canonical", "unchanged")
         log.info(
             "canonical distill thread=%s: transcript unchanged since last distill - skipping",
             thread_id[:16],
@@ -1123,6 +1141,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
         # Sweep budget lapsed mid-row (audit D-6): leave the row due, write
         # nothing, back off nothing -- the row is healthy, the PASS ran out of
         # time, and the next pass picks it up from the start.
+        metrics.observe_distill_skip("canonical", "budget_exhausted")
         log.info(
             "canonical distill thread=%s: sweep budget exhausted mid-row - deferred",
             thread_id[:16],
@@ -1143,6 +1162,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
         # Safe since P0-1: the skip marker keeps the row due once the backoff
         # lapses.
         await distill_schedule.mark_canonical_gate_skip(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "model_unavailable")
         return False
     except Exception:
         if not _raw_fallback_enabled():
@@ -1162,6 +1182,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
             # window head. Not a distilled marker: nothing was written, and the
             # row returns to the due set when the window lapses.
             await distill_schedule.mark_canonical_gate_skip(key_id, thread_id)
+            metrics.observe_distill_skip("canonical", "raw_fallback_disabled")
             return False
         log.warning(
             "canonical distill failed (thread=%s); degrading to raw transcript",
@@ -1179,6 +1200,7 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
             exc,
         )
         await distill_schedule.mark_canonical_gate_skip(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "memory_unavailable")
         return False
     verdict: list[str] = []
     ok, detail = await memory_write.write_memory(
@@ -1207,9 +1229,29 @@ async def distill_due_canonical(row: dict[str, Any], *, deadline: float | None =
         # duplicates, so nothing is lost, and a conversation that CONTINUES
         # re-becomes due normally (updated_at moves past the snapshot).
         await distill_schedule.mark_canonical_distilled(key_id, thread_id, row.get("updated_at"), _content_hash)
+        metrics.observe_distill_skip("canonical", "suppressed")
         log.info(
             "canonical distill thread=%s: write suppressed as a near-duplicate - marked so it stops re-distilling",
             thread_id[:16],
         )
+    elif verdict and verdict[-1] == memory_write.VERDICT_FLOORED:
+        # STUB SUMMARY UNDER THE LENGTH FLOOR (audit A-1 mirror, 2026-12-20):
+        # the conversations path has always backed a floored row off; this
+        # path had NO branch, so "left due" re-spent the full map-reduce on
+        # every 60 s sweep for as long as the row stayed due. A floored body
+        # is not a write, so this must NOT be a distilled marker — back off
+        # via the gate-skip marker, which keeps the row DUE (distilled_seq /
+        # state snapshot preserved), so a later sweep that produces a real
+        # summary still writes it.
+        await distill_schedule.mark_canonical_gate_skip(key_id, thread_id)
+        metrics.observe_distill_skip("canonical", "floored")
+        log.warning(
+            "canonical distill thread=%s: summary body under the floor - backed off %ss (not marked distilled)",
+            thread_id[:16],
+            int(distill_schedule.gate_backoff_seconds()),
+        )
+    else:
+        # failed/empty write: the row stays due for retry (transient RAG outage)
+        metrics.observe_distill_skip("canonical", "write_failed")
     log.info("canonical distill thread=%s ok=%s detail=%s", thread_id[:16], ok, detail[:80])
     return bool(ok)

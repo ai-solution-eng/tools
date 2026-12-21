@@ -305,6 +305,20 @@ def test_portable_tilde_paths_are_allowed() -> None:
     assert _errors(_with(steps=steps)) == []
 
 
+def test_personal_path_boundary_does_not_flag_a_relative_users_segment() -> None:
+    """2026-12-18: '/Users/<name>/' is case-insensitive, so without a boundary
+    'ctx/users/tasks/fingerprint' read as a personal home path (live seed record
+    2f0283d5). A path boundary before the leading slash fixes it; real absolute
+    home paths still fail and '~/' stays portable."""
+    relative = "write the fingerprint under ctx/users/tasks/fingerprint"
+    steps = [relative, GOOD["steps"][1], GOOD["steps"][2]]
+    assert _errors(_with(steps=steps)) == []
+    assert playbook._PERSONAL_PATH_RE.search(relative) is None
+    for real in ("/home/andrew/Code", "/Users/alice/x", "C:\\Users\\alice\\x"):
+        assert playbook._PERSONAL_PATH_RE.search("edit " + real + " now") is not None, real
+    assert playbook._PERSONAL_PATH_RE.search("edit ~/.config/x now") is None
+
+
 # ---------------------------------------------------------------------------
 # secrets: credential-shaped values never enter a shared playbook
 # ---------------------------------------------------------------------------
@@ -479,6 +493,84 @@ def test_quality_gate_does_not_change_a_good_playbook_write() -> None:
     (summary,) = mcp.of_kind("project-summary")
     assert summary["metadata"]["prompt_version"] == "dsh-2026-12-17"
     assert "## Playbook" not in summary["text"]
+
+
+# ---------------------------------------------------------------------------
+# project provenance from the [MEMORY INDEX] header (2026-12-18)
+# ---------------------------------------------------------------------------
+
+
+def test_project_from_memory_index_reads_the_summary_header() -> None:
+    """The project slug is copied from the summary's first-line header; the
+    field may sit anywhere between the pipes; case is normalised."""
+    assert (
+        playbook.project_from_memory_index(
+            "[MEMORY INDEX | project: multimodalrag | type: session-summary | topics: t]\n\n## What we did\n"
+        )
+        == "multimodalrag"
+    )
+    assert (
+        playbook.project_from_memory_index(
+            "[MEMORY INDEX | type: session-summary | project: pcai-llm-gateway | topics: x]"
+        )
+        == "pcai-llm-gateway"
+    )
+    # uppercase is lowered; a leading blank line before the header is tolerated
+    assert (
+        playbook.project_from_memory_index(
+            "\n  [MEMORY INDEX | project: PCai-LLM-Gateway | type: session-summary]"
+        )
+        == "pcai-llm-gateway"
+    )
+
+
+def test_project_from_memory_index_rejects_missing_or_malformed_headers() -> None:
+    # no header at all / header not on the first non-blank line
+    assert playbook.project_from_memory_index("## What we did\n[MEMORY INDEX | project: general]") == ""
+    assert playbook.project_from_memory_index("# Session History - x\n[MEMORY INDEX | project: general]") == ""
+    assert playbook.project_from_memory_index("") == ""
+    assert playbook.project_from_memory_index(None) == ""  # type: ignore[arg-type]
+    # no project field, empty slug, invalid characters
+    assert playbook.project_from_memory_index("[MEMORY INDEX | type: session-summary]") == ""
+    assert playbook.project_from_memory_index("[MEMORY INDEX | project:  | type: session-summary]") == ""
+    assert playbook.project_from_memory_index("[MEMORY INDEX | project: my_project | type: session-summary]") == ""
+    assert (
+        playbook.project_from_memory_index("[MEMORY INDEX | project: /home/andrew | type: session-summary]") == ""
+    )
+    # bounded at 64 chars: an over-long slug is truncated, never echoed whole
+    slug = "a" * 70
+    assert (
+        playbook.project_from_memory_index("[MEMORY INDEX | project: " + slug + " | type: session-summary]")
+        == "a" * 64
+    )
+
+
+def test_good_playbook_write_carries_the_summary_project_slug() -> None:
+    ok, detail, mcp = _write(GOOD, trace_messages=_clean_trace(4), request_id="distill-abc")
+    assert ok is True and detail == "ok"
+    (written,) = mcp.of_kind("playbook")
+    # _doc's summary header says "project: general"
+    assert written["metadata"]["project"] == "general"
+    # the summary metadata is unchanged: project lives on the playbook write
+    (summary,) = mcp.of_kind("project-summary")
+    assert "project" not in summary["metadata"]
+
+
+def test_a_playbook_without_a_project_header_is_written_without_project() -> None:
+    """Project is optional provenance: an absent header never blocks the write."""
+    mcp = _Mcp()
+    doc = (
+        "## What we did\nwork\n\n## Key decisions\n1. d\n\n## Gotchas\n- g\n\n## How to proceed\n- next\n"
+        + "\n"
+        + playbook.format_playbook_section(GOOD)
+        + "\n"
+    )
+    ok, detail = asyncio.run(
+        memory_write.write_memory(None, mcp, doc, session_id="conv-42", trace_messages=_clean_trace(4))
+    )
+    assert ok is True and detail == "ok"
+    (written,) = mcp.of_kind("playbook")
+    assert "project" not in written["metadata"]
 
 
 def test_omission_is_not_a_write_failure() -> None:

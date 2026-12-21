@@ -423,7 +423,17 @@ def test_streaming_completion_refreshes_the_endpoint_pin(make_env) -> None:
     a conversation that always streamed dropped its pin after the TTL and
     re-rolled its endpoint (a full re-prefill).
     """
-    tc, fake_db, _, _, key = make_env(affinity_enabled=True, scores={ALPHA: 0.0})
+    tc, fake_db, mock_router, _, key = make_env(affinity_enabled=True, scores={ALPHA: 0.0})
+    # Endpoint pins are read/written only for MULTI-endpoint pools (a
+    # single-endpoint pool's pin is a no-op and skipped since 2026-12-20), so
+    # give ALPHA a second endpoint; ep-alpha stays the priority-0 pick.
+    mock_router.set_endpoints(
+        ALPHA,
+        [
+            Endpoint(id="ep-alpha", model_name=ALPHA, base_url="http://fake-alpha/v1", priority=0),
+            Endpoint(id="ep-alpha-2", model_name=ALPHA, base_url="http://fake-alpha2/v1", priority=1),
+        ],
+    )
     r = tc.post(
         "/v1/chat/completions",
         json={"model": ALPHA, "messages": PROMPT, "stream": True},

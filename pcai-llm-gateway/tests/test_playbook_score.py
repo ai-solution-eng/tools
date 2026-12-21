@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -43,14 +44,29 @@ PROXY = SRC / "pcai_llm" / "api" / "routes_proxy.py"
 TOOLRELAY = SRC / "pcai_llm" / "core" / "toolrelay.py"
 
 
-def _verdict(name: str) -> Any:
-    """One agent_eval Verdict (the REAL dataclass, not a lookalike)."""
-    return agent_eval.Verdict(name, "reason", "{}")
+def _verdict(name: str, *, tool_calls: int | None = 2) -> Any:
+    """One agent_eval Verdict (the REAL dataclass, not a lookalike).
+
+    A clean verdict carries agent_eval's real detail shape {"steps": N,
+    "tool_calls": M}; tool_calls defaults to 2 (a turn that executed tools) so
+    the ordinary success tests exercise the tool-evidence path. Pass
+    tool_calls=0 for a final-answer-only clean turn; tool_calls=None writes the
+    empty detail "{}" (no evidence fields at all).
+    """
+    if name == "clean" and tool_calls is not None:
+        detail = json.dumps({"steps": 3, "tool_calls": tool_calls})
+    else:
+        detail = "{}"
+    return agent_eval.Verdict(name, "reason", detail)
 
 
-def _dict_verdict(name: str) -> Any:
+def _dict_verdict(name: str, *, tool_calls: int | None = 2) -> Any:
     """The dict shape a replay/report path hands in (both are tolerated)."""
-    return {"verdict": name, "reason": "reason", "detail": "{}"}
+    if name == "clean" and tool_calls is not None:
+        detail = json.dumps({"steps": 3, "tool_calls": tool_calls})
+    else:
+        detail = "{}"
+    return {"verdict": name, "reason": "reason", "detail": detail}
 
 
 class _Score:
@@ -117,9 +133,72 @@ def _score(ids: list[str], verdicts: Any, *, client: Any, thread_id: str = "thre
 # ---------------------------------------------------------------------------
 
 
-def test_clean_turn_is_success() -> None:
-    assert playbook_score.outcome_for_verdicts([_verdict("clean")]) == "success"
-    assert playbook_score.outcome_for_verdicts([_dict_verdict("clean")]) == "success"
+def test_clean_turn_with_tool_calls_is_success() -> None:
+    """A clean turn that EXECUTED at least one tool call is success evidence."""
+    assert playbook_score.outcome_for_verdicts([_verdict("clean", tool_calls=1)]) == "success"
+    assert playbook_score.outcome_for_verdicts([_verdict("clean", tool_calls=2)]) == "success"
+    assert playbook_score.outcome_for_verdicts([_dict_verdict("clean", tool_calls=1)]) == "success"
+    # a dict detail is tolerated for replay/report callers
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": {"tool_calls": 3}}]) == "success"
+    # an Iterable that is not a re-iterable sequence (generator) reads the same
+    assert playbook_score.outcome_for_verdicts(v for v in [_verdict("clean", tool_calls=1)]) == "success"
+    assert playbook_score.outcome_for_verdicts(v for v in [_verdict("clean", tool_calls=0)]) is None
+
+
+def test_clean_turn_without_tool_evidence_is_skipped() -> None:
+    """2026-12-18: a clean verdict with zero executed tool calls (the typical
+    final-answer-only terminal request) is NO USABLE SIGNAL - never success."""
+    assert playbook_score.outcome_for_verdicts([_verdict("clean", tool_calls=0)]) is None
+    assert playbook_score.outcome_for_verdicts([_dict_verdict("clean", tool_calls=0)]) is None
+    # an empty detail (no tool_calls field at all) is equally no evidence
+    assert playbook_score.outcome_for_verdicts([_verdict("clean", tool_calls=None)]) is None
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": {}}]) is None
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": '{"steps": 2}'}]) is None
+    # junk detail / non-numeric counts never become success
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": "not json"}]) is None
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": '{"tool_calls": "2"}'}]) is None
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": '{"tool_calls": true}'}]) is None
+    assert playbook_score.outcome_for_verdicts([{"verdict": "clean", "detail": '{"tool_calls": 0}'}]) is None
+
+
+def test_require_tool_evidence_false_restores_the_old_clean_success() -> None:
+    """ROLLBACK: the knob off restores the pre-2026-12-18 clean -> success exactly."""
+    verdict = _verdict("clean", tool_calls=0)
+    assert playbook_score.outcome_for_verdicts([verdict], require_tool_evidence=False) == "success"
+    assert (
+        playbook_score.outcome_for_verdicts(
+            [_dict_verdict("clean", tool_calls=0)], require_tool_evidence=False
+        )
+        == "success"
+    )
+    # explicit True still gates it
+    assert playbook_score.outcome_for_verdicts([verdict], require_tool_evidence=True) is None
+
+
+def test_require_tool_evidence_knob(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settings knob drives the default (True = gated, False = old rule)."""
+    monkeypatch.setattr(settings, "playbook_score_require_tool_evidence", False)
+    assert playbook_score.outcome_for_verdicts([_verdict("clean", tool_calls=0)]) == "success"
+    monkeypatch.setattr(settings, "playbook_score_require_tool_evidence", True)
+    assert playbook_score.outcome_for_verdicts([_verdict("clean", tool_calls=0)]) is None
+
+
+def test_final_answer_only_clean_turn_is_skipped() -> None:
+    """The DSH terminal request is often one assistant answer and ZERO tool rows:
+    agent_eval says clean with tool_calls=0 -> the evidence loop must SKIP it,
+    not bank a success for a procedure the turn never exercised. A turn that did
+    execute a tool call earns the success."""
+    final_only = [{"iteration": 1, "phase": "chat", "server": "", "tool": "", "status": "ok"}]
+    verdicts = agent_eval.score(final_only)
+    assert [v.verdict for v in verdicts] == ["clean"]
+    assert json.loads(verdicts[0].detail) == {"steps": 1, "tool_calls": 0}
+    assert playbook_score.outcome_for_verdicts(verdicts) is None
+    with_tool = final_only + [
+        {"iteration": 1, "phase": "tool", "server": "mm-rag", "tool": "search_memory", "status": "ok"}
+    ]
+    tool_verdicts = agent_eval.score(with_tool)
+    assert json.loads(tool_verdicts[0].detail) == {"steps": 2, "tool_calls": 1}
+    assert playbook_score.outcome_for_verdicts(tool_verdicts) == "success"
 
 
 @pytest.mark.parametrize("name", sorted(playbook_score.FAIL_VERDICTS))
@@ -170,7 +249,30 @@ def test_one_call_per_injected_id_and_the_note_names_the_verdicts() -> None:
     assert _delta(before, after, "success") == 2
 
 
+def test_final_answer_only_clean_scores_nothing_and_ticks_skipped() -> None:
+    """A clean turn with 0 tool calls must write no counter and report skipped."""
+    client = _Score()
+    before = _scores_seen()
+    _score(["m1", "m2"], [_verdict("clean", tool_calls=0)], client=client)
+    after = _scores_seen()
+    assert client.calls == []
+    assert _delta(before, after, "skipped") == 1
+    assert _delta(before, after, "success") == 0
+
+
+def test_require_tool_evidence_knob_off_scores_a_tool_call_free_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the rollback knob OFF, a tool-call-free clean writes success again."""
+    monkeypatch.setattr(settings, "playbook_score_require_tool_evidence", False)
+    client = _Score()
+    _score(["m1"], [_verdict("clean", tool_calls=0)], client=client)
+    assert [call[1] for call in client.calls] == ["success"]
+
+
 def test_a_failing_turn_writes_fail_for_every_id() -> None:
+    """Fail verdicts are UNCHANGED by the tool-evidence gate: a real observed
+    failure still marks every rendered id fail even with no detail fields."""
     client = _Score()
     before = _scores_seen()
     _score(["m1", "m2"], [_verdict("tool_error")], client=client)
@@ -223,7 +325,11 @@ def test_the_cap_limits_ids_scored_per_turn(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_a_zero_cap_scores_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Documented rollback: the call site goes inert without flipping the flag."""
+    """Documented rollback: the call site goes inert without flipping the flag.
+
+    Inert means NO metric at all - including "skipped" for a tool-call-free
+    clean verdict (the common DSH terminal-turn shape; regression caught by
+    reviewer-gateway: the outcome report used to run before the cap check)."""
     monkeypatch.setattr(settings, "playbook_score_max_ids", 0)
     client = _Score()
     before = _scores_seen()
@@ -231,6 +337,13 @@ def test_a_zero_cap_scores_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     after = _scores_seen()
     assert client.calls == []
     assert _total_delta(before, after) == 0, "a deliberate no-op reports no outcome"
+    # maxIds=0 + clean(tool_calls=0): must NOT tick SCORE_SKIPPED (or anything)
+    before = _scores_seen()
+    _score(["m1"], [_verdict("clean", tool_calls=0)], client=client)
+    after = _scores_seen()
+    assert client.calls == []
+    assert _delta(before, after, "skipped") == 0, "maxIds=0 must not report skipped"
+    assert _total_delta(before, after) == 0, "maxIds=0 must report no outcome at all"
 
 
 def test_a_failing_id_does_not_stop_the_next_and_never_raises() -> None:
@@ -328,6 +441,9 @@ def test_new_knobs_default_to_the_shipped_behaviour() -> None:
     assert s.playbook_score_max_ids == 3
     assert s.playbook_score_timeout_ms == 3000
     assert s.playbook_score_dedupe_ttl_s == 3600
+    # 2026-12-18: the tool-evidence gate is ON by default (a clean turn with no
+    # executed tool call is no evidence); False is the documented rollback.
+    assert s.playbook_score_require_tool_evidence is True
     assert playbook_score.SCORE_TOOL_DEFAULT == s.playbook_score_tool
 
 

@@ -84,12 +84,16 @@ class TestGateRender:
         _heredoc_body(job, "GATE_EOF")
 
     def test_scan_gate_only_after_success_check(self):
-        """The gate must run AFTER the SUCCESS/config.json check so a failed
-        download never scans (mirrors the manifest ordering rule)."""
+        """The gate must run AFTER the SUCCESS checks so a failed download never
+        scans (mirrors the manifest ordering rule). Both accepted checkpoint
+        layouts — config.json and the Mistral-native params.json + tekken.json —
+        succeed before the gate."""
         job = _cm_data(_render())["job.yaml"]
         success_pos = job.find("SUCCESS: config.json is now present")
+        mistral_pos = job.find("SUCCESS: Mistral-native snapshot")
         gate_pos = job.find("GATE_EOF")
         assert 0 < success_pos < gate_pos
+        assert 0 < mistral_pos < gate_pos
 
 
 class TestScannerColumns:
