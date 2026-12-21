@@ -1,30 +1,28 @@
 # syntax=docker/dockerfile:1
 # Baked OpenCode user image.
 #
-# Everything that used to be installed at user-pod-creation time — the apt
-# toolchain, the opencode-ai npm package, the @openchamber/web npm package,
-# uv and ttyd — is baked into this image so a fresh user pod reaches Ready in
-# seconds instead of minutes (and the apt stages stop re-running on every
-# restart: apt state lives in the container layer, not on the PVCs).
-# The Helm CLI is baked as well (a new addition, not a legacy pod-boot
-# install) so charts can be packaged/linted from inside the pod, and the
-# docker CLI + buildx plugin so the terminal can drive the chart's optional
-# Docker-in-Docker sidecar (`docker:` values; see the dockerbuild wrapper
-# below).
+# Everything the unit needs — the apt toolchain, opencode-ai, @openchamber/web,
+# uv, ttyd, helm, Monaco and the Jupyter stack — is baked into this image so a
+# fresh user pod reaches Ready in seconds instead of minutes. There is NO Docker
+# daemon, Docker CLI or image-build tooling in this image: the Docker-in-Docker
+# sidecar/broker and the build wrapper were removed in the 1.2.70
+# security-hardening release. Rebuild images through normal CI / the host build
+# script, not from inside an agent pod.
 #
 # Build (canonical invocation, also wrapped by scripts/build-user-image.sh
 # which reads the versions + apt list from the values file):
 #   docker buildx build --platform linux/amd64 \
-#     -t ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-dind --push docker/user
+#     -t ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r3 --push docker/user
 #
 # The repo name is fixed; the tag encodes BOTH app versions plus the image
-# flavour (-dind), so `opencode.version` / `openchamber.version` and
-# `images.user` / `images.init` in values.yaml always move together.
+# revision (the old `-dind` flavour is gone), so `opencode.version` /
+# `openchamber.version` / the `-rN` image revision and `images.user` /
+# `images.init` in values.yaml always move together.
 #
-# IMPORTANT — the chart's runtime install steps remain in place as GUARDED
-# FALLBACKS: on this image they no-op (everything they look for is present),
-# and on the vanilla node:22-bookworm-slim image they still work. Two rules
-# keep the two layers consistent:
+# IMPORTANT — the chart REQUIRES this baked image (or an image with the same
+# layout): the unit init/startup no longer apt-install the toolchain as root,
+# and the unit containers run non-root with a read-only root filesystem. Two
+# rules keep the image and chart consistent:
 #   1. Baked artifacts live under /opt/opencode — NEVER under /var/opencode.
 #      The state PVC mounts at /var/opencode and would shadow any image
 #      content there. The router's init container points /var/opencode/data/npm
@@ -46,13 +44,13 @@ ARG APT_PACKAGES="bash ca-certificates curl dnsutils fd-find gh git jq less make
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 LABEL org.opencontainers.image.title="opencode user unit" \
-     org.opencontainers.image.description="Baked user-pod image for the opencode-web-helm chart: apt toolchain + opencode-ai + @openchamber/web + uv + ttyd + helm + docker CLI/buildx preinstalled" \
+     org.opencontainers.image.description="Baked user-pod image for the opencode-web-helm chart: apt toolchain + opencode-ai + @openchamber/web + uv + ttyd + helm + Monaco + Jupyter; no Docker daemon/client/build tooling" \
      org.opencontainers.image.base.name="node:22-bookworm-slim"
 
-# --- apt toolchain + the /usr/local/bin aliases opencode-startup.sh recreates ---
-# Mirrors the opencode-startup.sh toolchain block: same package list, same
-# EXTERNALLY-MANAGED removal, same symlinks. With these present, the
-# startup's `command -v` guard short-circuits and no apt runs at boot.
+# --- apt toolchain + the /usr/local/bin aliases the non-root unit relies on ---
+# The unit startup no longer runs apt (it is non-root with a read-only root
+# filesystem); every tool is baked here, and /usr/local/bin aliases are created
+# at build time because the runtime cannot write to the rootfs.
 RUN apt-get update -qq \
      && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${APT_PACKAGES} \
      && rm -rf /var/lib/apt/lists/* \
@@ -116,17 +114,6 @@ RUN arch="$(uname -m)" \
      && ln -sf /opt/opencode/bin/helm /usr/local/bin/helm \
      && /opt/opencode/bin/helm version --short
 
-# --- docker CLI + buildx plugin under /opt/opencode/bin (DinD client) -------
-# The chart can add a docker-in-docker SIDECAR to user pods (values `docker:`);
-# this client is the terminal half: it talks to the sidecar over
-# DOCKER_HOST=tcp://127.0.0.1:2375 (set by the chart). Static binaries from
-# download.docker.com — there is NO Debian `docker-cli` package ("Unable to
-# locate package docker-cli"; the distro `docker.io` would drag the daemon
-# in). Versions pinned to the clearwing-proven pair (client 27.5.1 against
-# the docker:28-dind daemon). Plugin path: the CLI scans
-# /usr/local/libexec/docker/cli-plugins (system path, not $HOME — the state
-# PVC would shadow it); the artifact itself lives under /opt/opencode per the
-# baked-artifacts rule.
 # --- Monaco (the editor inside VS Code) ---
 # The Data Manager's file editor and the notebook cell editor are Monaco. Baking
 # it here instead of pulling it from jsdelivr makes the unit work air-gapped and
@@ -147,79 +134,3 @@ RUN mkdir -p /opt/openwork/vendor/monaco      && npm pack "monaco-editor@${MONAC
 # environment picker offers.
 ARG JUPYTER_PACKAGES="jupyter_client ipykernel pyzmq numpy pandas matplotlib"
 RUN rm -f /usr/lib/python*/EXTERNALLY-MANAGED      && python3 -m pip install --no-cache-dir --break-system-packages ${JUPYTER_PACKAGES}      && python3 -c "import jupyter_client, ipykernel, zmq, numpy, pandas, matplotlib; print('jupyter stack ok')"      && echo "${JUPYTER_PACKAGES}" > /opt/openwork-jupyter-version
-
-# --- Docker CLI + buildx (dind sidecar) ---
-ARG DOCKER_VERSION=27.5.1
-ARG BUILDX_VERSION=0.37.1
-RUN arch="$(uname -m)" \
-     && case "$arch" in \
-     x86_64|amd64) docker_arch=x86_64 ;; \
-     aarch64|arm64) docker_arch=aarch64 ;; \
-     *) echo "unsupported architecture for docker: $arch" >&2; exit 1 ;; \
-     esac \
-     && curl -fsSL --retry 3 \
-     "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_VERSION}.tgz" \
-     | tar -xz -C /tmp docker/docker \
-     && install -m 0755 /tmp/docker/docker /opt/opencode/bin/docker \
-     && rm -rf /tmp/docker \
-     && ln -sf /opt/opencode/bin/docker /usr/local/bin/docker \
-     && mkdir -p /usr/local/libexec/docker/cli-plugins \
-     && case "$docker_arch" in \
-     x86_64) buildx_asset=buildx-v${BUILDX_VERSION}.linux-amd64 ;; \
-     aarch64) buildx_asset=buildx-v${BUILDX_VERSION}.linux-arm64 ;; \
-     esac \
-     && curl -fsSL --retry 3 \
-     "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/${buildx_asset}" \
-     -o /opt/opencode/bin/docker-buildx \
-     && chmod 0755 /opt/opencode/bin/docker-buildx \
-     && ln -sf /opt/opencode/bin/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx \
-     && /opt/opencode/bin/docker --version \
-     && /opt/opencode/bin/docker buildx version
-
-# Belt-and-braces: route plain `docker build` in the terminal through
-# BuildKit too (CLI 27 defaults to it; plugin discovery uses the system
-# /usr/local/libexec/docker/cli-plugins path, independent of HOME).
-ENV DOCKER_BUILDKIT=1
-
-# --- dockerbuild: DinD-aware buildx wrapper ----------------------------------
-# On proxied clusters two adjustments are REQUIRED for `docker build` inside
-# DinD (proven live on the g2 cluster via clearwing + container-builder-mcp):
-#   1. --network host — the daemon's default bridge network cannot reach the
-#      corporate proxy; sharing the pod network makes proxy-dependent RUN
-#      steps (apt/pip/curl) work.
-#   2. explicit proxy build-args — Docker's implicit forwarding of the
-#      HTTP_PROXY family does NOT reach the RUN steps' environment inside
-#      DinD (observed: pip Errno 101 / TLS failures; daemon-level pulls kept
-#      working because the daemon env carries the proxy).
-# NO_PROXY additionally gains 127.0.0.1,::1,localhost so buildx's own gRPC
-# dial to the daemon is never proxied. Without a proxy configured the
-# wrapper is a plain passthrough to `docker buildx build`.
-COPY <<'EOF' /opt/opencode/bin/dockerbuild
-#!/usr/bin/env bash
-# DinD-aware `docker buildx build` wrapper (see the Dockerfile header for the
-# why). Usage: dockerbuild [buildx args] <context-dir>
-set -euo pipefail
-args=()
-http="${HTTP_PROXY:-${http_proxy:-}}"
-https="${HTTPS_PROXY:-${https_proxy:-}}"
-if [ -n "$http" ] || [ -n "$https" ]; then
-  np="${NO_PROXY:-${no_proxy:-}}"
-  for extra in 127.0.0.1 ::1 localhost; do
-    case ",${np}," in
-      *",${extra},"*) ;;                          # already listed
-      *) np="${np:+${np},}${extra}" ;;
-    esac
-  done
-  if [ -n "$http" ]; then
-    args+=(--build-arg "HTTP_PROXY=${http}" --build-arg "http_proxy=${http}")
-  fi
-  if [ -n "$https" ]; then
-    args+=(--build-arg "HTTPS_PROXY=${https}" --build-arg "https_proxy=${https}")
-  fi
-  args+=(--build-arg "NO_PROXY=${np}" --build-arg "no_proxy=${np}")
-  args+=(--network host)
-fi
-exec docker buildx build "${args[@]}" "$@"
-EOF
-RUN chmod 0755 /opt/opencode/bin/dockerbuild \
-     && ln -sf /opt/opencode/bin/dockerbuild /usr/local/bin/dockerbuild

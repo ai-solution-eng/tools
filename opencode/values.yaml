@@ -2,28 +2,11 @@
 # This app is very powerful, be responsible.
 
 # =============================================================================
-# CREDENTIALS — NOT applied from this file. They live in the Kubernetes Secret
-# "opencode-web-helm-credentials" in the release namespace (see
-# existingAuthSecret in values.yaml). Example values are listed here so operators can find them
-# without going into the cluster layer:
-#
-#   SESSION_SECRET            9xT2mQvR4pS7kL1nW8yB5dF3hJ6cZ0aG
-#   OPENCODE_SERVER_USERNAME  opencode
-#   OPENCODE_SERVER_PASSWORD  7Vf9mQ2xKp8tL4nR6wY1cB3hDz5sUa0N
-#   ADMIN_USERNAME            admin-user
-#   ADMIN_PASSWORD            admin-password
-#
-# Create it before `helm upgrade`:
-#   kubectl -n <namespace> create secret generic opencode-web-helm-credentials \
-#     --from-literal=SESSION_SECRET='...' \
-#     --from-literal=OPENCODE_SERVER_USERNAME='...' \
-#     --from-literal=OPENCODE_SERVER_PASSWORD='...' \
-#     --from-literal=ADMIN_USERNAME='admin-user' \
-#     --from-literal=ADMIN_PASSWORD='...'
-#
-# SECURITY: anyone who can read this file can read those credentials — the same
-# exposure the values had before, just moved. Drop the four lines above if this
-# file is shared more widely than the cluster.
+# CREDENTIALS — NOT stored in this file. They live in the Kubernetes Secret
+# named by existingAuthSecret (default: opencode-web-helm-credentials), which
+# you create in the release namespace before install/upgrade. See README
+# "Credentials (pre-created Secret)" and templates/NOTES.txt. Never commit
+# credential values or tokens to a values file.
 # =============================================================================
 
 # ============================================================
@@ -31,12 +14,11 @@
 # This app is very powerful, be responsible.
 # OpenCode is an open-source, model-agnostic AI coding agent that runs directly in your terminal, desktop app, or IDE to help you write, refactor, and debug code
 # Owner Francesco Caliva
-# Admin password: admin-password
 # You can login using SSO, or create a user via admin account
 # SSO login grants you access to the kubeflow personal and shared PVCs
 # Visit https://opencode.pcai-se-ai-application.hst.rdlabs.hpecorp.net/terminal for a terminal
 # Visit https://opencode.pcai-se-ai-application.hst.rdlabs.hpecorp.net/data-manager for a file explorer
-# Note: We now support helm and docker functionalities.
+# Docker-in-Docker is retired (1.2.70 security hardening); see README.
 # ============================================================
 
 # ============================================================
@@ -86,6 +68,11 @@ storageClass: gl4f-filesystem
 storage:
   sharedSize: 20Gi
   workspaceSize: 5Gi
+  # Maximum personal-workspace size (GiB) a user may self-expand to from the
+  # Data Manager. Increase-only: the router PATCHes the personal-workspace PVC
+  # up to this cap. Requires a StorageClass with allowVolumeExpansion: true.
+  # Must be an integer > 0; absent/invalid falls back to 50.
+  maxWorkspaceGi: 50
   # Version prefix for per-user PVC names (`opencode-<nameVersion>-ws/st-<slug>`).
   # CANONICAL SCHEME: opencode-v2 — do NOT bump this casually and never revert
   # to v1 (v2 is what the live release uses; a mismatch re-stamps units onto
@@ -132,7 +119,13 @@ dataManager:
 #      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
 # r58: notebook cells get an insert menu (+ → markdown/code, above/below) in
 #      data_manager.html, a subPath mount — units re-stamp to pick it up.
-RUNTIME_REV: 61
+# r62: security hardening — DinD/brokers removed, non-root user containers with a
+#      read-only rootfs, per-unit NetworkPolicy, loopback-only internal listeners,
+#      trimmed unit Service. Every unit re-stamps.
+# r63: Data Manager personal-workspace expansion — the Data Manager page gains
+#      an "Expand" control and the unit gets DATA_MANAGER_MAX_WORKSPACE_GI;
+#      data_manager.mjs/.html are subPath mounts, so every unit re-stamps.
+RUNTIME_REV: 63
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
@@ -194,8 +187,9 @@ images:
   # scripts/build-user-image.sh). Rebuild and bump whenever opencode.version /
   # openchamber.version / provisioning.aptPackages / provisioning.helmVersion
   # change — the router folds the tag into the pod-template version, so
-  # existing units re-stamp automatically on upgrade. Set both entries back to
-  # node:22-bookworm-slim to revert to install-on-boot behavior.
+  # existing units re-stamp automatically on upgrade. The hardened unit
+  # REQUIRES this baked image (non-root + read-only rootfs; no root apt/
+  # useradd at boot) — there is no install-on-boot fallback for the toolchain.
   #
   # NOTE (opencode 1.19.4 + openchamber 1.24.2): both lines below name the image
   # that bakes this exact pair, so the router's npm guard takes the fast path —
@@ -207,71 +201,12 @@ images:
   # logs `[npm-guard] ... install failed; leaving the existing binary in place`
   # and, if the image bakes the configured pair, converges the unit onto the
   # image copy instead of leaving it on an older version.
-  user: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r2-dind
-  init: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r2-dind
+  user: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r3
+  init: ghcr.io/ai-solution-eng/opencode-openchamber:1.19.4-1.24.2-r3
   # imagePullSecret in the release namespace, for PRIVATE ghcr.io packages.
   # Public ghcr.io packages pull anonymously (leave empty).
   pullSecret: ""
 
-# ============================================================
-# Docker-in-Docker (dockerize + push images from the pod terminal)
-# ============================================================
-# SECURITY (2026-10-03 decision): docker is an SSO-IDENTITY capability.
-# The classic (non-SSO) login is a single shared credential and daemon
-# access is node-root-equivalent (privileged container + unauthenticated
-# API), so units resolved by a LOCAL session NEVER get a daemon — only
-# SSO-resolved units do: platform units via the per-user broker (default,
-# see below) or the in-pod sidecar with the Kyverno PolicyException
-# (onPlatformUnits), and SSO fallback units in the release namespace via
-# the in-pod sidecar (loopback). The docker CLI stays baked in the image
-# for everyone (harmless without a daemon). Notes:
-#   - The sidecar is privileged and runs as root (dockerd needs it; platform
-#     admission in project-user-* namespaces is beaten by explicit container-
-#     level overrides). Clusters that reject privileged containers must not
-#     enable this.
-#   - /var/lib/docker is an emptyDir on node-local disk: built images are
-#     ephemeral (survive pod restarts only until the pod is rescheduled).
-#     PUSH after building. A VAST-backed docker-data does NOT work (overlay2
-#     layer extraction fails on network volumes). Disk-capped via
-#     docker.diskSize — rendered as BOTH the emptyDir sizeLimit AND the
-#     sidecar's ephemeral-storage limit (the pairing is what makes the cap
-#     enforceable: kubelet evicts when either is exceeded).
-#   - On proxied clusters the daemon receives proxy.env (pulls/pushes) and
-#     the certificatesPolicy CA bundle (SSL_CERT_FILE) automatically; build
-#     RUN steps additionally need --network host + explicit proxy build-args
-#     — use the baked `dockerbuild` wrapper (see docker/user/Dockerfile).
-docker:
-  ###
-  # Setting	Effect
-  # enabled: true	Docker exists at all (and only for SSO users — local accounts never get a daemon)
-  # brokerForPlatformUnits: true	Your current setup. Platform units (project-user-*) get a separate privileged dind pod in the release namespace; the unit reaches it over the network
-  # onPlatformUnits: false	Platform units must not carry an in-pod daemon (privileged containers are denied there by Kyverno)
-  # onPlatformUnits: true	Forces the daemon inside the platform unit's own pod (sidecar mode) instead of the broker
-  ###
-  enabled: true
-  image: docker:28-dind
-  resources:
-    requests: {cpu: 250m, memory: 512Mi}
-    limits:   {cpu: "4", memory: 8Gi}
-  # DinD image-store sizing on node-local disk. diskSize caps the emptyDir
-  # and doubles as the sidecar's ephemeral-storage limit (see note above);
-  # diskRequest is the scheduler's ephemeral-storage reservation.
-  diskSize: 50Gi
-  diskRequest: 5Gi
-  # Platform units (project-user-* namespaces): the platform Kyverno policies
-  # deny privileged containers there (tr7: ezprojects-restrict-privileged-pods
-  # — with the sidecar present, the unit's Deployment POST fails with 400 and
-  # platform SSO breaks ENTIRELY). So platform units get their daemon OUT-OF-
-  # POD by default: a per-user privileged dind Deployment + Service +
-  # NetworkPolicy (ingress restricted to the owning unit) in THIS release
-  # namespace, reached cross-namespace via DOCKER_HOST (brokerForPlatformUnits).
-  onPlatformUnits: false
-  # false = platform units carry NO docker at all. true (default) = the
-  # per-user broker described above. Setting onPlatformUnits: true INSTEAD
-  # runs the daemon inside the platform pod — only do that after the platform
-  # team adds the Kyverno PolicyException (opencode-user-managed=true, kinds
-  # Deployment+Pod).
-  brokerForPlatformUnits: true
 
 opencode:
   version: 1.19.4
@@ -512,6 +447,92 @@ no_proxy:
 egress:
   offlineDefaults:
     enabled: true
+
+# ============================================================
+# NetworkPolicy hardening (1.2.70)
+# ============================================================
+# Per-unit ingress/egress policies generated by the router, plus the static
+# router NetworkPolicy. See README "Network isolation".
+#
+# Egress is an explicit allowlist: direct public internet is blocked unless
+# allowPublicEgress=true. HTTP(S) via the corporate proxy still works because
+# the proxy IP is allowlisted. ClusterIPs are stable for the life of a Service;
+# re-resolve and update if a dependency is recreated.
+#
+# NOTE: the CIDR list below is the reference g2 cluster. Non-g2 environments
+# must supply their own DNS/gateway/MCP/proxy addresses (or disable this block
+# before the allowlist is verified there).
+networkPolicy:
+  enabled: true
+  allowPublicEgress: false
+  # /32 allowlist — belt-and-braces. Under Calico the egressServices
+  # namespace/port rules below are the real post-DNAT enforcement.
+  allowedCidrs:
+    - 10.96.0.10/32   # kube-dns ClusterIP
+    - 10.96.3.47/32   # pcai-llm-gateway-service.pcai-llm:9200 (current ClusterIP; was 10.96.1.29)
+    - 10.96.3.231/32  # searxng-mcp-service.searxng-mcp:9090
+    - 10.96.0.145/32  # yahoo-finance-mcp.finance-mcp:8000
+    - 10.96.3.219/32  # alpaca-mcp.finance-mcp:8000
+    - 10.96.1.24/32   # hpe-networking-mcp-service.hpe-networking-mcp:8000
+    - 10.96.1.182/32   # knative-local-gateway.istio-system (KServe model endpoints)
+    - 10.79.90.173/32 # hpeproxy.its.hpecorp.net:8080
+    - 10.78.90.46/32  # hpeproxy alternate A record (verify for your site)
+  # Calico may apply egress policy to the POST-DNAT destination pod, so a
+  # Service ClusterIP allowlist alone breaks DNS and in-cluster dependencies.
+  # These namespace/pod rules allow exactly the DNS + model + MCP backends; they
+  # work whether the CNI evaluates pre- or post-DNAT.
+  egressServices:
+    - namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - namespace: pcai-llm
+      ports:
+        - {protocol: TCP, port: 9200}
+    - namespace: searxng-mcp
+      ports:
+        - {protocol: TCP, port: 9090}
+    - namespace: finance-mcp
+      ports:
+        - {protocol: TCP, port: 8000}
+    - namespace: hpe-networking-mcp
+      ports:
+        - {protocol: TCP, port: 8000}
+    # Model-endpoint exception: user opencode.json files point model baseURLs
+    # at Services in project-user-andrew-bydlon. A ClusterIP allowlist is not
+    # enough under post-DNAT policy, so select that namespace on port 80.
+    # Keep this narrow: only the model endpoint port on that project namespace.
+    - namespace: project-user-andrew-bydlon
+      ports:
+        - {protocol: TCP, port: 80}
+    # KServe model Services in project-user-* are ExternalName -
+    # knative-local-gateway.istio-system (ClusterIP 10.96.1.182:80 -> pod
+    # 8081). Calico post-DNAT sees the gateway pod in istio-system, so allow
+    # only that gateway on 8081; the Service IP is in allowedCidrs for pre-DNAT.
+    - namespace: istio-system
+      podLabels:
+        app: cluster-local-gateway
+        istio: cluster-local-gateway
+      ports:
+        - {protocol: TCP, port: 8081}
+  router:
+    # Isolate the router to the Istio ingress gateway so user pods / other
+    # in-cluster pods cannot call the router Service directly and spoof the
+    # oauth2-proxy x-auth-request-* SSO headers. Node CIDRs are NOT opened for
+    # kubelet probes: Calico allows host probes independently (verified live).
+    enabled: true
+    egressCidrs:
+      - 10.96.0.0/12   # unit Services + kube-apiserver ClusterIP
+      - 10.224.0.0/16  # unit pod IPs (post-DNAT) + DNS backends
+      # kube-apiserver endpoints (kubernetes Endpoints: 172.28.1.61-63:6443).
+      # Calico applies egress policy post-DNAT, so the 10.96.0.1 ClusterIP rule
+      # alone is not enough; without these the router cannot reach the API and
+      # every reconcile/cleanup times out.
+      - 172.28.1.61/32
+      - 172.28.1.62/32
+      - 172.28.1.63/32
 
 # ============================================================
 # Platform (PCAI/Kubeflow) workspace integration

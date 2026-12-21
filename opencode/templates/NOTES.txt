@@ -58,7 +58,7 @@ passwords out of values.yaml.
 
 Verify the rollout
 
-  # every unit should carry the -r{{ .Values.RUNTIME_REV | default 25 }} marker
+  # every unit should carry the -r{{ .Values.RUNTIME_REV | default 63 }} marker
   kubectl -n {{ $ns }} get deploy \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.opencode-web-helm/user-template-version}{"\n"}{end}'
 
