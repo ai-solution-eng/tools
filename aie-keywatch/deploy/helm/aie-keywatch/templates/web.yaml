@@ -1,0 +1,99 @@
+{{- if .Values.web.enabled }}
+# Read-only status page. Own ServiceAccount (see rbac.yaml): it can read one ConfigMap and nothing else,
+# in particular NOT the AIE token the CronJob uses. It gets no Secret and only three settings.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "keywatch.name" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "keywatch.name" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aie-keywatch
+      app.kubernetes.io/component: web
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "keywatch.labels" . | nindent 8 }}
+        {{- include "keywatch.ezuaPodLabels" . | nindent 8 }}
+        app.kubernetes.io/component: web
+    spec:
+      serviceAccountName: {{ include "keywatch.name" . }}-web
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: "{{ include "keywatch.image" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: KEYWATCH_STATE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: KEYWATCH_DOMAIN
+              value: {{ .Values.config.DOMAIN | quote }}
+            - name: KEYWATCH_TIMEZONE
+              value: {{ .Values.config.TIMEZONE | quote }}
+            - name: KEYWATCH_STATUS_DETAIL
+              value: {{ .Values.config.STATUS_DETAIL | quote }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "keywatch.name" . }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keywatch.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: aie-keywatch
+    app.kubernetes.io/component: web
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.web.service.port }}
+      targetPort: http
+{{- end }}

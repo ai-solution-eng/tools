@@ -1,0 +1,32 @@
+# Values for the aie-d1 cluster, email via the HPE relay (tested 2026-12-21).
+# Plain helm install: copy to values-aie-d1.yaml (git-ignored), fill in the three CHANGE_ME values, then:
+#   helm install aie-keywatch deploy/aie-keywatch-0.2.0.tgz -n aie-keywatch --create-namespace \
+#     -f deploy/values-aie-d1.yaml
+# (When importing through the AIE UI instead, AIE fills in ${DOMAIN_NAME}; you only set the config.* below.)
+#
+# No Secret is needed: the relay takes mail from the lab network without a login.
+
+ezua:
+  virtualService:
+    enabled: true
+    endpoint: aie-keywatch.aie-d1.dmo.ctc.int.hpe.com     # the status page; no login in front of it yet
+
+config:
+  DOMAIN: aie-d1.dmo.ctc.int.hpe.com
+  AIE_USER: nchanduka                 # an AIE ADMIN; its token is read from project-user-<name>/access-token
+  TIMEZONE: Asia/Kolkata              # dates in the mails and on the status page
+  THRESHOLDS_DAYS: "5,3,1,0"          # mail at 5, 3, 1 days before expiry and when expired
+  STATUS_DETAIL: "false"              # keep false while the page has no login
+
+  SMTP_HOST: smtp1.hpe.com
+  SMTP_PORT: "25"
+  SMTP_SECURITY: none
+  SMTP_FROM: CHANGE_ME                # your HPE sender address (the relay must allow it)
+
+  FALLBACK_TO: CHANGE_ME              # gets the mail when a project has no owner or the owner has no email
+
+  # TEST MODE: every mail goes to this one address instead of the project owners.
+  # Set it for the first runs, then clear it ("") and `helm upgrade` to go live.
+  REDIRECT_TO: CHANGE_ME
+
+schedule: "0 7 * * *"                 # daily 07:00 (cluster time, normally UTC)

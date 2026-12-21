@@ -1,0 +1,15 @@
+aie-keywatch {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}.
+
+Check runs:   {{ .Values.schedule }}   (kubectl -n {{ .Release.Namespace }} get cronjob,jobs)
+Run it now:   kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "keywatch.name" . }} try-1
+{{- if and .Values.web.enabled .Values.ezua.virtualService.enabled }}
+
+Status page:  https://{{ include "keywatch.endpoint" . }}
+  WARNING: there is no login in front of it (SSO is not part of this chart yet). It shows totals only
+  unless config.STATUS_DETAIL is "true". Do not enable the detail view while it is open to the network.
+{{- end }}
+{{- if .Values.config.REDIRECT_TO }}
+
+TEST MODE: every message is addressed to the REDIRECT_TO address, not to the project owners.
+Clear it to go live:  helm upgrade ... --reuse-values --set config.REDIRECT_TO=
+{{- end }}
