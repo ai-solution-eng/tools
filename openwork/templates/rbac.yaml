@@ -9,13 +9,17 @@ metadata:
 rules:
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "create", "list", "delete"]
+  # `patch` is only for the self-service storage-expand endpoint
+  # (POST /data-manager/api/storage/expand): the router grows the unit's own
+  # personal-workspace claim in place, increase-only and capped at
+  # storage.maxWorkspaceGi. Existing get/create/list/delete verbs are unchanged.
+  verbs: ["get", "create", "list", "patch", "delete"]
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get", "list", "patch", "delete"]
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get", "create", "patch", "update", "delete"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 - apiGroups: ["apps"]
   resources: ["deployments"]
   verbs: ["get", "create", "list", "patch", "update", "delete"]
@@ -35,11 +39,10 @@ rules:
   resources: ["gateways"]
   verbs: ["get"]
 - apiGroups: ["networking.k8s.io"]
-  # Per-user DinD broker isolation (docker.onPlatformUnits=false path): the
-  # broker's NetworkPolicy restricts the unauthenticated daemon port to the
-  # owning user's unit pod.
+  # Per-unit ingress/egress NetworkPolicies (and removal of legacy DinD
+  # broker policies) in the release namespace.
   resources: ["networkpolicies"]
-  verbs: ["get", "create", "list", "delete"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -65,7 +68,10 @@ subjects:
 # VirtualServices stay release-namespace-only (namespaced Role above) — the
 # router never reads or writes platform secrets, and never touches
 # platform-owned objects (platform PVCs are only mounted BY REFERENCE, never
-# labeled, never patched, never deleted).
+# labeled, never patched, never deleted). The ONE PVC patch path is the
+# explicit user-requested storage expand, which resolves the unit's own
+# "personal-workspace" claim from its Deployment and grows it in place
+# (increase-only); kubeflow-shared-pvc / user-pvc are never the target.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -79,7 +85,11 @@ rules:
   verbs: ["get", "list", "delete"]
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "list", "create", "delete"]
+  # `patch` is only the self-service personal-workspace expand (the unit's
+  # own claim, resolved from its Deployment; increase-only, capped). The
+  # platform's kubeflow-shared-pvc / user-pvc remain BY-REFERENCE only and are
+  # never targeted, labeled or deleted. Other verbs are unchanged.
+  verbs: ["get", "list", "create", "patch", "delete"]
 - apiGroups: [""]
   resources: ["services"]
   verbs: ["get", "list", "create", "patch", "update", "delete"]
@@ -106,6 +116,10 @@ rules:
 - apiGroups: ["batch"]
   resources: ["jobs"]
   verbs: ["get", "list", "create", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  # Per-unit NetworkPolicy lives in the user's project namespace.
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

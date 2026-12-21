@@ -8,8 +8,8 @@
 # NEVER under /var/openwork (the state PVC mounts there and would shadow them).
 #
 # What is baked:
-#   - apt toolchain + uv + ttyd + helm + docker CLI/buildx (carried over from
-#     the opencode image's toolchain block, same package list)
+#   - apt toolchain + uv + ttyd + helm (carried over from the opencode image's
+#     toolchain block, same package list)
 #   - openwork-server (npm, MIT apps/packages only — ZERO ee/ code, spec D4)
 #     The published package bundles the built web UI; no source build needed.
 #   - the pinned OpenCode engine binary at /usr/local/bin/opencode
@@ -18,10 +18,16 @@
 #
 # OpenChamber is intentionally NOT installed (spec D6: removed entirely).
 #
+# There is NO Docker daemon, NO Docker CLI and NO image-build tooling in this
+# image. The Docker-in-Docker sidecar/broker, the Docker CLI and the
+# image-build wrapper were removed in the 0.1.90 security-hardening release.
+# Rebuild images through normal CI (or scripts/build-user-image.sh on a build
+# host), never from inside an agent pod.
+#
 # Build (wrapped by scripts/build-user-image.sh which reads the versions from
 # values.yaml — single source of truth):
 #   docker buildx build --platform linux/amd64 \
-#     -t ghcr.io/ai-solution-eng/openwork-server:<serverVersion>-<opencodeVersion>-dind \
+#     -t ghcr.io/ai-solution-eng/openwork-server:<serverVersion>-<opencodeVersion>-r<imageRev> \
 #     --push docker/user
 #
 # IMPORTANT — version pins here MUST mirror values.yaml:
@@ -45,19 +51,21 @@ ARG no_proxy=""
 ARG OPENWORK_SERVER_VERSION=0.18.59
 ARG OPENCODE_VERSION=1.18.30
 ARG TARGETARCH
+ARG APT_PACKAGES="bash ca-certificates curl dnsutils fd-find gh git jq less make nano ncurses-term openssh-client python3 python3-pip python3-venv procps ripgrep tini tmux tree unzip util-linux vim-tiny zip zstd xz-utils lsof"
 
 # --- runtime deps (tini for signal handling; ripgrep for the engine) ---
+# APT_PACKAGES mirrors provisioning.aptPackages in values.yaml; the build
+# script passes it from the values file so there is a single source of truth.
 RUN apt-get update -qq \
-     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-          bash ca-certificates curl dnsutils fd-find gh git jq less make nano ncurses-term \
-          openssh-client python3 python3-pip python3-venv procps ripgrep tini tmux tree unzip \
-          util-linux vim-tiny zip zstd xz-utils lsof \
+     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${APT_PACKAGES} \
      && rm -rf /var/lib/apt/lists/* \
      && rm -f /usr/lib/python*/EXTERNALLY-MANAGED \
      && ln -sf /usr/bin/vi /usr/local/bin/vim \
      && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
      && ln -sf /usr/bin/python3 /usr/local/bin/python \
-     && ln -sf /usr/bin/pip3 /usr/local/bin/pip
+     && ln -sf /usr/bin/pip3 /usr/local/bin/pip \
+     && printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/xdg-open \
+     && chmod 0755 /usr/local/bin/xdg-open
 
 # --- openwork-server (MIT; bundles the web UI + OpenCode plugin deps) ---
 RUN npm install -g --no-audit --no-fund "openwork-server@${OPENWORK_SERVER_VERSION}" \
@@ -75,7 +83,7 @@ RUN npm install -g --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}" --pref
      && echo "${OPENCODE_VERSION}" > /opt/openwork-opencode-version \
      && opencode --version
 
-# --- uv + ttyd + helm + docker CLI (carried over from the opencode image) ---
+# --- uv + ttyd + helm (carried over from the opencode image) ---
 ARG TTYD_VERSION=1.7.7
 ARG HELM_VERSION=3.22.0
 RUN set -eux; \
@@ -130,6 +138,10 @@ ENV HOME=/var/openwork/home \
 
 RUN mkdir -p /var/openwork/home /var/openwork/data/opencode /workspace \
      && chown -R 1000:1000 /var/openwork /workspace
+
+# Non-root by default for bare `docker run`; the chart additionally pins
+# runAsUser/runAsGroup per pod (platform identity or 1000:1000).
+USER 1000:1000
 
 EXPOSE 8787
 ENTRYPOINT ["/usr/bin/tini","--","/usr/local/bin/openwork-entrypoint.sh"]

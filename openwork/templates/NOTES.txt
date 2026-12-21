@@ -67,7 +67,7 @@ passwords out of values.yaml.
 
 Verify the rollout
 
-  # every unit should carry the -r{{ .Values.RUNTIME_REV | default 26 }} marker
+  # every unit should carry the -r{{ .Values.RUNTIME_REV | default 83 }} marker
   kubectl -n {{ $ns }} get deploy \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.openwork-web-helm/user-template-version}{"\n"}{end}'
 
@@ -75,3 +75,21 @@ Verify the rollout
   # not the pinned one:
   #   FATAL: baked opencode engine v… != pinned … - wrong image for this chart version
   kubectl -n <unit-namespace> logs deploy/openwork-user-<slug> | head -20
+
+Security hardening (0.1.90)
+
+  * DinD and the privileged per-user openwork-dind-* brokers are GONE. The first
+    upgraded router sweeps the legacy broker Deployments/Services/NetworkPolicies
+    in the release namespace and strips DOCKER_HOST / docker-dind from existing
+    units. No unit pod carries a Docker socket, Docker CLI or privileged sidecar.
+  * Unit pods are non-root with a read-only root filesystem, seccomp RuntimeDefault,
+    no SYS_PTRACE, no ServiceAccount token, and a per-unit NetworkPolicy (ingress
+    only from the release-namespace router pod on :8082; egress only to
+    networkPolicy.allowedCidrs + egressServices).
+  * The router is isolated to the Istio ingress gateway (networkPolicy.router.*);
+    self-registration (/__oc_register) is disabled (403). Accounts are created by
+    an admin in the admin console or via SSO.
+  * The unit Service exposes only the in-pod nginx auth gate (:8082); data manager,
+    terminal manager, ttyd, OpenWork server and auth validator listen on loopback.
+  * Verify: kubectl -n {{ $ns }} get networkpolicies, and
+    kubectl -n {{ $ns }} get deploy -l openwork-user-managed=true -o yaml | grep -c openwork-dind

@@ -31,12 +31,13 @@
 # (https://github.com/different-ai/openwork). This chart runs openwork-server
 # web per user on HPE Private Cloud AI.
 # Owner Francesco Caliva
-# Admin password: admin-password
 # You can login using SSO, or create a user via admin account
 # SSO login grants you access to the kubeflow personal and shared PVCs
 # Visit https://openwork.${DOMAIN}/terminal for a terminal
 # Visit https://openwork.${DOMAIN}/data-manager for a file explorer
-# Note: We now support helm and docker functionalities.
+# Security: no Docker daemon/CLI/image-build tooling in the unit image (DinD
+# and the per-user brokers were removed in 0.1.90); see "Security hardening"
+# in README.md.
 # If one wants to connect OpenWork cloud, must follow the following steps:
 # 1) login in their account in https://app.openworklabs.com
 # 2) on the left side bar click on settings and navigate to Approved web origins
@@ -74,6 +75,15 @@ storageClass: gl4f-filesystem
 storage:
   sharedSize: 20Gi
   workspaceSize: 5Gi
+  # Self-service personal-workspace expansion cap, in GiB. A user can only
+  # INCREASE their own personal-workspace PVC (never decrease it), from the
+  # Data Manager storage panel, up to this many GiB. Enforced by the router's
+  # POST /data-manager/api/storage/expand endpoint and passed to the unit as
+  # DATA_MANAGER_MAX_WORKSPACE_GI for the UI default/hint. Default 50.
+  # NOTE: the PVC StorageClass must allow volume expansion (gl4f-filesystem:
+  # allowVolumeExpansion: true); otherwise the resize is rejected upstream and
+  # the API answers 422 with a sanitized message.
+  maxWorkspaceGi: 50
   # CANONICAL SCHEME: openwork-v2 (matches values.yaml — every claim this
   # chart deploys is openwork-v2-*). Never bump casually: a bump re-stamps
   # existing units onto fresh volumes and orphans user data (kept, never
@@ -91,48 +101,17 @@ images:
   # the tag into the pod-template version, so existing units re-stamp
   # automatically on upgrade. Set both entries back to node:22-bookworm-slim
   # to revert to install-on-boot behavior.
-  user: ghcr.io/ai-solution-eng/openwork-server:0.18.59-1.18.30-r3-dind
-  init: ghcr.io/ai-solution-eng/openwork-server:0.18.59-1.18.30-r3-dind
+  user: ghcr.io/ai-solution-eng/openwork-server:0.18.59-1.18.30-r4
+  init: ghcr.io/ai-solution-eng/openwork-server:0.18.59-1.18.30-r4
   # imagePullSecret in the release namespace, for PRIVATE ghcr.io packages.
   # Public ghcr.io packages pull anonymously (leave empty).
   pullSecret: ""
   # Download policy for chart-managed images: IfNotPresent (default; reuse the
   # node-cached image) or Always (pull on every pod (re)start — use while
   # iterating on the same tag, at the cost of slower unit starts). Applies to
-  # the user unit containers and the router; infra images (dind, alpine, nginx,
+  # the user unit containers and the router; infra images (alpine, nginx,
   # cleanup) keep their own fixed policies.
   pullPolicy: Always
-
-# ============================================================
-# Docker-in-Docker sidecar (dockerize + push images from the pod terminal)
-# ============================================================
-# ENABLED on g2: the pod carries the hpeproxy env (below) and the combined
-# CA bundle (certificatesPolicy), and the router forwards both to the dind
-# daemon — so docker pull/push work through the corporate proxy, and
-# builds succeed with the baked dockerbuild wrapper (--network host +
-# explicit proxy build-args; the daemon bridge cannot reach the proxy).
-# The image store is node-local emptyDir storage (disk-capped at
-# docker.diskSize = 50Gi): push after build.
-docker:
-  ###
-  # Setting	Effect
-  # enabled: true	Docker exists at all (and only for SSO users — local accounts never get a daemon)
-  # brokerForPlatformUnits: true	Your current setup. Platform units (project-user-*) get a separate privileged dind pod in the release namespace; the unit reaches it over the network
-  # onPlatformUnits: false	Platform units must not carry an in-pod daemon (privileged containers are denied there by Kyverno)
-  # onPlatformUnits: true	Forces the daemon inside the platform unit's own pod (sidecar mode) instead of the broker
-  ###
-  enabled: true
-  image: docker:28-dind
-  resources:
-    requests: {cpu: 250m, memory: 512Mi}
-    limits:   {cpu: "4", memory: 8Gi}
-  diskSize: 50Gi
-  diskRequest: 5Gi
-  # Platform units get their daemon via the per-user broker in the release
-  # namespace (no Kyverno PolicyException needed). Flip onPlatformUnits to
-  # true ONLY after the exception is applied (see values.yaml).
-  onPlatformUnits: false
-  brokerForPlatformUnits: true
 
 # ============================================================
 # OpenWork pins (upstream versions baked into the unit image)
@@ -166,7 +145,19 @@ openwork:
 #      long SSE streams; every unit re-stamps so the new nginx.conf is mounted.
 # r74: notebook cells get an insert menu (+ → markdown/code, above/below) in
 #      data_manager.html, a subPath mount — units re-stamp to pick it up.
-RUNTIME_REV: 79
+# r82 (RUNTIME_REV): security hardening — DinD sidecar/broker removed, unit pods
+#      run non-root with a read-only rootfs, per-unit NetworkPolicies are created
+#      before each Deployment, self-registration is disabled, and the OpenWork
+#      bearer/OPENCODE_* config is unchanged. Every unit re-stamps onto the
+#      hardened pod template.
+# r83 (RUNTIME_REV): self-service personal-workspace expansion — the router
+#      intercepts POST /data-manager/api/storage/expand and patches only the
+#      signed-in user's own personal-workspace PVC (increase-only, capped at
+#      storage.maxWorkspaceGi); the Data Manager storage panel gains an inline
+#      expand row and /api/storage?refresh=1 bypasses the short statfs cache.
+#      data_manager.html/.mjs are subPath mounts, so every unit re-stamps onto
+#      the new UI and the new router-declared DATA_MANAGER_MAX_WORKSPACE_GI env.
+RUNTIME_REV: 83
 
 # Terminals page (/terminal).
 #   mode: ttyd   - the historical ttyd + tmux stack. A tab survives a reload
@@ -476,6 +467,100 @@ no_proxy:
 egress:
   offlineDefaults:
     enabled: true
+
+# ============================================================
+# NetworkPolicy posture (unit pods + router)
+# ============================================================
+# Every user unit gets a per-unit NetworkPolicy generated by the router
+# (created BEFORE its Deployment, fail-closed when enabled): ingress only from
+# the release-namespace router pod on the in-pod nginx port 8082, egress only
+# to the destinations below. The router itself is isolated to the Istio
+# ingress gateway (so user/agent pods cannot call the router directly and
+# forge oauth2-proxy x-auth-request-* SSO headers).
+#
+# Calico may enforce egress policy on the POST-DNAT destination pod, so the
+# Service ClusterIP allowlist alone is not sufficient: egressServices adds
+# namespace (+ optional pod-label) rules for DNS and the in-cluster backends.
+# Keep both in sync when a dependency is recreated.
+networkPolicy:
+  enabled: true
+  # Direct public internet egress from unit pods. Default false: only the
+  # allowlist below is reachable (HTTP(S) via the corporate proxy still works
+  # because the proxy IPs are allowlisted). Set true to restore open egress.
+  allowPublicEgress: false
+  # Exact destination CIDRs reachable from unit pods. Do NOT add 0.0.0.0/0,
+  # 10.0.0.0/8 or 172.16.0.0/12: that would re-open the Kubernetes API, every
+  # cluster service, every pod and every node to a compromised agent.
+  # Re-resolve and update if a dependency Service is recreated. k8s-mcp-ops /
+  # 10.96.2.111 is deliberately NOT allowlisted.
+  allowedCidrs:
+    - 10.96.0.10/32    # kube-dns ClusterIP
+    - 10.96.3.47/32    # pcai-llm-gateway-service.pcai-llm:9200
+    - 10.96.3.231/32   # searxng-mcp-service.searxng-mcp:9090
+    - 10.96.0.145/32   # yahoo-finance-mcp.finance-mcp:8000
+    - 10.96.3.219/32   # alpaca-mcp.finance-mcp:8000
+    - 10.96.1.24/32    # hpe-networking-mcp-service.hpe-networking-mcp:8000
+    - 10.96.1.182/32   # knative-local-gateway.istio-system (KServe model endpoints)
+    - 10.79.90.173/32  # hpeproxy.its.hpecorp.net:8080
+    - 10.78.90.46/32   # hpeproxy alternate A record
+  # Post-DNAT namespace/pod rules. These are the real enforcement under
+  # Calico; the CIDRs above are belt-and-braces for pre-DNAT evaluation.
+  egressServices:
+    - namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - namespace: pcai-llm
+      ports:
+        - {protocol: TCP, port: 9200}
+    - namespace: searxng-mcp
+      ports:
+        - {protocol: TCP, port: 9090}
+    - namespace: finance-mcp
+      ports:
+        - {protocol: TCP, port: 8000}
+    - namespace: hpe-networking-mcp
+      ports:
+        - {protocol: TCP, port: 8000}
+    # MODEL-ENDPOINT EXCEPTION (documented, deliberately narrow): users' model
+    # providers point at Services in the shared model project namespace
+    # (e.g. http://qwen-38-27b.project-user-andrew-bydlon.svc.cluster.local/v1
+    # and http://glm-53-flash.project-user-andrew-bydlon.svc.cluster.local/v1).
+    # The model Service ClusterIPs are not pinned in allowedCidrs; Calico
+    # post-DNAT evaluation matches the backend pod by namespace + port 80.
+    # If your CNI evaluates pre-DNAT only, add the model Service ClusterIP(s)
+    # to allowedCidrs as well. This opens ONLY port 80 in that namespace.
+    - namespace: project-user-andrew-bydlon
+      ports:
+        - {protocol: TCP, port: 80}
+    # KServe model Services in project-user-* are ExternalName -
+    # knative-local-gateway.istio-system (ClusterIP 10.96.1.182:80 -> pod
+    # 8081). Calico post-DNAT sees the gateway pod in istio-system, so allow
+    # only that gateway on 8081; the Service IP is in allowedCidrs for pre-DNAT.
+    - namespace: istio-system
+      podLabels:
+        app: cluster-local-gateway
+        istio: cluster-local-gateway
+      ports:
+        - {protocol: TCP, port: 8081}
+  router:
+    # Ingress: only istio-system + podSelector istio=ingressgateway on :8080.
+    # Node CIDRs are NOT opened for kubelet probes: Calico permits host probes
+    # independently (verified live); add the probe source here if your CNI
+    # does not.
+    enabled: true
+    egressCidrs:
+      # 10.96.0.0/12 is required because unit Service ClusterIPs are dynamic;
+      # for the ROUTER only. Unit pods (the untrusted agent boundary) never get
+      # this range. kube-apiserver endpoints below are needed post-DNAT.
+      - 10.96.0.0/12   # unit Services + kube-apiserver ClusterIP
+      - 10.224.0.0/16  # unit pod IPs (post-DNAT) + DNS backends
+      # kube-apiserver endpoints (172.28.1.61-63:6443).
+      - 172.28.1.61/32
+      - 172.28.1.62/32
+      - 172.28.1.63/32
 
 # ============================================================
 # Platform (PCAI/Kubeflow) workspace integration
