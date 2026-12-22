@@ -301,7 +301,16 @@ data:
     // storage.maxWorkspaceGi (default 50 GiB). The unit's Data Manager gets
     // DATA_MANAGER_MAX_WORKSPACE_GI for the UI hint; data_manager.mjs/.html are
     // subPath mounts, so every unit re-stamps to pick up the Expand control.
-    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 83 }}'
+    // 84 (0.4.86): dsh 0.2.2-rc.5 -> 0.3.0-rc.4 on node:24.24.0 (image
+    // 0.3.0-rc.4-r2). Patch 2 (shared-file umask) moves to
+    // @deepseek-ai/dsh-util-file-operations; router JS otherwise unchanged.
+    // 85 (0.4.87): seed profiles/web/.npmrc with prefer-offline=true (append
+    // when missing, preserving any existing lines). This deployment has no
+    // public npm registry access; without it, adding a NEW local plugin makes
+    // pnpm resolve the profile's registry dependency online and stall until
+    // the plugin manager's 10-minute idle timeout kills it. Every unit
+    // re-stamps so existing user PVCs get the key appended on next pod boot.
+    const RUNTIME_REV = '{{ .Values.RUNTIME_REV | default 85 }}'
     // userTemplateVersion is the pod-template convergence contract. Three
     // independent things must roll existing units when they change:
     //   RUNTIME_REV    — chart-side template changes (nginx, supervisor,
@@ -2212,9 +2221,12 @@ data:
         // a plain \`pnpm add\` — which is exactly what \`dsh plugin add\` and the
         // Plugins page run — aborts with ERR_PNPM_ADDING_TO_ROOT. pnpm reads
         // .npmrc from the project root and dsh never writes that file, so this
-        // one line makes plugin installs work for CLI and UI alike. Seed-once:
-        // a user's own .npmrc is never touched.
-        '$RUN_AS_USER sh -c \'if [ ! -f /var/dsh/home/.dsh/profiles/web/.npmrc ]; then mkdir -p /var/dsh/home/.dsh/profiles/web && echo "ignore-workspace-root-check=true" > /var/dsh/home/.dsh/profiles/web/.npmrc; fi\'',
+        // adds the two settings plugin installs need: workspace-root check off
+        // and prefer-offline (the cluster has no public registry egress, so a
+        // new local plugin would otherwise wait on unreachable npm metadata).
+        // Both keys are appended only when absent: existing users get the
+        // missing key on their next boot and any user-edited values survive.
+        '$RUN_AS_USER sh -c \'f=/var/dsh/home/.dsh/profiles/web/.npmrc; mkdir -p /var/dsh/home/.dsh/profiles/web; touch "$f"; grep -Eq "^[[:space:]]*ignore-workspace-root-check[[:space:]]*=" "$f" || echo "ignore-workspace-root-check=true" >> "$f"; grep -Eq "^[[:space:]]*prefer-offline[[:space:]]*=" "$f" || echo "prefer-offline=true" >> "$f"\'',
         // The supervisor watches the patch file and YAML-validates it before
         // restarting dsh on change (chart-managed or user edit alike).
         // Skills are user-managed: drop SKILL.md trees into

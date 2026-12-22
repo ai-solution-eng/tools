@@ -33,11 +33,13 @@ const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
 /** Fiber lifecycle names, indexed by the Cordis `FiberState` value. */
 const FIBER_STATES = ['pending', 'loading', 'active', 'failed', 'disposed', 'unloading']
 
+/** `${credential:REF}` template syntax shared with the MCP client. */
+const CREDENTIAL_TEMPLATE = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
+
 /**
- * Settings this half owns.
- *
- * Upstream discovery is shared with the Settings page, so its keys are
- * resolved by `./upstream.js` instead of here.
+* Settings this half owns.
+*
+ * Upstream discovery keys are resolved by `./upstream.js` instead of here.
  */
 const LOCAL_SETTINGS = {
   /** Authenticated route path served to the browser. */
@@ -206,15 +208,99 @@ function pluginStateOf(entry) {
  */
 function registeredToolCount(ctx, serverName) {
   try {
-    const tools = ctx.tools
-    if (!tools || typeof tools.schemas !== 'function') return undefined
-    const schemas = tools.schemas()
-    if (!Array.isArray(schemas)) return undefined
     const prefix = `mcp__${serverName}__`
-    return schemas.filter((schema) => typeof schema?.name === 'string' && schema.name.startsWith(prefix)).length
+    return toolEntries(ctx).filter((entry) => {
+      const name = toolNameOf(entry)
+      return typeof name === 'string' && name.startsWith(prefix)
+    }).length
   } catch {
     return undefined
   }
+}
+
+/**
+ * Current DSH exposes registered tools through `tools.getAll()`; older
+ * versions exposed `tools.schemas()`. Support both so the status panel still
+ * sees the bridge's live registrations.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @returns {any[]} tool definitions or schemas.
+ */
+function toolEntries(ctx) {
+  try {
+    const tools = ctx.tools
+    if (!tools) return []
+    if (typeof tools.getAll === 'function') {
+      const all = tools.getAll()
+      if (Array.isArray(all)) return all
+    }
+    if (typeof tools.schemas === 'function') {
+      const schemas = tools.schemas()
+      if (Array.isArray(schemas)) return schemas
+    }
+  } catch {
+    // A context without the tools service reports no registered tools.
+  }
+  return []
+}
+
+/**
+ * Name of one tool definition or projected schema.
+ * @param {any} entry - tool definition or schema.
+ * @returns {string | undefined} public tool name.
+ */
+function toolNameOf(entry) {
+  if (typeof entry?.name === 'string') return entry.name
+  if (typeof entry?.schema?.name === 'string') return entry.schema.name
+  return undefined
+}
+
+/**
+ * Resolve `${credential:REF}` tokens in one configured string through the
+ * Host's credentials service. Missing providers/values leave the raw string
+ * alone so the caller's normal error path still reports something useful.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @param {string} value - configured URL or header value.
+ * @returns {Promise<string>} resolved string.
+ */
+async function resolveCredentialString(ctx, value) {
+  if (typeof value !== 'string' || !value.includes('${credential:')) return value
+  let credentials
+  try {
+    credentials = typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
+  } catch {
+    credentials = undefined
+  }
+  if (!credentials || typeof credentials.resolve !== 'function') return value
+  let out = ''
+  let cursor = 0
+  for (const match of value.matchAll(CREDENTIAL_TEMPLATE)) {
+    let resolved
+    try {
+      const result = await credentials.resolve(match[1])
+      if (result && typeof result.value === 'string') resolved = result.value
+    } catch {
+      resolved = undefined
+    }
+    if (resolved === undefined) return value
+    out += value.slice(cursor, match.index) + resolved
+    cursor = match.index + match[0].length
+  }
+  return out + value.slice(cursor)
+}
+
+/**
+ * Resolve credential templates in a request-header map.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @param {unknown} headers - configured headers.
+ * @returns {Promise<Record<string, string> | undefined>} resolved headers.
+ */
+async function resolveCredentialHeaders(ctx, headers) {
+  if (!headers || typeof headers !== 'object') return undefined
+  const resolved = {}
+  for (const [key, value] of Object.entries(headers)) {
+    resolved[key] = typeof value === 'string' ? await resolveCredentialString(ctx, value) : value
+  }
+  return resolved
 }
 
 /**
@@ -239,26 +325,51 @@ async function describeConnection(ctx, entry, settings) {
     pluginState: pluginStateOf(entry),
     disabled: isDisabled(entry),
   }
-  if (typeof config.url === 'string' && config.url.trim()) connection.endpoint = redactUrl(config.url.trim())
+  const rawUrl = typeof config.url === 'string' && config.url.trim() ? config.url.trim() : undefined
+  const targetUrl = rawUrl ? await resolveCredentialString(ctx, rawUrl) : undefined
+  if (targetUrl) connection.endpoint = redactUrl(targetUrl)
   if (transport === 'stdio' && typeof config.command === 'string') connection.command = commandName(config.command)
 
   if (connection.disabled) return { ...connection, state: 'disabled' }
 
   if (transport === 'streamable-http') {
-    if (typeof config.url !== 'string' || !config.url.trim()) {
+    const headers = await resolveCredentialHeaders(ctx, config.headers)
+    const rawCatalogUrl = typeof config.catalogUrl === 'string' && config.catalogUrl.trim() ? config.catalogUrl.trim() : undefined
+    const catalogUrl = rawCatalogUrl ? await resolveCredentialString(ctx, rawCatalogUrl) : undefined
+    // Registered tools already prove the bridge completed its handshake. Using
+    // them avoids a direct probe that could not resolve the credential
+    // templates the built-in mcp-manager applies to headers.
+    const names = registeredToolNames(ctx, serverName)
+    if (names.length > 0) {
+      if (targetUrl) {
+        connection.target = { url: targetUrl, headers }
+        if (catalogUrl) connection.catalogUrl = catalogUrl
+      }
+      const hidden = Math.max(0, names.length - settings.maxToolsListed)
+      return {
+        ...connection,
+        state: 'connected',
+        toolCount: names.length,
+        tools: names.slice(0, settings.maxToolsListed),
+        toolsHidden: hidden > 0 ? hidden : undefined,
+        toolNames: names,
+        catalogAvailable: catalogCandidatesFor(names, settings).length > 0,
+      }
+    }
+    if (!targetUrl) {
       return { ...connection, state: 'unknown', error: 'no endpoint configured' }
     }
     // The cheap probe only establishes liveness and the tool list; the catalog
     // call belongs to `withUpstream()`, which is cached on its own slower clock.
     const probe = await probeMcpHttp({
-      url: config.url,
-      headers: config.headers,
+      url: targetUrl,
+      headers,
       timeoutMs: settings.probeTimeoutMs,
       catalogTool: settings.catalogTool,
       catalogTools: settings.catalogTools,
     })
-    connection.target = { url: config.url, headers: config.headers }
-    if (typeof config.catalogUrl === 'string' && config.catalogUrl.trim()) connection.catalogUrl = config.catalogUrl.trim()
+    connection.target = { url: targetUrl, headers }
+    if (catalogUrl) connection.catalogUrl = catalogUrl
     return applyProbe(connection, probe, settings)
   }
 
@@ -311,13 +422,9 @@ function applyProbe(connection, probe, settings) {
  */
 function registeredToolNames(ctx, serverName) {
   try {
-    const tools = ctx.tools
-    if (!tools || typeof tools.schemas !== 'function') return []
-    const schemas = tools.schemas()
-    if (!Array.isArray(schemas)) return []
     const prefix = `mcp__${serverName}__`
-    return schemas
-      .map((schema) => schema?.name)
+    return toolEntries(ctx)
+      .map((entry) => toolNameOf(entry))
       .filter((name) => typeof name === 'string' && name.startsWith(prefix))
       .map((name) => name.slice(prefix.length))
   } catch {
@@ -326,14 +433,14 @@ function registeredToolNames(ctx, serverName) {
 }
 
 /**
- * Read the live list out of a resolved config field.
+ * Read the configured server rows out of a resolved config field.
  *
- * The page declares `servers` as a *volatile* field, so a resolved config holds
- * a reference object (`{ get(), [WRITE] }`) rather than the array itself.
- * `Array.isArray()` on that object is false, which silently hid every
- * page-managed server until this unwrap was added.
+ * Two shapes are accepted: the built-in mcp-manager's `servers` map keyed by
+ * server name, and the legacy page-managed array of rows. A volatile field
+ * resolves to a reference object (`{ get(), [WRITE] }`) instead of the value,
+ * so unwrap that first.
  * @param {unknown} field - resolved `config.servers`.
- * @returns {unknown[]} the configured rows.
+ * @returns {unknown[]} configured rows, each carrying a `serverName`.
  */
 function readServersField(field) {
   let value = field
@@ -344,11 +451,23 @@ function readServersField(field) {
   } catch {
     value = field
   }
-  return Array.isArray(value) ? value : []
+  if (Array.isArray(value)) return value
+  if (!value || typeof value !== 'object') return []
+  const rows = []
+  for (const [name, entry] of Object.entries(value)) {
+    if (!entry || typeof entry !== 'object') continue
+    if (typeof entry.serverName === 'string' && entry.serverName.trim()) {
+      rows.push(entry)
+    } else {
+      rows.push({ ...entry, serverName: name })
+    }
+  }
+  return rows
 }
 
 /**
- * The MCP servers the Settings page manages, read from the owning row's config.
+ * MCP servers configured in a manager row's `servers` field, or the legacy
+ * page-managed list, read from the owning row's config.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @returns {Array<{ hostEntry: any, row: Record<string, any> }>} managed rows.
  */
@@ -358,10 +477,8 @@ function managedRows(ctx) {
     const config = resolvedConfigOf(entry)
     const servers = readServersField(config?.servers)
     if (servers.length === 0) continue
-    // Recognise the host row by SHAPE, not by package name. The name changed
-    // once already (dsh-mcp-servers -> dsh-mcp) and every page-managed server
-    // silently vanished from this view, so a row that carries MCP server rows
-    // is the host, whatever it is called.
+    // Recognise the host row by shape, not package name: the manager row and
+    // the legacy page row both carry MCP server rows in `servers`.
     const isHost = servers.some(
       (row) => row && typeof row === 'object' && typeof row.serverName === 'string' && typeof row.transport === 'string',
     )
@@ -391,27 +508,35 @@ function managedRows(ctx) {
 async function describeManagedConnection(ctx, hostEntry, row, settings) {
   const serverName = row.serverName.trim()
   const transport = row.transport === 'stdio' ? 'stdio' : 'streamable-http'
+  const managedBy = typeof hostEntry?.options?.id === 'string' && hostEntry.options.id
+    ? hostEntry.options.id
+    : 'mcp-servers'
   const connection = {
     id: String(row.id ?? serverName),
     serverName,
     transport,
     pluginState: pluginStateOf(hostEntry),
     disabled: row.enabled === false,
-    managedBy: 'mcp-servers',
+    managedBy,
   }
-  if (typeof row.url === 'string' && row.url.trim()) connection.endpoint = redactUrl(row.url.trim())
+  const rawUrl = typeof row.url === 'string' && row.url.trim() ? row.url.trim() : undefined
+  const targetUrl = rawUrl ? await resolveCredentialString(ctx, rawUrl) : undefined
+  if (targetUrl) connection.endpoint = redactUrl(targetUrl)
   if (transport === 'stdio' && typeof row.command === 'string') connection.command = commandName(row.command)
   if (connection.disabled) return { ...connection, state: 'disabled' }
 
+  const headers = transport === 'streamable-http' ? await resolveCredentialHeaders(ctx, row.headers) : undefined
+  const rawCatalogUrl = typeof row.catalogUrl === 'string' && row.catalogUrl.trim() ? row.catalogUrl.trim() : undefined
+  const catalogUrl = rawCatalogUrl ? await resolveCredentialString(ctx, rawCatalogUrl) : undefined
   const names = registeredToolNames(ctx, serverName)
   if (names.length > 0) {
     const hidden = Math.max(0, names.length - settings.maxToolsListed)
     const candidates = catalogCandidatesFor(names, settings)
     // A page-managed server that federates others unrolls through the same
     // second probe as a native row, so it needs its endpoint kept here.
-    if (transport === 'streamable-http' && typeof row.url === 'string' && row.url.trim()) {
-      connection.target = { url: row.url, headers: row.headers }
-      if (typeof row.catalogUrl === 'string' && row.catalogUrl.trim()) connection.catalogUrl = row.catalogUrl.trim()
+    if (transport === 'streamable-http' && targetUrl) {
+      connection.target = { url: targetUrl, headers }
+      if (catalogUrl) connection.catalogUrl = catalogUrl
     }
     return {
       ...connection,
@@ -425,10 +550,10 @@ async function describeManagedConnection(ctx, hostEntry, row, settings) {
     }
   }
 
-  if (transport === 'streamable-http' && typeof row.url === 'string' && row.url.trim()) {
+  if (transport === 'streamable-http' && targetUrl) {
     const probe = await probeMcpHttp({
-      url: row.url,
-      headers: row.headers,
+      url: targetUrl,
+      headers,
       timeoutMs: settings.probeTimeoutMs,
       catalogTool: settings.catalogTool,
       catalogTools: settings.catalogTools,
@@ -448,7 +573,7 @@ async function describeManagedConnection(ctx, hostEntry, row, settings) {
 }
 
 /**
- * Probe every configured MCP server, including the ones the Settings page owns.
+ * Probe every configured MCP server, including entries owned by a manager row.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @param {typeof DEFAULT_SETTINGS} settings - resolved settings.
  * @returns {Promise<Array<Record<string, any>>>} connection views.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage B security regression gate for the DSH chart (0.4.85).
+# Stage B security regression gate for the DSH chart (0.4.86).
 # Full hardening: Docker-in-Docker removed (no broker/dind/DOCKER_HOST), unit
 # pod non-root/RO rootfs/drop ALL/seccomp/automount off + minimal root init,
 # loopback internal binds, ingress+egress per-unit NP allowlist, hardened
@@ -41,14 +41,14 @@ def read(rel):
 
 # ---- Chart / values invariants (Stage B) ----
 chart = read('Chart.yaml')
-check('version: "0.4.85"' in chart, 'Chart.yaml version must be 0.4.85')
+check('version: "0.4.87"' in chart, 'Chart.yaml version must be 0.4.87')
 for name in ['values.yaml', 'values-g2.yaml', 'values-dev-day.yaml']:
     v = yaml.safe_load(read(name))
-    check(v.get('RUNTIME_REV') == 83, name + ': RUNTIME_REV must be 83')
+    check(v.get('RUNTIME_REV') == 85, name + ': RUNTIME_REV must be 85')
     check(v.get('storage', {}).get('maxWorkspaceGi') == 50, name + ': storage.maxWorkspaceGi must be 50')
     check(v.get('storage', {}).get('workspaceSize') == '5Gi', name + ': storage.workspaceSize must stay 5Gi')
-    check(v.get('images', {}).get('user') == 'ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2', name + ': images.user must be the -r2 image')
-    check(v.get('images', {}).get('init') == 'ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2', name + ': images.init must be the -r2 image')
+    check(v.get('images', {}).get('user') == 'ghcr.io/ai-solution-eng/deepseek-harness:0.3.0-rc.4-r2', name + ': images.user must be the -r2 image')
+    check(v.get('images', {}).get('init') == 'ghcr.io/ai-solution-eng/deepseek-harness:0.3.0-rc.4-r2', name + ': images.init must be the -r2 image')
     check('docker' not in v, name + ': docker.* block must be removed')
     check('auth' not in v, name + ': dead auth block must be removed')
     check(v.get('sessionSecret') == 'CHANGEME', name + ': sessionSecret must be a CHANGEME placeholder')
@@ -81,6 +81,8 @@ check('Docker-in-Docker retired' in read('README.md'), 'README: Docker-in-Docker
 check('Security hardening (0.4.80' in read('README.md'), 'README: Stage B security section present')
 check('0.4.84' in read('README.md') and 'bash login shell' in read('README.md'), 'README: 0.4.84 bash login-shell fix documented')
 check('0.4.85' in read('README.md') and 'maxWorkspaceGi' in read('README.md'), 'README: 0.4.85 self-service workspace expansion documented')
+check('0.4.86' in read('README.md') and '0.3.0-rc.4' in read('README.md'), 'README: 0.4.86 dsh 0.3.0-rc.4 upgrade documented')
+check('0.4.87' in read('README.md') and 'prefer-offline=true' in read('README.md'), 'README: 0.4.87 pnpm offline seed documented')
 check('0.4.81' in read('README.md'), 'README: 0.4.81 init migration fix documented')
 check('rollout.restampOnStart' in read('README.md'), 'README: restampOnStart documented')
 check('Rollback / kill switches' in read('README.md'), 'README: rollback documented')
@@ -198,7 +200,8 @@ if router_cm:
     check("command: ['/bin/sh', '-lc', appCommand]" not in js, "router JS must NOT launch dsh-web with '/bin/sh -lc' (dash aborts on a bash-only user .bashrc)")
     check("command: ['/bin/sh', '-lc', initCommand]" in js, "router JS must keep init-dsh-storage on ['/bin/sh', '-lc', initCommand]")
     check("command: ['/bin/bash', '-lc', initCommand]" not in js, "init-dsh-storage must stay on /bin/sh, not move to bash")
-    check("const RUNTIME_REV = '83'" in js, "rendered router JS RUNTIME_REV must be 83")
+    check("const RUNTIME_REV = '85'" in js, "rendered router JS RUNTIME_REV must be 85")
+    check("prefer-offline=true" in js and "ignore-workspace-root-check=true" in js, "router JS must seed .npmrc with prefer-offline and ignore-workspace-root-check")
     # ---- 0.4.85: self-service personal workspace expansion (router-served) ----
     check("const maxWorkspaceGiRaw = parseInt('50', 10)" in js, "router must embed storage.maxWorkspaceGi (50) for the expand cap")
     check("const maxWorkspaceGi = Number.isFinite(maxWorkspaceGiRaw) && maxWorkspaceGiRaw > 0 ? maxWorkspaceGiRaw : 50" in js, "router must default the expand cap to 50 when storage.maxWorkspaceGi is absent/invalid")
@@ -238,7 +241,7 @@ if router_cm:
     check('rm -f /var/dsh/bin/dsh-startup.sh' in js, '0.4.81 stale startup-launcher removal missing from init command')
     # r2 image must ship /bin/bash for the dsh-web login shell; the startup launcher is bash.
     dockerfile = read('docker/user/Dockerfile')
-    check('FROM node:24.22.2-bookworm-slim' in dockerfile, 'user image base must remain node:24.22.2-bookworm-slim (ships /bin/bash)')
+    check('FROM node:24.24.0-bookworm-slim' in dockerfile, 'user image base must remain node:24.24.0-bookworm-slim (ships /bin/bash)')
     check('bash ca-certificates' in dockerfile, 'user image Dockerfile must install bash (r2 image has /bin/bash)')
     check('SHELL ["/bin/bash", "-o", "pipefail", "-c"]' in dockerfile, 'user image Dockerfile must build with /bin/bash')
     sweep_start = js.find('async function sweepLegacyDind()')
@@ -382,7 +385,7 @@ if fails:
     for x in fails:
         print(' -', x)
     sys.exit(1)
-print('PASS: helm render Stage B static security assertions (0.4.85, values/images/RUNTIME_REV 83/no docker, bash login shell for dsh-web + sh init, 0.4.81 init fixes preserved, router NP ingress+egress, hardened router pod, RBAC/cleanup incl. PVC patch, unit/pod/NP/startup markers, restamp gating, register 403, SSO gate/fail-closed, loopback binds, scrubbed secrets, self-service storage: storage.maxWorkspaceGi/default 50 + DATA_MANAGER_MAX_WORKSPACE_GI + expand endpoint markers/error map + data_manager refresh/payload + UI markers)')
+print('PASS: helm render Stage B static security assertions (0.4.87, values/images/RUNTIME_REV 85/no docker, bash login shell for dsh-web + sh init, 0.4.81 init fixes preserved, router NP ingress+egress, hardened router pod, RBAC/cleanup incl. PVC patch, unit/pod/NP/startup markers, restamp gating, register 403, SSO gate/fail-closed, loopback binds, scrubbed secrets, self-service storage: storage.maxWorkspaceGi/default 50 + DATA_MANAGER_MAX_WORKSPACE_GI + expand endpoint markers/error map + data_manager refresh/payload + UI markers, profile .npmrc prefer-offline seed)')
 PY
 
 echo '==> node --check router server.mjs'

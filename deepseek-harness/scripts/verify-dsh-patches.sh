@@ -230,44 +230,59 @@ PY
 fi
 
 # ------------------------------------------------- patch 2 target (write mode) --
-# The write-mode patch targets @deepseek-ai/dsh-fs-local, a DIRECT dependency of
-# @deepseek-ai/dsh (so it lives at dsh/node_modules/@deepseek-ai/dsh-fs-local).
-# New files created by the agent's write tool inherit the 0o600 the atomic writer
-# uses for its private staging file, because writeText passes `existing?.mode`
-# and that is undefined for a new file. Anything an agent writes into a shared
-# PVC is then unreadable to every other platform user. The patch makes a new file
-# follow the process umask; an overwrite keeps the target's mode.
+# v0.3.0-rc.4 MOVED the write path out of @deepseek-ai/dsh-fs-local into the
+# shared @deepseek-ai/dsh-util-file-operations package. dsh-fs-local still
+# provides the FileSystem and pins the exact version of the package that holds
+# fileOperation(); resolve that spec, download it, and guard the write call site.
+# New files pass mode=undefined to publish() (staging opens at 0o600), so the
+# patch sets the mode from the process umask; an overwrite keeps the target's
+# existing mode. Anything an agent writes into a shared PVC must be readable by
+# every other platform user.
 say ""
-say "==> resolving @deepseek-ai/dsh-fs-local (write mode)"
+say "==> resolving @deepseek-ai/dsh-fs-local -> @deepseek-ai/dsh-util-file-operations (write mode)"
 FS_SPEC="$(python3 -c "
 import json
 d=json.load(open('$ROOT/package.json'))
 print(d.get('dependencies',{}).get('@deepseek-ai/dsh-fs-local',''))
 ")"
-say "    spec: ${FS_SPEC:-<not a dependency>}"
+say "    fs-local spec: ${FS_SPEC:-<not a dependency>}"
 FS_VER="$(printf '%s' "$FS_SPEC" | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*[-0-9A-Za-z.]*\).*/\1/p')"
 if [ -z "$FS_VER" ]; then
   bad "patch 2 (write mode): cannot resolve a concrete version from '${FS_SPEC}'"
 elif ! fetch "@deepseek-ai/dsh-fs-local" "$FS_VER" "$WORKDIR/fs"; then
   bad "patch 2 (write mode): could not download @deepseek-ai/dsh-fs-local@${FS_VER}"
 else
-  say "    version: ${FS_VER}"
-  FSF="$WORKDIR/fs/package/lib/index.js"
-  EXPR2='writeFileAtomic\(target\.targetKey, content, existing\?\.mode, signal, this\.internals, \{'
-  MARKER2='dsh-web-helm: new files follow the umask'
-  if [ ! -f "$FSF" ]; then
-    bad "patch 2 (write mode): lib/index.js missing in dsh-fs-local${FS_VER}"
-  elif grep -Fq "$MARKER2" "$FSF"; then
-    ok "patch 2 (write mode): already marked"
-  elif ! grep -Eq "$EXPR2" "$FSF"; then
-    bad "patch 2 (write mode): writeText expression NOT found - upstream changed it"
-    say "       update the Dockerfile patch-2 expression"
+  say "    fs-local version: ${FS_VER}"
+  FO_SPEC="$(python3 -c "
+import json
+d=json.load(open('$WORKDIR/fs/package/package.json'))
+print(d.get('dependencies',{}).get('@deepseek-ai/dsh-util-file-operations',''))
+")"
+  say "    file-operations spec: ${FO_SPEC:-<not a dependency>}"
+  FO_VER="$(printf '%s' "$FO_SPEC" | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*[-0-9A-Za-z.]*\).*/\1/p')"
+  if [ -z "$FO_VER" ]; then
+    bad "patch 2 (write mode): cannot resolve @deepseek-ai/dsh-util-file-operations from '${FO_SPEC}'"
+  elif ! fetch "@deepseek-ai/dsh-util-file-operations" "$FO_VER" "$WORKDIR/fo"; then
+    bad "patch 2 (write mode): could not download @deepseek-ai/dsh-util-file-operations@${FO_VER}"
   else
-    COUNT2="$(grep -Eo "$EXPR2" "$FSF" | wc -l | tr -d ' ')"
-    if [ "$COUNT2" = "1" ]; then
-      ok "patch 2 (write mode): exactly 1 occurrence, sed is unambiguous"
+    say "    file-operations version: ${FO_VER}"
+    FSF="$WORKDIR/fo/package/lib/index.js"
+    EXPR2='existing === null [?] void 0 : Number\(existing\.mode & 511n\)'
+    MARKER2='dsh-web-helm: new files follow the umask'
+    if [ ! -f "$FSF" ]; then
+      bad "patch 2 (write mode): lib/index.js missing in dsh-util-file-operations${FO_VER}"
+    elif grep -Fq "$MARKER2" "$FSF"; then
+      ok "patch 2 (write mode): already marked"
+    elif ! grep -Eq "$EXPR2" "$FSF"; then
+      bad "patch 2 (write mode): write call-site expression NOT found - upstream changed it"
+      say "       update the Dockerfile patch-2 expression"
     else
-      bad "patch 2 (write mode): ${COUNT2} occurrences - sed would only rewrite the first"
+      COUNT2="$(grep -Eo "$EXPR2" "$FSF" | wc -l | tr -d ' ')"
+      if [ "$COUNT2" = "1" ]; then
+        ok "patch 2 (write mode): exactly 1 occurrence, sed is unambiguous"
+      else
+        bad "patch 2 (write mode): ${COUNT2} occurrences - sed would only rewrite the first"
+      fi
     fi
   fi
 fi

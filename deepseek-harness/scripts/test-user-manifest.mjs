@@ -74,7 +74,7 @@ const mod = await import(pathToFileURL(testable).href)
 // ===========================================================================
 // 1. Unit template: new version, hardened pod, no Docker artifacts
 // ===========================================================================
-const EXPECTED_VERSION = 'dsh-web-v83-0.2.2-rc.5-0.2.2-rc.5-r2'
+const EXPECTED_VERSION = 'dsh-web-v85-0.3.0-rc.4-0.3.0-rc.4-r2'
 eq(mod.userTemplateVersion, EXPECTED_VERSION, 'userTemplateVersion must be the r83 / -r2 template')
 check(!/dind/.test(mod.userTemplateVersion), 'userTemplateVersion must not contain dind')
 const platform = {
@@ -740,4 +740,4 @@ if (fails.length) {
   for (const f of fails) console.error(' - ' + f)
   process.exit(1)
 }
-console.log('PASS: r83 hardened unit manifest (' + mod.userTemplateVersion + '), DATA_MANAGER_MAX_WORKSPACE_GI env, bash login shell for dsh-web (bash -lc parses a bash-only .bashrc; sh -lc fails), init stays sh -lc with sh -n gate + startup bash -n gate, no Docker artifacts, non-root/RO/drop ALL/seccomp/init caps, egress allowlist NP, Service 8082 trim, broker sweep (no unit patch), restamp sweep (all units, platform identity/claims preserved, docker annotation nulled, skip/failure handling, restampOnStart gating), register 403, platform SSO gate + fail-closed, dedup prefers platform')
+console.log('PASS: r84 hardened unit manifest (' + mod.userTemplateVersion + '), DATA_MANAGER_MAX_WORKSPACE_GI env, bash login shell for dsh-web (bash -lc parses a bash-only .bashrc; sh -lc fails), init stays sh -lc with sh -n gate + startup bash -n gate, no Docker artifacts, non-root/RO/drop ALL/seccomp/init caps, egress allowlist NP, Service 8082 trim, broker sweep (no unit patch), restamp sweep (all units, platform identity/claims preserved, docker annotation nulled, skip/failure handling, restampOnStart gating), register 403, platform SSO gate + fail-closed, dedup prefers platform')

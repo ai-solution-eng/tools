@@ -2,8 +2,8 @@ apiVersion: v2
 name: dsh-web-helm
 description: Multi-user DeepSeek Harness (dsh web) deployment with per-user PVC-backed workspaces
 type: application
-appVersion: "0.2.2-rc.5"
-version: "0.4.85"
+appVersion: "0.3.0-rc.4"
+version: "0.4.87"
 keywords:
   - deepseek
   - deepseek-harness

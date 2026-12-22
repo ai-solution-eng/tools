@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Active Sessions folder",
-    "description": "Adds a computed Active Sessions folder above the workspace groups, ordered by running, waiting, failed, and unread sessions."
-  }
-}

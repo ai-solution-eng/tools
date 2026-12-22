@@ -16,7 +16,7 @@ Pick by the job you want done; the next table covers how each one is built.
 | Plugin | What it is for |
 |---|---|
 | [`dsh-plugins-installer`](dsh-plugins-installer/README.md) | **Install the whole folder at once.** Scans the `custom-plugins` folder it sits in and installs every sibling bundle, so one install brings the collection in — each plugin still lands as its own entry, switched on or off individually. |
-| [`dsh-mcp`](dsh-mcp/README.md) | **Connect and watch MCP servers.** A *Settings → MCP servers* page to add, edit, disable, remove and test a server before saving it, plus an **MCP** chip above the composer listing every connection, its tool count, and the upstream servers behind a federating gateway. |
+| [`dsh-mcp`](dsh-mcp/README.md) | **Watch MCP connections.** An **MCP** chip in the chat composer dock listing every configured MCP server, its connection state, tool count, and the upstream servers behind a federating gateway. Server configuration itself is handled by the built-in MCP connector. |
 | [`dsh-config-document`](dsh-config-document/README.md) | **See and change the profile config.** Opens the profile's `cordis.patch.yml` inside the Web UI instead of an OS editor on the Host, edits top-level values through the validated config editor, and shows the path plus the by-hand steps for anything the form does not cover. |
 | [`dsh-app-shortcuts`](dsh-app-shortcuts/README.md) | **Reach the other pages.** Terminal, Data Manager and Login buttons at the sidebar foot, each opening in a new tab. |
 | [`dsh-active-sessions`](dsh-active-sessions/README.md) | **See what needs you first.** A computed **Active Sessions** folder above the Workspace groups, ordered running → waiting → failed → unread. Needs the `ui-workspace` virtual-sections patch and a rebuilt Web client. |
@@ -32,7 +32,7 @@ Pick by the job you want done; the next table covers how each one is built.
 | [`dsh-active-sessions`](dsh-active-sessions/README.md) | An Active Sessions folder above the Workspace groups: running/waiting/failed/unread rows, pinned then newest ordering, persistent fold | none — `apply()` has no behaviour | one `uiWorkspace.registerSection` contribution; the browser renders its rows with the normal Session row and actions. Requires the patched `ui-workspace` (see `SETUP.md`). |
 | [`dsh-hpe-brand`](dsh-hpe-brand/README.md) | HPE branding: green accent tokens (primary button, switches, caret), the HPE element as the brand mark, and an HPE two-tone wordmark | none — `apply()` has no behaviour | one `ctx.theme.overrideTokens` accent layer plus three single-slot occupants: `sidebar.brand.mark`, `sidebar.brand.name`, `conversation.hero.brand.mark` |
 | [`dsh-asr-endpoint`](dsh-asr-endpoint/README.md) | Voice input that transcribes through **your own HTTP ASR endpoint** instead of the local SenseVoice model — URL, protocol, credentials and request shape all set in `cordis.patch.yml` | registers one remote `ctx.speechToText` provider (`location: 'cloud'`, no `preparation`); posts the recording as OpenAI-compatible multipart, whisper.cpp multipart, base64 JSON or raw WAV | none — the mic comes from the upstream `client-ui-voice-input` row this bundle inserts |
-| [`dsh-mcp`](dsh-mcp/README.md) | MCP in one bundle: a **Settings → MCP servers** page (list, add, edit, disable, remove, test an endpoint) **and** an `MCP` row below the composer showing what is connected, its tool counts, and the upstream servers behind a federating gateway | mounts one `@deepseek-ai/dsh-mcp-client` child per enabled server, serves `GET /api/mcp-servers` (fiber state, live tool counts), `POST /api/mcp-servers/test` (probe a draft), `POST /api/mcp-servers/save`, and `GET /api/mcp-status` (handshake probe plus upstream discovery) | the page and the composer-dock panel; `client.js` is generated from `src/servers/client.js` + `src/status/client.js` by `scripts/compose-client.mjs` |
+| [`dsh-mcp`](dsh-mcp/README.md) | Status-only: an `MCP` chip in the conversation composer dock showing what is connected, its tool counts, and the upstream servers behind a federating gateway | serves `GET /api/mcp-status` (handshake probe plus upstream discovery) | the composer-dock panel; `client.js` is the single browser bundle |
 | [`dsh-config-document`](dsh-config-document/README.md) | Makes the Settings header button **Open configuration file** work in a headless deployment: the profile's `cordis.patch.yml` opens *inside* the Web UI instead of in an OS editor on the Host (`settings.action`, replaces the shipped cell) | serves the prepared document's path and text on `GET /api/config-document`, the editable rows on `GET /api/config-document/entries`, and one scalar write on `POST /api/config-document/edit` (validated by the row's own schema, comments preserved, atomic) | the modal: monospace content, path, line/size hints, Copy, Download, Reload, **Edit values** for top-level settings, an "editing by hand" block with the absolute path and the data-manager steps, and an "Open in Host editor" fallback that reports the Host's failure |
 
 `dsh-active-sessions` is the only bundle here that depends on a DSH source change: it needs the `ui-workspace` virtual-sections patch and a rebuilt Web client. On an unpatched build its browser half logs one warning and stays inert; the other bundles install on the stock 0.3.0-rc.4 client.
@@ -106,14 +106,16 @@ file (so nothing will overwrite it):
 
 ```sh
 echo 'ignore-workspace-root-check=true' >> ~/.dsh/profiles/web/.npmrc
+echo 'prefer-offline=true' >> ~/.dsh/profiles/web/.npmrc
 ```
 
 That also fixes **Harness UI → Plugins → install bundle**, which goes through the same
 plugin-manager path. For a single CLI call the `-w` flag is enough:
-`dsh plugin --profile web add <absolute-dir> -w`. **Chart ≥0.4.47 seeds that file on first boot**
-(seed-once, next to `cordis.patch.yml`), so a fresh unit needs nothing; units created before that
-need the one line above. The file lives on the user's state PVC, so it survives pod restarts and
-upgrades.
+`dsh plugin --profile web add <absolute-dir> -w`. **Chart ≥0.4.47 seeds that file on first boot**,
+and **chart ≥0.4.87 seeds both keys**, appending `prefer-offline=true` when missing so existing
+profiles are migrated on their next re-stamp/pod boot. `prefer-offline` prevents a new local
+plugin install from waiting on the unreachable npm registry. The file lives on the user's state
+PVC, so it survives pod restarts and upgrades.
 
 Because the stored path is absolute, **moving a plugin directory breaks every profile that links
 it** — re-link after a move (`dsh plugin --profile web add <new-dir>`). Remove with

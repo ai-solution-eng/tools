@@ -13,7 +13,7 @@
 #   scripts/build-user-image.sh                            # build for linux/amd64,
 #                                                          # tag <dsh.version>-r2
 #   scripts/build-user-image.sh --rev 3 --push             # bump image revision
-#   scripts/build-user-image.sh --tag 0.2.2-rc.5-r2 --push # explicit tag
+#   scripts/build-user-image.sh --tag 0.3.0-rc.4-r2 --push # explicit tag
 #   scripts/build-user-image.sh --values values-g2.yaml --push
 #
 # Sources of truth (kept in sync automatically):

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "One bundle for MCP: add, edit and connect MCP servers, and see which ones are connected with the upstream servers behind a federating gateway.",
+  "description": "Shows which MCP servers are connected in the chat interface, with their tool counts and the upstream servers behind a federating gateway.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -17,11 +17,8 @@
     "README.md",
     "locale/*.json",
     "icon.svg",
-    "src/servers/*.js",
     "src/status/*.js",
-    "scripts/*.mjs",
     "test/*.mjs",
-    "test/servers/*.mjs",
     "test/status/*.mjs"
   ],
   "dsh": {
@@ -32,7 +29,6 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-locale"
       ]

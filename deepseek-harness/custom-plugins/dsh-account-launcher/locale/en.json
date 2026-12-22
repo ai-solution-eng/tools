@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Account launcher",
-    "description": "Replaces the sidebar account menu so its Sign in entry opens the configured URL instead of the DeepSeek cloud sign-in flow."
-  }
-}

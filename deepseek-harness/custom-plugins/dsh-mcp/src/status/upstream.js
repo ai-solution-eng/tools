@@ -6,11 +6,8 @@
  * MCP one (LiteLLM's `/v1/mcp/server`), or — when the catalog exists but denies
  * access — names it in the namespaced tool names it proxies.
  *
- * This module answers that question for **both halves of the bundle**: the
- * status half renders the upstream servers under a connected server, and the
- * Settings page renders them under the row that configures it. One
- * implementation is what makes the two surfaces agree about the same gateway;
- * a second copy would drift the moment either side learned a new catalog shape.
+ * This module answers that question for the status panel, which renders the
+ * upstream servers under a connected server.
  *
  * Deliberately dependency-free beyond `./probe.js`, so the package stays
  * installable without a `node_modules` tree of its own.
@@ -21,10 +18,9 @@
 import { catalogCandidatesFor, fetchCatalog, probeMcpHttp } from './probe.js'
 
 /**
- * Upstream discovery settings and their defaults.
- *
- * Shared by both halves: the status half folds these into its own row
- * settings, and the Settings page reads them from the same row config.
+* Upstream discovery settings and their defaults.
+*
+ * The status half folds these into its own row settings.
  */
 export const UPSTREAM_DEFAULTS = {
   /** Budget for one endpoint probe (handshake plus tool listing). */
@@ -121,12 +117,11 @@ export function deriveCatalogUrl(url) {
 }
 
 /**
- * Build the connection view `withUpstream()` needs from what a caller already
- * knows about a server.
- *
- * The status half builds it from a probe; the Settings page builds it from the
- * tool registry, which already says whether a catalog tool exists. Both end up
- * with the same shape, so neither has to re-implement the catalog rule.
+* Build the connection view `withUpstream()` needs from what a caller already
+* knows about a server.
+*
+ * The status half builds it from a probe or the tool registry, which already
+ * says whether a catalog tool exists.
  * @param {{ serverName: string, url: string, headers?: unknown, catalogUrl?: string, toolNames?: string[], endpoint?: string, connected?: boolean }} server - known facts.
  * @param {{ catalogTool?: string, catalogTools?: string[] }} settings - resolved settings.
  * @returns {Record<string, any>} connection view.

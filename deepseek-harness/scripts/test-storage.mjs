@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Self-service personal-workspace expansion tests for chart 0.4.85 / RUNTIME_REV 83.
+// Self-service personal-workspace expansion tests for chart 0.4.87 / RUNTIME_REV 85.
 //
 // Covers, against the DEPLOYED artifacts extracted from the rendered chart:
 //   1. router POST /data-manager/api/storage/expand - auth (401), method (405),
@@ -288,8 +288,8 @@ function pvcPatches(calls) {
 // ===========================================================================
 // 1. Storage quantity parser + chart/wiring invariants
 // ===========================================================================
-eq(mod.RUNTIME_REV, '83', 'RUNTIME_REV must be 83')
-eq(mod.userTemplateVersion, 'dsh-web-v83-0.2.2-rc.5-0.2.2-rc.5-r2', 'userTemplateVersion must be the r83 / -r2 template')
+eq(mod.RUNTIME_REV, '85', 'RUNTIME_REV must be 85')
+eq(mod.userTemplateVersion, 'dsh-web-v85-0.3.0-rc.4-0.3.0-rc.4-r2', 'userTemplateVersion must be the r85 / -r2 template')
 eq(mod.maxWorkspaceGi, 50, 'router maxWorkspaceGi must default to 50 from values-g2 storage.maxWorkspaceGi')
 
 const parse = mod.parseStorageQuantityBytes
@@ -655,7 +655,7 @@ const dmSource = fs.readFileSync(dmPath, 'utf8')
   await runDataManager(dmSource, {}, async ({ port: dmPort, roots }) => {
     const hz = await request(dmPort, 'GET', '/data-manager/api/healthz')
     eq(hz.status, 200, 'data_manager healthz')
-    eq(hz.json && hz.json.build, '0.4.85', 'data_manager /api/healthz reports chart 0.4.85')
+    eq(hz.json && hz.json.build, '0.4.87', 'data_manager /api/healthz reports chart 0.4.87')
 
     const items = await dmStorage(dmPort, true)
     check(Array.isArray(items), '/api/storage returns an array')
@@ -978,4 +978,4 @@ if (fails.length) {
   for (const f of fails) console.error(' - ' + f)
   process.exit(1)
 }
-console.log('PASS: storage self-service (0.4.85 / RUNTIME_REV 83) - router expand endpoint (401/405/validation/max/increase-only/cross-user/claim-from-deployment/fallback/protected-claim 403/invalid-claim 502/404/422/5xx/log), DATA_MANAGER_MAX_WORKSPACE_GI env+max, data_manager storage payload + ?refresh=1 cache bypass, Data Manager personal Expand UI controls/POST/in-flight disable/toasts/4s+10s reloads/validation/at-max')
+console.log('PASS: storage self-service (0.4.87 / RUNTIME_REV 85) - router expand endpoint (401/405/validation/max/increase-only/cross-user/claim-from-deployment/fallback/protected-claim 403/invalid-claim 502/404/422/5xx/log), DATA_MANAGER_MAX_WORKSPACE_GI env+max, data_manager storage payload + ?refresh=1 cache bypass, Data Manager personal Expand UI controls/POST/in-flight disable/toasts/4s+10s reloads/validation/at-max')

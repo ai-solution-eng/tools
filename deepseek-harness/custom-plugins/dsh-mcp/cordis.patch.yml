@@ -1,15 +1,12 @@
-# MCP bundle: one row, two jobs.
+# MCP status bundle.
 #
-# The row config is shared. `servers` is the list the Settings page edits; the
-# remaining keys (`routePath`, `catalogTools`, TTLs) configure the status view.
+# One Host row: the browser half renders the MCP status chip in the
+# conversation composer dock, and the Host half serves its snapshot on
+# GET /api/mcp-status. MCP servers themselves are configured in the product's
+# built-in MCP connector; this bundle only observes the connections.
 #
-# This bundle composes the two halves in ../dsh-mcp-servers and
-# ../dsh-mcp-status, so both packages must stay installed next to it.
-# The row id must stay "mcp-servers": the browser half addresses its settings
-# namespace by that name, and a different id makes the Settings page write into
-# whatever row it can reach instead.
+# The row id stays "mcp-servers" for profiles that already link this package
+# under that id. It no longer owns a server list.
 - insert:
     - id: mcp-servers
       name: '@local/dsh-mcp'
-      config:
-        servers: []

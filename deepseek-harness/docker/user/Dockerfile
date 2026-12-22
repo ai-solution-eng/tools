@@ -13,7 +13,7 @@
 # Build (canonical invocation, also wrapped by scripts/build-user-image.sh
 # which defaults the tag to <dsh.version>-r<rev> from values.yaml):
 #   docker buildx build --platform linux/amd64 \
-#     -t ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2 --push docker/user
+#     -t ghcr.io/ai-solution-eng/deepseek-harness:0.3.0-rc.4-r2 --push docker/user
 #
 # The repo name is fixed; the tag encodes the dsh version and the image
 # revision (the old `-dind` flavour is gone), so `dsh.version` / the `-rN`
@@ -35,13 +35,13 @@
 #      HELM_VERSION is intentionally NOT mirrored anywhere: helm has no
 #      runtime-install fallback (offline packaging tool only), so its pin
 #      lives here alone.
-# Pinned Node minor: dsh >= 0.2.2 declares engines.node >= 24.9.0 (0.2.1
-# declared none, and only commander@15's 22.12 floor applied). Pinned rather
-# than floating so a rebuild cannot silently land on another patch.
-# 24.22.2 = latest 24.x LTS at the 0.2.2-rc.1 bump.
-FROM node:24.22.2-bookworm-slim
+# Pinned Node minor: dsh 0.3.0 declares engines.node ^24.22.3 || >=26.13.1
+# (0.2.2 declared >= 24.9.0, and 0.2.1 declared none). Pinned rather than
+# floating so a rebuild cannot silently land on another patch.
+# 24.24.0 = latest 24.x LTS at the 0.3.0-rc.4 bump (0.2.2-rc.1 bumped to 24.22.2).
+FROM node:24.24.0-bookworm-slim
 
-ARG DSH_VERSION=0.2.2-rc.5
+ARG DSH_VERSION=0.3.0-rc.4
 ARG TTYD_VERSION=1.7.7
 # helm: OFFLINE ONLY (package/template/lint) — user pods carry no
 # kubeconfig/ServiceAccount, so helm upgrade stays on the deploy host.
@@ -54,7 +54,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 LABEL org.opencontainers.image.title="deepseek-harness user unit" \
       org.opencontainers.image.description="Baked user-pod image for the dsh-web-helm chart: apt toolchain + @deepseek-ai/dsh + pnpm + uv + ttyd + helm + Monaco + Jupyter; no Docker daemon/client" \
-      org.opencontainers.image.base.name="node:24.22.2-bookworm-slim"
+      org.opencontainers.image.base.name="node:24.24.0-bookworm-slim"
 
 # --- apt toolchain + the /usr/local/bin aliases dsh-startup.sh recreates ---
 # Mirrors the dsh-startup.sh toolchain block: same package list, same
@@ -141,6 +141,8 @@ RUN npm install -g --silent "pnpm@${PNPM_VERSION}" --prefix /opt/dsh/npm \
 # minified browser bundle, same expression, exactly one occurrence per
 # client*.js. scripts/verify-dsh-patches.sh 0.2.2-rc.5 passes 5/5. The
 # whitespace-insensitive match above is what keeps that true across releases.
+# 2026-12-21 (0.3.0-rc.4 prep): UNCHANGED again — same expression, exactly one
+# occurrence in both client.browser.js and client.node.js.
 RUN FILES="$(find /opt/dsh/npm/lib/node_modules -path '*@deepseek-ai/dsh-client-connection/lib/client*.js' -print)" \
  && { test -n "$FILES" || { echo "dsh-web-helm: no client*.js under /opt/dsh/npm" >&2; exit 1; }; } \
  && EXPR_RE='isLoopback:[[:space:]]*transport\?\.[[:space:]]*ownsHost[[:space:]]*===[[:space:]]*true[[:space:]]*\|\|[[:space:]]*pageLocation[[:space:]]*===[[:space:]]*void[[:space:]]*0[[:space:]]*\|\|[[:space:]]*isLoopbackHostname\([[:space:]]*pageLocation\.hostname[[:space:]]*\)' \
@@ -184,14 +186,21 @@ RUN FILES="$(find /opt/dsh/npm/lib/node_modules -path '*@deepseek-ai/dsh-client-
 # 0644 (readable, not writable, by others); an operator who wants private files
 # sets umask 077 and gets 0600 back. GUARDED: a missing expression, a second
 # occurrence, or a file that still lacks the marker fails the build.
-RUN FS="$(find /opt/dsh/npm/lib/node_modules -path '*@deepseek-ai/dsh-fs-local/lib/index.js' -print)" \
- && { test -n "$FS" || { echo "dsh-web-helm: no dsh-fs-local/lib/index.js under /opt/dsh/npm" >&2; exit 1; }; } \
- && EXPR='writeFileAtomic\(target\.targetKey, content, existing\?\.mode, signal, this\.internals, \{' \
- && MARKER='writeFileAtomic(target.targetKey, content, existing?.mode ?? (0o666 \& ~process.umask()) /* dsh-web-helm: new files follow the umask */, signal, this.internals, {' \
+# 2026-12-21 (0.3.0-rc.4 prep): upstream MOVED the write path out of
+# @deepseek-ai/dsh-fs-local/lib/index.js into the shared
+# @deepseek-ai/dsh-util-file-operations/lib/index.js. Its fileOperation()
+# `case "write"` calls publish() with mode=undefined for a NEW file, and
+# publish() only chmods when mode is defined — so the staging file's 0o600
+# would survive. Patch that call site instead: new files get the umask-derived
+# 0o666 & ~umask, overwrites keep the target's existing mode.
+RUN FS="$(find /opt/dsh/npm/lib/node_modules -path '*@deepseek-ai/dsh-util-file-operations/lib/index.js' -print)" \
+ && { test -n "$FS" || { echo "dsh-web-helm: no dsh-util-file-operations/lib/index.js under /opt/dsh/npm" >&2; exit 1; }; } \
+ && EXPR='existing === null [?] void 0 : Number\(existing\.mode & 511n\)' \
+ && MARKER='existing === null ? (0o666 \& ~process.umask()) : Number(existing.mode \& 511n) /* dsh-web-helm: new files follow the umask */' \
  && for f in $FS; do \
       if grep -Eq "$EXPR" "$f"; then \
         N="$(grep -Eo "$EXPR" "$f" | wc -l | tr -d ' ')"; \
-        [ "$N" = "1" ] || { echo "dsh-web-helm: $N writeText expressions in $f (expected 1)" >&2; exit 1; }; \
+        [ "$N" = "1" ] || { echo "dsh-web-helm: $N write-mode expressions in $f (expected 1)" >&2; exit 1; }; \
         sed -E -i "s#$EXPR#$MARKER#" "$f"; \
       fi; \
       grep -Fq 'dsh-web-helm: new files follow the umask' "$f" \

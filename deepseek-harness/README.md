@@ -4,7 +4,7 @@ Deploy and manage multiple isolated [DeepSeek Harness (`dsh`)](https://github.co
 
 Port of the `opencode` chart (`opencode-web-helm`): same router, admin console, terminal, data manager and preview machinery — with the [`dsh web`](https://github.com/deepseek-ai/deepseek-harness) UI in place of opencode/OpenChamber. **OpenChamber is not used.**
 
-Chart: `dsh-web-helm` · current version **0.4.67** (dsh `0.2.2-rc.5`, Node 24.22.2 image).
+Chart: `dsh-web-helm` · current version **0.4.87** (dsh `0.3.0-rc.4`, Node 24.24.0 image).
 0.4.4 fixes the VAST quota-collision hang for long usernames: quota names are `csi:<ns>:<pvc>`
 **truncated to 64 chars** — with a long namespace (e.g. `project-user-XXX-XXX-XXX`)
 only the first ~20 chars of the PVC name survive, so a version *suffix* was invisible to VAST and
@@ -237,19 +237,65 @@ User pods previously ran vanilla `node:22-bookworm-slim` and installed everythin
 Design contract (see `docker/user/Dockerfile`):
 
 - Baked artifacts live under **`/opt/dsh`** (`/opt/dsh/npm`, `/opt/dsh/bin`) — never under `/var/dsh`, which the state PVC mounts and would shadow. The init container aliases the PVC paths (`/var/dsh/data/npm`, `/var/dsh/bin/{uv,uvx,ttyd}`) to the baked copies with guarded symlinks; `dsh-startup.sh` is unchanged.
-- **Every runtime install step remains as a guarded fallback.** On the baked image the guards no-op; set `images.user/init` back to `node:24-bookworm-slim` (or bump `dsh.version` without rebuilding) and the old install-on-boot behavior resumes. The base must stay >= 24.9 — dsh 0.2.2+ declares `engines.node >= 24.9.0`, so a node-22 base no longer works.
+- **Every runtime install step remains as a guarded fallback.** On the baked image the guards no-op; set `images.user/init` back to `node:24-bookworm-slim` (or bump `dsh.version` without rebuilding) and the old install-on-boot behavior resumes. The base must stay >= 24.9 for dsh 0.2.2 and satisfy `^24.22.3 || >=26.13.1` for dsh 0.3.0+ — the image pins `node:24.24.0-bookworm-slim`.
 - The image tag is folded into `user-template-version`, so a `helm upgrade` with a new tag re-stamps all existing units (dedicated) onto the new image automatically.
 - User pods pull with `IfNotPresent` — use immutable tags (no `latest`). If the registry package is private, set `images.pullSecret` to an imagePullSecret in the release namespace (public ghcr.io packages pull anonymously).
 
-Build & push (single source of truth: the script reads `dsh.version`, `provisioning.aptPackages`, `provisioning.helmVersion` and `provisioning.pnpmVersion` from the values file; the default tag is `0.2.2-rc.5-r2`, i.e. `<dsh.version>-r<rev>` with `--rev 2`):
+Build & push (single source of truth: the script reads `dsh.version`, `provisioning.aptPackages`, `provisioning.helmVersion` and `provisioning.pnpmVersion` from the values file; the default tag is `0.3.0-rc.4-r2`, i.e. `<dsh.version>-r<rev>` with `--rev 2`):
 
 ```sh
-# builds ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2 (no Docker CLI/buildx baked)
+# builds ghcr.io/ai-solution-eng/deepseek-harness:0.3.0-rc.4-r2 (no Docker CLI/buildx baked)
 scripts/build-user-image.sh --values values-g2.yaml
-docker push ghcr.io/ai-solution-eng/deepseek-harness:0.2.2-rc.5-r2
+docker push ghcr.io/ai-solution-eng/deepseek-harness:0.3.0-rc.4-r2
 ```
 
 Tags are immutable — never re-push over an existing tag; a rebuild gets a new `--rev N` (e.g. `-r3`) and both `images.user`/`images.init` move to it. The old `-dind` tag remains only as a rollback baseline. Then `helm upgrade` (the values files point at the matching tag). Docker-in-Docker is retired in 0.4.80 (see **Security hardening**); the image is built on a build host/CI, not from inside a unit.
+
+---
+
+## Profile pnpm offline seed (0.4.87)
+
+`profiles/web/.npmrc` is now seeded with `prefer-offline=true` alongside
+`ignore-workspace-root-check=true` (each key is appended only when absent, so
+existing user edits survive). This deployment has no public npm registry egress;
+without `prefer-offline`, adding a NEW local plugin makes pnpm try to resolve
+the profile's registry dependency (`@loongsuite/dsh-plugin`) online and stall
+until the plugin manager's 10-minute idle timeout kills the install. New units
+get both keys at init; existing units receive the missing key on their next
+re-stamp/pod boot (`RUNTIME_REV` 85, chart 0.4.87).
+
+---
+
+## dsh 0.3.0-rc.4 (0.4.86)
+
+Bumps `@deepseek-ai/dsh` 0.2.2-rc.5 -> **0.3.0-rc.4** (npm `latest` AND `next`; `alpha` is
+0.3.0-alpha.1) and the baked image to `:0.3.0-rc.4-r2`. Node moves 24.22.2 -> **24.24.0** — 0.3.0
+declares `engines.node ^24.22.3 || >=26.13.1` (0.2.2 declared >=24.9.0), so the base image becomes
+`node:24.24.0-bookworm-slim`.
+
+**All build guards pass before the build.** `scripts/verify-dsh-patches.sh 0.3.0-rc.4` exits 0
+with 5/5 guards. Patch 1 (`isLoopback`) still matches exactly once in both `client.browser.js` and
+`client.node.js`. Patch 2 (new files follow the umask) had to be **re-targeted**: upstream moved the
+write path out of `@deepseek-ai/dsh-fs-local/lib/index.js` into
+`@deepseek-ai/dsh-util-file-operations/lib/index.js` (`fileOperation()`'s `case "write"` calls
+`publish()` with `mode = undefined` for a NEW file, and `publish()` only chmods when mode is
+defined). `docker/user/Dockerfile` and `scripts/verify-dsh-patches.sh` now resolve the
+`dsh-fs-local -> dsh-util-file-operations` pinned version and rewrite that call site to pass
+`0o666 & ~process.umask()` for a new file; overwrites keep the target's existing mode.
+
+**Compatibility / rollback.** `known-event-types.js` adds `action-cards/decision` and
+`workspace-root/change` relative to 0.2.2-rc.5, so sessions written by 0.3.0 are not readable by
+0.2.2 if the fleet is rolled back. Cordis moves `~4.1.0 -> ~4.2.1` and the plugin loader/include
+`~1.1.0 -> ~1.2.1`; `@deepseek-ai/dsh-cua-bundle`,
+`@deepseek-ai/dsh-personalized-recommendations` and `@deepseek-ai/dsh-deepseek-chat-import` are
+dropped from the dependency tree (none is referenced by the chart's `dshCordisPatch`). All
+`dshCordisPatch` entry ids and plugin package names still exist in the 0.3.0-rc.4 base/web
+bundles. `RUNTIME_REV` is **84** (chart 0.4.86) so every unit re-stamps onto the new image and
+template; the router JS is otherwise unchanged.
+
+**Rollback.** `0.2.2-rc.5-r2` remains pushed as the rollback image. The clean baseline is the
+previous CR (chart 0.4.85, `RUNTIME_REV` 83, images `0.2.2-rc.5-r2`, `dsh.version` 0.2.2-rc.5),
+keeping in mind that sessions created on 0.3.0 may carry the two new event types.
 
 ---
 
@@ -433,7 +479,7 @@ The first login after logout used to strand the user on the login menu ("Signed 
 | **Classic unit in CrashLoopBackOff, `dsh-web` log `/bin/sh: … eval: Syntax error: "(" unexpected`** (init/nginx/auth healthy) | `dsh-web` ran `/bin/sh -lc` = dash; the login shell with `HOME=/var/dsh/home` sources `.profile` → the user's `.bashrc`, which contains bash-only function/eval syntax | chart ≥0.4.84: `dsh-web` runs `['/bin/bash', '-lc', appCommand]` (image `0.2.2-rc.5-r2` already has `/bin/bash`); re-stamp/RUNTIME_REV 82 rolls the unit onto the bash command. `init-dsh-storage` stays `/bin/sh -lc` |
 | Data Manager **Expand** returns "the storage class rejected the resize…" or the Storage panel total stays at the old size | the StorageClass does not allow volume expansion (`allowVolumeExpansion: false`), the CSI driver cannot resize this volume online, or the resize is still in progress (`Resizing`) | check `kubectl get sc <storageClass> -o jsonpath='{.allowVolumeExpansion}'`; if unsupported, resize out-of-band; if still resizing wait for the CSI controller (some drivers need the pod restarted to finish a mounted resize). The router PATCHes a plain PVC — it cannot bypass a StorageClass policy |
 
-**Convergence:** per-user runtime changes roll automatically — the router stamps `dsh-web-helm/user-template-version` (RUNTIME_REV + dsh version + user image tag) and re-templates units whose annotation differs. **`RUNTIME_REV` is operator-tunable** (`values.yaml` / EzAppConfig values blob): bump it to force every unit to re-stamp onto the current template without editing the chart. The template's own fallback is 83 (used only when the value is unset); `values.yaml` ships 83. If ever needed: `kubectl -n <ns> rollout restart deploy -l dsh-user-managed=true`.
+**Convergence:** per-user runtime changes roll automatically — the router stamps `dsh-web-helm/user-template-version` (RUNTIME_REV + dsh version + user image tag) and re-templates units whose annotation differs. **`RUNTIME_REV` is operator-tunable** (`values.yaml` / EzAppConfig values blob): bump it to force every unit to re-stamp onto the current template without editing the chart. The template's own fallback is 85 (used only when the value is unset); `values.yaml` ships 85. If ever needed: `kubectl -n <ns> rollout restart deploy -l dsh-user-managed=true`.
 
 ---
 
@@ -473,7 +519,7 @@ standalone Cordis bundle — see the [plugin guide + install steps](custom-plugi
 | Plugin | Adds |
 |---|---|
 | `dsh-app-shortcuts` | Terminal / Data Manager / Login shortcuts at the sidebar foot |
-| `dsh-mcp` | MCP servers page + live status row under the composer (real handshake probe, not a flag) |
+| `dsh-mcp` | MCP status chip in the chat composer dock showing connected servers, tool counts, and gateway upstreams (real handshake probe, not a flag) |
 
 The directory is **not chart content**: `.helmignore` excludes it, no value references it, and the
 chart never installs a plugin into a user pod. Installation is per profile (`web`) — Plugins page →
@@ -502,12 +548,15 @@ dsh plugin add <package> -w
 
 # permanent, per profile: pnpm reads .npmrc from the project root, and dsh never writes one
 echo 'ignore-workspace-root-check=true' >> ~/.dsh/profiles/web/.npmrc
+echo 'prefer-offline=true' >> ~/.dsh/profiles/web/.npmrc
 ```
 
 The second also fixes the **Plugins page** in the UI, which goes through the same plugin-manager
-path. **Chart ≥0.4.47 seeds that file on first boot** (seed-once, next to `cordis.patch.yml`), so a
-fresh unit needs nothing; units created before that only need the one line above. It is per user
-(the file lives on that user's state PVC), so it survives pod restarts and upgrades.
+path. **Chart ≥0.4.47 seeds that file on first boot**, and **chart ≥0.4.87 seeds both keys**,
+appending `prefer-offline=true` when missing so existing profiles are migrated on their next
+re-stamp/pod boot. `prefer-offline` prevents a new local plugin install from waiting on the
+unreachable npm registry. The file is per user (on the state PVC), so it survives pod restarts
+and upgrades.
 
 Two consequences worth knowing:
 

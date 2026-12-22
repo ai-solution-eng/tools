@@ -435,6 +435,87 @@ await record('snapshot: servers added through the MCP servers page are counted',
   assert.equal(afterRename.connections.find((item) => item.serverName === 'aruba').state, 'connected')
 })
 
+await record('snapshot: servers configured in the built-in manager are counted', async () => {
+  // The built-in connector stores its Settings-managed servers as a map keyed
+  // by serverName on the mcp-manager row, and pins individual servers as
+  // dsh-mcp-manager/server rows. Both must appear in the status panel.
+  const servers = {
+    github: { transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp', enabled: true },
+    offmap: { transport: 'stdio', command: 'npx', args: [], enabled: false },
+  }
+  const volatileRef = Object.freeze({
+    get: () => servers,
+    [Symbol.for('cosmokit.volatile.write')]: () => {},
+  })
+  const managerEntry = {
+    id: 'mcp-manager',
+    options: { id: 'mcp-manager', name: '@deepseek-ai/dsh-mcp-manager', config: {} },
+    fiber: { effectiveConfig: { servers: volatileRef }, state: 2 },
+    disabled: false,
+  }
+  const serverRow = {
+    id: 'mcp-server-docs',
+    options: {
+      id: 'mcp-server-docs',
+      name: '@deepseek-ai/dsh-mcp-manager/server',
+      config: { serverName: 'docs', transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp' },
+    },
+    fiber: { effectiveConfig: { serverName: 'docs', transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp' }, state: 2 },
+    disabled: false,
+  }
+  const ctx = {
+    loader: { entries: () => [managerEntry, serverRow][Symbol.iterator]() },
+    tools: {
+      schemas: () => [
+        { name: 'mcp__github__issues' },
+        { name: 'mcp__github__pull' },
+        { name: 'mcp__docs__search' },
+      ],
+    },
+  }
+  const snapshot = await buildSnapshot(ctx, settings, caches(), false)
+  const byName = Object.fromEntries(snapshot.connections.map((item) => [item.serverName, item]))
+  assert.deepEqual(Object.keys(byName).sort(), ['docs', 'github', 'offmap'])
+  assert.equal(byName.github.state, 'connected')
+  assert.equal(byName.github.toolCount, 2)
+  assert.equal(byName.github.managedBy, 'mcp-manager')
+  assert.equal(byName.offmap.state, 'disabled')
+  assert.equal(byName.docs.state, 'connected')
+  assert.equal(byName.docs.toolCount, 1)
+  assert.equal(snapshot.summary.connected, 2)
+})
+
+await record('snapshot: credential templates resolve and DSH 0.3 tools.getAll is read', async () => {
+  const templated = fakeEntry('mcp-templated', {
+    transport: 'streamable-http',
+    serverName: 'templated',
+    url: `http://127.0.0.1:${json.port}/mcp`,
+    headers: { Authorization: 'Bearer ${credential:TEST_MCP_TOKEN}' },
+  })
+  const registered = fakeEntry('mcp-registered', {
+    transport: 'streamable-http',
+    serverName: 'registered',
+    url: 'http://127.0.0.1:1/mcp',
+    headers: { Authorization: 'Bearer ${credential:TEST_MCP_TOKEN}' },
+  })
+  const ctx = {
+    loader: { entries: () => [templated, registered][Symbol.iterator]() },
+    tools: { getAll: () => [{ name: 'mcp__registered__search' }, { name: 'mcp__other__x' }] },
+    get: (service) => service === 'credentials' ? {
+      resolve: async (ref) => ref === 'TEST_MCP_TOKEN' ? { value: SECRET.replace(/^Bearer /, '') } : undefined,
+    } : undefined,
+  }
+  const snapshot = await buildSnapshot(ctx, settings, caches(), true)
+  const byName = Object.fromEntries(snapshot.connections.map((item) => [item.serverName, item]))
+  assert.equal(byName.registered.state, 'connected')
+  assert.equal(byName.registered.toolCount, 1)
+  assert.deepEqual(byName.registered.tools, ['search'])
+  assert.equal(byName.templated.state, 'connected')
+  assert.equal(byName.templated.toolCount, 2)
+  assert.equal(byName.templated.serverInfo.name, 'mock-gateway')
+  assert.equal(byName.templated.upstream.servers.length, 3)
+})
+
 await record('snapshot: upstream servers appear for the gateway', async () => {
   const snapshot = await buildSnapshot(fakeCtx, settings, caches(), true)
   const gateway = snapshot.connections.find((item) => item.id === 'mcp-mock')
