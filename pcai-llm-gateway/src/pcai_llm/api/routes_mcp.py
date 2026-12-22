@@ -104,8 +104,8 @@ inherit contextvars), so BOTH tools/call and tools/list read the calling key
 without the MCP SDK needing custom auth plumbing — pinned by the HTTP-level
 test in tests/test_mcp_flat.py.
 
-Upstream calls: a fresh MCP client session per call (MCP servers here are
-low-QPS; per-loop client pooling is a known TODO), explicit
+Upstream calls: a conservative per-(loop, url, headers, timeout) MCP session
+pool (audit P2-10; see "Upstream MCP session pool" below), explicit
 settings.upstream_timeout_s timeouts (listings bounded to 15 s — the
 metadata-fetch audit), and follow_redirects=False — SSRF hardening from the
 fleet audit. The registry is admin-controlled, but a 30x that bounces an
@@ -124,6 +124,7 @@ import os
 import re
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, TypeVar
@@ -158,7 +159,11 @@ from ..core.identity import (
     subject_for_key,
 )
 from ..core.keys import KeyRecord, authenticate
-from ..core.toolrelay import UNKNOWN_SERVER_LABEL, pin_catalog_with_verdicts, pin_dispatch_refusal
+from ..core.toolrelay import (
+    UNKNOWN_SERVER_LABEL,
+    pin_catalog_with_verdicts_async,
+    pin_dispatch_refusal_async,
+)
 from ..db import db
 from ..mcpf import arg_policy
 from ..mcpf.federation import is_allowed, load_grants, server_allows
@@ -195,6 +200,23 @@ _RESERVED_HOP_HEADERS = frozenset(
         "x-rewrite-url",
     }
 )
+
+# Caller-identity attribution headers (audit MCP-3): stripped UNCONDITIONALLY
+# at the post-merge strip in resolve_mcp_headers, independent of the
+# mcp_caller_attribution flag. A credential-override row written before the
+# write path reserved these names (or via a direct DB write) must never assert
+# a caller identity on a call where the gateway deliberately stamps none
+# (attribution off, unbound key, or keyless server-level call); when
+# attribution is on, the gateway stamps them AFTER the strip. The write path
+# already reserves the same three names (routes_enroll.RESERVED_HEADER_NAMES).
+_RESERVED_CALLER_HEADERS = frozenset(
+    {
+        MCP_CALLER_HEADER.lower(),
+        MCP_CALLER_SUBJECT_HEADER.lower(),
+        MCP_CALLER_CLASS_HEADER.lower(),
+    }
+)
+_RESERVED_UPSTREAM_HEADERS = _RESERVED_HOP_HEADERS | _RESERVED_CALLER_HEADERS
 
 
 # Contract surface: the /mcp endpoint itself is a mounted ASGI app (the MCP
@@ -542,31 +564,34 @@ async def resolve_mcp_headers(
     )
     if key_id is not None:
         headers.update(await key_override_headers(key_id, str(target.get("name") or "")))
-        # Belt and braces (audit P1-5 + review flag: the stored dict is
-        # case-PRESERVING, so a lowercase .pop is a no-op for any other
-        # spelling — a pre-existing 'Host'/'HOST' row survived an earlier
-        # version of this strip). Rebuild case-insensitively over the full
-        # hop/routing-reserved set: caller-chosen hop-by-hop and proxy
-        # routing headers never reach an in-cluster MCP upstream.
-        headers = {name: value for name, value in headers.items() if name.lower() not in _RESERVED_HOP_HEADERS}
-        if settings.mcp_caller_attribution:
-            subject = caller_subject if caller_subject is not None else await subject_for_key(key_id)
-            stamp = sanitize_caller_value(subject or "") or str(key_id)
-            if stamp:
-                headers[MCP_CALLER_HEADER] = stamp + MCP_CALLER_HOP_SUFFIX
-            # Companion rung only on a REAL subject: '' (or whitespace-only)
-            # means unbound key / failed lookup → key-fp rung → neither
-            # companion header (an unbound key must not advertise a subject).
-            attributed = sanitize_caller_value(subject or "")
-            # Belt and braces (the X-MCP-Caller precedent): a row written
-            # before the reservation must not survive the merge — for a
-            # bound key the stamps below overwrite it; for an UNBOUND key
-            # there is no stamp, so a stale tenant value is dropped outright.
-            headers.pop(MCP_CALLER_SUBJECT_HEADER, None)
-            headers.pop(MCP_CALLER_CLASS_HEADER, None)
-            if attributed:
-                headers[MCP_CALLER_SUBJECT_HEADER] = attributed
-                headers[MCP_CALLER_CLASS_HEADER] = sanitize_caller_value(KIND_KEY_BOUND)
+    # Belt and braces (audit P1-5 + review flag: the stored dict is
+    # case-PRESERVING, so a lowercase .pop is a no-op for any other
+    # spelling — a pre-existing 'Host'/'HOST' row survived an earlier
+    # version of this strip). Rebuild case-insensitively over the full
+    # hop/routing-reserved set: caller-chosen hop-by-hop and proxy
+    # routing headers never reach an in-cluster MCP upstream.
+    #
+    # MCP-3 (audit 2026-12-21): the strip ALSO covers the gateway's three
+    # caller-identity headers and runs UNCONDITIONALLY — NOT only under
+    # mcp_caller_attribution. With attribution off, a pre-existing cred row
+    # carrying X-MCP-Caller / X-MCP-Caller-Subject / X-MCP-Caller-Class (written
+    # before the write-path reservation existed, or via a direct DB write) used
+    # to reach the upstream verbatim: a tenant-supplied identity assertion on
+    # calls where the gateway deliberately stamps none. Attribution-on stamps
+    # the gateway's values BELOW, after this strip.
+    headers = {name: value for name, value in headers.items() if name.lower() not in _RESERVED_UPSTREAM_HEADERS}
+    if key_id is not None and settings.mcp_caller_attribution:
+        subject = caller_subject if caller_subject is not None else await subject_for_key(key_id)
+        stamp = sanitize_caller_value(subject or "") or str(key_id)
+        if stamp:
+            headers[MCP_CALLER_HEADER] = stamp + MCP_CALLER_HOP_SUFFIX
+        # Companion rung only on a REAL subject: '' (or whitespace-only)
+        # means unbound key / failed lookup → key-fp rung → neither
+        # companion header (an unbound key must not advertise a subject).
+        attributed = sanitize_caller_value(subject or "")
+        if attributed:
+            headers[MCP_CALLER_SUBJECT_HEADER] = attributed
+            headers[MCP_CALLER_CLASS_HEADER] = sanitize_caller_value(KIND_KEY_BOUND)
     return headers
 
 
@@ -579,15 +604,428 @@ async def resolve_mcp_headers(
 _T = TypeVar("_T")
 
 
+# ---------------------------------------------------------------------------
+# Upstream MCP session pool (audit P2-10 / P2-11)
+# ---------------------------------------------------------------------------
+# WHY: /mcp is the gateway's highest-frequency surface (this module's own
+# measurement: 488 tools/call requests vs 56 relay model calls in one window)
+# and the monitoring timers poll Prometheus through the same MCP client. Before
+# the pool, every call built a NEW httpx client + streamable-http transport +
+# ClientSession + initialize() round-trips — pure per-call overhead against the
+# same in-cluster servers, and ~44 fresh sessions/min/pod on G2 for monitoring
+# alone.
+#
+# DESIGN (conservative):
+#   * Key: (id(running_loop), url, fingerprint of resolved headers, effective
+#     timeout). Headers are IN the key so per-key credentials (Authorization,
+#     per-tenant overrides, attribution stamps) NEVER share a session; the
+#     fingerprint is SHA-256 over the canonical header list — raw values are
+#     never logged. The effective timeout is in the key so a short
+#     metadata-bound listing session (15 s) is never reused by a long
+#     model-paced tool call (settings.upstream_timeout_s): the per-call timeout
+#     contract stays exact.
+#   * Capacity: at most _POOL_MAX_PER_KEY (2) idle pooled sessions per key and
+#     _POOL_MAX_TOTAL (16) across the process. Acquire picks an idle entry for
+#     the key; else opens a new session, pooling it only when both caps allow,
+#     otherwise EPHEMERAL and closed on release ("close on pool overflow").
+#   * Acquire is atomic where it must be: the single-threaded loop runs the
+#     "find idle + mark in_use" check-and-set with no await in between, and
+#     capacity is RESERVED synchronously before the open awaits, so concurrent
+#     acquires cannot overshoot the caps.
+#   * Release: on success the entry goes back to the pool (in_use=False,
+#     last_used stamped). On ANY exception — initialize/open OR the operation —
+#     the entry is removed and closed, then the exception propagates: a failed
+#     session is never reused, and the pool NEVER retries a tool call (MCP
+#     tools need not be idempotent).
+#   * Idle eviction: each acquire closes pooled entries idle longer than
+#     _POOL_IDLE_TTL_S (60 s). A reused session the upstream already closed
+#     surfaces as an operation error; the exception path closes/drops it and a
+#     later call opens a fresh session.
+#   * Loop/task affinity: the MCP SDK's ClientSession and streamable-http
+#     transport enter anyio task groups / cancel scopes when opened, and anyio
+#     requires a cancel scope to be exited by the SAME task that entered it (a
+#     pooled session therefore cannot be opened by one request's task and
+#     closed by another's). Each pooled connection owns a dedicated task that
+#     enters the stack, initializes, then parks inside it; operations are
+#     awaited in the caller's task (the SDK dispatcher is task-agnostic, and
+#     its ContextSendStream restores the CALLER's contextvars in the POST
+#     task, so the request-level traceparent hook below sees the current
+#     request's trace).
+_POOL_MAX_PER_KEY = 2
+_POOL_MAX_TOTAL = 16
+_POOL_IDLE_TTL_S = 60.0
+_POOL_CLOSE_TIMEOUT_S = 5.0
+# Monotonic-clock seam for deterministic idle-eviction tests.
+_pool_clock: Callable[[], float] = time.monotonic
+
+_PoolKey = tuple[int, str, str, float]
+# Entries hold a weakref to their loop object, so a reused id() after a loop
+# was GC'd can never resurrect a dead loop's session.
+_session_pool: dict[_PoolKey, list[_PoolEntry]] = {}
+_pool_pending_by_key: dict[_PoolKey, int] = {}
+_pool_pending_total = 0
+_pool_generation = 0
+
+
+def _headers_fingerprint(headers: dict[str, str]) -> str:
+    """Domain-separated SHA-256 of the resolved headers (names lower-cased,
+    sorted, values exact). Only the digest enters the pool key/logs; header
+    VALUES are never logged."""
+    canonical = json.dumps(
+        sorted((str(name).lower(), str(value)) for name, value in headers.items()),
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(b"pcai-mcp-session-pool\x00" + canonical.encode("utf-8")).hexdigest()
+
+
+async def _stamp_traceparent(request: httpx2.Request) -> None:
+    """httpx2 request hook: carry the CURRENT call's W3C traceparent.
+
+    _upstream_session still runs tracing.with_traceparent(headers) (the
+    structural contract pinned by tests/test_trace_context.py), but the
+    traceparent it adds is per-request, so it is deliberately left OUT of the
+    pooled client's static header defaults and out of the pool key. This hook
+    stamps the current context's traceparent onto every pooled HTTP request
+    instead. The MCP SDK's ContextSendStream restores the CALLER's contextvars
+    in the POST task, so the value is the current request's trace — not the
+    trace of whichever request happened to open the session. An explicit
+    traceparent already on the request always wins (tracing.with_traceparent
+    semantics). Never raises: a tracing fault must not fail the call.
+    """
+    try:
+        if any(name.lower() == "traceparent" for name in request.headers):
+            return
+        traceparent = tracing.with_traceparent({}).get("traceparent")
+        if traceparent:
+            request.headers["traceparent"] = traceparent
+    except Exception:
+        return
+
+
+class _PooledConnection:
+    """One live upstream MCP session, owned by a dedicated task.
+
+    Exposes the connection surface the pool (and fake-connection tests) use:
+    session (handed to the caller's operation), alive and await close(). The
+    owner task is the only task that enters/exits the SDK context stack (anyio
+    task-group / cancel-scope affinity); the caller awaits its operation against
+    the session in its own task.
+    """
+
+    def __init__(self, url: str, headers: dict[str, str], timeout_s: float) -> None:
+        self._url = url
+        self._headers = dict(headers)
+        self._timeout_s = timeout_s
+        self._loop = asyncio.get_running_loop()
+        self._close_event = asyncio.Event()
+        self._ready: asyncio.Future[None] = self._loop.create_future()
+        self._done = False
+        self.session: Any = None
+        self._task = self._loop.create_task(self._serve(), name="mcp-pooled-session")
+
+    @property
+    def alive(self) -> bool:
+        return not self._done and not self._task.done() and not self._close_event.is_set()
+
+    async def _serve(self) -> None:
+        eff_timeout = self._timeout_s
+        # Same upstream-TLS contract as the model router (config.py): verify=True
+        # unconditional; the site CA bundle rides when configured.
+        verify: str | bool = settings.upstream_ca_bundle or True
+        try:
+            async with (
+                upstream_client(
+                    timeout=httpx2.Timeout(eff_timeout, connect=10.0),
+                    follow_redirects=False,
+                    headers=self._headers,
+                    verify=verify,
+                    # Per-request traceparent (see _stamp_traceparent): the
+                    # static headers intentionally omit the per-call traceparent
+                    # _upstream_session computed for the pool key.
+                    event_hooks={"request": [_stamp_traceparent]},
+                ) as http,
+                streamable_http_client(self._url, http_client=http) as (read, write),
+            ):
+                session = ClientSession(read, write, read_timeout_seconds=eff_timeout)
+                async with session:
+                    await session.initialize()
+                    self.session = session
+                    if not self._ready.done():
+                        self._ready.set_result(None)
+                    await self._close_event.wait()
+        except asyncio.CancelledError:
+            if not self._ready.done():
+                self._ready.set_exception(RuntimeError("upstream MCP session closed during setup"))
+            raise
+        except BaseException as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            else:
+                # Already handed out and died while idle: no caller awaits this
+                # task, so log it and let alive go False (a later operation on
+                # the session surfaces the failure, and that call's exception
+                # path closes/drops the entry).
+                log.warning("mcp session pool: upstream session ended unexpectedly (%s)", type(exc).__name__)
+        finally:
+            self.session = None
+            self._done = True
+            if not self._ready.done():
+                try:
+                    self._ready.set_exception(RuntimeError("upstream MCP session closed before it was ready"))
+                except asyncio.InvalidStateError:  # pragma: no cover - defensive
+                    pass
+
+    async def close(self) -> None:
+        """Close the session and unwind its context stack in the owner task.
+
+        Bounded and best-effort: a hung teardown is cancelled after
+        _POOL_CLOSE_TIMEOUT_S. Caller cancellation cancels the owner task and
+        re-raises; an owner-task failure is swallowed (the operation/initialize
+        error the caller is handling is the one that matters).
+        """
+        task = self._task
+        try:
+            if not task.done():
+                if not self._done:
+                    self._close_event.set()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=_POOL_CLOSE_TIMEOUT_S)
+                except TimeoutError:
+                    log.warning("mcp session pool: closing an upstream session timed out — cancelling it")
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                except asyncio.CancelledError:
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                    raise
+                except BaseException:
+                    pass
+        finally:
+            self._done = True
+            self._retrieve_ready()
+
+    def _retrieve_ready(self) -> None:
+        """Mark the readiness future's / owner task's outcome as retrieved so
+        no 'exception was never retrieved' warning leaks from a dropped entry."""
+        if self._ready.done() and not self._ready.cancelled():
+            self._ready.exception()
+        if self._task.done() and not self._task.cancelled():
+            try:
+                self._task.exception()
+            except BaseException:
+                pass
+
+
+async def _open_pooled_session(url: str, headers: dict[str, str], timeout_s: float) -> Any:
+    """Open ONE upstream MCP session and return its connection object.
+
+    Module-level seam: unit tests replace this with a fake connection exposing
+    the same surface (session, alive, await close()) so the pool logic is
+    testable with no network/SDK.
+    """
+    conn = _PooledConnection(url, headers, timeout_s)
+    try:
+        await conn._ready
+    except BaseException:
+        # Open/initialize failed: tear the connection down before propagating.
+        try:
+            await conn.close()
+        except BaseException:
+            pass
+        raise
+    return conn
+
+
+class _PoolEntry:
+    """One pool slot: a connection lease plus its bookkeeping."""
+
+    __slots__ = ("conn", "in_use", "key", "last_used", "loop_ref", "pooled")
+
+    def __init__(self, key: _PoolKey, loop: asyncio.AbstractEventLoop, conn: Any, *, pooled: bool) -> None:
+        self.key = key
+        self.loop_ref = weakref.ref(loop)
+        self.conn = conn
+        self.in_use = True
+        self.last_used = _pool_clock()
+        self.pooled = pooled
+
+
+def _remove_pool_entry(entry: _PoolEntry) -> None:
+    bucket = _session_pool.get(entry.key)
+    if bucket is None:
+        return
+    kept = [e for e in bucket if e is not entry]
+    if kept:
+        _session_pool[entry.key] = kept
+    else:
+        _session_pool.pop(entry.key, None)
+
+
+def _release_pending(key: _PoolKey) -> None:
+    global _pool_pending_total
+    n = _pool_pending_by_key.get(key, 0)
+    if n <= 1:
+        _pool_pending_by_key.pop(key, None)
+    else:
+        _pool_pending_by_key[key] = n - 1
+    _pool_pending_total = max(0, _pool_pending_total - 1)
+
+
+async def _close_pooled_entry(entry: _PoolEntry) -> None:
+    """Remove an entry from the pool and close its connection best-effort."""
+    _remove_pool_entry(entry)
+    entry.in_use = False
+    try:
+        await entry.conn.close()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.debug("mcp session pool: closing an upstream session failed", exc_info=True)
+
+
+async def _acquire_pooled_session(
+    key: _PoolKey,
+    url: str,
+    headers: dict[str, str],
+    timeout_s: float,
+) -> _PoolEntry:
+    """Acquire one session entry for key: idle reuse, else open (pooled or
+    ephemeral). Evicts idle-expired / dead entries on every acquire."""
+    global _pool_pending_total
+    loop = asyncio.get_running_loop()
+    now = _pool_clock()
+    gen = _pool_generation
+
+    # --- 1. Synchronous selection phase: NO awaits, so check-and-claim is
+    # atomic on this single-threaded event loop. ---
+    to_close: list[_PoolEntry] = []
+    for pool_key, entries in list(_session_pool.items()):
+        keep: list[_PoolEntry] = []
+        for entry in entries:
+            entry_loop = entry.loop_ref()
+            if entry_loop is None or (entry_loop is not loop and entry_loop.is_closed()):
+                # Dead/other loop: its resources cannot be awaited from here,
+                # and a reused id() must never resurrect them. Forget the entry.
+                continue
+            if (
+                entry_loop is loop
+                and not entry.in_use
+                and (now - entry.last_used > _POOL_IDLE_TTL_S or not entry.conn.alive)
+            ):
+                to_close.append(entry)
+                continue
+            keep.append(entry)
+        if keep:
+            _session_pool[pool_key] = keep
+        else:
+            _session_pool.pop(pool_key, None)
+
+    chosen: _PoolEntry | None = None
+    bucket = _session_pool.get(key)
+    if bucket:
+        for entry in bucket:
+            if entry.loop_ref() is loop and not entry.in_use and entry.conn.alive:
+                entry.in_use = True
+                entry.last_used = now
+                chosen = entry
+                break
+
+    reserve_pooled = False
+    if chosen is None:
+        per_key = sum(1 for e in (bucket or []) if e.loop_ref() is loop) + _pool_pending_by_key.get(key, 0)
+        total = sum(len(b) for b in _session_pool.values()) + _pool_pending_total
+        reserve_pooled = per_key < _POOL_MAX_PER_KEY and total < _POOL_MAX_TOTAL
+        if reserve_pooled:
+            _pool_pending_by_key[key] = _pool_pending_by_key.get(key, 0) + 1
+            _pool_pending_total += 1
+
+    # --- 2. Awaits: idle-eviction closes first (bounded), then reuse/open. ---
+    if to_close:
+        await asyncio.gather(*(_close_pooled_entry(e) for e in to_close), return_exceptions=True)
+
+    if chosen is not None:
+        return chosen
+
+    try:
+        conn = await _open_pooled_session(url, headers, timeout_s)
+    except BaseException:
+        if reserve_pooled:
+            _release_pending(key)
+        raise
+
+    entry = _PoolEntry(key, loop, conn, pooled=reserve_pooled)
+    if reserve_pooled:
+        _release_pending(key)
+        if gen != _pool_generation:
+            # The pool was closed while this session was opening: do not
+            # re-populate it; hand the entry back as ephemeral (closed on release).
+            entry.pooled = False
+        else:
+            _session_pool.setdefault(key, []).append(entry)
+    return entry
+
+
+async def _release_pooled_session(entry: _PoolEntry) -> None:
+    """Release a successful lease: return to the pool, or close if ephemeral /
+    dead / no longer tracked."""
+    entry.in_use = False
+    entry.last_used = _pool_clock()
+    if not entry.pooled or not entry.conn.alive:
+        await _close_pooled_entry(entry)
+        return
+    bucket = _session_pool.get(entry.key)
+    if bucket is None or not any(e is entry for e in bucket):
+        # Pool cleared while the call was in flight (shutdown/test reset).
+        await _close_pooled_entry(entry)
+
+
+async def _discard_pooled_session(entry: _PoolEntry) -> None:
+    """Drop a failed lease: remove from the pool and close it. NEVER retries:
+    the operation's exception is the caller's answer."""
+    await _close_pooled_entry(entry)
+
+
+async def close_pooled_sessions() -> None:
+    """Close every pooled upstream session on the running loop.
+
+    Called from the /mcp lifespan shutdown (mount_server); tests call it too to
+    leave no owner tasks behind. Entries belonging to another loop are only
+    dropped: their resources belong to that loop and cannot be awaited here.
+    """
+    global _pool_generation, _pool_pending_total
+    loop = asyncio.get_running_loop()
+    entries: list[_PoolEntry] = []
+    for bucket in list(_session_pool.values()):
+        for entry in bucket:
+            if entry.loop_ref() is loop:
+                entries.append(entry)
+    _session_pool.clear()
+    _pool_pending_by_key.clear()
+    _pool_pending_total = 0
+    _pool_generation += 1
+    if entries:
+        await asyncio.gather(*(_close_pooled_entry(e) for e in entries), return_exceptions=True)
+
+
 async def _upstream_session(  # noqa: UP047
     url: str,
     headers: dict[str, str],
     operation: Callable[[ClientSession], Awaitable[_T]],
     timeout_s: float | None = None,
 ) -> _T:
-    """Run one async operation against an upstream MCP server in a fresh
-    session. Per-call client (TODO: pool per running loop once upstream
-    traffic justifies it); follow_redirects=False for SSRF hardening.
+    """Run one async operation against an upstream MCP server via the session
+    pool (audit P2-10): reuse an idle pooled session for the same
+    (loop, url, headers, timeout), open one when none is idle (pooled while
+    under the per-key/total caps, ephemeral otherwise), close/drop the entry on
+    ANY exception and re-raise — never retry a tool call. SSRF hardening:
+    follow_redirects=False (and the MCP SDK origin-pins redirects itself).
 
     SSRF note (moved from the deleted _upstream_timeout helper — audit
     finding 20, dead code carrying the load-bearing rationale): the MCP SDK
@@ -598,7 +1036,8 @@ async def _upstream_session(  # noqa: UP047
 
     timeout_s=None = the full upstream timeout (model-paced tool calls);
     metadata callers (catalogs) pass a short bound — a hung server must not
-    park the caller for 600s (the "frozen console/chat" incident).
+    park the caller for 600s (the "frozen console/chat" incident). The
+    effective timeout is part of the pool key so the bounds remain per-call.
     """
     eff_timeout = timeout_s if timeout_s is not None else settings.upstream_timeout_s
     # CROSS-LAYER JOIN (C3): carry this request's W3C trace context to the
@@ -607,23 +1046,33 @@ async def _upstream_session(  # noqa: UP047
     # unchanged when tracing is off, the trace is unsampled, or the caller
     # already set an explicit traceparent — so the disabled path sends exactly
     # the headers it sent before.
+    headers = dict(headers)
+    explicit_traceparent = any(name.lower() == "traceparent" for name in headers)
     headers = tracing.with_traceparent(headers)
-    # Same upstream-TLS contract as the model router (config.py): verify=True
-    # unconditional; the site CA bundle rides when configured.
-    verify: str | bool = settings.upstream_ca_bundle or True
-    async with (
-        upstream_client(
-            timeout=httpx2.Timeout(eff_timeout, connect=10.0),
-            follow_redirects=False,
-            headers=headers,
-            verify=verify,
-        ) as http,
-        streamable_http_client(url, http_client=http) as (read, write),
-    ):
-        session = ClientSession(read, write, read_timeout_seconds=eff_timeout)
-        async with session:
-            await session.initialize()
-            return await operation(session)
+    # The traceparent just added is PER-REQUEST: keep it out of the pool
+    # identity and off the pooled client's static header defaults. A pooled
+    # connection stamps the current caller's traceparent per HTTP request via
+    # _stamp_traceparent (the SDK restores the caller's contextvars in the POST
+    # task), so a session opened by request A never sends A's trace id for
+    # request B. An explicit caller-supplied traceparent stays in the headers,
+    # the pool key and the client defaults (it wins, as with_traceparent says).
+    pool_headers = headers
+    if not explicit_traceparent:
+        pool_headers = {name: value for name, value in headers.items() if name.lower() != "traceparent"}
+    key: _PoolKey = (id(asyncio.get_running_loop()), url, _headers_fingerprint(pool_headers), float(eff_timeout))
+    entry = await _acquire_pooled_session(key, url, pool_headers, eff_timeout)
+    try:
+        result = await operation(entry.conn.session)
+    except BaseException:
+        try:
+            await _discard_pooled_session(entry)
+        except BaseException:
+            # Cleanup must never mask the operation's failure (or cancellation).
+            pass
+        raise
+    else:
+        await _release_pooled_session(entry)
+        return result
 
 
 async def _fetch_tools(url: str, headers: dict[str, str], timeout_s: float | None = None) -> list[dict[str, Any]]:
@@ -893,14 +1342,18 @@ def _pin_entry(server: str, entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _pin_offered(catalog: list[dict[str, Any]], grants: set[tuple[str, str]] | None = None) -> set[tuple[str, str]]:
+async def _pin_offered(
+    catalog: list[dict[str, Any]], grants: set[tuple[str, str]] | None = None
+) -> set[tuple[str, str]]:
     """OFFER half of the definition pin: which (server, tool) may be offered.
 
     Thin adapter over the relay's pin_catalog_with_verdicts — the SAME
     function, mode resolution, store and log contract the relay uses, so the
     two surfaces cannot disagree about what a pin means. It observes the
-    fingerprint of every definition in `catalog` and returns the keys that
-    survive:
+    fingerprint of every definition in catalog and returns the keys that
+    survive (AWAITs the relay's async wrapper: audit P2-3 — the sync pin
+    store may do a blocking DB load on a memory miss, which must not run on
+    the event loop):
 
       * "off"  -> every key (the call returns before touching the store).
       * "warn" -> every key; a CHANGED definition is logged, never dropped.
@@ -922,7 +1375,7 @@ def _pin_offered(catalog: list[dict[str, Any]], grants: set[tuple[str, str]] | N
     if not catalog:
         return keys
     try:
-        kept, _verdicts = pin_catalog_with_verdicts(catalog, grants)
+        kept, _verdicts = await pin_catalog_with_verdicts_async(catalog, grants)
     except Exception:
         log.exception("mcp: tool pin (offer) failed — offering the catalog unchanged")
         return keys
@@ -978,7 +1431,20 @@ def _unverified_pin_refusal(server: str, tool: str, approved: str) -> str:
     )
 
 
-def _pin_gate_refusal(server: dict[str, Any], tool: str) -> str | None:
+def _pin_unavailable_refusal(server: str, tool: str) -> str:
+    """Refusal text for a BLOCK-mode call when the pin store itself could not
+    be consulted (audit MCP-4): a store fault must not turn block into
+    unverified dispatch. Same ordinary-tool-error shape as the other pin
+    refusals (names the tool, says NOT executed, names the way out)."""
+    return (
+        f"error: the gateway refused to run {server}__{tool}: pin verification unavailable —"
+        " the tool-pin store could not be consulted and block mode cannot dispatch an unverified"
+        " definition. The call was NOT executed. It dispatches again once the pin store is"
+        " reachable."
+    )
+
+
+async def _pin_gate_refusal(server: dict[str, Any], tool: str) -> str | None:
     """DISPATCH half: the refusal text for ONE call about to be proxied, or None.
 
     WHERE: _gated_mcp_call, AFTER the per-call ACL admits the call (an
@@ -1019,16 +1485,29 @@ def _pin_gate_refusal(server: dict[str, Any], tool: str) -> str | None:
     approval for. That claim is retired: the cold-cache path is fail-closed for
     a pinned tool in block mode, and only the never-pinned case stays open.
 
-    NEVER raises: any fault returns None (dispatch normally).
+    STORE FAULT (audit MCP-4): an exception while consulting the pin store is
+    NOT a licence to dispatch blind in block mode. Block means block: an
+    unreachable/failing pin store yields the same "pin verification unavailable"
+    refusal as the cold-cache branch above (with the tool NOT executed). Warn
+    mode keeps its fail-open contract: a pinning fault must not break a turn on
+    the default (visible-but-inert) configuration.
+
+    NEVER raises: any fault returns a refusal in block mode and None (dispatch
+    normally) in warn mode. AWAITs the relay's async pin wrappers (audit P2-3)
+    so a blocking pin-store DB load never runs on the event loop; the cold
+    cache recheck (_live_pin_fingerprint) is also handed to a worker thread.
     """
     try:
         mode = tool_pin.resolve_mode(getattr(settings, "tool_pin_mode", tool_pin.DEFAULT_MODE))
-        if mode == tool_pin.MODE_OFF:
-            return None
-        name = str(server.get("name") or "")
+    except Exception:  # pragma: no cover - resolve_mode is pure; belt-and-braces
+        mode = tool_pin.DEFAULT_MODE
+    if mode == tool_pin.MODE_OFF:
+        return None
+    name = str(server.get("name") or "")
+    try:
         listing = _peek_cached_tools(server)
         if listing is None:
-            approved = _live_pin_fingerprint(name, tool)
+            approved = await asyncio.to_thread(_live_pin_fingerprint, name, tool)
             if not approved:
                 # NEVER pinned: a first run must work (the relay's own rule).
                 return None
@@ -1041,14 +1520,80 @@ def _pin_gate_refusal(server: dict[str, Any], tool: str) -> str | None:
         if mode != tool_pin.MODE_BLOCK:
             return None
         current = [_pin_entry(name, entry) for entry in listing if str(entry.get("tool") or "") == tool]
-        _kept, verdicts = pin_catalog_with_verdicts(current)
-        return pin_dispatch_refusal(name, tool, verdicts)
+        _kept, verdicts = await pin_catalog_with_verdicts_async(current)
+        return await pin_dispatch_refusal_async(name, tool, verdicts)
     except Exception:
-        log.exception("mcp: tool-pin dispatch check failed (%s/%s) — dispatching", server.get("name"), tool)
+        if mode == tool_pin.MODE_BLOCK:
+            log.exception(
+                "mcp: tool-pin dispatch check failed (%s/%s) — REFUSING dispatch (block mode)", name, tool
+            )
+            return _pin_unavailable_refusal(name, tool)
+        log.exception("mcp: tool-pin dispatch check failed (%s/%s) — dispatching (warn mode)", name, tool)
         return None
 
 
-def _screen_mcp_text(text: str, *, server: str, tool: str, mode: str) -> str:
+# Work bounds for the /mcp result screen (CV1-F1b, recalibrated by CV3 P2-2).
+# The detector cost is NOT linear in characters: NFKC expands some code points
+# (U+FDFA -> 18 chars), so measured 128 KiB scan: ASCII ~18 ms, e+combining
+# ~100 ms, U+FDFA ~0.9-1.0 s. A field is therefore full-scanned only when it is
+# cheap: length <= _MCP_SCREEN_FULL_SCAN_CHARS AND weighted cost
+# (len + 8 * non_ascii_count) <= _MCP_SCREEN_FULL_SCAN_WEIGHT. Everything else
+# gets a bounded head+tail window (8k + 2k -> worst U+FDFA ~80 ms), and ONE
+# result payload shares an aggregate weight budget and window-chars budget so
+# many blocks cannot multiply the cost (measured: 8 x 128 KiB U+FDFA blocks
+# went from ~7.7 s to well under a second). Accepted residual: the middle of a
+# >128 KiB (or dense non-ASCII > ~14 KiB) result text is not scanned while
+# render() delivers the full body — pinned by tests.
+_MCP_SCREEN_FULL_SCAN_CHARS = 131_072
+_MCP_SCREEN_FULL_SCAN_WEIGHT = 131_072
+_MCP_SCREEN_WINDOW_HEAD = 8_000
+_MCP_SCREEN_WINDOW_TAIL = 2_000
+_MCP_SCREEN_FALLBACK_HEAD = 2_000
+_MCP_SCREEN_PAYLOAD_WEIGHT_BUDGET = 262_144
+_MCP_SCREEN_PAYLOAD_WINDOW_BUDGET = 40_000
+_MCP_SCREEN_GAP = "\n...\n"
+
+
+def _mcp_screen_weight(text: str) -> int:
+    """Cheap cost proxy for one scan: len + 8 per non-ASCII char (NFKC work)."""
+    if text.isascii():
+        return len(text)
+    return len(text) + 8 * sum(1 for ch in text if ord(ch) > 127)
+
+
+def _mcp_screen_input(text: str, budget: dict[str, int]) -> str:
+    """The text handed to tool_injection.scan for one /mcp field (CV3 P2-2)."""
+    weight = _mcp_screen_weight(text)
+    full_ok = (
+        len(text) <= _MCP_SCREEN_FULL_SCAN_CHARS
+        and weight <= _MCP_SCREEN_FULL_SCAN_WEIGHT
+        and weight <= budget["weight"]
+    )
+    if full_ok:
+        budget["weight"] -= weight
+        return text
+    window = _MCP_SCREEN_WINDOW_HEAD + _MCP_SCREEN_WINDOW_TAIL
+    if budget["window"] >= window:
+        budget["window"] -= window
+        if len(text) <= window:
+            return text
+        return text[:_MCP_SCREEN_WINDOW_HEAD] + _MCP_SCREEN_GAP + text[-_MCP_SCREEN_WINDOW_TAIL:]
+    # Aggregate budget spent: smallest useful window only (bounded per field).
+    return text[:_MCP_SCREEN_FALLBACK_HEAD]
+
+
+def _new_mcp_screen_budget() -> dict[str, int]:
+    return {"weight": _MCP_SCREEN_PAYLOAD_WEIGHT_BUDGET, "window": _MCP_SCREEN_PAYLOAD_WINDOW_BUDGET}
+
+
+def _screen_mcp_text(
+    text: str,
+    *,
+    server: str,
+    tool: str,
+    mode: str,
+    budget: dict[str, int] | None = None,
+) -> str:
     """Screen ONE model-visible text under an already-resolved mode.
 
     The POLICY is core.tool_injection's (scan/render): this call site owns only
@@ -1058,11 +1603,34 @@ def _screen_mcp_text(text: str, *, server: str, tool: str, mode: str) -> str:
 
     NEVER raises and never drops the call: a screening fault returns the text
     untouched, because a defence that can break a turn is a liability.
+
+    BOUNDED SCAN (audit 2026-12-21 P1-1 + CV1-F1b, recalibrated CV3 P2-2):
+    tool_injection.scan() runs in FULL only for texts that are cheap to scan —
+    length <= _MCP_SCREEN_FULL_SCAN_CHARS AND weighted cost (len + 8 per
+    non-ASCII char) <= _MCP_SCREEN_FULL_SCAN_WEIGHT AND the payload's shared
+    weight budget still covers it (measured: 128 KiB ASCII ~18 ms, e+combining
+    ~100 ms, U+FDFA ~0.9-1.0 s — the weight gate routes dense non-ASCII to the
+    windowed path). Everything else gets a bounded head+tail window
+    (8k + 2k; worst U+FDFA ~80 ms), shrinking to a 2k head when the payload's
+    aggregate window budget is spent. render() still receives the ORIGINAL
+    text, so annotate/block act on the whole body. ACCEPTED RESIDUAL: the MIDDLE
+    of a >128 KiB (or dense non-ASCII > ~14 KiB) result is not scanned while
+    the full body is delivered — pinned by tests in
+    tests/test_cv_wave1_fixes_20261221.py. Clean text within the bound is
+    returned unchanged.
     """
     if not text:
         return text
     try:
-        result = tool_injection.scan(text)
+        # Cross-validation F1 (2026-12-21): full coverage up to a bounded work
+        # budget, head+tail above it. The P1-1 bounded scan alone would leave
+        # the middle of a >36k result unscanned while render() still delivered
+        # the whole body; 128 KiB is ~0.02 s ASCII / ~0.10 s worst-case
+        # combining-char for the detector, so texts up to that size are fully
+        # scanned and only larger /mcp result texts fall back to head+tail
+        # (documented residual: middle window beyond 128 KiB is not scanned).
+        scan_input = _mcp_screen_input(text, budget if budget is not None else _new_mcp_screen_budget())
+        result = tool_injection.scan(scan_input)
         if result.severity == tool_injection.SEVERITY_NONE:
             return text
         reasons = "; ".join(result.reasons)
@@ -1111,19 +1679,22 @@ def _screen_mcp_result(payload: dict[str, Any], *, server: str, tool: str) -> di
     mode = tool_injection.resolve_mode(getattr(settings, "tool_injection_screen", tool_injection.DEFAULT_MODE))
     if mode == tool_injection.MODE_OFF:
         return payload
+    # ONE aggregate budget per result payload (CV3 P2-2): a server that returns
+    # many text blocks cannot multiply the detector cost.
+    budget = _new_mcp_screen_budget()
     error = payload.get("error")
     if isinstance(error, str) and error:
-        payload["error"] = _screen_mcp_text(error, server=server, tool=tool, mode=mode)
+        payload["error"] = _screen_mcp_text(error, server=server, tool=tool, mode=mode, budget=budget)
     for block in payload.get("content") or ():
         if not isinstance(block, dict):
             continue
         text = block.get("text")
         if block.get("type") == "text" and isinstance(text, str):
-            block["text"] = _screen_mcp_text(text, server=server, tool=tool, mode=mode)
+            block["text"] = _screen_mcp_text(text, server=server, tool=tool, mode=mode, budget=budget)
             continue
         resource = block.get("resource")
         if isinstance(resource, dict) and isinstance(resource.get("text"), str):
-            resource["text"] = _screen_mcp_text(resource["text"], server=server, tool=tool, mode=mode)
+            resource["text"] = _screen_mcp_text(resource["text"], server=server, tool=tool, mode=mode, budget=budget)
     return payload
 
 
@@ -1372,7 +1943,7 @@ async def _mcp_catalog(server: str | None = None) -> str:
     pin_catalog = [
         _pin_entry(sv["server"], t) for sv in out_servers if not sv.get("error") for t in sv.get("tools") or []
     ]
-    allowed = _pin_offered(pin_catalog, grants)
+    allowed = await _pin_offered(pin_catalog, grants)
     for sv in out_servers:
         if sv.get("error"):
             continue
@@ -1743,7 +2314,7 @@ async def _gated_mcp_call(
         # next candidate try. It becomes the call's answer only if NO candidate
         # serves (after the loop). "warn"/"off" never refuse a definition they
         # can verify, so the default path is unchanged.
-        pin_refusal = _pin_gate_refusal(candidate, tool)
+        pin_refusal = await _pin_gate_refusal(candidate, tool)
         if pin_refusal is not None:
             await _settle_quiet(
                 key.id,
@@ -2249,7 +2820,7 @@ class _GatewayMCPServer(MCPServer):
         # all — the relay's treatment of its catalog, and the reason a rug-pull
         # cannot be handed to the model here. warn/off keep every tool, so this
         # listing is exactly the pre-B3 listing on the default path.
-        allowed = _pin_offered(catalog, grants)
+        allowed = await _pin_offered(catalog, grants)
         for server, entry in offered:
             if (server["name"], entry["tool"]) not in allowed:
                 continue
@@ -2394,7 +2965,12 @@ def mount_server(app: FastAPI, server: MCPServer) -> None:
         this context into app.router.lifespan_context explicitly.
         """
         async with server.session_manager.run():
-            yield
+            try:
+                yield
+            finally:
+                # Drain the upstream MCP session pool on app shutdown: every
+                # idle pooled session's owner task is closed from its own loop.
+                await close_pooled_sessions()
 
     # Auth-first wrapper: every request is authenticated (401) / authorized
     # (403) before the MCP transport sees it.

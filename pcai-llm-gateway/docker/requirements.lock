@@ -5,65 +5,55 @@
 # one commit resolves the identical, tested set — build-to-build drift and
 # dependency-confusion exposure are closed.
 #
-# Refresh contract (release time):
-#   .venv/bin/pip freeze | grep -v '^-e ' > docker/requirements.lock
-# (regenerate from the venv that passed the test suite; keep the pyproject
-# ranges as the SOURCE constraints — uv resolves this lock against them
-# implicitly because it was produced from an environment that satisfies
-# them).
+# Refresh contract (release time) — RUNTIME-ONLY lock (2026-12-22):
+#   this file is the RUNTIME closure of the [project].dependencies in
+#   pyproject.toml, NOT a freeze of the dev venv. Regenerate from a
+#   runtime-only install (install only the runtime floors into a clean
+#   environment, then freeze) or by filtering the dev tools out of the
+#   release venv freeze. The dev tools (pytest, pytest-asyncio, ruff,
+#   mypy, hatchling, and the packages only they pull in) come from the
+#   release-gate venv (.venv31410), NOT from this file — the production
+#   image ships no test/lint/type toolchain.
+#   (2026-12-22 reason: the previous lock was a freeze of the DEV venv
+#   and baked pytest, pytest-asyncio, iniconfig, ruff, mypy,
+#   mypy_extensions and hatchling — plus their exclusive deps — into the
+#   runtime image. Trimmed to the runtime closure; kept versions were
+#   not changed.)
+# Keep the pyproject ranges as the SOURCE constraints — the lock resolves
+# against them implicitly because it was produced from an environment that
+# satisfies them.
 #
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1
-ast_serialize==0.11.2
 asyncpg==0.32.0
 attrs==26.1.0
-certifi==2026.7.22
 cffi==2.1.1
 click==8.5.0
 cryptography==50.0.2
-esprima==4.0.1
 fastapi==0.143.3
 h11==0.16.0
-hatchling==1.32.0
-httpcore==1.0.9
 httpcore2==2.13.1
 httptools==0.9.0
 httpx2==2.13.1
 idna==3.20
-iniconfig==2.3.0
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
-librt==0.15.0
 mcp==2.3.0
 mcp-types==2.3.0
-mypy==2.3.1
-mypy_extensions==1.1.0
 opentelemetry-api==1.45.2
-packaging==26.3
-pathspec==1.1.1
-pillow==12.3.0
-pluggy==1.6.0
 prometheus_client==0.26.0
 pycparser==3.11
 pydantic==2.14.1
 pydantic-settings==2.16.0
 pydantic_core==2.50.1
-Pygments==2.21.0
 PyJWT==2.15.1
-pytest==9.1.1
-pytest-asyncio==1.4.0
 python-dotenv==1.2.4
 python-multipart==0.0.32
-PyYAML==6.0.3
 referencing==0.37.0
 rpds-py==2026.9.1
-ruff==0.16.7
-socksio==1.0.0
 sse-starlette==3.5.0
 starlette==1.8.0
-tomlkit==0.15.1
-trove-classifiers==2026.6.1.19
 truststore==0.10.5
 typing-inspection==0.4.4
 typing_extensions==4.16.0

@@ -27,7 +27,7 @@ deployment:
 
 image:
   repository: ghcr.io/ai-solution-eng/model-benchmarker
-  tag: v1.3.3
+  tag: v1.4.0
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

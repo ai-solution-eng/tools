@@ -32,23 +32,23 @@ values.
 
 | File | Target | Highlights |
 |---|---|---|
-| [`values.g2.yaml`](values.g2.yaml) | Proxied corporate PCAI site (placeholder addresses) | `proxy:` dict wired (corporate egress proxy + `noProxy`), PVC + MinIO (`mlis-models` bucket, keys from a Secret you create), `project-user-*` namespaces, `downloader.hf.verifyTls: false` (MITM proxy with an untrusted cert — secure default is verify-on), the `oidc:` issuer/JWKS pair the admin deletion gate verifies tokens against, and the `mlis:` deployment-control block (in-cluster API URL, `writes.enabled: true` for the trial). |
-| [`values.hosted-trial.yaml`](values.hosted-trial.yaml) | Customer-hosted PCAI (hosted trial) | `${DOMAIN_NAME}` placeholders for EZUA ingress, direct egress (`proxy: {}`), storage backend choice, MinIO keys from a Secret, the `oidc:` issuer/JWKS pair for admin-gate token verification, the `mlis:` deployment-control block left read-only (`writes.enabled: false`) until the customer confirms their gateway forwards a token MLIS accepts, Kyverno gate called out in the header. |
+| [`values.g2.yaml`](values.g2.yaml) | Proxied corporate PCAI site (placeholder addresses) | `proxy:` dict wired (corporate egress proxy + `noProxy`), PVC + MinIO (`mlis-models` bucket, keys from a Secret you create), `project-user-*` namespaces, `downloader.hf.verifyTls: false` (MITM proxy with an untrusted cert — secure default is verify-on), the `oidc:` issuer/JWKS pair the admin deletion gate verifies tokens against, and the `mlis:` deployment-control block (in-cluster API URL, `writes.enabled: true` for the trial, plus the chart-owned `model-manager-gpu-*` PriorityClasses). |
+| [`values.hosted-trial.yaml`](values.hosted-trial.yaml) | Customer-hosted PCAI (hosted trial) | `${DOMAIN_NAME}` placeholders for EZUA ingress, direct egress (`proxy: {}`), storage backend choice, MinIO keys from a Secret, the `oidc:` issuer/JWKS pair for admin-gate token verification, the `mlis:` deployment-control block left read-only (`writes.enabled: false`) until the customer confirms their gateway forwards a token MLIS accepts, with the chart-owned `model-manager-gpu-*` PriorityClasses; Kyverno gate called out in the header. |
 
 ## Using a file on PCAI
 
 1. **Import the chart once** into PCAI (the packaged chart, e.g.
-   `model-manager-3.0.1.tar.gz`). PCAI users never run `helm install` /
+   `model-manager-<version>.tar.gz`). PCAI users never run `helm install` /
    `kubectl apply` — deployment is values-only after the import.
 2. **Open the chart's Helm Values editor** in PCAI and paste the whole file
    (both files are *full values* documents — they stand alone and do not
    depend on the chart defaults being merged first, though merging works too).
-3. **Adjust the `# SITE:` lines** — namespace, usernames, S3 endpoint/bucket
+3. **Adjust the site values** — namespace, usernames, S3 endpoint/bucket
    and keys, MLIS/AIOLI endpoint if it differs.
 4. **Apply.** PCAI resolves `${DOMAIN_NAME}` before rendering; leave those
    placeholders untouched.
 
-On SE G2, apply `values.g2.yaml` as-is after filling the `# SITE:` lines. On a
+On SE G2, apply `values.g2.yaml` as-is after filling the site values. On a
 hosted trial, read the hosted-trial prerequisite in
 [documentation/DEPLOYMENT.md §1.2](../../documentation/DEPLOYMENT.md#12-cluster-objects-and-patches)
 first — the chart's downloader Jobs must be admitted by the

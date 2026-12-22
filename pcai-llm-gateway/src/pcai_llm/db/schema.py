@@ -12,7 +12,21 @@ Design notes (informed by the AgentBuilder audit findings):
 
 from __future__ import annotations
 
+import hashlib
+
 SCHEMA_SQL = """
+-- Schema-version bookkeeping for the boot gate (db/__init__.py, audit P2-9).
+-- One row records the sha256 of the SCHEMA_SQL text that was last applied on
+-- this database; a boot whose stored fingerprint matches SKIPS the whole
+-- replay (previously every pod start replayed ~260 DDL statements under one
+-- implicit transaction holding ACCESS EXCLUSIVE on ~20 tables). This table is
+-- itself plain idempotent DDL so the first (cold) boot creates it as part of
+-- the replay that immediately follows.
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tenants (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name        TEXT NOT NULL UNIQUE,
@@ -246,7 +260,14 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
     input_bytes  INTEGER NOT NULL,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_embcache_model ON embedding_cache(model, created_at DESC);
+-- Retention (housekeeping step 1c) deletes WHERE created_at < cutoff. The
+-- index this replaces, idx_embcache_model(model, created_at DESC), led with
+-- `model` — NOTHING in src/ filters embedding_cache by model — so the 60 s
+-- prune could not use it and seq-scanned the vector table (audit P1-4). This
+-- one serves the prune; the unused index is dropped (IF EXISTS keeps the pair
+-- safe on both fresh and existing databases).
+CREATE INDEX IF NOT EXISTS idx_embcache_created_at ON embedding_cache(created_at);
+DROP INDEX IF EXISTS idx_embcache_model;
 
 -- Exact-match RESPONSE cache for non-streaming chat (2026-11-02).
 -- Distinct from embedding_cache (vectors) and from the upstream PREFIX cache
@@ -465,6 +486,11 @@ CREATE TABLE IF NOT EXISTS responses_store (
     expires_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_responses_store_key ON responses_store (key_id);
+-- Retention (audit P2-4): the TTL'd table had NO reaper and no expiry index.
+-- core/responses_store.purge_expired() deletes WHERE expires_at < now() in
+-- bounded batches from housekeeping; this index serves that predicate. The
+-- key index above still serves the key-scoped load() lookup.
+CREATE INDEX IF NOT EXISTS idx_responses_store_expiry ON responses_store (expires_at);
 
 -- Per-model-TYPE default prices (cost_defaults_enabled, 2026-12-03). The
 -- operator's "somebody registered this model and forgot the price row" backstop:
@@ -856,6 +882,12 @@ CREATE TABLE IF NOT EXISTS tool_compress_store (
 );
 CREATE INDEX IF NOT EXISTS tool_compress_store_created_at
     ON tool_compress_store (created_at);
+-- Per-key retention-quota check (audit P3): core/toolcompress_store.save sums
+-- `chars` for ONE key before every INSERT. The PK (key_id, digest) range-scans
+-- the key but does not carry `chars`, so the sum heap-fetched every row for
+-- the key; this covering index makes it an index-only scan.
+CREATE INDEX IF NOT EXISTS idx_tool_compress_quota
+    ON tool_compress_store (key_id) INCLUDE (chars);
 
 -- Relay hybrid-surface promotion memory (2026-12-01).
 -- `pcai_tools describe <server>` promotes that server so its real tools are
@@ -925,8 +957,13 @@ CREATE TABLE IF NOT EXISTS playbook_evidence_updates (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     delivered_at TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS playbook_evidence_updates_scope
-    ON playbook_evidence_updates (key_id, thread);
+-- The claim predicate is (key_id, thread) AND delivered_at IS NULL — only
+-- PENDING rows are ever read by the hot claim; delivered rows linger until the
+-- created_at prune. A partial index keeps the delivered majority out of the
+-- claim's index (replacing the full (key_id, thread) index, dropped below).
+CREATE INDEX IF NOT EXISTS playbook_evidence_updates_pending
+    ON playbook_evidence_updates (key_id, thread) WHERE delivered_at IS NULL;
+DROP INDEX IF EXISTS playbook_evidence_updates_scope;
 CREATE INDEX IF NOT EXISTS playbook_evidence_updates_created_at
     ON playbook_evidence_updates (created_at);
 
@@ -1234,7 +1271,7 @@ ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS unit_kind TEXT;
 CREATE TABLE IF NOT EXISTS canonical_conversations (
     key_id     UUID NOT NULL,
     thread_id  TEXT NOT NULL,            -- _thread_key fingerprint
-    messages   JSONB NOT NULL,           -- the canonical message list (full OpenAI shapes)
+    messages   JSONB,                    -- LEGACY full-list column: NULL for new-style rows (canonical_messages holds the list); populated only on rows written before the append-only store (audit 2026-12-21 P1-3), hydrated/migrated lazily
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (key_id, thread_id)
 );
@@ -1261,6 +1298,33 @@ ALTER TABLE canonical_conversations ADD COLUMN IF NOT EXISTS iterations INTEGER 
 -- reconciling byte-stable (the relay's internal assistant reconstruction
 -- need not hash-match the client's message).
 ALTER TABLE canonical_conversations ADD COLUMN IF NOT EXISTS pending JSONB;
+
+-- Append-only message storage (audit 2026-12-21 P1-3). A relayed handback
+-- step is a strictly LONGER transcript, and the pre-4.12 shape stored the
+-- whole list in one canonical_conversations.messages JSONB: every step
+-- re-serialised and UPSERTed 0.4-1.6 MB on 100k-400k-token sessions (full
+-- TOAST rewrite + WAL per step, pre-TTFT). One row per message now: a
+-- growing extend (core.canonical.save with append_from=len(stored)) inserts
+-- ONLY the new tail rows, and a replace (new/reset/trimmed) deletes+inserts
+-- the rows. canonical_conversations.messages is kept for LEGACY rows only:
+-- non-NULL on rows written by the old code (load_row hydrates it, and the
+-- first append migrates it into seq rows then clears it), NULL on every new
+-- row. Hydration reads the rows in one query when the head messages is NULL;
+-- a head with messages NULL and zero rows is treated as absent (fail-safe,
+-- same as a corrupt row). Additive/idempotent DDL like every migration here.
+ALTER TABLE canonical_conversations ALTER COLUMN messages DROP NOT NULL;
+CREATE TABLE IF NOT EXISTS canonical_messages (
+    key_id    UUID NOT NULL,
+    thread_id TEXT NOT NULL,             -- _thread_key fingerprint (same conversation key)
+    seq       INTEGER NOT NULL,          -- 0-based position in the canonical message list
+    message   JSONB NOT NULL,            -- one OpenAI-shaped message (NUL-stripped at save)
+    PRIMARY KEY (key_id, thread_id, seq),
+    -- Deleting a canonical_conversations row (retention prune / key lifecycle)
+    -- drops its message rows in the same statement: the PK's leading
+    -- (key_id, thread_id) serves the cascade lookup, so no extra index is
+    -- needed for the FK side.
+    FOREIGN KEY (key_id, thread_id) REFERENCES canonical_conversations (key_id, thread_id) ON DELETE CASCADE
+);
 
 -- ============================================================================
 -- Effective-prompt capture (ROADMAP §7 phase 2 wave C: transparency).
@@ -1946,6 +2010,11 @@ ALTER TABLE agent_eval_verdicts ADD CONSTRAINT ck_eval_verdicts_vocab
 CREATE INDEX IF NOT EXISTS idx_eval_verdicts_request ON agent_eval_verdicts(request_id);
 -- The quality dashboard: "what is failing lately", per verdict class.
 CREATE INDEX IF NOT EXISTS idx_eval_verdicts_verdict_ts ON agent_eval_verdicts(verdict, ts DESC);
+-- Retention (housekeeping step 2) deletes WHERE ts < cutoff. The composite
+-- above leads with verdict, so it cannot serve that predicate; without this
+-- index the 30-day prune full-scanned every 60 s (audit P2-5) — the same gap
+-- idx_judge_verdicts_judged_at closed for the judge sibling.
+CREATE INDEX IF NOT EXISTS idx_eval_verdicts_ts ON agent_eval_verdicts(ts);
 
 -- --- Calibrated behaviour judge (2026-11-23, B1 commit 1) ----------------------
 -- The deterministic scorer above answers "did the tool calls work". This table holds
@@ -2028,3 +2097,10 @@ CREATE TABLE IF NOT EXISTS console_cache (
 -- both filter on computed_at; the PK serves the by-key lookup.
 CREATE INDEX IF NOT EXISTS idx_console_cache_computed_at ON console_cache(computed_at);
 """
+
+# sha256 of the exact SCHEMA_SQL text. Written to schema_meta.value after a
+# successful apply and compared on every boot (db/__init__.py connect()): a
+# matching fingerprint means this database already has every statement in the
+# file, so the replay is skipped. ANY edit to SCHEMA_SQL changes the digest and
+# triggers exactly one replay (the schema is idempotent by contract).
+SCHEMA_FINGERPRINT = hashlib.sha256(SCHEMA_SQL.encode("utf-8")).hexdigest()

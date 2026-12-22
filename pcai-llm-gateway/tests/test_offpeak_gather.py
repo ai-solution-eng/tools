@@ -40,6 +40,27 @@ MODELS = {
 }
 
 
+def _patch_batch(monkeypatch: pytest.MonkeyPatch, fake_call: Any) -> None:
+    """Adapt a per-query fake to the batched monitoring seam (audit P2-11).
+
+    evaluate_once now opens ONE pooled upstream session per tick and runs the
+    global + per-model MCP calls CONCURRENTLY on it (offpeak._call_tools:
+    asyncio.gather(return_exceptions=True) over session.call_tool). This adapter
+    keeps each test's per-query responder shape and schedules the responder
+    concurrently with the same per-slot exception isolation.
+    """
+
+    async def fake_batch(url, headers, tool, argument_list, timeout_s):
+        return list(
+            await asyncio.gather(
+                *(fake_call(url, headers, tool, arguments, timeout_s) for arguments in argument_list),
+                return_exceptions=True,
+            )
+        )
+
+    monkeypatch.setattr(offpeak, "_call_tools", fake_batch)
+
+
 @pytest.fixture(autouse=True)
 def clean_offpeak_state():
     offpeak.reset()
@@ -83,7 +104,7 @@ def test_one_failed_fetch_does_not_poison_the_others(
             raise ConnectionError("prometheus unreachable")
         return SimpleNamespace(isError=False, content=[SimpleNamespace(text="10.0")])
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    _patch_batch(monkeypatch, fake_call)
 
     with caplog.at_level(logging.WARNING, logger="pcai_llm.core.offpeak"):
         asyncio.run(offpeak.evaluate_once())
@@ -120,7 +141,7 @@ def test_isError_content_and_unparseable_are_isolated_too(monkeypatch: pytest.Mo
             return SimpleNamespace(isError=False, content=[SimpleNamespace(text="no data here")])
         return SimpleNamespace(isError=False, content=[SimpleNamespace(text="10.0")])
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    _patch_batch(monkeypatch, fake_call)
     asyncio.run(offpeak.evaluate_once())
 
     snap = offpeak.models_snapshot()
@@ -144,7 +165,7 @@ def test_all_success_same_state_as_sequential(monkeypatch: pytest.MonkeyPatch) -
         value = {"q-glm": "10.0", "q-qwen": "27.5", "q-embed": "40.0"}.get(q, "50.0")
         return SimpleNamespace(isError=False, content=[SimpleNamespace(text=value)])
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    _patch_batch(monkeypatch, fake_call)
     asyncio.run(offpeak.evaluate_once())
 
     # global 50 > exit -> idle, full price
@@ -184,7 +205,7 @@ def test_all_success_histories_and_stamps_match_sequential_order_free_semantics(
     async def fake_call(url, headers, tool, arguments, timeout_s):
         return SimpleNamespace(isError=False, content=[SimpleNamespace(text="5.0")])
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    _patch_batch(monkeypatch, fake_call)
     asyncio.run(offpeak.evaluate_once())
     gathered = offpeak.models_snapshot()
     gathered_global_history = offpeak.state.history_json()
@@ -244,7 +265,7 @@ def test_fetches_overlap_and_bounded_runtime(monkeypatch: pytest.MonkeyPatch) ->
                 in_flight -= 1
         return SimpleNamespace(isError=False, content=[SimpleNamespace(text="10.0")])
 
-    monkeypatch.setattr(offpeak, "_call_tool", slow_blocking_call)
+    _patch_batch(monkeypatch, slow_blocking_call)
 
     started = time.monotonic()
     asyncio.run(offpeak.evaluate_once())
@@ -265,7 +286,7 @@ def test_timeouts_still_bounded_per_fetch(monkeypatch: pytest.MonkeyPatch) -> No
         seen.append(timeout_s)
         return SimpleNamespace(isError=False, content=[SimpleNamespace(text="10.0")])
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    _patch_batch(monkeypatch, fake_call)
     asyncio.run(offpeak.evaluate_once())
     assert len(seen) == len(MODELS) + 1
     assert seen == [offpeak._EVAL_TIMEOUT_S] * (len(MODELS) + 1), "per-fetch timeout unchanged"

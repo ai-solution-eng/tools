@@ -16,6 +16,11 @@ WHAT IT CHECKS (statement text vs SCHEMA_SQL -- no database required)
   1. alias.column references: every `x.col` whose alias resolves to a known
      table must name a column that SCHEMA_SQL actually creates (inline in the
      CREATE TABLE or via ALTER TABLE ... ADD COLUMN IF NOT EXISTS).
+     PostgreSQL SYSTEM columns (ctid, xmin, xmax, cmin, cmax, tableoid) are
+     implicit on every ordinary table and are EXEMPT: SCHEMA_SQL cannot declare
+     them, and the batched housekeeping prunes (audit P2-8) legitimately select
+     rows by `ctid`. `oid` is deliberately NOT exempt — only WITH OIDS tables
+     carry it.
   2. INSERT arity: an INSERT naming N columns must supply N expressions.
   3. Known-invalid Postgres literals used as functions (e.g. `infinity()`).
 
@@ -37,6 +42,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "pcai_llm"
 SCHEMA_FILE = SRC / "db" / "schema.py"
+
+# PostgreSQL SYSTEM columns: implicit on every ordinary table, never declared in
+# SCHEMA_SQL, valid in any statement. The batched canonical/responses/effective
+# prunes select rows by `ctid` (audit 2026-12-21 P2-8: "batched (DELETE ... WHERE
+# ctid IN (SELECT ctid ... LIMIT N))"), so the alias check must not read them as
+# missing schema columns. `oid` is NOT here on purpose: it exists only on tables
+# created WITH OIDS, so `t.oid` genuinely is a schema question.
+_SYSTEM_COLUMNS = frozenset({"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"})
 
 # SQL keywords that must never be mistaken for a table alias.
 _NON_ALIAS = {
@@ -240,7 +253,7 @@ def check_unaliased_columns(sql: str, tables: dict[str, set[str]]) -> list[str]:
     scrubbed = re.sub(r"\b[a-z_][a-z0-9_]*\s*=>", " ", scrubbed, flags=re.IGNORECASE)
     for tok in set(re.findall(r"\b([a-z_][a-z0-9_]*)\b", scrubbed, re.IGNORECASE)):
         low = tok.lower()
-        if low in known or low in _SQL_KEYWORDS or low in _SQL_FUNCS or low == table.lower():
+        if low in known or low in _SQL_KEYWORDS or low in _SQL_FUNCS or low in _SYSTEM_COLUMNS or low == table.lower():
             continue
         # only flag tokens that sit in a column-ish position (after SELECT/WHERE/
         # AND/OR/comma or before = / < / >), so aliases and CTE names are safe
@@ -364,6 +377,27 @@ _SQL_FUNCS = {
 }
 
 
+def check_alias_columns(sql: str, tables: dict[str, set[str]]) -> list[str]:
+    """`alias.column` references: column must exist in the alias's table.
+
+    PostgreSQL system columns (`_SYSTEM_COLUMNS`) are exempt — see the set's
+    comment. Everything else is drift (the 2026-10-14 outage class).
+    """
+    problems: list[str] = []
+    for alias, table in aliases_in(sql).items():
+        if table not in tables:
+            continue
+        for col in sorted(set(re.findall(r"\b" + re.escape(alias) + r"\.([a-z_][a-z0-9_]*)", sql))):
+            if col in _SYSTEM_COLUMNS:
+                continue
+            if col not in tables[table]:
+                problems.append(
+                    f"'{alias}.{col}' -- table '{table}' has no column '{col}' "
+                    f"in SCHEMA_SQL (the sweep/query will raise at runtime)"
+                )
+    return problems
+
+
 def main() -> int:
     verbose = "--verbose" in sys.argv
     tables = schema_columns()
@@ -376,15 +410,8 @@ def main() -> int:
         for line, sql in sql_literals(path):
             rel = path.relative_to(ROOT)
 
-            for alias, table in aliases_in(sql).items():
-                if table not in tables:
-                    continue
-                for col in sorted(set(re.findall(r"\b" + re.escape(alias) + r"\.([a-z_][a-z0-9_]*)", sql))):
-                    if col not in tables[table]:
-                        problems.append(
-                            f"{rel}:{line}: '{alias}.{col}' -- table '{table}' has no column '{col}' "
-                            f"in SCHEMA_SQL (the sweep/query will raise at runtime)"
-                        )
+            for msg in check_alias_columns(sql, tables):
+                problems.append(f"{rel}:{line}: {msg}")
 
             for msg in check_inserts(sql, tables):
                 problems.append(f"{rel}:{line}: {msg}")

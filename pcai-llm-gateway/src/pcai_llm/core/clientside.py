@@ -417,7 +417,7 @@ def build_client_tool_executor(
     key_id: uuid.UUID,
     request_id: str,
     *,
-    rate_gate: Any,
+    rate_gate: Any = None,
     settle_fn: Any,
     trace_fn: Any = None,
     loop_guard_fn: Any = None,
@@ -430,8 +430,13 @@ def build_client_tool_executor(
     Gates, in order (mirrors routes_proxy._relay_executor):
     1. cross-request loop guard (`loop_guard_fn`, namespaced under the
        SAME "client" server fingerprint the handback path uses);
-    2. RPM rate gate (`rate_gate` — the tool calls consume 0 tokens, this
-       is purely the RPM axis);
+    2. RPM rate gate (`rate_gate` — OPTIONAL; the tool calls consume 0
+       tokens, this is purely the RPM axis). None SKIPS it: a
+       relay-executed client tool is a SUB-CALL of an already-admitted relay
+       request whose admission charged the key's RPM/TPM window, so a
+       per-tool rate_windows upsert is write amplification, not admission
+       control (AUDIT-2026-12-21 P2-12, extended to the client executor by
+       CV wave 1). A surface that wants the per-call gate passes one;
     3. dispatch (bounded — per-tool timeout clamped to the knob; when
        `wall_clock_deadline` is given (a monotonic time), the dispatch is
        additionally clamped to the relay's REMAINING wall-clock budget so
@@ -473,11 +478,17 @@ def build_client_tool_executor(
                 return False, reason
 
         try:
-            if rate_limits is not None:
-                rpm, tpm = int(rate_limits[0]), int(rate_limits[1])
+            if rate_gate is None:
+                # No per-call RPM gate (P2-12): relay sub-call of an admitted
+                # request; see the docstring. gate=None falls through the
+                # refusal branch below.
+                gate = None
             else:
-                rpm, tpm = 0, 0  # spike shape: gate doubles ignore the limits
-            gate = await rate_gate(key_id, rpm, tpm, 0)
+                if rate_limits is not None:
+                    rpm, tpm = int(rate_limits[0]), int(rate_limits[1])
+                else:
+                    rpm, tpm = 0, 0  # spike shape: gate doubles ignore the limits
+                gate = await rate_gate(key_id, rpm, tpm, 0)
         except Exception as exc:
             # Audit fix (fail CLOSED): the call is 0-token and cheap to
             # refuse; a broken rate ledger previously turned the RPM burst

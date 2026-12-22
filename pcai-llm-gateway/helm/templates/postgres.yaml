@@ -41,6 +41,19 @@ spec:
       labels:
         app: {{ $appLabel }}
     spec:
+      {{- /* AUDIT-2026-12-21 P3: PG taking SIGTERM mid-checkpoint is SIGKILLed
+           after the grace -> crash-recovery window (WAL-safe, but the gateway is
+           unavailable until PG is back; the gateway pod itself gets 960s).
+           Values-keyed (default 120 in values.yaml); with-gated so an omitted or
+           null key falls back to the Kubernetes default (30s) instead of
+           rendering "null" into the pod spec. */}}
+      {{- /* CV2 P3-7 (2026-12-21): with-gating silently dropped an explicit 0
+         (a legal k8s grace = immediate SIGKILL). absent/null -> k8s default (30s);
+         any non-nil integer (0 included) renders. */}}
+      {{- $pgGrace := .Values.database.embedded.terminationGracePeriodSeconds }}
+      {{- if not (kindIs "invalid" $pgGrace) }}
+      terminationGracePeriodSeconds: {{ $pgGrace }}
+      {{- end }}
       {{- if .Values.imagePullSecrets }}
       # Mirror-registry sites: same pull secret as the gateway Deployment —
       # a private postgres mirror breaks the PG pod without this.

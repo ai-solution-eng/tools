@@ -13,6 +13,7 @@ source of truth: `--help` on either entry point.
 | How a chat endpoint's GPU fleet scales with users (coarse, non-streaming) | universal tool, REST mode | §1.7 |
 | How ANY MCP server scales (RAG, SQL, tools) | universal tool, `--mode mcp` | §2 |
 | How any REST API scales | universal tool, `--mode rest` | §2/§3.3 |
+| Use-case shapes (chat/RAG/coding/agentic/batch), synthetic tool gaps, QA SLO/regression gate | `benchmark_chat.py --profile` | §1.8 |
 
 ## Conventions
 
@@ -110,6 +111,35 @@ python3 src/model_benchmarker/results_to_html.py --open
 ### 1.7 Crossover: GPU scaling curve for a chat endpoint (non-streaming)
 
 The chat tool reports per-request streaming metrics but has no telemetry join. For the *capacity* story (concurrency → GPU_UTIL/VRAM/power), drive the same endpoint through the universal tool — see §2.2, with `--method POST --path /v1/chat/completions --body '{"model": "<model>", "messages": [{"role": "user", "content": "{query}"}], "max_tokens": 256}'`.
+
+### 1.8 Workload profiles and the QA gate
+
+`--profile` runs a named shape from the tokenomics use-case table and adds a seeded client-side tool gap for the agentic and RAG profiles. `--list-profiles` prints the table; full flag reference and the smoke matrix are in [profiles.md](profiles.md).
+
+```bash
+# agentic tool loop: 32k/512, 10 turns, 30,720 shared prefix, per-call gap
+mbc --url https://<endpoint> --model <served-id> \
+  --profile agentic --number_users 8,16,32 --seed 42 \
+  --slo-gate --output results/<model>/H200x4_agentic_on.md
+
+# cold arm / gap-free paper baseline (same shape, different arm)
+mbc ... --profile agentic --cache off --output results/<model>/H200x4_agentic_off.md
+mbc ... --profile agentic --tool_gap_median_ms 0 --output results/<model>/H200x4_agentic_nogap.md
+
+# RAG (retrieval gap before each request; gap is outside the TTFT SLO)
+mbc ... --profile rag --number_users 8,16,32 --seed 42 --slo-gate
+
+# release gate vs the previous release's artifact
+mbc ... --profile agentic --number_users 2,4 --seed 42 \
+  --slo-gate --baseline results/<model>/last_release_agentic.md \
+  --output results/<model>/release_agentic.md
+```
+
+What the gate does: fails on missing tests, any failed request, any profile SLO percentile violation (or an unmeasurable metric), and — with `--baseline` — any matched row regressing beyond `--regression-pct` (default 10%) on the profile SLO metrics or `tokens/s` P50. `--slo-gate` is separate from `--goodput`: goodput is the per-request fraction, the gate is p95/p99 aggregates. The atom-derived `Status:` line remains a completeness claim.
+
+For the ingress probe: run `--profile probe` direct first and keep that artifact; run the same profile through the public URL with `--slo-gate --baseline <direct.md>` — probe regression compares achieved `req/s`, so the default 10% tolerance is the paper's ≥90%-of-direct gate.
+
+Shape caveats: ISL is nominal (`--chars_per_token`, default 5.4; server `prompt_tokens` authoritative); OSL is enforced with `ignore_eos`+`min_tokens` (use `--min_tokens_field min_new_tokens` or `--no-force-output` if your endpoint rejects them); the tool gap and tool-result text are synthetic and there is no real tool/MCP/RAG call; profiles are closed-loop only. Use `--baseline` only with the same profile; shape/gap/cache/seed differences are caught by the stamped resume fingerprint.
 
 ### Gotchas (chat)
 

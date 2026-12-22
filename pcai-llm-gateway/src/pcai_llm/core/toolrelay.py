@@ -65,6 +65,7 @@ from .context_window import text_tokens
 from .playbook import (
     INJECTION_ALREADY_PRESENT,
     INJECTION_ERROR,
+    RecordScreenVerdict,
     extract_playbook_evidence,
     render_evidence_update_note,
 )
@@ -184,6 +185,35 @@ def _preview(content: Any, cap: int = 4000) -> str:
 # the full result still rides the wire events' preview cap and the trace.
 RELAY_TOOL_RESULT_CAP_CHARS = 32_000
 
+# Bounded SCREEN WINDOW (audit 2026-12-21 P1-1): the injection screen runs per
+# character on non-ASCII text (NFKC + category + homoglyph fold), and incoming
+# client/handback role=tool content is NOT capped the way relay-injected results
+# are (max body = 32 MB). Screening the whole body froze the event loop for
+# seconds (4 MB combining chars = 3.26 s; ~26 s at the ceiling). The screen
+# therefore sees a HEAD window (the relay's own cap) plus a short TAIL window,
+# joined by a gap that contains periods and newlines so no detector can match
+# across the seam (override/send gaps exclude '.', role labels need a blank
+# line). A finding in either window blocks/annotates the WHOLE result exactly
+# as before; clean text is returned unchanged (the original object, not the
+# window). Relay-injected results are already <= RELAY_TOOL_RESULT_CAP_CHARS,
+# so their screen coverage is unchanged (head + overlapping tail covers them).
+SCREEN_HEAD_CHARS = RELAY_TOOL_RESULT_CAP_CHARS
+SCREEN_TAIL_CHARS = 4_000
+_SCREEN_WINDOW_GAP = "\n...\n"
+
+
+def _bounded_screen_text(text: str) -> str:
+    """The bounded form of `text` handed to tool_injection.scan(). PURE.
+
+    At most SCREEN_HEAD_CHARS + len(gap) + SCREEN_TAIL_CHARS characters, no
+    matter how large the input: head-window (the relay's model-facing cap) +
+    short tail window. Inputs whose length is already <= head + tail are
+    returned unchanged (full coverage, no gap).
+    """
+    if len(text) <= SCREEN_HEAD_CHARS + SCREEN_TAIL_CHARS:
+        return text
+    return text[:SCREEN_HEAD_CHARS] + _SCREEN_WINDOW_GAP + text[-SCREEN_TAIL_CHARS:]
+
 
 def _serialize_tool_content(content: Any) -> str:
     """The role=tool text for relay_msgs, before any bound is applied."""
@@ -234,14 +264,20 @@ def _screen_tool_text(text: str, *, server: str, tool: str, unwrapped: str = "")
     passes the result through; "annotate" prepends a provenance header and
     keeps the content; "block" substitutes a short refusal. NEVER raises and
     never drops the call: a screening fault returns the text untouched.
+
+    BOUNDED SCAN (audit 2026-12-21 P1-1): tool_injection.scan() is handed the
+    bounded window from _bounded_screen_text() (head + short tail), NEVER the
+    full multi-MB string. render() still receives the ORIGINAL text, so
+    annotate keeps the whole body and block replaces the whole result; only
+    the scan input is bounded.
     """
     mode = tool_injection.resolve_mode(getattr(settings, "tool_injection_screen", tool_injection.DEFAULT_MODE))
     if mode == tool_injection.MODE_OFF or not text:
         return text
     try:
-        result = tool_injection.scan(text)
+        result = tool_injection.scan(_bounded_screen_text(text))
         if unwrapped and unwrapped != text:
-            result = tool_injection.combine(result, tool_injection.scan(unwrapped))
+            result = tool_injection.combine(result, tool_injection.scan(_bounded_screen_text(unwrapped)))
         if result.severity == tool_injection.SEVERITY_NONE:
             return text
         reasons = "; ".join(result.reasons)
@@ -473,21 +509,130 @@ def _incoming_tool_identity(name: str, tool_call_id: Any) -> tuple[str, str]:
     return "client", str(tool_call_id or "tool")
 
 
+_GATEWAY_ANNOTATION_RE = re.compile(
+    r"^\[pcai:tool-result-screen server=(?P<server>.+?) tool=(?P<tool>.+?) "
+    r"severity=(?P<severity>\S+) hits=(?P<hits>\d+) families=(?P<families>\S+) "
+    r"token=(?P<token>[0-9a-f]{16})\]$"
+)
+
+
+def _gateway_annotation(content: Any) -> tuple[str, str, str] | None:
+    """(server, tool, body) when `content` is a GENUINE gateway-annotated body.
+
+    CV3 P2-1 (2026-12-21): on an X-PCAI-Continue the merged history is
+    [stored, pending, incoming]; pending/stored rows can hold an annotated
+    result that the gateway's own in-loop `_prepare_tool_content` emitted on
+    an earlier turn. Re-screening that whole body would prepend a SECOND
+    provenance header and flag the gateway's own header as "forged provenance"
+    (and under `block` would withhold the previously-annotated row).
+
+    Verification: strip the first line, re-scan the body, and require the line
+    to equal the header `annotation_header` would emit for THAT body right now.
+    A matching header is exactly what the gateway renders for this body, so the
+    caller strips it and re-runs the normal mode decision on the body alone:
+    annotate re-renders the identical header+body (single header), block
+    withholds a finding, warn passes the body, off is inert. A forged or
+    misplaced header (token mismatch / header not on line 1) falls through to
+    the normal screen path unchanged.
+    """
+    if not isinstance(content, str):
+        return None
+    first, sep, body = content.partition("\n")
+    if not sep:
+        return None
+    match = _GATEWAY_ANNOTATION_RE.match(first)
+    if match is None:
+        return None
+    server, tool = match.group("server"), match.group("tool")
+    result = tool_injection.scan(body)
+    expected = tool_injection.annotation_header(server, tool, result, body=body)
+    if expected != first:
+        return None
+    return server, tool, body
+
+
 def _screen_incoming_tool_content(content: Any, *, server: str, tool: str) -> Any:
     """Apply the tool-result injection screen to ONE incoming role=tool body.
 
     Reuses _screen_tool_text so the modes match relay-injected results exactly:
-    off/warn pass through (warn logs), annotate prepends the provenance header,
-    block substitutes the refusal placeholder. A str body is screened directly;
-    a content-part list screens the join of its text parts (with a blank line,
-    so cross-part role labels are visible) and, when a finding rewrites it,
-    returns the screened text (the whole result is withheld in block mode).
-    Clean text and every non-finding mode keep the original object untouched.
+    off/warn pass through the SCREEN (warn logs), annotate prepends the
+    provenance header, block substitutes the refusal placeholder.
+
+    CV1-F1a / CV4 P3-1 (2026-12-21): the model-visible body is CAPPED to
+    RELAY_TOOL_RESULT_CAP_CHARS BEFORE screening, in EVERY mode (including
+    off/warn — the cap is a model-facing bound, not a screening effect; the
+    relay applies the same cap to its own injected results). A str body is
+    capped then screened. A content-part list caps the TEXT parts with one
+    shared budget, PRESERVING non-text parts (image/audio/file) in place; a
+    clean list is returned as a list (capped text, media intact), and only a
+    screening finding rewrites the result to text (block placeholder /
+    annotate header + joined text). A small clean body (str or list) is
+    returned as the ORIGINAL object; oversized TEXT is never returned whole,
+    though a media-only content list (no text parts) is returned by identity —
+    non-text parts are preserved and not screened (bounded only by the global
+    request-body cap).
+
+    Already-annotated bodies: a leading gateway provenance header whose
+    content-bound token verifies against the body is STRIPPED and the body is
+    re-screened under the current mode instead of screening the header too
+    (CV3 P2-1) — annotate re-renders the identical header+body, block withholds
+    a finding, warn passes the body, off is inert.
     """
+    _annot = _gateway_annotation(content)
+    if _annot is not None:
+        _srv, _tl, _body = _annot
+        _mode = tool_injection.resolve_mode(getattr(settings, "tool_injection_screen", tool_injection.DEFAULT_MODE))
+        if _mode == tool_injection.MODE_OFF:
+            return content  # inert: already gateway-screened, keep byte-identical
+        _screened = _screen_tool_text(_body, server=_srv, tool=_tl)
+        return content if _screened == content else _screened
     if isinstance(content, str):
-        return _screen_tool_text(content, server=server, tool=tool)
+        capped = _cap_tool_content(content)
+        screened = _screen_tool_text(capped, server=server, tool=tool)
+        if capped is content and screened is content:
+            return content
+        return screened
     if isinstance(content, list):
-        texts = [part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)]
+        # Cross-validation F1 (2026-12-21): the incoming body is CAPPED to the
+        # relay's model-facing bound BEFORE screening. The P1-1 bounded scan
+        # covers head+tail only; on this uncapped handback path a body larger
+        # than that would have had its middle [32k, len-4k) reach the model
+        # UNSCANNED (the pre-fix whole-body scan caught it). The relay never
+        # sends more than RELAY_TOOL_RESULT_CAP_CHARS of one tool result to
+        # the model anyway, so capping here makes the scan window cover 100%
+        # of what the model can see — and keeps the scan input bounded.
+        #
+        # CV4 P3-2 (2026-12-21): the cap is applied to the TEXT parts only —
+        # non-text parts (image_url, input_audio, file, ...) are preserved in
+        # place. A clean multi-part body therefore stays a LIST with its media
+        # intact and only the text capped; only a screening FINDING (block
+        # placeholder / annotate header) rewrites the whole body to a string,
+        # which is the pre-existing shape for a finding. One shared budget of
+        # RELAY_TOOL_RESULT_CAP_CHARS across text parts, so the model-visible
+        # text can never outrun the bounded scan.
+        remaining = RELAY_TOOL_RESULT_CAP_CHARS
+        out_parts: list[Any] = []
+        capped_any = False
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                t = part["text"]
+                if remaining <= 0:
+                    nt = ""
+                elif len(t) > remaining:
+                    nt = t[:remaining] + (
+                        f" …[truncated by the gateway: tool result was {len(t)} chars; request narrower output]"
+                    )
+                else:
+                    nt = t
+                remaining = max(0, remaining - len(nt))
+                if nt != t:
+                    capped_any = True
+                    out_parts.append({**part, "text": nt})
+                else:
+                    out_parts.append(part)
+            else:
+                out_parts.append(part)
+        texts = [p["text"] for p in out_parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
         if not texts:
             return content
         joined = "\n\n".join(texts)
@@ -498,7 +643,7 @@ def _screen_incoming_tool_content(content: Any, *, server: str, tool: str) -> An
         raw = "".join(texts)
         screened = _screen_tool_text(joined, server=server, tool=tool, unwrapped=raw if raw != joined else "")
         if screened == joined:
-            return content
+            return out_parts if capped_any else content
         return screened
     return content
 
@@ -543,6 +688,130 @@ def _screen_incoming_tool_messages(relay_msgs: list[Any]) -> list[Any]:
         screened = _screen_incoming_tool_content(content, server=server, tool=tool)
         out.append(msg if screened is content else {**msg, "content": screened})
     return out
+
+
+def screen_plain_chat_messages(messages: Any) -> Any:
+    """Screen client-supplied role=tool bodies on the PLAIN-CHAT path. PUBLIC.
+
+    The relay screens the model-facing role=tool body at its input boundary
+    (`_screen_incoming_tool_messages`, P1-6 2026-12-15); the plain-chat
+    forwarder had no such boundary, so a client-replayed tool result reached
+    the model unscreened (open residual from AUDIT-2026-12-15, listed again in
+    AUDIT-2026-12-21). This is the entry-point helper the proxy calls before a
+    plain-chat model call: same per-message identity resolution (the preceding
+    assistant tool_calls name by tool_call_id, via _incoming_tool_identity),
+    same idempotent incoming screen (_screen_incoming_tool_content, including
+    the genuine-annotation verification in _gateway_annotation so re-screening
+    an already gateway-annotated body is byte-identical), same modes: block ->
+    withheld placeholder, annotate -> header + body, warn -> log only, off ->
+    inert; a clean small body keeps its original content object.
+
+    Returns a NEW list and never mutates the caller's list or its dicts: an
+    untouched message is the same object, a rewritten message is a SHALLOW COPY
+    with the screened content. A non-list input is returned unchanged.
+
+    FAIL-OPEN: an internal fault logs ONE error and returns the caller's input
+    unchanged — a screen defect must never fail a plain-chat request.
+    """
+    if not isinstance(messages, list):
+        return messages
+    try:
+        return _screen_incoming_tool_messages(messages)
+    except Exception:
+        log.exception("relay: plain-chat tool-result screening failed — passing messages through")
+        return messages
+
+
+def _preview_and_body(content: Any, cap: int) -> tuple[str, str]:
+    """(display preview, screen body) for one tool RESULT / args value.
+
+    The preview keeps _preview's shape and cap (a str passes through, anything
+    else JSON-serialises with default=str, a cut appends the [truncated ...]
+    marker); the body is the unwrapped text _compressible_text derives for the
+    model-facing role=tool screen. WHY THE PAIR: a preview of a list-of-blocks
+    or dict result is a JSON envelope where real newlines ride as backslash-n,
+    hiding the blank-line-anchored detectors — screening the preview alone
+    would miss a finding the role=tool screen caught. Worst-wins with the body
+    gives a telemetry preview the SAME finding set as the body it duplicates.
+    ONE serialisation (the preview's), not two.
+    """
+    try:
+        serialized, body = _compressible_text(content)
+    except Exception:
+        try:
+            serialized = content if isinstance(content, str) else json.dumps(content, default=str)
+        except Exception:
+            serialized = str(content)
+        body = ""
+    if len(serialized) > cap:
+        serialized = serialized[:cap] + f" …[truncated, {len(serialized)} chars total]"
+    return serialized, body
+
+
+def _screen_preview(preview: str, *, server: str, tool: str, body: str = "") -> str:
+    """Run ONE display/telemetry PREVIEW through the tool-result screen.
+
+    The preview is what a telemetry channel (reasoning tombstone, pcai tool
+    event, handback summary) shows for a tool call; `body` is the raw
+    (unwrapped) form it was built from, handed to _screen_tool_text as the
+    second worst-wins input exactly like _prepare_tool_content. Modes are the
+    relay's own: clean/warn/off -> the preview unchanged, block -> the withheld
+    placeholder, annotate -> provenance header + preview. NEVER raises: a
+    screen fault passes the preview through (display must never fail the turn).
+    """
+    try:
+        return _screen_tool_text(preview, server=server, tool=tool, unwrapped=body if body != preview else "")
+    except Exception:
+        log.exception("relay: preview screen failed (%s/%s) — passing the preview through", server, tool)
+        return preview
+
+
+def _screened_result_preview(content: Any, *, server: str, tool: str, cap: int = 4000) -> str:
+    """A tool RESULT preview for a telemetry channel, screened. DISPLAY ONLY.
+
+    The model-facing body was already screened by _prepare_tool_content; this
+    closes the OTHER copies of the same result (RELAY-3, audit 2026-12-15):
+    the pcai tool_call event's preview, the handback summary text. The args
+    sent to execute and the audit chain's arguments digest are NOT touched
+    (raw by design). Same cap as _preview (4000 unless the caller passes one).
+    """
+    preview, body = _preview_and_body(content, cap)
+    if not preview:
+        return preview
+    return _screen_preview(preview, server=server, tool=tool, body=body)
+
+
+def _screened_event_args(args: Any, *, server: str, tool: str) -> Any:
+    """The args field of ONE pcai telemetry event, screened for display.
+
+    CLEAN args (and warn/off modes) return the ORIGINAL object — the event
+    shape every existing consumer reads is unchanged. Under block/annotate a
+    finding returns the screened TEXT form (block -> withheld placeholder;
+    annotate -> provenance header + the args text) so the raw flagged phrase
+    cannot ride a console/telemetry event. This is a display copy only: the
+    parsed args handed to execute, the role=tool result, and the audit chain's
+    arguments digest stay raw by design.
+    """
+    if args is None:
+        return args
+    try:
+        if isinstance(args, str):
+            args_s = args
+            body = args
+        else:
+            try:
+                args_s = json.dumps(args, default=str)
+            except (TypeError, ValueError):
+                args_s = str(args)
+            try:
+                body = _compressible_text(args)[1]
+            except Exception:
+                body = args_s
+        screened = _screen_preview(args_s, server=server, tool=tool, body=body)
+        return args if screened == args_s else screened
+    except Exception:
+        log.exception("relay: event-args screen failed (%s/%s) — keeping raw args", server, tool)
+        return args
 
 
 @dataclass
@@ -1002,6 +1271,58 @@ async def _playbook_score_client(key_id: uuid.UUID | None) -> PlaybookScore | No
     return score
 
 
+def _screen_playbook_record(rendered: str, unwrapped: str) -> RecordScreenVerdict | None:
+    """Screen ONE recalled playbook record before it enters the SYSTEM PREFIX.
+
+    P2-2 (audit 2026-12-21): the recalled block is untrusted store text placed
+    in the highest-authority prompt region, and the quality gate has no
+    instruction-override/exfiltration rule. Same scanner, modes and logging as
+    the tool-result screen (_screen_tool_text), applied per record by
+    playbook.render_playbook_block via the injected `screen` callable:
+      * off      -> inert (None: record renders unchanged)
+      * warn     -> log a WARNING and pass the record through (None)
+      * annotate -> log and return an annotate verdict (renderer prepends the
+                    deterministic [pcai:playbook-screen ...] provenance marker)
+      * block    -> log and return a withhold verdict (the record's text is
+                    dropped; a neutral note says a procedure was withheld)
+
+    The scan input is BOUNDED with _bounded_screen_text (P1-1 discipline: a
+    pathological stored step cannot park the event loop in the per-char
+    normaliser). CLEAN text returns None WITHOUT touching the renderer, so
+    clean blocks stay byte-identical. NEVER raises: a fault passes the record
+    through (fail open, like every playbook path).
+    """
+    mode = tool_injection.resolve_mode(getattr(settings, "tool_injection_screen", tool_injection.DEFAULT_MODE))
+    if mode == tool_injection.MODE_OFF:
+        return None
+    try:
+        result = tool_injection.scan(_bounded_screen_text(rendered))
+        if unwrapped and unwrapped != rendered:
+            result = tool_injection.combine(result, tool_injection.scan(_bounded_screen_text(unwrapped)))
+        if result.severity == tool_injection.SEVERITY_NONE:
+            return None
+        reasons = "; ".join(result.reasons)
+        if mode == tool_injection.MODE_BLOCK:
+            log.error("relay: recalled playbook record WITHHELD by the injection screen (%s)", reasons)
+            return RecordScreenVerdict("withhold")
+        if mode == tool_injection.MODE_ANNOTATE:
+            log.info("relay: recalled playbook record annotated by the injection screen (%s)", reasons)
+            return RecordScreenVerdict(
+                "annotate",
+                severity=result.severity,
+                hits=len(result.hits),
+                families=result.families,
+            )
+        log.warning(
+            "relay: injection screen hit on a recalled playbook record (%s) — passing through (warn)",
+            reasons,
+        )
+        return None
+    except Exception:
+        log.exception("relay: playbook-record injection screen failed — passing the record through")
+        return None
+
+
 async def _with_playbook_block(
     system_prefix: str,
     messages: list[dict],
@@ -1075,6 +1396,10 @@ async def _with_playbook_block(
             # core.playbook stays stdlib-only and the outcome classification
             # (timeout vs error vs empty_recall) lives where it is decided.
             on_outcome=_recall_outcome,
+            # P2-2 (audit 2026-12-21): screen each recalled record's untrusted
+            # text (signature/steps/failure_modes) before it enters the SYSTEM
+            # PREFIX, under the same tool_injection_screen mode as tool results.
+            screen=_screen_playbook_record,
         )
         if not block:
             return system_prefix
@@ -1283,6 +1608,23 @@ def pin_catalog_with_verdicts(
         return catalog, {}
 
 
+async def pin_catalog_with_verdicts_async(
+    catalog: list[dict],
+    grants: set[tuple[str, str]] | None = None,
+) -> tuple[list[dict], dict[tuple[str, str], tool_pin.PinVerdict]]:
+    """Async boundary for the OFFER half of the pin gate (audit 2026-12-21 P2-3).
+
+    The synchronous pin store may do a blocking DB load (thread + join, up to
+    LOAD_TIMEOUT_S) on a memory miss or recheck. The relay's async callers —
+    and the routes-layer async offer passes — must not run that on the event
+    loop, so this wrapper hands the SAME sync function (and its fail-open
+    semantics) to a worker thread. Tests/monkeypatches of
+    `pin_catalog_with_verdicts` keep working: the global is resolved at call
+    time, inside the worker.
+    """
+    return await asyncio.to_thread(pin_catalog_with_verdicts, catalog, grants)
+
+
 def _dispatch_approved(server: str, tool: str, previous: str) -> str:
     """Durable approval to judge a refusal by, after a rate-limited re-read.
 
@@ -1379,6 +1721,23 @@ def pin_dispatch_refusal(server: str, tool: str, verdicts: dict[tuple[str, str],
     except Exception:
         log.exception("relay: tool-pin dispatch check failed (%s/%s) — dispatching", server, tool)
         return None
+
+
+async def pin_dispatch_refusal_async(
+    server: str,
+    tool: str,
+    verdicts: dict[tuple[str, str], tool_pin.PinVerdict],
+) -> str | None:
+    """Async boundary for the DISPATCH half of the pin gate (audit 2026-12-21 P2-3).
+
+    Same contract and fail-open behaviour as pin_dispatch_refusal; runs the
+    synchronous check (which may re-read the durable pin with a blocking
+    thread join) in a worker thread so the relay loop / routes handler never
+    stalls the shared event loop on it. The global is resolved at call time
+    inside the worker, so tests that monkeypatch pin_dispatch_refusal keep
+    working.
+    """
+    return await asyncio.to_thread(pin_dispatch_refusal, server, tool, verdicts)
 
 
 def shadow_client_mcp(client_tools: list[dict], catalog: list[dict]) -> tuple[list[dict], dict[str, str]]:
@@ -2601,7 +2960,7 @@ async def relay_stream(
     # The verdicts are kept for the DISPATCH gate: a model that names a
     # withheld tool from conversation history never sees the offer, so the
     # offer alone cannot refuse it (pin_dispatch_refusal, below).
-    catalog, _pin_verdicts = pin_catalog_with_verdicts(catalog, grants)
+    catalog, _pin_verdicts = await pin_catalog_with_verdicts_async(catalog, grants)
     # --- TOOL SURFACE (2026-10-28) ---------------------------------------
     # Inlining every granted tool cost 34,459 prompt tokens for a 111-tool /
     # 10-server catalogue (measured) -- a floor on EVERY relayed request, and
@@ -2961,6 +3320,13 @@ async def relay_stream(
     # rather than nesting, which is degraded but never wrong.
     _last_span_ids: list[tuple[str, str]] = []
 
+    # Per-TURN agent-trace rows (P2-12, audit 2026-12-21). _trace_step USED to
+    # await traces.record(...) per model call and per tool step — 10-40
+    # single-row INSERT round trips on every relayed turn. The rows are now
+    # ACCUMULATED here in emission order and flushed in ONE traces.record_many
+    # batch by _flush_trace_rows in the relay_stream finally (every exit path).
+    _trace_rows: list[dict[str, Any]] = []
+
     async def _trace_step(
         step_iteration: int,
         phase: str,
@@ -2974,31 +3340,36 @@ async def relay_stream(
         tool_args: Any = None,
         tool_result: Any = None,
     ) -> None:
-        """Best-effort agent-trace write for ONE relay step.
+        """Queue ONE relay step's agent-trace row (P2-12: batched at turn end).
 
         Traces key on key_id (NOT NULL in the schema), so keyless runs —
         the unit-test path — write nothing: the same gate the settle
-        contract uses. traces.record swallows its own failures.
+        contract uses. Rows are appended in emission order (the order they
+        would have been written in) and flushed by ONE traces.record_many
+        call in the finally at the bottom of relay_stream; traces.record_many
+        swallows its own failures, so a trace fault never fails the turn.
         """
         if key_id is None:
             return
-        await traces.record(
-            request_id,
-            key_id,
-            user_id,
-            model,
-            step_iteration,
-            phase,
-            server=server,
-            tool=tool,
-            ms=ms,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            status=status,
-            thread_id=thread_id,
-            cached_tokens=cached_tokens,
-            tool_args=tool_args,
-            tool_result=tool_result,
+        _trace_rows.append(
+            {
+                "request_id": request_id,
+                "key_id": key_id,
+                "user_id": user_id,
+                "model": model,
+                "iteration": step_iteration,
+                "phase": phase,
+                "server": server,
+                "tool": tool,
+                "ms": ms,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "status": status,
+                "thread_id": thread_id,
+                "cached_tokens": cached_tokens,
+                "tool_args": tool_args,
+                "tool_result": tool_result,
+            }
         )
 
     def _emit_tool_span(
@@ -3136,6 +3507,13 @@ async def relay_stream(
                 request_id,
                 cached_tokens=_cached_tokens(usage),
                 billing_fraction=offpeak.effective_for(model, key_fraction),
+                # CV wave-1 P1: fold THIS model call's own settled spend into
+                # the turn's budget memo immediately (the memo lives in the
+                # enclosing relay_stream scope, assigned before the loop; this
+                # closure resolves it at call time). Without it the cached
+                # spent stayed frozen for <=_MEMO_TTL_S and a far-from-limit
+                # hit could admit past a cap the DB path would refuse.
+                memo=_budget_memo,
             )
             # agent trace: one row per model iteration (additive, best-effort)
             await _trace_step(
@@ -3273,7 +3651,9 @@ async def relay_stream(
         while fallbacks:
             fb_model, fb_stream = fallbacks.pop(0)
             try:
-                fb_gate = await check_budgets(key_id, fb_model, 0)
+                # P2-13: share the turn's budget memo (a failover candidate's
+                # budget row is reused by the main gate that follows).
+                fb_gate = await check_budgets(key_id, fb_model, 0, memo=_budget_memo)
             except Exception:
                 log.exception("relay: failover budget check failed for %s — skipping candidate", fb_model)
                 markers.append(_reasoning_delta(f"\n[relay] {fb_model} unavailable — trying next\n"))
@@ -3407,19 +3787,42 @@ async def relay_stream(
         the enriched form adds the (collapsed) arguments and, on completion,
         a bounded result preview, so the line is self-sufficient for clients
         that never parse the pcai events. Preview/args bounds mirror the
-        mcp_summaries discipline (model-facing caps, not display caps)."""
+        mcp_summaries discipline (model-facing caps, not display caps).
+
+        RELAY-3 (audit 2026-12-15): the reasoning delta is itself a copy of the
+        tool result/args that a client may re-render or re-append — the raw
+        flagged text must not ride it while the role=tool body is withheld.
+        Both previews are screened through the SAME tool-result screen with
+        the same modes (block -> withheld placeholder; annotate -> header +
+        preview; clean/warn/off -> byte-identical to the pre-fix tombstone).
+        The cap/truncation of each preview is unchanged."""
         line = f"\n[tool] {server}__{tool}"
         if args:
             if isinstance(args, str):
                 args_s = args
+                args_body = args
             else:
                 try:
                     args_s = json.dumps(args, default=str)
                 except (TypeError, ValueError):
                     args_s = str(args)
+                try:
+                    args_body = _compressible_text(args)[1]
+                except Exception:
+                    args_body = args_s
             if len(args_s) > 200:
                 args_s = args_s[:200] + "…"
-            line += f"({args_s})"
+            screened_args = _screen_preview(args_s, server=server, tool=tool, body=args_body)
+            if screened_args == args_s:
+                line += f"({args_s})"
+            elif "\n" in screened_args:
+                # annotate: header line + body — keep the header whole and the
+                # body collapsed onto the same parenthetical line
+                _head, _, _rest = screened_args.partition("\n")
+                line += f"({_head} {' '.join(_rest.split())})"
+            else:
+                # block: the single-line withheld placeholder replaces the args
+                line += f"({screened_args})"
         if status in ("ok", "error"):
             line += f" → {status} ({ms}ms)"
         elif status == "denied":
@@ -3429,10 +3832,17 @@ async def relay_stream(
         else:
             line += f" → {status}"
         if content is not None:
-            preview = _preview(content, cap=300)
+            preview, body = _preview_and_body(content, 300)
             if preview:
-                flat = " ".join(preview.split())
-                line += f"\n  ↳ {flat}"
+                screened = _screen_preview(preview, server=server, tool=tool, body=body)
+                if screened == preview:
+                    flat = " ".join(preview.split())
+                    line += f"\n  ↳ {flat}"
+                elif "\n" in screened:
+                    _head, _, _rest = screened.partition("\n")
+                    line += f"\n  ↳ {_head}\n  ↳ {' '.join(_rest.split())}"
+                else:
+                    line += f"\n  ↳ {' '.join(screened.split())}"
         return line + "\n"
 
     def _reasoning_trace(
@@ -3551,402 +3961,147 @@ async def relay_stream(
     # would spin until the wall-clock budget.
     noop_run_refusals = 0
 
-    while True:
-        # --- mid-loop budget check: exhaustion stops the loop CLEANLY ---
-        # (the pre-loop gate in routes_proxy saw only the original body's
-        # estimate; iterations 2..N are new model calls that must re-gate)
-        # Audit fix (fail CLOSED on gate error): a swallowed exception here
-        # let a key spend unbounded tokens during a Postgres incident — the
-        # gate exists precisely for iterations 2..N. Admission already
-        # happened, so failing closed merely ENDS THE TURN (the same clean
-        # guard-event close as exhaustion); never a client-visible crash.
-        if key_id is not None and iteration > 0:
-            try:
-                gate = await check_budgets(key_id, model, 0)
-            except Exception as exc:
-                log.exception("relay: mid-loop budget check failed — ending the turn (fail closed)")
-                gate = None
-                gate_error = str(exc) or type(exc).__name__
-            else:
-                gate_error = ""
-            if gate is None or not gate.ok:
-                latency = int((time.monotonic() - relay_start) * 1000)
-                await settle(
-                    key_id,
-                    model,
-                    "chat",
-                    spent_prompt,
-                    spent_completion,
-                    "budget_exceeded",
-                    latency,
-                    request_id,
-                    billing_fraction=offpeak.effective_for(model, key_fraction),
-                )
-                # trace mirrors the marker settle (status budget_exceeded)
-                await _trace_step(
-                    iteration,
-                    "chat",
-                    ms=latency,
-                    prompt_tokens=spent_prompt,
-                    completion_tokens=spent_completion,
-                    status="budget_exceeded",
-                )
-                # MID-RELAY FAILOVER: walk the fallback chain before ending
-                # the turn answerless — the harness conversation must survive
-                # a mid-task budget exhaustion. The first fallback whose
-                # budget still has headroom takes over the remaining loop
-                # (settles + traces stamp ITS name from here on).
-                # Failover eligibility keeps the fail-closed rule: a candidate
-                # whose check RAISES is skipped (log + next), not served —
-                # a DB incident must not become a spending window.
-                picked = await _next_failover()
-                if picked is None:
-                    detail = (
-                        f"budget check unavailable mid-relay ({gate_error}); turn ended fail-closed"
-                        if gate is None
-                        else f"budget exceeded mid-relay: {gate.reason}"
-                    )
-                    yield _pcai({"pcai": {"event": "guard", "detail": detail}})
-                    yield b"data: [DONE]\n\n"
-                    return
-                for marker in picked[2]:
-                    yield marker
-                model, stream_once = picked[0], picked[1]
-                # switched: the loop continues on the fallback model — the next
-                # iteration's budget check gates the NEW model, and every
-                # settle/trace from here stamps its name
+    async def _flush_trace_rows() -> None:
+        """Flush the turn's accumulated agent-trace rows in ONE DB round trip.
 
-        # ONE bounded model call, with the per-turn TIMEOUT retry: the loop
-        # body runs once for the plain call; a bounded-call timeout with
-        # per-turn retries left AND enough remaining wall clock re-runs it
-        # (`continue`) — everything else `break`s into the code below exactly
-        # as a no-retry run would. Keepalive, settle and the model_usage
-        # event run PER ATTEMPT, so the timed-out attempt keeps today's error
-        # settle and every retry settles as the model call it really was.
-        # `attempt` labels this real upstream call (1 = first try, 2.. = the
-        # bounded-call timeout retries) — recomputed at the TOP of the inner
-        # loop so a `continue` retry advances it; capture context: this
-        # attempt's exact offered tools (see the cell comment above).
-        _last_offered_tools[0] = _tools_now() or None
+        P2-12 (audit 2026-12-21): replaces the per-step traces.record await.
+        Called from the relay_stream finally, so EVERY exit flushes what it
+        collected — plain finish, handback, guard/budget abort, model error,
+        wrap-up, exception, or client disconnect (the caller shields the
+        flush). Best-effort: traces.record_many swallows a DB fault, and the
+        batch is cleared BEFORE the await so a second call cannot double-write.
+        """
+        if not _trace_rows:
+            return
+        rows = list(_trace_rows)
+        _trace_rows.clear()
+        try:
+            await traces.record_many(rows)
+        except Exception:
+            log.warning("relay: agent-trace batch flush failed (%d rows) — continuing", len(rows), exc_info=True)
+
+    # Per-turn budget memo (P2-13): one dict shared by BOTH check_budgets call
+    # sites below (the failover candidate gate and the main iteration gate), so
+    # iterations far from every limit reuse the evaluated rows instead of
+    # re-probing the ledger. Empty on every turn; behaviour is unchanged when
+    # the memo cannot help or budgets treats it as a miss.
+    _budget_memo: dict[str, Any] = {}
+
+    try:
         while True:
-            attempt = total_retries - retries_left + 1
-            reasoning_acc: list[str] = []
-            content_acc: list[str] = []
-            tool_calls: list[dict] = []
-            usage = None
-            model_error = False
-            call_started = time.monotonic()
-            if telemetry_out is not None:
-                telemetry_out.setdefault("first_call_monotonic", call_started)
-            call_timed_out = ""
-            call_failed = ""
-            settled = False
-
-            async def _settle_this_call() -> tuple[int, int]:
-                """Settle the in-flight model call EXACTLY ONCE per attempt.
-
-                Cancellation-safe (audit fix, the _relay_sse lesson ported to
-                the relay loop): a mid-relay client disconnect CANCELS this
-                generator, and a plain await after the cancel point would
-                raise before the ledger row is written — under-counting
-                budgets by exactly the biggest prefills. The settle therefore
-                runs in the finally below inside a SHIELDED scope: it
-                completes even under the delivered cancellation; the pending
-                CancelledError is re-raised at scope exit (the abort itself
-                is preserved).
-                """
-                nonlocal settled
-                prompt, completion = await _settle_model_call(
-                    relay_msgs, usage, call_started, model_error or bool(call_timed_out), iteration, attempt
-                )
-                settled = True
-                return prompt, completion
-
-            try:
-                async for kind, payload in _bounded_call(
-                    relay_msgs, _tools_now() or None, guard.deadline - time.monotonic()
-                ):
-                    if kind == "heartbeat":
-                        yield b": keepalive\n\n"
-                    elif kind == "reasoning":
-                        if telemetry_out is not None and "first_token_monotonic" not in telemetry_out:
-                            telemetry_out["first_token_monotonic"] = time.monotonic()
-                        reasoning_acc.append(payload)
-                        yield _pcai({"pcai": {"event": "thinking", "iteration": iteration, "text": payload}})
-                        yield _reasoning_delta(payload)
-                    elif kind == "content":
-                        if telemetry_out is not None and "first_token_monotonic" not in telemetry_out:
-                            telemetry_out["first_token_monotonic"] = time.monotonic()
-                        content_acc.append(payload)
-                        # STREAM LIVE: the client reads as the model writes. These
-                        # pieces are between-tool narration on intermediate
-                        # iterations and THE ANSWER on the final one — the native
-                        # agentic shape (text, tool block, text...). The old
-                        # buffer-everything design emitted the final answer as one
-                        # post-generation blob ("arrives all at once").
-                        yield sse_event(
-                            {
-                                "id": request_id,
-                                "object": "chat.completion.chunk",
-                                "model": model,
-                                "choices": [{"index": 0, "delta": {"content": payload}}],
-                            }
-                        )
-                    elif kind == "usage":
-                        usage = payload
-                        last_usage = payload
-                    elif kind == "tool_calls":
-                        tool_calls = payload
-                    elif kind == "error":
-                        # upstream 4xx/5xx surfaced by the routes-layer stream_once
-                        model_error = True
-            except TimeoutError as exc:
-                call_timed_out = str(exc) or "model call budget exceeded"
-            except httpx2.HTTPError as exc:
-                # Upstream TRANSPORT failure (ConnectError / DNS / TLS / a
-                # connection reset between chunks — same class _stream_chat
-                # fails over on). Pre-fix this escaped relay_stream and killed
-                # the client's SSE stream mid-flight: the harness saw a
-                # truncated stream (TRANSPORT), burned its retry budget on the
-                # SAME dead model, and the gateway never tripped the breaker
-                # (report() lives in the routes-layer paths only). Recorded as
-                # a failed attempt (the settle below stamps status=error); the
-                # post-call block decides failover vs a clean close.
-                call_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
-                model_error = True
-                # The failure surfaced through _bounded_call's pending
-                # __anext__ task. Double retrieval is already safe WITHOUT any
-                # re-raise here: the task is re-awaited only by _bounded_call's
-                # finally, whose reaper suppresses every Exception it surfaces,
-                # so this arm sees the failure exactly once. (An earlier
-                # revision "consumed and re-raised a fresh instance" via
-                # type(exc)(str(exc)) — that was DEAD CODE: nothing below
-                # re-raises `exc`, and for HTTPStatusError the rebuild itself
-                # raised TypeError INSIDE this arm, where the sibling excepts
-                # cannot catch it. Deleted, audit w6 xval.)
-            finally:
-                # Settle in finally (the _relay_sse discipline, audit fix):
-                # the happy path settles here too — the code after the
-                # try/finally just reads the recorded pair. On mid-relay
-                # client disconnect this generator is CANCELLED; a plain
-                # await after the cancel point would skip the ledger row
-                # (under-counting budgets by the biggest prefills). The
-                # settle therefore runs inside a SHIELDED scope: it completes
-                # even under the delivered cancellation, and the pending
-                # CancelledError resumes at scope exit (the abort itself is
-                # preserved). `attempt_prompt/attempt_completion` carry the
-                # per-attempt pair to the code below; the spent_* totals
-                # accumulate inside the scope.
-                attempt_prompt = 0
-                attempt_completion = 0
-                with anyio.CancelScope(shield=True):
-                    if not settled:
-                        attempt_prompt, attempt_completion = await _settle_this_call()
-                        spent_prompt += attempt_prompt
-                        spent_completion += attempt_completion
-            prompt, completion = attempt_prompt, attempt_completion
-            # Cache-reuse telemetry is USAGE-BASED ONLY: a call whose upstream
-            # omitted the usage object must not read as "zero cached" (a false
-            # miss). The estimate fallback still settles the ledger; usage_seen
-            # lets the caller skip the cache observation and say so in the
-            # access line (usage_calls=N).
-            if telemetry_out is not None and isinstance(usage, dict):
-                telemetry_out["usage_seen"] = int(telemetry_out.get("usage_seen", 0)) + 1
-                _up_raw = usage.get("prompt_tokens")
+            # --- mid-loop budget check: exhaustion stops the loop CLEANLY ---
+            # (the pre-loop gate in routes_proxy saw only the original body's
+            # estimate; iterations 2..N are new model calls that must re-gate)
+            # Audit fix (fail CLOSED on gate error): a swallowed exception here
+            # let a key spend unbounded tokens during a Postgres incident — the
+            # gate exists precisely for iterations 2..N. Admission already
+            # happened, so failing closed merely ENDS THE TURN (the same clean
+            # guard-event close as exhaustion); never a client-visible crash.
+            if key_id is not None and iteration > 0:
                 try:
-                    _up = int(_up_raw) if _up_raw is not None else 0
-                except (TypeError, ValueError):
-                    _up = 0
-                telemetry_out["prompt_tokens"] = int(telemetry_out.get("prompt_tokens", 0)) + max(0, _up)
-                telemetry_out["cached_tokens"] = int(telemetry_out.get("cached_tokens", 0)) + _cached_tokens(usage)
-            # model_usage event with the usage-detail passthrough: cached
-            # tokens (upstream prompt-cache hits) surface next to the two
-            # ints, and the full upstream usage dict rides VERBATIM when the
-            # upstream reported one — the console (and any consumer) reads
-            # the details instead of re-deriving them from a flattened pair.
-            mu_event: dict[str, Any] = {
-                "pcai": {
-                    "event": "model_usage",
-                    "iteration": iteration,
-                    "prompt": prompt,
-                    "completion": completion,
-                    "cached_tokens": _cached_tokens(usage),
-                }
-            }
-            if isinstance(usage, dict):
-                mu_event["pcai"]["usage"] = usage
-            yield _pcai(mu_event)
-
-            if not call_timed_out:
-                break
-            # The bounded call expired (queued/wedged upstream). Retry at most
-            # `tool_relay_call_retries` times PER TURN, only while the retry
-            # fits inside the REMAINING wall clock (never extends it — the
-            # ingress clean-close guarantee is untouched) with at least
-            # TOOL_RELAY_RETRY_MIN_BUDGET_S to run in. Only the TIMEOUT class
-            # retries: a call that returned an answer (even an error answer)
-            # is real work, never re-rolled — duplicate GPU spend on
-            # generations that actually completed server-side is why the
-            # budget is bounded at all.
-            remaining = guard.deadline - time.monotonic()
-            retry_budget = min(remaining, settings.upstream_timeout_s)
-            # NOTHING-EMITTED GATE (audit 2026-10-26, F-6). Reasoning and content
-            # deltas stream LIVE during the attempt, so an attempt that produced
-            # output before expiring cannot be re-run without the client seeing
-            # that output twice for one logical step — the retry's premise ("the
-            # upstream was queued/wedged and said nothing") only holds when the
-            # accumulators are empty. The transport-failure path below already
-            # gates on exactly this tuple; the timeout path did not, and
-            # PCAI_LLM_TOOL_RELAY_CALL_RETRIES=1 is live in the deployment.
-            # "Silent" means silent TO THE CLIENT (review E-4): reasoning that was
-            # suppressed by stream_thinking never reached anyone, so it does not
-            # make the attempt non-retryable.
-            reasoning_seen = bool(reasoning_acc) and stream_thinking
-            attempt_silent = not (content_acc or reasoning_seen or tool_calls)
-            if retries_left > 0 and attempt_silent and retry_budget >= TOOL_RELAY_RETRY_MIN_BUDGET_S:
-                retries_left -= 1
-                detail = (
-                    f"model call timed out — retrying "
-                    f"({total_retries - retries_left} of {total_retries} retries left, "
-                    f"{retry_budget:.0f}s budget)"
-                )
-                yield _pcai({"pcai": {"event": "guard", "detail": detail}})
-                yield _reasoning_delta(f"\n[relay] {detail}\n")
-                continue
-            break
-
-        if call_failed:
-            # Upstream transport failure. The attempt's deltas stream LIVE, so
-            # empty reasoning/content/tool accumulators mean the client saw
-            # NOTHING of it — the attempt can be replaced wholesale. Walk the
-            # ordering's remaining models (the same walk the budget failover
-            # uses); a mid-conversation switch is already an established,
-            # marked event here. With nothing emitted and nothing left to try,
-            # close CLEANLY (guard event + visible error chunk + [DONE]) —
-            # never let the exception kill the stream: a terminal answer lets
-            # the client stop retrying a dead model.
-            failed_model = model
-            # SAME client-visibility predicate as the timeout gate above
-            # (audit 2026-10-29, ZC-2). This branch keyed on the RAW
-            # reasoning_acc, so an attempt that reasoned before the endpoint
-            # died was never replaced — even when stream_thinking is OFF and
-            # the client saw NONE of it (X-PCAI-Stream-Thinking: 0 is DSH's
-            # live posture, so the 2026-10-06 outage protection was silently
-            # disabled there). One concept, one policy: "silent" means silent
-            # TO THE CLIENT on both triggers.
-            if not (content_acc or (bool(reasoning_acc) and stream_thinking) or tool_calls):
-                picked = await _next_failover()
-                if picked is not None:
-                    fb_model, fb_stream, markers = picked
-                    for marker in markers:
-                        yield marker
-                    log.warning(
-                        "relay: upstream failure %s on model=%s iteration=%d — failing over to %s (request_id=%s)",
-                        call_failed,
-                        failed_model,
-                        iteration,
-                        fb_model,
+                    # P2-13: the per-turn memo caches budget rows far from
+                    # every limit; near-limit rows / a stale memo still run
+                    # the full gate (memo=None would be byte-identical today).
+                    gate = await check_budgets(key_id, model, 0, memo=_budget_memo)
+                except Exception as exc:
+                    log.exception("relay: mid-loop budget check failed — ending the turn (fail closed)")
+                    gate = None
+                    gate_error = str(exc) or type(exc).__name__
+                else:
+                    gate_error = ""
+                if gate is None or not gate.ok:
+                    latency = int((time.monotonic() - relay_start) * 1000)
+                    await settle(
+                        key_id,
+                        model,
+                        "chat",
+                        spent_prompt,
+                        spent_completion,
+                        "budget_exceeded",
+                        latency,
                         request_id,
+                        billing_fraction=offpeak.effective_for(model, key_fraction),
                     )
-                    model, stream_once = fb_model, fb_stream
-                    continue
-            detail = f"upstream call failed on {failed_model}: {call_failed}"
-            log.error(
-                "relay: upstream failure %s on model=%s iteration=%d, no usable fallback (request_id=%s)",
-                call_failed,
-                failed_model,
-                iteration,
-                request_id,
-            )
-            yield _pcai({"pcai": {"event": "guard", "detail": detail}})
-            yield _reasoning_delta(f"\n[relay] {detail}\n")
-            yield sse_event(
-                {
-                    "id": request_id,
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": "(model error: upstream call failed)"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                }
-            )
-            yield b"data: [DONE]\n\n"
-            return
+                    # trace mirrors the marker settle (status budget_exceeded)
+                    await _trace_step(
+                        iteration,
+                        "chat",
+                        ms=latency,
+                        prompt_tokens=spent_prompt,
+                        completion_tokens=spent_completion,
+                        status="budget_exceeded",
+                    )
+                    # MID-RELAY FAILOVER: walk the fallback chain before ending
+                    # the turn answerless — the harness conversation must survive
+                    # a mid-task budget exhaustion. The first fallback whose
+                    # budget still has headroom takes over the remaining loop
+                    # (settles + traces stamp ITS name from here on).
+                    # Failover eligibility keeps the fail-closed rule: a candidate
+                    # whose check RAISES is skipped (log + next), not served —
+                    # a DB incident must not become a spending window.
+                    picked = await _next_failover()
+                    if picked is None:
+                        detail = (
+                            f"budget check unavailable mid-relay ({gate_error}); turn ended fail-closed"
+                            if gate is None
+                            else f"budget exceeded mid-relay: {gate.reason}"
+                        )
+                        yield _pcai({"pcai": {"event": "guard", "detail": detail}})
+                        yield b"data: [DONE]\n\n"
+                        return
+                    for marker in picked[2]:
+                        yield marker
+                    model, stream_once = picked[0], picked[1]
+                    # switched: the loop continues on the fallback model — the next
+                    # iteration's budget check gates the NEW model, and every
+                    # settle/trace from here stamps its name
 
-        if call_timed_out:
-            # A bounded model call expired (queued/wedged upstream): close the
-            # stream CLEANLY — guard event, visible error chunk, [DONE] — so
-            # the client never stares at a silent dead socket and the ingress
-            # timeout never has to shoot the stream down mid-flight.
-            yield _pcai({"pcai": {"event": "guard", "detail": call_timed_out}})
-            yield _reasoning_delta(f"\n[relay] {call_timed_out}\n")
-            yield sse_event(
-                {
-                    "id": request_id,
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": "(model error: relay model call timed out)"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                }
-            )
-            yield b"data: [DONE]\n\n"
-            return
+            # ONE bounded model call, with the per-turn TIMEOUT retry: the loop
+            # body runs once for the plain call; a bounded-call timeout with
+            # per-turn retries left AND enough remaining wall clock re-runs it
+            # (`continue`) — everything else `break`s into the code below exactly
+            # as a no-retry run would. Keepalive, settle and the model_usage
+            # event run PER ATTEMPT, so the timed-out attempt keeps today's error
+            # settle and every retry settles as the model call it really was.
+            # `attempt` labels this real upstream call (1 = first try, 2.. = the
+            # bounded-call timeout retries) — recomputed at the TOP of the inner
+            # loop so a `continue` retry advances it; capture context: this
+            # attempt's exact offered tools (see the cell comment above).
+            _last_offered_tools[0] = _tools_now() or None
+            while True:
+                attempt = total_retries - retries_left + 1
+                reasoning_acc: list[str] = []
+                content_acc: list[str] = []
+                tool_calls: list[dict] = []
+                usage = None
+                model_error = False
+                call_started = time.monotonic()
+                if telemetry_out is not None:
+                    telemetry_out.setdefault("first_call_monotonic", call_started)
+                call_timed_out = ""
+                call_failed = ""
+                settled = False
 
-        if not tool_calls:
-            # --- zero-completion insurance (review §4c, flag-gated) -----------
-            # The FINAL answer iteration came back with NO content, no
-            # tool_calls, zero completion tokens: the model burned GPU time
-            # and answered nothing. ONE identical retry (never streamed mid-
-            # answer — the retry happens BEFORE anything about this empty
-            # answer reaches the client), BOTH attempts settled (the first
-            # was real spend), shared request_id. Plain (non-relay) streams
-            # are EXCLUDED at the routes layer — buffering breaks
-            # transparency; here the relay owns assembly, so the retry is a
-            # bounded internal re-roll of one model call.
-            # The gate must key on what the CLIENT SAW, not on what the upstream
-            # produced (review E-4). Reasoning is only visible to the client when
-            # stream_thinking is on — with it off the deltas are suppressed
-            # (_reasoning_delta returns b""), so re-rolling cannot duplicate
-            # anything the user saw, and suppressing the recovery would turn a
-            # recoverable empty answer into a guaranteed empty one.
-            # F-8 (audit 2026-10-26): the old predicate checked only content_acc,
-            # and its comment ("nothing was emitted yet for it") was false for the
-            # reasoning channel whenever thinking WAS streaming. Both halves now
-            # hold: no content, and no reasoning the client could have seen.
-            reasoning_seen_by_client = bool(reasoning_acc) and stream_thinking
-            zero_completion = (
-                settings.zero_completion_retry
-                and not zero_retry_used
-                and not content_acc
-                and not reasoning_seen_by_client
-                and usage is not None
-                and int((usage or {}).get("completion_tokens") or 0) == 0
-            )
-            if zero_completion:
-                zero_retry_used = True
-                log.info(
-                    "relay: zero-completion answer on model=%s iteration=%d — one identical retry (request_id=%s)",
-                    model,
-                    iteration,
-                    request_id,
-                )
-                # re-run THIS iteration's model call once; its events replace
-                # the empty answer (nothing was emitted yet for it)
-                _last_offered_tools[0] = _tools_now() or None
-                retry_started = time.monotonic()
-                retry_usage: dict | None = None
-                retry_failed = ""
-                rp = 0
-                rc = 0
+                async def _settle_this_call() -> tuple[int, int]:
+                    """Settle the in-flight model call EXACTLY ONCE per attempt.
+
+                    Cancellation-safe (audit fix, the _relay_sse lesson ported to
+                    the relay loop): a mid-relay client disconnect CANCELS this
+                    generator, and a plain await after the cancel point would
+                    raise before the ledger row is written — under-counting
+                    budgets by exactly the biggest prefills. The settle therefore
+                    runs in the finally below inside a SHIELDED scope: it
+                    completes even under the delivered cancellation; the pending
+                    CancelledError is re-raised at scope exit (the abort itself
+                    is preserved).
+                    """
+                    nonlocal settled
+                    prompt, completion = await _settle_model_call(
+                        relay_msgs, usage, call_started, model_error or bool(call_timed_out), iteration, attempt
+                    )
+                    settled = True
+                    return prompt, completion
+
                 try:
                     async for kind, payload in _bounded_call(
                         relay_msgs, _tools_now() or None, guard.deadline - time.monotonic()
@@ -3954,11 +4109,21 @@ async def relay_stream(
                         if kind == "heartbeat":
                             yield b": keepalive\n\n"
                         elif kind == "reasoning":
+                            if telemetry_out is not None and "first_token_monotonic" not in telemetry_out:
+                                telemetry_out["first_token_monotonic"] = time.monotonic()
                             reasoning_acc.append(payload)
                             yield _pcai({"pcai": {"event": "thinking", "iteration": iteration, "text": payload}})
                             yield _reasoning_delta(payload)
                         elif kind == "content":
+                            if telemetry_out is not None and "first_token_monotonic" not in telemetry_out:
+                                telemetry_out["first_token_monotonic"] = time.monotonic()
                             content_acc.append(payload)
+                            # STREAM LIVE: the client reads as the model writes. These
+                            # pieces are between-tool narration on intermediate
+                            # iterations and THE ANSWER on the final one — the native
+                            # agentic shape (text, tool block, text...). The old
+                            # buffer-everything design emitted the final answer as one
+                            # post-generation blob ("arrives all at once").
                             yield sse_event(
                                 {
                                     "id": request_id,
@@ -3968,985 +4133,1446 @@ async def relay_stream(
                                 }
                             )
                         elif kind == "usage":
-                            retry_usage = payload
+                            usage = payload
                             last_usage = payload
                         elif kind == "tool_calls":
                             tool_calls = payload
                         elif kind == "error":
+                            # upstream 4xx/5xx surfaced by the routes-layer stream_once
                             model_error = True
                 except TimeoutError as exc:
                     call_timed_out = str(exc) or "model call budget exceeded"
                 except httpx2.HTTPError as exc:
-                    # TRANSPORT FAILURE ON THE RETRY (audit 2026-10-29, ZC-1).
-                    # This branch had NO httpx2 handling at all: _bounded_call
-                    # re-raises the pending __anext__ failure (ConnectError /
-                    # DNS / TLS / a reset between chunks) and pre-fix it escaped
-                    # relay_stream — the SSE died with no [DONE], no error
-                    # envelope, and the retry was never settled (the exact
-                    # ledger under-count the settle-in-finally fix exists to
-                    # prevent). Same treatment as the main attempt loop above:
-                    # record the failure, settle it as an error row below, and
-                    # close the stream cleanly.
-                    retry_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                    # Upstream TRANSPORT failure (ConnectError / DNS / TLS / a
+                    # connection reset between chunks — same class _stream_chat
+                    # fails over on). Pre-fix this escaped relay_stream and killed
+                    # the client's SSE stream mid-flight: the harness saw a
+                    # truncated stream (TRANSPORT), burned its retry budget on the
+                    # SAME dead model, and the gateway never tripped the breaker
+                    # (report() lives in the routes-layer paths only). Recorded as
+                    # a failed attempt (the settle below stamps status=error); the
+                    # post-call block decides failover vs a clean close.
+                    call_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
                     model_error = True
-                    # Double retrieval is already safe: the failed task is
-                    # re-awaited only by _bounded_call's finally, whose reaper
-                    # suppresses every Exception — nothing re-raises `exc`
-                    # here. (The old type(exc)(str(exc)) rebuild was dead code
-                    # and raised TypeError for HTTPStatusError inside this arm
-                    # — deleted, audit w6 xval.)
-                except Exception as exc:  # the relay must never die on an upstream fault
-                    # ANYTHING ELSE ON THE RETRY (cross-validation XV-2). The
-                    # two clauses above cover the expected transport shapes, but
-                    # the retry is a fresh stream parse: a malformed payload, a
-                    # client-side error or a cancellation raised between chunks
-                    # would still escape relay_stream, killing the SSE with no
-                    # [DONE] and leaving THIS attempt unsettled (the first
-                    # attempt settles in its own finally; the retry does not).
-                    # Same treatment as the transport clause: record, settle
-                    # below, close cleanly. The relay's contract is that a
-                    # malformed upstream must never kill the turn.
-                    retry_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
-                    model_error = True
+                    # The failure surfaced through _bounded_call's pending
+                    # __anext__ task. Double retrieval is already safe WITHOUT any
+                    # re-raise here: the task is re-awaited only by _bounded_call's
+                    # finally, whose reaper suppresses every Exception it surfaces,
+                    # so this arm sees the failure exactly once. (An earlier
+                    # revision "consumed and re-raised a fresh instance" via
+                    # type(exc)(str(exc)) — that was DEAD CODE: nothing below
+                    # re-raises `exc`, and for HTTPStatusError the rebuild itself
+                    # raised TypeError INSIDE this arm, where the sibling excepts
+                    # cannot catch it. Deleted, audit w6 xval.)
                 finally:
-                    # settle the RETRY as its own real model call (both attempts
-                    # in the ledger; the empty first attempt already settled
-                    # above). RELAY-6 (audit 2026-12-15): this ran AFTER the
-                    # try and only when the retry did NOT time out, so (1) a
-                    # timed-out retry returned at the timeout close with NO
-                    # settle row for real prefill spend, and (2) a mid-stream
-                    # client disconnect (CancelledError, not caught by the
-                    # excepts) skipped the settle too. Shielded finally = the
-                    # exact pattern the main attempt uses above (a timeout
-                    # settles as an error row; cancellation settles before the
-                    # pending CancelledError resumes at scope exit).
+                    # Settle in finally (the _relay_sse discipline, audit fix):
+                    # the happy path settles here too — the code after the
+                    # try/finally just reads the recorded pair. On mid-relay
+                    # client disconnect this generator is CANCELLED; a plain
+                    # await after the cancel point would skip the ledger row
+                    # (under-counting budgets by the biggest prefills). The
+                    # settle therefore runs inside a SHIELDED scope: it completes
+                    # even under the delivered cancellation, and the pending
+                    # CancelledError resumes at scope exit (the abort itself is
+                    # preserved). `attempt_prompt/attempt_completion` carry the
+                    # per-attempt pair to the code below; the spent_* totals
+                    # accumulate inside the scope.
+                    attempt_prompt = 0
+                    attempt_completion = 0
                     with anyio.CancelScope(shield=True):
-                        rp, rc = await _settle_model_call(
-                            relay_msgs,
-                            retry_usage,
-                            retry_started,
-                            model_error or bool(call_timed_out),
-                            iteration,
-                            attempt + 1,
-                        )
-                        spent_prompt += rp
-                        spent_completion += rc
-                usage = retry_usage
-                if not call_timed_out:
-                    mu = {
-                        "pcai": {
-                            "event": "model_usage",
-                            "iteration": iteration,
-                            "retry": "zero_completion",
-                            "prompt": rp,
-                            "completion": rc,
-                            "cached_tokens": _cached_tokens(usage),
-                        }
+                        if not settled:
+                            attempt_prompt, attempt_completion = await _settle_this_call()
+                            spent_prompt += attempt_prompt
+                            spent_completion += attempt_completion
+                prompt, completion = attempt_prompt, attempt_completion
+                # Cache-reuse telemetry is USAGE-BASED ONLY: a call whose upstream
+                # omitted the usage object must not read as "zero cached" (a false
+                # miss). The estimate fallback still settles the ledger; usage_seen
+                # lets the caller skip the cache observation and say so in the
+                # access line (usage_calls=N).
+                if telemetry_out is not None and isinstance(usage, dict):
+                    telemetry_out["usage_seen"] = int(telemetry_out.get("usage_seen", 0)) + 1
+                    _up_raw = usage.get("prompt_tokens")
+                    try:
+                        _up = int(_up_raw) if _up_raw is not None else 0
+                    except (TypeError, ValueError):
+                        _up = 0
+                    telemetry_out["prompt_tokens"] = int(telemetry_out.get("prompt_tokens", 0)) + max(0, _up)
+                    telemetry_out["cached_tokens"] = int(telemetry_out.get("cached_tokens", 0)) + _cached_tokens(usage)
+                # model_usage event with the usage-detail passthrough: cached
+                # tokens (upstream prompt-cache hits) surface next to the two
+                # ints, and the full upstream usage dict rides VERBATIM when the
+                # upstream reported one — the console (and any consumer) reads
+                # the details instead of re-deriving them from a flattened pair.
+                mu_event: dict[str, Any] = {
+                    "pcai": {
+                        "event": "model_usage",
+                        "iteration": iteration,
+                        "prompt": prompt,
+                        "completion": completion,
+                        "cached_tokens": _cached_tokens(usage),
                     }
-                    if isinstance(usage, dict):
-                        mu["pcai"]["usage"] = usage
-                    yield _pcai(mu)
-                else:
-                    # the retry itself timed out (already settled as error in
-                    # the finally above): fall through to today's timeout close
-                    # (guard event + error chunk + [DONE])
-                    yield _pcai({"pcai": {"event": "guard", "detail": call_timed_out}})
-                    yield _reasoning_delta(f"\n[relay] {call_timed_out}\n")
-                    yield sse_event(
-                        {
-                            "id": request_id,
-                            "object": "chat.completion.chunk",
-                            "model": model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"content": "(model error: relay model call timed out)"},
-                                    "finish_reason": "stop",
-                                }
-                            ],
-                        }
+                }
+                if isinstance(usage, dict):
+                    mu_event["pcai"]["usage"] = usage
+                yield _pcai(mu_event)
+
+                if not call_timed_out:
+                    break
+                # The bounded call expired (queued/wedged upstream). Retry at most
+                # `tool_relay_call_retries` times PER TURN, only while the retry
+                # fits inside the REMAINING wall clock (never extends it — the
+                # ingress clean-close guarantee is untouched) with at least
+                # TOOL_RELAY_RETRY_MIN_BUDGET_S to run in. Only the TIMEOUT class
+                # retries: a call that returned an answer (even an error answer)
+                # is real work, never re-rolled — duplicate GPU spend on
+                # generations that actually completed server-side is why the
+                # budget is bounded at all.
+                remaining = guard.deadline - time.monotonic()
+                retry_budget = min(remaining, settings.upstream_timeout_s)
+                # NOTHING-EMITTED GATE (audit 2026-10-26, F-6). Reasoning and content
+                # deltas stream LIVE during the attempt, so an attempt that produced
+                # output before expiring cannot be re-run without the client seeing
+                # that output twice for one logical step — the retry's premise ("the
+                # upstream was queued/wedged and said nothing") only holds when the
+                # accumulators are empty. The transport-failure path below already
+                # gates on exactly this tuple; the timeout path did not, and
+                # PCAI_LLM_TOOL_RELAY_CALL_RETRIES=1 is live in the deployment.
+                # "Silent" means silent TO THE CLIENT (review E-4): reasoning that was
+                # suppressed by stream_thinking never reached anyone, so it does not
+                # make the attempt non-retryable.
+                reasoning_seen = bool(reasoning_acc) and stream_thinking
+                attempt_silent = not (content_acc or reasoning_seen or tool_calls)
+                if retries_left > 0 and attempt_silent and retry_budget >= TOOL_RELAY_RETRY_MIN_BUDGET_S:
+                    retries_left -= 1
+                    detail = (
+                        f"model call timed out — retrying "
+                        f"({total_retries - retries_left} of {total_retries} retries left, "
+                        f"{retry_budget:.0f}s budget)"
                     )
-                    yield b"data: [DONE]\n\n"
-                    return
-                if retry_failed:
-                    # ZC-1: the retry's transport failure gets the same CLEAN
-                    # close the main attempt loop's failure path gives — guard
-                    # event + visible error chunk + [DONE] — never an exception
-                    # escaping relay_stream (a dead socket is what made the
-                    # client burn its retry budget on a dead model).
-                    detail = f"upstream call failed on {model}: {retry_failed}"
-                    log.error(
-                        "relay: upstream failure %s on model=%s iteration=%d during the zero-completion retry (request_id=%s)",
-                        retry_failed,
+                    yield _pcai({"pcai": {"event": "guard", "detail": detail}})
+                    yield _reasoning_delta(f"\n[relay] {detail}\n")
+                    continue
+                break
+
+            if call_failed:
+                # Upstream transport failure. The attempt's deltas stream LIVE, so
+                # empty reasoning/content/tool accumulators mean the client saw
+                # NOTHING of it — the attempt can be replaced wholesale. Walk the
+                # ordering's remaining models (the same walk the budget failover
+                # uses); a mid-conversation switch is already an established,
+                # marked event here. With nothing emitted and nothing left to try,
+                # close CLEANLY (guard event + visible error chunk + [DONE]) —
+                # never let the exception kill the stream: a terminal answer lets
+                # the client stop retrying a dead model.
+                failed_model = model
+                # SAME client-visibility predicate as the timeout gate above
+                # (audit 2026-10-29, ZC-2). This branch keyed on the RAW
+                # reasoning_acc, so an attempt that reasoned before the endpoint
+                # died was never replaced — even when stream_thinking is OFF and
+                # the client saw NONE of it (X-PCAI-Stream-Thinking: 0 is DSH's
+                # live posture, so the 2026-10-06 outage protection was silently
+                # disabled there). One concept, one policy: "silent" means silent
+                # TO THE CLIENT on both triggers.
+                if not (content_acc or (bool(reasoning_acc) and stream_thinking) or tool_calls):
+                    picked = await _next_failover()
+                    if picked is not None:
+                        fb_model, fb_stream, markers = picked
+                        for marker in markers:
+                            yield marker
+                        log.warning(
+                            "relay: upstream failure %s on model=%s iteration=%d — failing over to %s (request_id=%s)",
+                            call_failed,
+                            failed_model,
+                            iteration,
+                            fb_model,
+                            request_id,
+                        )
+                        model, stream_once = fb_model, fb_stream
+                        continue
+                detail = f"upstream call failed on {failed_model}: {call_failed}"
+                log.error(
+                    "relay: upstream failure %s on model=%s iteration=%d, no usable fallback (request_id=%s)",
+                    call_failed,
+                    failed_model,
+                    iteration,
+                    request_id,
+                )
+                yield _pcai({"pcai": {"event": "guard", "detail": detail}})
+                yield _reasoning_delta(f"\n[relay] {detail}\n")
+                yield sse_event(
+                    {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "(model error: upstream call failed)"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                )
+                yield b"data: [DONE]\n\n"
+                return
+
+            if call_timed_out:
+                # A bounded model call expired (queued/wedged upstream): close the
+                # stream CLEANLY — guard event, visible error chunk, [DONE] — so
+                # the client never stares at a silent dead socket and the ingress
+                # timeout never has to shoot the stream down mid-flight.
+                yield _pcai({"pcai": {"event": "guard", "detail": call_timed_out}})
+                yield _reasoning_delta(f"\n[relay] {call_timed_out}\n")
+                yield sse_event(
+                    {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "(model error: relay model call timed out)"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                )
+                yield b"data: [DONE]\n\n"
+                return
+
+            if not tool_calls:
+                # --- zero-completion insurance (review §4c, flag-gated) -----------
+                # The FINAL answer iteration came back with NO content, no
+                # tool_calls, zero completion tokens: the model burned GPU time
+                # and answered nothing. ONE identical retry (never streamed mid-
+                # answer — the retry happens BEFORE anything about this empty
+                # answer reaches the client), BOTH attempts settled (the first
+                # was real spend), shared request_id. Plain (non-relay) streams
+                # are EXCLUDED at the routes layer — buffering breaks
+                # transparency; here the relay owns assembly, so the retry is a
+                # bounded internal re-roll of one model call.
+                # The gate must key on what the CLIENT SAW, not on what the upstream
+                # produced (review E-4). Reasoning is only visible to the client when
+                # stream_thinking is on — with it off the deltas are suppressed
+                # (_reasoning_delta returns b""), so re-rolling cannot duplicate
+                # anything the user saw, and suppressing the recovery would turn a
+                # recoverable empty answer into a guaranteed empty one.
+                # F-8 (audit 2026-10-26): the old predicate checked only content_acc,
+                # and its comment ("nothing was emitted yet for it") was false for the
+                # reasoning channel whenever thinking WAS streaming. Both halves now
+                # hold: no content, and no reasoning the client could have seen.
+                reasoning_seen_by_client = bool(reasoning_acc) and stream_thinking
+                zero_completion = (
+                    settings.zero_completion_retry
+                    and not zero_retry_used
+                    and not content_acc
+                    and not reasoning_seen_by_client
+                    and usage is not None
+                    and int((usage or {}).get("completion_tokens") or 0) == 0
+                )
+                if zero_completion:
+                    zero_retry_used = True
+                    log.info(
+                        "relay: zero-completion answer on model=%s iteration=%d — one identical retry (request_id=%s)",
                         model,
                         iteration,
                         request_id,
                     )
-                    yield _pcai({"pcai": {"event": "guard", "detail": detail}})
-                    yield _reasoning_delta(f"\n[relay] {detail}\n")
-                    yield sse_event(
-                        {
-                            "id": request_id,
-                            "object": "chat.completion.chunk",
-                            "model": model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"content": "(model error: upstream call failed)"},
-                                    "finish_reason": "stop",
-                                }
-                            ],
-                        }
-                    )
-                    yield b"data: [DONE]\n\n"
-                    return
-            if not tool_calls:
-                relay_msgs.append({"role": "assistant", "content": "".join(content_acc)})
-                # the answer already streamed live piece-by-piece — just close
-                yield sse_event(
-                    {
-                        "id": request_id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    }
-                )
-            if include_usage and last_usage:
-                # OpenAI-standard final usage chunk (choices: []) — the
-                # non-relay proxy path already forwards the upstream's
-                # verbatim; the relay path synthesized none, starving
-                # OpenAI-compatible clients (DSH's context meter) of the
-                # per-call consumption they consume natively.
-                yield sse_event(
-                    {
-                        "id": request_id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [],
-                        "usage": last_usage,
-                    }
-                )
-            yield b"data: [DONE]\n\n"
-            return
-
-        # REASONING CONTINUITY (2026-10-26, CUT 4a). The reasoning this iteration
-        # produced was collected and then DISCARDED, so across a 32-iteration
-        # turn the model saw up to 31 consecutive examples of itself emitting
-        # tool calls with no thinking in front of them — an in-context
-        # demonstration to stop reasoning. Feeding the block back keeps the
-        # chain intact.
-        #
-        # BOUNDED BY CONSTRUCTION: the block is capped (reasoning_history_max_chars),
-        # so the 2026-09-18 storm shape — unbounded per-cycle growth, one event
-        # at 6,630 copies / ~401 KB — cannot recur: worst case is
-        # 32 x cap (~63 KB at the default) for a whole turn. The cap is applied
-        # to the TAIL (the most recent reasoning, which is what the next call
-        # actually needs), and the cut is marked so the model can tell.
-        _assistant_row: dict[str, Any] = {
-            "role": "assistant",
-            "content": "".join(content_acc) or None,
-            "tool_calls": tool_calls,
-        }
-        if settings.reasoning_history_enabled:
-            _reasoning_block = "".join(reasoning_acc)
-            _cap = max(0, int(settings.reasoning_history_max_chars))
-            if _reasoning_block and _cap:
-                if len(_reasoning_block) > _cap:
-                    _reasoning_block = "…[earlier reasoning trimmed]…" + _reasoning_block[-_cap:]
-                _assistant_row["reasoning_content"] = _reasoning_block
-        relay_msgs.append(_assistant_row)
-        if content_acc:
-            # intermediate text: per-iteration collapsible event
-            yield _pcai({"pcai": {"event": "iteration", "iteration": iteration, "text": "".join(content_acc)}})
-
-        # mixed-mode partition: harness tools belong to the CLIENT — but only
-        # when the client actually OFFERED tools. Partition by offered-name
-        # membership FIRST (covers "mcp__<server>__<tool>" client MCP servers,
-        # which parse_tool_name would otherwise treat as gateway-shaped and
-        # ACL-deny — the live relay-hijack incident), then by name shape for
-        # plain client tools. With client_tools empty, a non-MCP name is a
-        # model hallucination: keep the legacy in-loop error path so the
-        # model self-corrects (no bogus tool_call handed to a client that
-        # never asked for tools).
-        def _is_client_call(tc: dict) -> bool:
-            # Handback ONLY for names the client actually OFFERED. A parse-None
-            # name that was never offered is a model hallucination: it goes to
-            # the in-loop unknown-tool error path and self-corrects (handing a
-            # bogus call to a client that never offered it would just error
-            # there). client_names is empty without client_tools, so the
-            # no-client-tools case routes everything to the gateway paths.
-            name = tc.get("function", {}).get("name", "")
-            # Wave B dispatch: `client__<tool>` calls with a dispatch executor
-            # armed NEVER hand back — they execute via the reverse channel and
-            # the loop continues (the wave's whole point). Parse-first so the
-            # pseudo-server namespace is matched exactly, never by prefix luck.
-            if client_tool_execute is not None:
-                parsed_dispatch = parse_tool_name(name)
-                if parsed_dispatch is not None and parsed_dispatch[0] == clientside.CLIENT_PSEUDO_SERVER:
-                    return False
-            return name in client_names
-
-        client_calls = [tc for tc in tool_calls if _is_client_call(tc)]
-        mcp_calls = [tc for tc in tool_calls if not _is_client_call(tc)]
-
-        # NATIVE WIRE VISIBILITY: re-emit the model's tool_calls as native
-        # deltas (no finish_reason — the turn's real finish_reason comes at
-        # the end). WHY: when every tool executes in-cluster, an OpenAI-
-        # shaped client (the harness) sees NOTHING between its request and
-        # the answer — a silent gap where its whole agent loop used to be
-        # visible ("I see nothing in the harness", 2026-09-18). The deltas
-        # are informational: clients reassemble them for display; the relay
-        # still owns execution and the turn's one true finish_reason.
-        if settings.relay_stream_wire_tools:
-            # Same exclusion as the stamped-render path below: the discovery
-            # meta-tool is relay-internal and must never be advertised as a
-            # callable tool on the wire (2026-10-28).
-            for _i, _tc in enumerate(tool_calls):
-                if str(_tc.get("function", {}).get("name", "")) == tool_surface.META_TOOL:
-                    continue
-                yield _tc_delta(_tc, _i)
-
-        # Stamped inert render deltas (Wave R1): in-cluster MCP calls re-emitted
-        # as `pcai.relay: true` chunks for rendering clients. Only the
-        # IN-CLUSTER side — handback deltas below carry NO stamp and remain
-        # executable; a client that honors the stamp treats stamped calls as
-        # display-only, so double execution stays structurally impossible.
-        if render_deltas:
-            # INDEX SPACE IS GLOBAL, NOT PER-ITERATION (audit 2026-10-26, F-1).
-            # This used to enumerate from 0 on every iteration, so iteration 2's
-            # calls reused wire indexes 1000,1001,... — and the client's block
-            # map (pi-ai toolCallBlocksByIndex) is keyed by that index and is
-            # never cleared, so iteration 2's argument fragments were appended
-            # to iteration 1's blocks: two calls fused into one card whose
-            # arguments were invalid JSON, while the gateway had really executed
-            # both. The counter is now monotone for the whole response; the
-            # per-iteration enumeration only decides WITHIN-iteration order.
-            for _tc in mcp_calls:
-                # NEVER render the DISCOVERY meta-tool (2026-10-28). Rendering
-                # it tells the client a `pcai_tools` tool exists, and the client
-                # then believes it can call it — measured live: the harness
-                # tried `tools.pcai_tools(...)` and got "not a function",
-                # burning turns on a tool that only exists inside the relay.
-                # Every other relayed call still renders (native visibility).
-                if str(_tc.get("function", {}).get("name", "")) == tool_surface.META_TOOL:
-                    continue
-                yield _rendered_delta(_tc, render_index_next)
-                render_index_next += 1
-
-        # CLIENT-side loop guard (see signature): a handback call whose exact
-        # fingerprint repeats across requests gets its refusal fed to the model
-        # IN-LOOP instead of another blind handback — the loop turns into a
-        # self-correction signal. mcp_summaries collects these so a mixed
-        # batch's handback still carries them; a pure-client batch that is
-        # FULLY guarded falls through to the normal loop (no handback at all).
-        mcp_summaries: list[str] = []
-        # --- no-op run_code guard (2026-12-15): see run_code_noop_reason ----
-        # Answer placeholder run_code handbacks IN-LOOP with a corrective
-        # role=tool result so the model can emit the relay call it just
-        # reasoned about; after _NOOP_RUN_CODE_MAX refusals in this relay
-        # request, hand the existing guard-abort path a reason to halt the
-        # turn instead of spinning (a pure-client batch spends no budget, so
-        # this count is the only bound).
-        noop_abort = ""
-        # Loop-guarded client calls answered IN-LOOP this iteration. They are
-        # excluded from mcp_calls (never handed to the executor) but charged
-        # to the relay unit budget below (RELAY-7, audit 2026-12-15): a model
-        # that keeps re-emitting the same loop-guarded client call must hit
-        # the budget instead of spinning model calls until the wall clock.
-        loop_guarded_calls: list[dict] = []
-        # Tool-call ids this iteration already answered with a role=tool result
-        # (a refused no-op or a loop-guarded client call). Asked-out ids must
-        # not be answered twice if a later guard aborts the same batch.
-        answered_ids: set[str] = set()
-        if client_calls:
-            remaining_client: list[dict] = []
-            noop_batch: list[tuple[dict, dict, str]] = []
-            for _tc in client_calls:
-                _fn = _tc.get("function", {})
-                try:
-                    _args = json.loads(_fn.get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    _args = {"_raw": _fn.get("arguments", "")}
-                _reason = run_code_noop_reason(str(_fn.get("name", "")), _args) if isinstance(_args, dict) else None
-                if _reason is None:
-                    remaining_client.append(_tc)
-                else:
-                    noop_batch.append((_tc, _args, _reason))
-            client_calls = remaining_client
-            if noop_batch:
-                if noop_run_refusals + len(noop_batch) > _NOOP_RUN_CODE_MAX:
-                    noop_abort = (
-                        f"loop guard: {noop_run_refusals + len(noop_batch)} no-op run_code call(s) in this turn — "
-                        "each program invoked no tool, so nothing ran. Call the tool you need DIRECTLY at the top "
-                        "level (gateway-relayed tools are never callable inside run_code); do not wrap relay calls "
-                        "in a program."
-                    )
-                else:
-                    for _tc, _args, _reason in noop_batch:
-                        noop_run_refusals += 1
-                        answered_ids.add(str(_tc.get("id", "")))
-                        relay_msgs.append({"role": "tool", "tool_call_id": _tc.get("id", ""), "content": _reason})
-                        yield _pcai({"pcai": {"event": "guard", "detail": _reason}})
-                        yield _reasoning_delta(f"\n[relay] {_reason}\n")
-                        mcp_summaries.append(f"[tool result] run_code → {_reason}\n")
-                        await _trace_step(
-                            iteration,
-                            "tool",
-                            server="client",
-                            tool="run_code",
-                            status="denied",
-                            tool_args=_args,
-                            tool_result=_reason,
-                        )
-        if client_loop_guard is not None and client_calls and not noop_abort:
-            still_client: list[dict] = []
-            for tc in client_calls:
-                fn = tc.get("function", {})
-                try:
-                    call_args = json.loads(fn.get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    call_args = {"_raw": fn.get("arguments", "")}
-                reason = client_loop_guard(fn.get("name", ""), call_args)
-                if reason is None:
-                    still_client.append(tc)
-                    continue
-                answered_ids.add(str(tc.get("id", "")))
-                loop_guarded_calls.append(tc)
-                relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": reason})
-                yield _pcai({"pcai": {"event": "guard", "detail": reason}})
-                yield _reasoning_delta(f"\n[relay] {reason}\n")
-                mcp_summaries.append(f"[tool result] {fn.get('name', '')} → {reason}\n")
-                # Payload half (A4, 2026-11-23): the refused ARGUMENTS are what a
-                # red-team set is missing — this row says the call was denied,
-                # the payload says what the model tried to do. call_args is the
-                # already-parsed dict (with the {"_raw": ...} fallback for a
-                # malformed body), reason is the refusal text fed back to it.
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server="client",
-                    tool=str(fn.get("name", "")),
-                    status="denied",
-                    tool_args=call_args,
-                    tool_result=reason,
-                )
-            client_calls = still_client
-
-        # Pure-client batch: nothing server-side to run — handback NOW, the
-        # client's own loop budget takes over (no guard needed: no relay work).
-        # Handbacks TRACE as phase='tool' server='client' rows: a harness
-        # running its OWN tool loop (DSH et al.) turns every request into
-        # model-call + handback, and without these rows the trace card
-        # degenerates to "1 step, 0 tools" — hiding what the agent actually
-        # asked to do. ms stays NULL: the client executes it later, the
-        # wall-clock belongs to the client.
-        if client_calls and not mcp_calls and not noop_abort:
-            for tc in client_calls:
-                # Payload half (A4, 2026-11-23): the model's raw argument JSON is
-                # in scope on the call dict, so a handback row can say what the
-                # client was asked to run. NO tool_result: the client executes it
-                # AFTER this turn, so no result exists at trace time — inventing
-                # one (or a placeholder) would be the lie this table must not tell.
-                _handed = str(tc.get("function", {}).get("name", ""))
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server="client",
-                    tool=_handed,
-                    status="handed_back",
-                    tool_args=tc.get("function", {}).get("arguments"),
-                )
-                # Span too: a handback was DB-only, so Langfuse showed the
-                # turn as "no tools". Duration 0 — the client owns the clock.
-                _emit_tool_span(
-                    "client",
-                    _handed,
-                    None,
-                    "handed_back",
-                    iteration=iteration,
-                    args=tc.get("function", {}).get("arguments"),
-                    reason="client_tool",
-                )
-            handback_event: dict[str, Any] = {
-                "pcai": {
-                    "event": "handback",
-                    "tools": [tc.get("function", {}).get("name", "") for tc in client_calls],
-                    "iteration": iteration,
-                    # Wave C session ref: the client can answer THIS handback
-                    # with "result of call X" + this thread ref instead of the
-                    # full transcript (the gateway owns the canonical list).
-                    # Absent when the request has no fingerprint (no key or
-                    # no first user message).
-                    "thread": (_thread_key(relay_msgs, key_id) if key_id is not None else None),
-                }
-            }
-            if continuation:
-                # §7 phase 2A: this request itself ANSWERED a prior handback —
-                # label the new handback as the loop continuing.
-                handback_event["pcai"]["continuation"] = True
-            if handback_out is not None:
-                # Handback terminal (see the param): this request did not finish
-                # the turn, so the routes layer must not score it.
-                handback_out.append(True)
-            yield _pcai(handback_event)
-            # NOTE: no reasoning delta for the handback notice — it used to
-            # stream "[relay] handing back to client tools: ..." as thinking
-            # text, and the harness (DSH) re-renders/re-appends the reasoning
-            # block once per agent-loop cycle, amplifying one line into
-            # thousands in the UI and the session store (2026-09-18 storm:
-            # one stored event carried 6,630 copies). The information is
-            # fully carried by the `handback` event above (rendered as tool
-            # chips) and the tool-call deltas below.
-            for idx, tc in enumerate(client_calls):
-                yield _tc_delta(tc, idx)
-            yield sse_event(
-                {
-                    "id": request_id,
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                }
-            )
-            # OpenAI-standard final usage chunk (audit 2026-10-26, F-7): the
-            # relay forces include_usage=True at the routes layer precisely so
-            # OpenAI-compatible clients (DSH's context meter) see per-call
-            # consumption — but BOTH handback terminals used to close with
-            # finish_reason + [DONE] and no usage chunk at all. DSH is a
-            # handback client, so every DSH turn hit it: measured over 140 real
-            # sessions, 21,693 of 21,696 relayed tool-call steps reported
-            # totalTokens=0 while direct glm53-flash reported usage on all 449.
-            if include_usage and last_usage:
-                yield sse_event(
-                    {
-                        "id": request_id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [],
-                        "usage": last_usage,
-                    }
-                )
-            await _flush_conversation_state(iteration + 1)
-            yield b"data: [DONE]\n\n"
-            return
-
-        guard_calls = [tc for tc in tool_calls if str(tc.get("id", "")) not in answered_ids]
-        # RELAY-7 (audit 2026-12-15): charge loop-guarded client refusals to the
-        # unit budget. They consumed a relay round (the model call + the refusal
-        # fed back in-loop) yet were excluded from mcp_calls, so a repeating
-        # loop-guarded client call spent ZERO units and the 16-unit budget never
-        # fired — the spin ran until the wall clock. No-op run_code refusals
-        # keep their own tighter _NOOP_RUN_CODE_MAX cap (not charged here).
-        _charge_calls = [*mcp_calls, *loop_guarded_calls]
-        abort = noop_abort or guard.check(iteration, guard_calls, charge_calls=_charge_calls)
-        if abort:
-            yield _pcai({"pcai": {"event": "guard", "detail": abort}})
-            yield _reasoning_delta(f"\n[relay] {abort}\n")
-            # Role hygiene (2026-09-24 live report) + protocol compliance
-            # (audit finding 13): EVERY tool_call id in the aborted batch
-            # gets a role=tool result — an assistant message with N
-            # tool_calls followed by fewer than N role=tool messages is
-            # invalid OpenAI history and strict upstreams 400 the wrap-up
-            # call. The FIRST call carries the halt reason; the rest are
-            # answered "halted" (the model never gets to act on them
-            # anyway — the loop is over).
-            #
-            # BUDGET-EXHAUSTION HANDOFF (2026-10 operator request): for the
-            # unit budget specifically, the wrap-up instruction tells the
-            # model to report progress and ASK THE USER whether to
-            # continue with more tool calls — the user's next message is a
-            # FRESH TURN (routes_proxy zeroes iterations_prior on any
-            # non-continuation shape), so their "yes" restarts the budget
-            # legitimately instead of the budget silently growing. The other
-            # abort reasons (wall clock, loop detection) keep the original
-            # "answer from what you have" instruction — a repeated identical
-            # call must not be laundered into a permission request, and a
-            # wall-clock stop is not the model's decision to resume.
-            # The prefix below is RelayGuard.check's budget message
-            # ("tool budget exhausted (x/y units)"); it replaced the old
-            # "max tool iterations" prefix when the count became a budget.
-            if abort.startswith("tool budget exhausted"):
-                _halt_instruction = (
-                    f"Tool use paused: {abort}. Do NOT attempt further tool calls now. "
-                    "Briefly summarize the progress made so far and what remains, then ASK THE USER "
-                    "whether to continue with more tool calls (their next message starts a fresh "
-                    "tool budget)."
-                )
-            elif abort.startswith("loop guard:"):
-                _halt_instruction = (
-                    f"Tool use halted: {abort}. Do NOT attempt any further tool calls. "
-                    "Briefly tell the user that the run was stopped because the model kept emitting "
-                    "no-op run_code programs, and what remains to be done."
-                )
-            else:
-                _halt_instruction = f"Tool use halted: {abort}. Answer from what you have."
-            _all_ids = [
-                tc.get("id", "") for tc in tool_calls if tc.get("id") and str(tc.get("id", "")) not in answered_ids
-            ]
-            for _i, _tid in enumerate(_all_ids):
-                relay_msgs.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": _tid or f"relay-guard-{_i}",
-                        "content": (
-                            _halt_instruction if _i == 0 else f"Tool use halted before this call ran: {abort}."
-                        ),
-                    }
-                )
-            # the wrap-up pass is its OWN real model call: toolless (tools=None
-            # into the capture cell) and labeled as the next attempt of this
-            # iteration for the capture row.
-            _last_offered_tools[0] = None
-            wrap_attempt = total_retries - retries_left + 1
-            wrap_started = time.monotonic()
-            wrap_usage = None
-            wrap_error = False
-            wrap_timed_out = False
-            wrap_failed = ""
-            _wrap_chunks: list[str] = []
-            # W6 audit (finding 2): the budget used to be max(30.0, remaining),
-            # which RE-ARMED a fresh 30 s floor after a wall-clock abort — with
-            # defaults (deadline +570 s, VS 600 s) a slow wrap-up landed exactly
-            # on the ingress timeout the headroom exists to stay under. The
-            # wrap-up spends min(30 s, REMAINING) — never new time: a
-            # max-iterations/loop abort with a healthy clock keeps today's 30 s,
-            # an exhausted clock bottoms out at _bounded_call's 1 s attempt
-            # floor (one bounded try, then the clean timeout close).
-            _wrap_budget = min(30.0, max(0.0, guard.deadline - time.monotonic()))
-            try:
-                try:
-                    async for kind, payload in _bounded_call(relay_msgs, None, _wrap_budget):
-                        if kind == "heartbeat":
-                            yield b": keepalive\n\n"
-                        elif kind == "reasoning":
-                            yield _pcai({"pcai": {"event": "thinking", "iteration": iteration + 1, "text": payload}})
-                            yield _reasoning_delta(payload)
-                        elif kind == "content":
-                            # Protocol compliance (audit finding 13): buffer the
-                            # wrap-up answer and emit ONE terminal chunk — a
-                            # finish_reason on EVERY delta treated the first
-                            # chunk as terminal for strict clients, truncating
-                            # the answer; and per-delta assistant messages
-                            # fragmented the canonical history.
-                            _wrap_chunks.append(payload)
-                        elif kind == "usage":
-                            wrap_usage = payload
-                        elif kind == "error":
-                            wrap_error = True
-                except TimeoutError:
-                    wrap_timed_out = True
-                except httpx2.HTTPError as exc:
-                    # W6 audit (finding 1, the ZC-1/XV-2 sibling): the wrap-up is the
-                    # THIRD real model call of the turn and had NO transport handler —
-                    # a ConnectError/DNS/reset here escaped relay_stream, killing the
-                    # client's SSE with no error chunk and no [DONE] while the settle
-                    # below never ran (the turn's largest prefill went unbilled).
-                    # Same treatment as the zero-completion retry: record the
-                    # failure, settle it as an error row, close the stream cleanly.
-                    wrap_error = True
-                    # The upstream status, when the fault carries one, rides the
-                    # detail: an operator sees "died on an HTTP status" vs a
-                    # transport fault, and the w6 pin can prove THIS arm (not the
-                    # generic one) handled the fault — the generic arm cannot name
-                    # a status. getattr chain: formatting the refusal must never
-                    # itself raise (a raise here escapes the sibling excepts).
-                    _status = getattr(getattr(exc, "response", None), "status_code", None)
-                    wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
-                    if _status is not None:
-                        wrap_failed += f" (upstream status {_status})"
-                    # Double retrieval is already safe: the failed task is
-                    # re-awaited only by _bounded_call's finally, whose reaper
-                    # suppresses every Exception — nothing re-raises `exc` here.
-                    # (The old type(exc)(str(exc)) rebuild was dead code AND the
-                    # defect this arm shipped with: for HTTPStatusError it raised
-                    # TypeError inside this arm, escaping relay_stream before the
-                    # settle — deleted, audit w6 xval.)
-                except Exception as exc:  # the relay must never die on an upstream fault (XV-2)
-                    wrap_error = True
-                    wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
-                if _wrap_chunks:
-                    _wrap_text = "".join(_wrap_chunks)
-                    relay_msgs.append({"role": "assistant", "content": _wrap_text})
-                    yield sse_event(
-                        {
-                            "id": request_id,
-                            "object": "chat.completion.chunk",
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"content": _wrap_text}, "finish_reason": "stop"}],
-                        }
-                    )
-            finally:
-                # RELAY-6 (audit 2026-12-15): the wrap-up is a REAL model call,
-                # but its settle used to sit AFTER the try/except with no
-                # finally and no shield: a mid-stream client disconnect raises
-                # CancelledError (NOT caught by the excepts above), escaping
-                # relay_stream with this settle skipped — under-billing the
-                # turn's largest prefill. Same anyio.CancelScope(shield=True)
-                # pattern as the main attempt: the settle completes under the
-                # delivered cancellation and the pending CancelledError resumes
-                # at scope exit (the abort itself is preserved).
-                with anyio.CancelScope(shield=True):
-                    wrap_prompt, wrap_completion = await _settle_model_call(
-                        relay_msgs,
-                        wrap_usage,
-                        wrap_started,
-                        wrap_error or wrap_timed_out,
-                        iteration + 1,
-                        wrap_attempt,
-                    )
-                    spent_prompt += wrap_prompt
-                    spent_completion += wrap_completion
-            if wrap_timed_out:
-                yield _pcai({"pcai": {"event": "guard", "detail": "wrap-up model call timed out"}})
-                yield _reasoning_delta("\n[relay] wrap-up model call timed out\n")
-            elif wrap_failed:
-                # the transport/generic failure arm (W6 finding 1): the same
-                # clean-close shape the timeout arm gives — guard event +
-                # reasoning tombstone; the usage chunk and [DONE] below are shared.
-                yield _pcai({"pcai": {"event": "guard", "detail": "wrap-up model call failed: " + wrap_failed}})
-                yield _reasoning_delta("\n[relay] wrap-up model call failed: " + wrap_failed + "\n")
-            # OpenAI-standard final usage chunk (audit 2026-10-29, ZC-6). The
-            # F-7 fix covered the handback and final-answer terminals and
-            # MISSED this third one: a guard-aborted turn settled the wrap-up
-            # call in the ledger but put no usage on the wire, so every aborted
-            # turn reported 0 usage to OpenAI-compatible clients (DSH's context
-            # meter). Same chunk shape as the other terminals; the wrap-up
-            # call's OWN usage, since that is the last real model call of the
-            # turn.
-            if include_usage and wrap_usage:
-                yield sse_event(
-                    {
-                        "id": request_id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [],
-                        "usage": wrap_usage,
-                    }
-                )
-            yield b"data: [DONE]\n\n"
-            return
-
-        # Execute the gateway-only MCP calls (pure-MCP turn: the whole batch).
-        # Twin-rewritable calls are NOT executed here — on a mixed batch they
-        # are rewritten to the client's own names and handed back, so the
-        # CLIENT executes them and every call in the replayed history pairs
-        # with a proper role=tool result. (The old execute+content-inject
-        # design made the history lie about what the model called — observed
-        # live as an infinite bash/logsearch/edit re-issue loop.) Summaries
-        # of in-loop executions are injected as content for mixed batches:
-        # relay memory dies with this stream, so those results must survive
-        # into the client's replayed history.
-        exec_idx: set[int] = set()
-        rewrite_by_idx: dict[int, str] = {}
-        for i, tc in enumerate(tool_calls):
-            if _is_client_call(tc):
-                continue
-            # Twin-rewrite applies ONLY in mixed batches: a client call in the
-            # batch forces the turn to end at a handback, so cloud twins are
-            # rewritten for protocol-true client execution. A PURE cloud batch
-            # (no client calls) must execute IN-CLUSTER — that is the entire
-            # point of shadowing; rewriting here sent every shadowed call over
-            # the client's VPN and starved the executor (and the loop guard)
-            # entirely. Found live: pure-cloud turns handed back the shadowed
-            # calls and the loop guard never armed.
-            twin = twin_rewrite.get(tc.get("function", {}).get("name", "")) if client_calls else None
-            if twin:
-                rewrite_by_idx[i] = twin
-            else:
-                exec_idx.add(i)
-
-        mcp_summaries.clear()  # exec-batch summaries start empty (mypy: no redef)
-        for i, tc in enumerate(tool_calls):
-            if i not in exec_idx:
-                continue
-            fn = tc.get("function", {})
-            fn_name = str(fn.get("name", ""))
-            # --- discovery meta-tool (hybrid surface, 2026-10-28) ----------
-            # Handled LOCALLY: it is not a granted MCP tool, so parse_tool_name
-            # returns None and the legacy path would answer "unknown tool".
-            # `describe` promotes a server, and _tools_now() then offers that
-            # server's real tools on the NEXT model call -- the model pays for
-            # definitions only where it needs them.
-            if fn_name == tool_surface.META_TOOL and _surface_mode == tool_surface.MODE_HYBRID:
-                _promoted_before = set(_promoted)
-                _meta_text, _promoted = tool_surface.handle_meta_call(fn.get("arguments"), catalog, _promoted)
-                _newly_promoted = sorted(_promoted - _promoted_before)
-                if _newly_promoted:
-                    # STICKY PROMOTION (2026-12-01): remember this conversation's
-                    # discovery so the next client step does not restart at
-                    # meta-tools-only (see _promoted_save).
-                    await _promoted_save(_promote_scope, _promoted)
-                    # Make the ritual VISIBLE. The meta-tool call itself is
-                    # never rendered on the wire (2026-10-28: rendering it made
-                    # clients call tools.pcai_tools inside their program), so
-                    # without this line the transcript shows a server's tools
-                    # answering with no trace of how they became callable.
-                    yield _reasoning_delta(
-                        "\n[relay] promoted " + ", ".join(_newly_promoted) + " — directly callable now\n"
-                    )
-                _meta_out, _meta_stats = await _prepare_tool_content(
-                    _meta_text, mode=compress_mode, key_id=key_id, server="pcai", tool="tools"
-                )
-                relay_msgs.append(
-                    # Cap like every other tool result: a describe payload is
-                    # re-prefilled on every later iteration, so an uncapped one
-                    # is exactly the "big result" hazard this cap exists for.
-                    {"role": "tool", "tool_call_id": tc.get("id", ""), "content": _meta_out}
-                )
-                if _meta_stats is not None:
-                    if compress_stats_out is not None:
-                        compress_stats_out.append(_meta_stats)
-                    yield _pcai({"pcai": {"event": "compress", **_meta_stats}})
-                yield _pcai(
-                    {
-                        "pcai": {
-                            "event": "tool",
-                            "iteration": iteration,
-                            "tool": fn_name,
-                            "status": "ok",
-                            "detail": "promoted=" + ",".join(sorted(_promoted)),
-                        }
-                    }
-                )
-                continue
-            parsed = parse_tool_name(fn_name)
-            if parsed is None:
-                # parse-None (no separator): a harness-prefixed ghost name
-                # whose suffix matches a GRANTED gateway tool resolves to
-                # that twin — never guesses (alias returns None otherwise).
-                parsed = alias_granted_gateway_name(fn_name, catalog)
-            elif parsed not in grants:
-                # parsed-but-ungranted: the double-prefix shape
-                # (mcp__<connection>__<server>__<tool>) parses to a BOGUS
-                # server after the single mcp__ strip — re-resolve by suffix
-                # before denying, so history replay under the harness's
-                # spelling reaches the tool the offer actually showed.
-                aliased = alias_granted_gateway_name(fn_name, catalog)
-                if aliased is not None:
-                    parsed = aliased
-            started = time.monotonic()
-            if parsed is None:
-                granted_hint = ""
-                if grants and TOOLSEP in fn_name:
-                    # the call is gateway-SHAPED but refused: point the model
-                    # at what it may call instead of a bare "unknown tool"
-                    granted_hint = " — granted tools: " + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
-                # Named once so the payload half below stores the SAME text the
-                # model was fed — a refusal payload that differs from the refusal
-                # is worse than none (A4, 2026-11-23).
-                _unknown_text = f"error: unknown tool {fn_name!r}{granted_hint}"
-                relay_msgs.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", ""),
-                        "content": _unknown_text,
-                    }
-                )
-                yield _pcai(
-                    {
-                        "pcai": {
-                            "event": "tool_error",
-                            "id": tc.get("id", ""),
-                            "tool": fn_name,
-                            "detail": "not an MCP tool name",
-                            "args": _preview(fn.get("arguments") or "{}"),
-                        }
-                    }
-                )
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    tool=fn_name,
-                    ms=int((time.monotonic() - started) * 1000),
-                    status="error",
-                    # A4 payload half: the hallucinated call's raw argument JSON
-                    # (whatever the model emitted, parseable or not) plus the
-                    # refusal text it was handed back.
-                    tool_args=fn.get("arguments"),
-                    tool_result=_unknown_text,
-                )
-                # RELAY-8 (audit 2026-12-15): an unknown-tool refusal is a real
-                # refusal and is recorded like every other refused call (ledger
-                # row + bounded metric + chained mcp_call_audit row). There is
-                # no granted pair to name, so derive a bounded identity from the
-                # model's string (parse when it splits; else the fixed "unknown"
-                # server bucket).
-                _unk_parsed = parse_tool_name(fn_name)
-                _unk_server, _unk_tool = (
-                    (_unk_parsed[0][:200], _unk_parsed[1][:200])
-                    if _unk_parsed is not None
-                    else ("unknown", (fn_name or "unknown")[:200])
-                )
-                await _record_tool_refusal(
-                    _unk_server, _unk_tool, fn.get("arguments"), outcome="error", detail="unknown_tool"
-                )
-                mcp_summaries.append(f"[tool result] {fn_name} → unknown tool (not an MCP name)\n")
-                continue
-            server, tool = parsed
-            _raw_args = fn.get("arguments")
-            _args_error = ""
-            try:
-                args = json.loads(_raw_args or "{}")
-            except (json.JSONDecodeError, TypeError):
-                _args_error = "not valid JSON"
-                args = None
-            else:
-                if not isinstance(args, dict):
-                    # RELAY-4 (audit 2026-12-15): json.loads succeeds on null,
-                    # arrays, strings and numbers. A tool call's arguments are
-                    # an OBJECT: a non-object used to reach the retrieve branch
-                    # (AttributeError out of the SSE generator), the arg-policy
-                    # stage (destination checks skipped) and the approval gate
-                    # (None fingerprinted like {}). Refuse it exactly like
-                    # malformed JSON, BEFORE anything executes or is gated.
-                    _args_error = "must be a JSON object"
-                    args = None
-            if _args_error:
-                # Audit fix (no silent {} execution): malformed model output
-                # used to become EMPTY arguments and the tool executed with
-                # defaults — for all-defaulted tools that is an unintended
-                # action. Feed the model an explicit role=tool error instead
-                # so it self-corrects (same shape as the unknown-tool path).
-                if _args_error == "not valid JSON":
-                    err_text = f"error: arguments for {server}/{tool} were not valid JSON — re-issue the call with a JSON object"
-                    event_detail = "arguments not valid JSON"
-                    audit_detail = "invalid_arguments_json"
-                    summary = f"[tool result] {server}__{tool} → invalid arguments JSON\n"
-                else:
-                    err_text = f"error: arguments for {server}/{tool} must be a JSON object — re-issue the call with a JSON object"
-                    event_detail = "arguments must be a JSON object"
-                    audit_detail = "invalid_arguments_object"
-                    summary = f"[tool result] {server}__{tool} → arguments must be a JSON object\n"
-                relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": err_text})
-                yield _pcai(
-                    {
-                        "pcai": {
-                            "event": "tool_error",
-                            "id": tc.get("id", ""),
-                            "server": server,
-                            "tool": tool,
-                            "detail": event_detail,
-                            "args": _preview(_raw_args or ""),
-                        }
-                    }
-                )
-                yield _reasoning_trace(server, tool, _preview(_raw_args or "{}", cap=200), "invalid arguments")
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server=server,
-                    tool=tool,
-                    ms=int((time.monotonic() - started) * 1000),
-                    status="error",
-                    # A4 payload half: the MALFORMED argument text verbatim (it is
-                    # the only record of what the model emitted — a parsed {} would
-                    # hide the defect) plus the error fed back for self-correction.
-                    tool_args=_raw_args,
-                    tool_result=err_text,
-                )
-                # RELAY-8: an invalid-arguments refusal is recorded like every
-                # other refused call (ledger + metric + chained audit row).
-                await _record_tool_refusal(server, tool, _raw_args, outcome="error", detail=audit_detail)
-                mcp_summaries.append(summary)
-                continue
-            # --- compressed-result retrieval (X-PCAI-Compress-Tools) -------
-            # Handled LOCALLY: `pcai__retrieve` is a synthetic tool, never a
-            # granted MCP tool, so the ACL path below would deny it. It is
-            # offered only on an ON turn, but a HISTORY that still names it
-            # from an earlier ON turn resolves too — the alternative is a
-            # model that followed the marker's instruction and got "denied".
-            if server == toolcompress.RETRIEVE_SERVER and tool == toolcompress.RETRIEVE_TOOL:
-                _digest = str(args.get("digest") or "").strip()
-                _stored: str | None = None
-                if _digest and key_id is not None:
+                    # re-run THIS iteration's model call once; its events replace
+                    # the empty answer (nothing was emitted yet for it)
+                    _last_offered_tools[0] = _tools_now() or None
+                    retry_started = time.monotonic()
+                    retry_usage: dict | None = None
+                    retry_failed = ""
+                    rp = 0
+                    rc = 0
                     try:
-                        from . import toolcompress_store
-
-                        _stored = await toolcompress_store.load(key_id, _digest)
-                    except Exception:
-                        log.exception("relay: tool_compress_store load failed")
-                if not _digest:
-                    _retrieve_text = (
-                        "error: pcai__retrieve requires a digest — copy it from the compression marker "
-                        'on the result you are trying to expand, e.g. {"digest": "ab12cd34ef56"}'
-                    )
-                elif _stored is None:
-                    _retrieve_text = toolcompress.retrieve_unknown_digest(_digest)
-                else:
-                    _retrieve_text = toolcompress.retrieve_slice(
-                        _stored,
-                        offset=args.get("offset", 0),
-                        limit=args.get("limit", toolcompress.RETRIEVE_MAX_CHARS),
-                    )
-                relay_msgs.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", ""),
-                        "content": _screen_tool_text(_relay_content(_retrieve_text), server=server, tool=tool),
-                    }
-                )
-                yield _pcai(
-                    {
-                        "pcai": {
-                            "event": "tool_call",
-                            "id": tc.get("id", ""),
-                            "server": server,
-                            "tool": tool,
-                            "ok": _stored is not None,
-                            "ms": 0,
-                            "args": args,
-                            "result": _preview(_retrieve_text),
+                        async for kind, payload in _bounded_call(
+                            relay_msgs, _tools_now() or None, guard.deadline - time.monotonic()
+                        ):
+                            if kind == "heartbeat":
+                                yield b": keepalive\n\n"
+                            elif kind == "reasoning":
+                                reasoning_acc.append(payload)
+                                yield _pcai({"pcai": {"event": "thinking", "iteration": iteration, "text": payload}})
+                                yield _reasoning_delta(payload)
+                            elif kind == "content":
+                                content_acc.append(payload)
+                                yield sse_event(
+                                    {
+                                        "id": request_id,
+                                        "object": "chat.completion.chunk",
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"content": payload}}],
+                                    }
+                                )
+                            elif kind == "usage":
+                                retry_usage = payload
+                                last_usage = payload
+                            elif kind == "tool_calls":
+                                tool_calls = payload
+                            elif kind == "error":
+                                model_error = True
+                    except TimeoutError as exc:
+                        call_timed_out = str(exc) or "model call budget exceeded"
+                    except httpx2.HTTPError as exc:
+                        # TRANSPORT FAILURE ON THE RETRY (audit 2026-10-29, ZC-1).
+                        # This branch had NO httpx2 handling at all: _bounded_call
+                        # re-raises the pending __anext__ failure (ConnectError /
+                        # DNS / TLS / a reset between chunks) and pre-fix it escaped
+                        # relay_stream — the SSE died with no [DONE], no error
+                        # envelope, and the retry was never settled (the exact
+                        # ledger under-count the settle-in-finally fix exists to
+                        # prevent). Same treatment as the main attempt loop above:
+                        # record the failure, settle it as an error row below, and
+                        # close the stream cleanly.
+                        retry_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                        model_error = True
+                        # Double retrieval is already safe: the failed task is
+                        # re-awaited only by _bounded_call's finally, whose reaper
+                        # suppresses every Exception — nothing re-raises `exc`
+                        # here. (The old type(exc)(str(exc)) rebuild was dead code
+                        # and raised TypeError for HTTPStatusError inside this arm
+                        # — deleted, audit w6 xval.)
+                    except Exception as exc:  # the relay must never die on an upstream fault
+                        # ANYTHING ELSE ON THE RETRY (cross-validation XV-2). The
+                        # two clauses above cover the expected transport shapes, but
+                        # the retry is a fresh stream parse: a malformed payload, a
+                        # client-side error or a cancellation raised between chunks
+                        # would still escape relay_stream, killing the SSE with no
+                        # [DONE] and leaving THIS attempt unsettled (the first
+                        # attempt settles in its own finally; the retry does not).
+                        # Same treatment as the transport clause: record, settle
+                        # below, close cleanly. The relay's contract is that a
+                        # malformed upstream must never kill the turn.
+                        retry_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                        model_error = True
+                    finally:
+                        # settle the RETRY as its own real model call (both attempts
+                        # in the ledger; the empty first attempt already settled
+                        # above). RELAY-6 (audit 2026-12-15): this ran AFTER the
+                        # try and only when the retry did NOT time out, so (1) a
+                        # timed-out retry returned at the timeout close with NO
+                        # settle row for real prefill spend, and (2) a mid-stream
+                        # client disconnect (CancelledError, not caught by the
+                        # excepts) skipped the settle too. Shielded finally = the
+                        # exact pattern the main attempt uses above (a timeout
+                        # settles as an error row; cancellation settles before the
+                        # pending CancelledError resumes at scope exit).
+                        with anyio.CancelScope(shield=True):
+                            rp, rc = await _settle_model_call(
+                                relay_msgs,
+                                retry_usage,
+                                retry_started,
+                                model_error or bool(call_timed_out),
+                                iteration,
+                                attempt + 1,
+                            )
+                            spent_prompt += rp
+                            spent_completion += rc
+                    usage = retry_usage
+                    if not call_timed_out:
+                        mu = {
+                            "pcai": {
+                                "event": "model_usage",
+                                "iteration": iteration,
+                                "retry": "zero_completion",
+                                "prompt": rp,
+                                "completion": rc,
+                                "cached_tokens": _cached_tokens(usage),
+                            }
                         }
+                        if isinstance(usage, dict):
+                            mu["pcai"]["usage"] = usage
+                        yield _pcai(mu)
+                    else:
+                        # the retry itself timed out (already settled as error in
+                        # the finally above): fall through to today's timeout close
+                        # (guard event + error chunk + [DONE])
+                        yield _pcai({"pcai": {"event": "guard", "detail": call_timed_out}})
+                        yield _reasoning_delta(f"\n[relay] {call_timed_out}\n")
+                        yield sse_event(
+                            {
+                                "id": request_id,
+                                "object": "chat.completion.chunk",
+                                "model": model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": "(model error: relay model call timed out)"},
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                            }
+                        )
+                        yield b"data: [DONE]\n\n"
+                        return
+                    if retry_failed:
+                        # ZC-1: the retry's transport failure gets the same CLEAN
+                        # close the main attempt loop's failure path gives — guard
+                        # event + visible error chunk + [DONE] — never an exception
+                        # escaping relay_stream (a dead socket is what made the
+                        # client burn its retry budget on a dead model).
+                        detail = f"upstream call failed on {model}: {retry_failed}"
+                        log.error(
+                            "relay: upstream failure %s on model=%s iteration=%d during the zero-completion retry (request_id=%s)",
+                            retry_failed,
+                            model,
+                            iteration,
+                            request_id,
+                        )
+                        yield _pcai({"pcai": {"event": "guard", "detail": detail}})
+                        yield _reasoning_delta(f"\n[relay] {detail}\n")
+                        yield sse_event(
+                            {
+                                "id": request_id,
+                                "object": "chat.completion.chunk",
+                                "model": model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": "(model error: upstream call failed)"},
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                            }
+                        )
+                        yield b"data: [DONE]\n\n"
+                        return
+                if not tool_calls:
+                    relay_msgs.append({"role": "assistant", "content": "".join(content_acc)})
+                    # the answer already streamed live piece-by-piece — just close
+                    yield sse_event(
+                        {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        }
+                    )
+                if include_usage and last_usage:
+                    # OpenAI-standard final usage chunk (choices: []) — the
+                    # non-relay proxy path already forwards the upstream's
+                    # verbatim; the relay path synthesized none, starving
+                    # OpenAI-compatible clients (DSH's context meter) of the
+                    # per-call consumption they consume natively.
+                    yield sse_event(
+                        {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [],
+                            "usage": last_usage,
+                        }
+                    )
+                yield b"data: [DONE]\n\n"
+                return
+
+            # REASONING CONTINUITY (2026-10-26, CUT 4a). The reasoning this iteration
+            # produced was collected and then DISCARDED, so across a 32-iteration
+            # turn the model saw up to 31 consecutive examples of itself emitting
+            # tool calls with no thinking in front of them — an in-context
+            # demonstration to stop reasoning. Feeding the block back keeps the
+            # chain intact.
+            #
+            # BOUNDED BY CONSTRUCTION: the block is capped (reasoning_history_max_chars),
+            # so the 2026-09-18 storm shape — unbounded per-cycle growth, one event
+            # at 6,630 copies / ~401 KB — cannot recur: worst case is
+            # 32 x cap (~63 KB at the default) for a whole turn. The cap is applied
+            # to the TAIL (the most recent reasoning, which is what the next call
+            # actually needs), and the cut is marked so the model can tell.
+            _assistant_row: dict[str, Any] = {
+                "role": "assistant",
+                "content": "".join(content_acc) or None,
+                "tool_calls": tool_calls,
+            }
+            if settings.reasoning_history_enabled:
+                _reasoning_block = "".join(reasoning_acc)
+                _cap = max(0, int(settings.reasoning_history_max_chars))
+                if _reasoning_block and _cap:
+                    if len(_reasoning_block) > _cap:
+                        _reasoning_block = "…[earlier reasoning trimmed]…" + _reasoning_block[-_cap:]
+                    _assistant_row["reasoning_content"] = _reasoning_block
+            relay_msgs.append(_assistant_row)
+            if content_acc:
+                # intermediate text: per-iteration collapsible event
+                yield _pcai({"pcai": {"event": "iteration", "iteration": iteration, "text": "".join(content_acc)}})
+
+            # mixed-mode partition: harness tools belong to the CLIENT — but only
+            # when the client actually OFFERED tools. Partition by offered-name
+            # membership FIRST (covers "mcp__<server>__<tool>" client MCP servers,
+            # which parse_tool_name would otherwise treat as gateway-shaped and
+            # ACL-deny — the live relay-hijack incident), then by name shape for
+            # plain client tools. With client_tools empty, a non-MCP name is a
+            # model hallucination: keep the legacy in-loop error path so the
+            # model self-corrects (no bogus tool_call handed to a client that
+            # never asked for tools).
+            def _is_client_call(tc: dict) -> bool:
+                # Handback ONLY for names the client actually OFFERED. A parse-None
+                # name that was never offered is a model hallucination: it goes to
+                # the in-loop unknown-tool error path and self-corrects (handing a
+                # bogus call to a client that never offered it would just error
+                # there). client_names is empty without client_tools, so the
+                # no-client-tools case routes everything to the gateway paths.
+                name = tc.get("function", {}).get("name", "")
+                # Wave B dispatch: `client__<tool>` calls with a dispatch executor
+                # armed NEVER hand back — they execute via the reverse channel and
+                # the loop continues (the wave's whole point). Parse-first so the
+                # pseudo-server namespace is matched exactly, never by prefix luck.
+                if client_tool_execute is not None:
+                    parsed_dispatch = parse_tool_name(name)
+                    if parsed_dispatch is not None and parsed_dispatch[0] == clientside.CLIENT_PSEUDO_SERVER:
+                        return False
+                return name in client_names
+
+            client_calls = [tc for tc in tool_calls if _is_client_call(tc)]
+            mcp_calls = [tc for tc in tool_calls if not _is_client_call(tc)]
+
+            # NATIVE WIRE VISIBILITY: re-emit the model's tool_calls as native
+            # deltas (no finish_reason — the turn's real finish_reason comes at
+            # the end). WHY: when every tool executes in-cluster, an OpenAI-
+            # shaped client (the harness) sees NOTHING between its request and
+            # the answer — a silent gap where its whole agent loop used to be
+            # visible ("I see nothing in the harness", 2026-09-18). The deltas
+            # are informational: clients reassemble them for display; the relay
+            # still owns execution and the turn's one true finish_reason.
+            if settings.relay_stream_wire_tools:
+                # Same exclusion as the stamped-render path below: the discovery
+                # meta-tool is relay-internal and must never be advertised as a
+                # callable tool on the wire (2026-10-28).
+                for _i, _tc in enumerate(tool_calls):
+                    if str(_tc.get("function", {}).get("name", "")) == tool_surface.META_TOOL:
+                        continue
+                    yield _tc_delta(_tc, _i)
+
+            # Stamped inert render deltas (Wave R1): in-cluster MCP calls re-emitted
+            # as `pcai.relay: true` chunks for rendering clients. Only the
+            # IN-CLUSTER side — handback deltas below carry NO stamp and remain
+            # executable; a client that honors the stamp treats stamped calls as
+            # display-only, so double execution stays structurally impossible.
+            if render_deltas:
+                # INDEX SPACE IS GLOBAL, NOT PER-ITERATION (audit 2026-10-26, F-1).
+                # This used to enumerate from 0 on every iteration, so iteration 2's
+                # calls reused wire indexes 1000,1001,... — and the client's block
+                # map (pi-ai toolCallBlocksByIndex) is keyed by that index and is
+                # never cleared, so iteration 2's argument fragments were appended
+                # to iteration 1's blocks: two calls fused into one card whose
+                # arguments were invalid JSON, while the gateway had really executed
+                # both. The counter is now monotone for the whole response; the
+                # per-iteration enumeration only decides WITHIN-iteration order.
+                for _tc in mcp_calls:
+                    # NEVER render the DISCOVERY meta-tool (2026-10-28). Rendering
+                    # it tells the client a `pcai_tools` tool exists, and the client
+                    # then believes it can call it — measured live: the harness
+                    # tried `tools.pcai_tools(...)` and got "not a function",
+                    # burning turns on a tool that only exists inside the relay.
+                    # Every other relayed call still renders (native visibility).
+                    if str(_tc.get("function", {}).get("name", "")) == tool_surface.META_TOOL:
+                        continue
+                    yield _rendered_delta(_tc, render_index_next)
+                    render_index_next += 1
+
+            # CLIENT-side loop guard (see signature): a handback call whose exact
+            # fingerprint repeats across requests gets its refusal fed to the model
+            # IN-LOOP instead of another blind handback — the loop turns into a
+            # self-correction signal. mcp_summaries collects these so a mixed
+            # batch's handback still carries them; a pure-client batch that is
+            # FULLY guarded falls through to the normal loop (no handback at all).
+            mcp_summaries: list[str] = []
+            # --- no-op run_code guard (2026-12-15): see run_code_noop_reason ----
+            # Answer placeholder run_code handbacks IN-LOOP with a corrective
+            # role=tool result so the model can emit the relay call it just
+            # reasoned about; after _NOOP_RUN_CODE_MAX refusals in this relay
+            # request, hand the existing guard-abort path a reason to halt the
+            # turn instead of spinning (a pure-client batch spends no budget, so
+            # this count is the only bound).
+            noop_abort = ""
+            # Loop-guarded client calls answered IN-LOOP this iteration. They are
+            # excluded from mcp_calls (never handed to the executor) but charged
+            # to the relay unit budget below (RELAY-7, audit 2026-12-15): a model
+            # that keeps re-emitting the same loop-guarded client call must hit
+            # the budget instead of spinning model calls until the wall clock.
+            loop_guarded_calls: list[dict] = []
+            # Tool-call ids this iteration already answered with a role=tool result
+            # (a refused no-op or a loop-guarded client call). Asked-out ids must
+            # not be answered twice if a later guard aborts the same batch.
+            answered_ids: set[str] = set()
+            if client_calls:
+                remaining_client: list[dict] = []
+                noop_batch: list[tuple[dict, dict, str]] = []
+                for _tc in client_calls:
+                    _fn = _tc.get("function", {})
+                    try:
+                        _args = json.loads(_fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        _args = {"_raw": _fn.get("arguments", "")}
+                    _reason = run_code_noop_reason(str(_fn.get("name", "")), _args) if isinstance(_args, dict) else None
+                    if _reason is None:
+                        remaining_client.append(_tc)
+                    else:
+                        noop_batch.append((_tc, _args, _reason))
+                client_calls = remaining_client
+                if noop_batch:
+                    if noop_run_refusals + len(noop_batch) > _NOOP_RUN_CODE_MAX:
+                        noop_abort = (
+                            f"loop guard: {noop_run_refusals + len(noop_batch)} no-op run_code call(s) in this turn — "
+                            "each program invoked no tool, so nothing ran. Call the tool you need DIRECTLY at the top "
+                            "level (gateway-relayed tools are never callable inside run_code); do not wrap relay calls "
+                            "in a program."
+                        )
+                    else:
+                        for _tc, _args, _reason in noop_batch:
+                            noop_run_refusals += 1
+                            answered_ids.add(str(_tc.get("id", "")))
+                            relay_msgs.append({"role": "tool", "tool_call_id": _tc.get("id", ""), "content": _reason})
+                            yield _pcai({"pcai": {"event": "guard", "detail": _reason}})
+                            yield _reasoning_delta(f"\n[relay] {_reason}\n")
+                            mcp_summaries.append(f"[tool result] run_code → {_reason}\n")
+                            await _trace_step(
+                                iteration,
+                                "tool",
+                                server="client",
+                                tool="run_code",
+                                status="denied",
+                                tool_args=_args,
+                                tool_result=_reason,
+                            )
+            if client_loop_guard is not None and client_calls and not noop_abort:
+                still_client: list[dict] = []
+                for tc in client_calls:
+                    fn = tc.get("function", {})
+                    try:
+                        call_args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        call_args = {"_raw": fn.get("arguments", "")}
+                    reason = client_loop_guard(fn.get("name", ""), call_args)
+                    if reason is None:
+                        still_client.append(tc)
+                        continue
+                    answered_ids.add(str(tc.get("id", "")))
+                    loop_guarded_calls.append(tc)
+                    relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": reason})
+                    yield _pcai({"pcai": {"event": "guard", "detail": reason}})
+                    yield _reasoning_delta(f"\n[relay] {reason}\n")
+                    mcp_summaries.append(f"[tool result] {fn.get('name', '')} → {reason}\n")
+                    # Payload half (A4, 2026-11-23): the refused ARGUMENTS are what a
+                    # red-team set is missing — this row says the call was denied,
+                    # the payload says what the model tried to do. call_args is the
+                    # already-parsed dict (with the {"_raw": ...} fallback for a
+                    # malformed body), reason is the refusal text fed back to it.
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server="client",
+                        tool=str(fn.get("name", "")),
+                        status="denied",
+                        tool_args=call_args,
+                        tool_result=reason,
+                    )
+                client_calls = still_client
+
+            # Pure-client batch: nothing server-side to run — handback NOW, the
+            # client's own loop budget takes over (no guard needed: no relay work).
+            # Handbacks TRACE as phase='tool' server='client' rows: a harness
+            # running its OWN tool loop (DSH et al.) turns every request into
+            # model-call + handback, and without these rows the trace card
+            # degenerates to "1 step, 0 tools" — hiding what the agent actually
+            # asked to do. ms stays NULL: the client executes it later, the
+            # wall-clock belongs to the client.
+            if client_calls and not mcp_calls and not noop_abort:
+                for tc in client_calls:
+                    # Payload half (A4, 2026-11-23): the model's raw argument JSON is
+                    # in scope on the call dict, so a handback row can say what the
+                    # client was asked to run. NO tool_result: the client executes it
+                    # AFTER this turn, so no result exists at trace time — inventing
+                    # one (or a placeholder) would be the lie this table must not tell.
+                    _handed = str(tc.get("function", {}).get("name", ""))
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server="client",
+                        tool=_handed,
+                        status="handed_back",
+                        tool_args=tc.get("function", {}).get("arguments"),
+                    )
+                    # Span too: a handback was DB-only, so Langfuse showed the
+                    # turn as "no tools". Duration 0 — the client owns the clock.
+                    _emit_tool_span(
+                        "client",
+                        _handed,
+                        None,
+                        "handed_back",
+                        iteration=iteration,
+                        args=tc.get("function", {}).get("arguments"),
+                        reason="client_tool",
+                    )
+                handback_event: dict[str, Any] = {
+                    "pcai": {
+                        "event": "handback",
+                        "tools": [tc.get("function", {}).get("name", "") for tc in client_calls],
+                        "iteration": iteration,
+                        # Wave C session ref: the client can answer THIS handback
+                        # with "result of call X" + this thread ref instead of the
+                        # full transcript (the gateway owns the canonical list).
+                        # Absent when the request has no fingerprint (no key or
+                        # no first user message).
+                        "thread": (_thread_key(relay_msgs, key_id) if key_id is not None else None),
+                    }
+                }
+                if continuation:
+                    # §7 phase 2A: this request itself ANSWERED a prior handback —
+                    # label the new handback as the loop continuing.
+                    handback_event["pcai"]["continuation"] = True
+                if handback_out is not None:
+                    # Handback terminal (see the param): this request did not finish
+                    # the turn, so the routes layer must not score it.
+                    handback_out.append(True)
+                yield _pcai(handback_event)
+                # NOTE: no reasoning delta for the handback notice — it used to
+                # stream "[relay] handing back to client tools: ..." as thinking
+                # text, and the harness (DSH) re-renders/re-appends the reasoning
+                # block once per agent-loop cycle, amplifying one line into
+                # thousands in the UI and the session store (2026-09-18 storm:
+                # one stored event carried 6,630 copies). The information is
+                # fully carried by the `handback` event above (rendered as tool
+                # chips) and the tool-call deltas below.
+                for idx, tc in enumerate(client_calls):
+                    yield _tc_delta(tc, idx)
+                yield sse_event(
+                    {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                     }
                 )
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server=server,
-                    tool=tool,
-                    ms=0,
-                    status="ok" if _stored is not None else "error",
-                    # A4 payload half: the digest/offset/limit the model asked for
-                    # and the slice (or the unknown-digest refusal) it got back.
-                    tool_args=args,
-                    tool_result=_retrieve_text,
-                )
-                if _stored is None:
-                    # RELAY-8 (audit 2026-12-15): a retrieve miss (no digest, or
-                    # an unknown/expired digest) is a refusal like any other —
-                    # record it in the ledger/metric/audit trail so a model
-                    # probing for stored results is visible.
-                    await _record_tool_refusal(server, tool, args, outcome="error", detail="retrieve_miss")
-                mcp_summaries.append(
-                    f"[tool result] {server}__{tool} → " + ("ok" if _stored is not None else "no stored result") + "\n"
-                )
-                continue
-            # Wave B dispatch branch (flag-gated by the executor's presence):
-            # the "client" pseudo-server is NOT an entry in `grants` — its
-            # calls route to the client-tool dispatch executor, which carries
-            # its own gate chain (loop guard, rate, settle under
-            # local:<tool>, trace under server="client"). The remaining
-            # wall-clock budget bounds it below exactly like an MCP call.
-            if server == clientside.CLIENT_PSEUDO_SERVER and client_tool_execute is not None:
+                # OpenAI-standard final usage chunk (audit 2026-10-26, F-7): the
+                # relay forces include_usage=True at the routes layer precisely so
+                # OpenAI-compatible clients (DSH's context meter) see per-call
+                # consumption — but BOTH handback terminals used to close with
+                # finish_reason + [DONE] and no usage chunk at all. DSH is a
+                # handback client, so every DSH turn hit it: measured over 140 real
+                # sessions, 21,693 of 21,696 relayed tool-call steps reported
+                # totalTokens=0 while direct glm53-flash reported usage on all 449.
+                if include_usage and last_usage:
+                    yield sse_event(
+                        {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [],
+                            "usage": last_usage,
+                        }
+                    )
+                await _flush_conversation_state(iteration + 1)
+                yield b"data: [DONE]\n\n"
+                return
+
+            guard_calls = [tc for tc in tool_calls if str(tc.get("id", "")) not in answered_ids]
+            # RELAY-7 (audit 2026-12-15): charge loop-guarded client refusals to the
+            # unit budget. They consumed a relay round (the model call + the refusal
+            # fed back in-loop) yet were excluded from mcp_calls, so a repeating
+            # loop-guarded client call spent ZERO units and the 16-unit budget never
+            # fired — the spin ran until the wall clock. No-op run_code refusals
+            # keep their own tighter _NOOP_RUN_CODE_MAX cap (not charged here).
+            _charge_calls = [*mcp_calls, *loop_guarded_calls]
+            abort = noop_abort or guard.check(iteration, guard_calls, charge_calls=_charge_calls)
+            if abort:
+                yield _pcai({"pcai": {"event": "guard", "detail": abort}})
+                yield _reasoning_delta(f"\n[relay] {abort}\n")
+                # Role hygiene (2026-09-24 live report) + protocol compliance
+                # (audit finding 13): EVERY tool_call id in the aborted batch
+                # gets a role=tool result — an assistant message with N
+                # tool_calls followed by fewer than N role=tool messages is
+                # invalid OpenAI history and strict upstreams 400 the wrap-up
+                # call. The FIRST call carries the halt reason; the rest are
+                # answered "halted" (the model never gets to act on them
+                # anyway — the loop is over).
+                #
+                # BUDGET-EXHAUSTION HANDOFF (2026-10 operator request): for the
+                # unit budget specifically, the wrap-up instruction tells the
+                # model to report progress and ASK THE USER whether to
+                # continue with more tool calls — the user's next message is a
+                # FRESH TURN (routes_proxy zeroes iterations_prior on any
+                # non-continuation shape), so their "yes" restarts the budget
+                # legitimately instead of the budget silently growing. The other
+                # abort reasons (wall clock, loop detection) keep the original
+                # "answer from what you have" instruction — a repeated identical
+                # call must not be laundered into a permission request, and a
+                # wall-clock stop is not the model's decision to resume.
+                # The prefix below is RelayGuard.check's budget message
+                # ("tool budget exhausted (x/y units)"); it replaced the old
+                # "max tool iterations" prefix when the count became a budget.
+                if abort.startswith("tool budget exhausted"):
+                    _halt_instruction = (
+                        f"Tool use paused: {abort}. Do NOT attempt further tool calls now. "
+                        "Briefly summarize the progress made so far and what remains, then ASK THE USER "
+                        "whether to continue with more tool calls (their next message starts a fresh "
+                        "tool budget)."
+                    )
+                elif abort.startswith("loop guard:"):
+                    _halt_instruction = (
+                        f"Tool use halted: {abort}. Do NOT attempt any further tool calls. "
+                        "Briefly tell the user that the run was stopped because the model kept emitting "
+                        "no-op run_code programs, and what remains to be done."
+                    )
+                else:
+                    _halt_instruction = f"Tool use halted: {abort}. Answer from what you have."
+                _all_ids = [
+                    tc.get("id", "") for tc in tool_calls if tc.get("id") and str(tc.get("id", "")) not in answered_ids
+                ]
+                for _i, _tid in enumerate(_all_ids):
+                    relay_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": _tid or f"relay-guard-{_i}",
+                            "content": (
+                                _halt_instruction if _i == 0 else f"Tool use halted before this call ran: {abort}."
+                            ),
+                        }
+                    )
+                # the wrap-up pass is its OWN real model call: toolless (tools=None
+                # into the capture cell) and labeled as the next attempt of this
+                # iteration for the capture row.
+                _last_offered_tools[0] = None
+                wrap_attempt = total_retries - retries_left + 1
+                wrap_started = time.monotonic()
+                wrap_usage = None
+                wrap_error = False
+                wrap_timed_out = False
+                wrap_failed = ""
+                _wrap_chunks: list[str] = []
+                # W6 audit (finding 2): the budget used to be max(30.0, remaining),
+                # which RE-ARMED a fresh 30 s floor after a wall-clock abort — with
+                # defaults (deadline +570 s, VS 600 s) a slow wrap-up landed exactly
+                # on the ingress timeout the headroom exists to stay under. The
+                # wrap-up spends min(30 s, REMAINING) — never new time: a
+                # max-iterations/loop abort with a healthy clock keeps today's 30 s,
+                # an exhausted clock bottoms out at _bounded_call's 1 s attempt
+                # floor (one bounded try, then the clean timeout close).
+                _wrap_budget = min(30.0, max(0.0, guard.deadline - time.monotonic()))
                 try:
+                    try:
+                        async for kind, payload in _bounded_call(relay_msgs, None, _wrap_budget):
+                            if kind == "heartbeat":
+                                yield b": keepalive\n\n"
+                            elif kind == "reasoning":
+                                yield _pcai(
+                                    {"pcai": {"event": "thinking", "iteration": iteration + 1, "text": payload}}
+                                )
+                                yield _reasoning_delta(payload)
+                            elif kind == "content":
+                                # Protocol compliance (audit finding 13): buffer the
+                                # wrap-up answer and emit ONE terminal chunk — a
+                                # finish_reason on EVERY delta treated the first
+                                # chunk as terminal for strict clients, truncating
+                                # the answer; and per-delta assistant messages
+                                # fragmented the canonical history.
+                                _wrap_chunks.append(payload)
+                            elif kind == "usage":
+                                wrap_usage = payload
+                            elif kind == "error":
+                                wrap_error = True
+                    except TimeoutError:
+                        wrap_timed_out = True
+                    except httpx2.HTTPError as exc:
+                        # W6 audit (finding 1, the ZC-1/XV-2 sibling): the wrap-up is the
+                        # THIRD real model call of the turn and had NO transport handler —
+                        # a ConnectError/DNS/reset here escaped relay_stream, killing the
+                        # client's SSE with no error chunk and no [DONE] while the settle
+                        # below never ran (the turn's largest prefill went unbilled).
+                        # Same treatment as the zero-completion retry: record the
+                        # failure, settle it as an error row, close the stream cleanly.
+                        wrap_error = True
+                        # The upstream status, when the fault carries one, rides the
+                        # detail: an operator sees "died on an HTTP status" vs a
+                        # transport fault, and the w6 pin can prove THIS arm (not the
+                        # generic one) handled the fault — the generic arm cannot name
+                        # a status. getattr chain: formatting the refusal must never
+                        # itself raise (a raise here escapes the sibling excepts).
+                        _status = getattr(getattr(exc, "response", None), "status_code", None)
+                        wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                        if _status is not None:
+                            wrap_failed += f" (upstream status {_status})"
+                        # Double retrieval is already safe: the failed task is
+                        # re-awaited only by _bounded_call's finally, whose reaper
+                        # suppresses every Exception — nothing re-raises `exc` here.
+                        # (The old type(exc)(str(exc)) rebuild was dead code AND the
+                        # defect this arm shipped with: for HTTPStatusError it raised
+                        # TypeError inside this arm, escaping relay_stream before the
+                        # settle — deleted, audit w6 xval.)
+                    except Exception as exc:  # the relay must never die on an upstream fault (XV-2)
+                        wrap_error = True
+                        wrap_failed = f"{type(exc).__name__}: {exc}".strip() or "upstream call failed"
+                    if _wrap_chunks:
+                        _wrap_text = "".join(_wrap_chunks)
+                        relay_msgs.append({"role": "assistant", "content": _wrap_text})
+                        yield sse_event(
+                            {
+                                "id": request_id,
+                                "object": "chat.completion.chunk",
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {"content": _wrap_text}, "finish_reason": "stop"}],
+                            }
+                        )
+                finally:
+                    # RELAY-6 (audit 2026-12-15): the wrap-up is a REAL model call,
+                    # but its settle used to sit AFTER the try/except with no
+                    # finally and no shield: a mid-stream client disconnect raises
+                    # CancelledError (NOT caught by the excepts above), escaping
+                    # relay_stream with this settle skipped — under-billing the
+                    # turn's largest prefill. Same anyio.CancelScope(shield=True)
+                    # pattern as the main attempt: the settle completes under the
+                    # delivered cancellation and the pending CancelledError resumes
+                    # at scope exit (the abort itself is preserved).
+                    with anyio.CancelScope(shield=True):
+                        wrap_prompt, wrap_completion = await _settle_model_call(
+                            relay_msgs,
+                            wrap_usage,
+                            wrap_started,
+                            wrap_error or wrap_timed_out,
+                            iteration + 1,
+                            wrap_attempt,
+                        )
+                        spent_prompt += wrap_prompt
+                        spent_completion += wrap_completion
+                if wrap_timed_out:
+                    yield _pcai({"pcai": {"event": "guard", "detail": "wrap-up model call timed out"}})
+                    yield _reasoning_delta("\n[relay] wrap-up model call timed out\n")
+                elif wrap_failed:
+                    # the transport/generic failure arm (W6 finding 1): the same
+                    # clean-close shape the timeout arm gives — guard event +
+                    # reasoning tombstone; the usage chunk and [DONE] below are shared.
+                    yield _pcai({"pcai": {"event": "guard", "detail": "wrap-up model call failed: " + wrap_failed}})
+                    yield _reasoning_delta("\n[relay] wrap-up model call failed: " + wrap_failed + "\n")
+                # OpenAI-standard final usage chunk (audit 2026-10-29, ZC-6). The
+                # F-7 fix covered the handback and final-answer terminals and
+                # MISSED this third one: a guard-aborted turn settled the wrap-up
+                # call in the ledger but put no usage on the wire, so every aborted
+                # turn reported 0 usage to OpenAI-compatible clients (DSH's context
+                # meter). Same chunk shape as the other terminals; the wrap-up
+                # call's OWN usage, since that is the last real model call of the
+                # turn.
+                if include_usage and wrap_usage:
+                    yield sse_event(
+                        {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [],
+                            "usage": wrap_usage,
+                        }
+                    )
+                yield b"data: [DONE]\n\n"
+                return
+
+            # Execute the gateway-only MCP calls (pure-MCP turn: the whole batch).
+            # Twin-rewritable calls are NOT executed here — on a mixed batch they
+            # are rewritten to the client's own names and handed back, so the
+            # CLIENT executes them and every call in the replayed history pairs
+            # with a proper role=tool result. (The old execute+content-inject
+            # design made the history lie about what the model called — observed
+            # live as an infinite bash/logsearch/edit re-issue loop.) Summaries
+            # of in-loop executions are injected as content for mixed batches:
+            # relay memory dies with this stream, so those results must survive
+            # into the client's replayed history.
+            exec_idx: set[int] = set()
+            rewrite_by_idx: dict[int, str] = {}
+            for i, tc in enumerate(tool_calls):
+                if _is_client_call(tc):
+                    continue
+                # Twin-rewrite applies ONLY in mixed batches: a client call in the
+                # batch forces the turn to end at a handback, so cloud twins are
+                # rewritten for protocol-true client execution. A PURE cloud batch
+                # (no client calls) must execute IN-CLUSTER — that is the entire
+                # point of shadowing; rewriting here sent every shadowed call over
+                # the client's VPN and starved the executor (and the loop guard)
+                # entirely. Found live: pure-cloud turns handed back the shadowed
+                # calls and the loop guard never armed.
+                twin = twin_rewrite.get(tc.get("function", {}).get("name", "")) if client_calls else None
+                if twin:
+                    rewrite_by_idx[i] = twin
+                else:
+                    exec_idx.add(i)
+
+            mcp_summaries.clear()  # exec-batch summaries start empty (mypy: no redef)
+            for i, tc in enumerate(tool_calls):
+                if i not in exec_idx:
+                    continue
+                fn = tc.get("function", {})
+                fn_name = str(fn.get("name", ""))
+                # --- discovery meta-tool (hybrid surface, 2026-10-28) ----------
+                # Handled LOCALLY: it is not a granted MCP tool, so parse_tool_name
+                # returns None and the legacy path would answer "unknown tool".
+                # `describe` promotes a server, and _tools_now() then offers that
+                # server's real tools on the NEXT model call -- the model pays for
+                # definitions only where it needs them.
+                if fn_name == tool_surface.META_TOOL and _surface_mode == tool_surface.MODE_HYBRID:
+                    _promoted_before = set(_promoted)
+                    _meta_text, _promoted = tool_surface.handle_meta_call(fn.get("arguments"), catalog, _promoted)
+                    _newly_promoted = sorted(_promoted - _promoted_before)
+                    if _newly_promoted:
+                        # STICKY PROMOTION (2026-12-01): remember this conversation's
+                        # discovery so the next client step does not restart at
+                        # meta-tools-only (see _promoted_save).
+                        await _promoted_save(_promote_scope, _promoted)
+                        # Make the ritual VISIBLE. The meta-tool call itself is
+                        # never rendered on the wire (2026-10-28: rendering it made
+                        # clients call tools.pcai_tools inside their program), so
+                        # without this line the transcript shows a server's tools
+                        # answering with no trace of how they became callable.
+                        yield _reasoning_delta(
+                            "\n[relay] promoted " + ", ".join(_newly_promoted) + " — directly callable now\n"
+                        )
+                    _meta_out, _meta_stats = await _prepare_tool_content(
+                        _meta_text, mode=compress_mode, key_id=key_id, server="pcai", tool="tools"
+                    )
+                    relay_msgs.append(
+                        # Cap like every other tool result: a describe payload is
+                        # re-prefilled on every later iteration, so an uncapped one
+                        # is exactly the "big result" hazard this cap exists for.
+                        {"role": "tool", "tool_call_id": tc.get("id", ""), "content": _meta_out}
+                    )
+                    if _meta_stats is not None:
+                        if compress_stats_out is not None:
+                            compress_stats_out.append(_meta_stats)
+                        yield _pcai({"pcai": {"event": "compress", **_meta_stats}})
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool",
+                                "iteration": iteration,
+                                "tool": fn_name,
+                                "status": "ok",
+                                "detail": "promoted=" + ",".join(sorted(_promoted)),
+                            }
+                        }
+                    )
+                    continue
+                parsed = parse_tool_name(fn_name)
+                if parsed is None:
+                    # parse-None (no separator): a harness-prefixed ghost name
+                    # whose suffix matches a GRANTED gateway tool resolves to
+                    # that twin — never guesses (alias returns None otherwise).
+                    parsed = alias_granted_gateway_name(fn_name, catalog)
+                elif parsed not in grants:
+                    # parsed-but-ungranted: the double-prefix shape
+                    # (mcp__<connection>__<server>__<tool>) parses to a BOGUS
+                    # server after the single mcp__ strip — re-resolve by suffix
+                    # before denying, so history replay under the harness's
+                    # spelling reaches the tool the offer actually showed.
+                    aliased = alias_granted_gateway_name(fn_name, catalog)
+                    if aliased is not None:
+                        parsed = aliased
+                started = time.monotonic()
+                if parsed is None:
+                    granted_hint = ""
+                    if grants and TOOLSEP in fn_name:
+                        # the call is gateway-SHAPED but refused: point the model
+                        # at what it may call instead of a bare "unknown tool"
+                        granted_hint = " — granted tools: " + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
+                    # Named once so the payload half below stores the SAME text the
+                    # model was fed — a refusal payload that differs from the refusal
+                    # is worse than none (A4, 2026-11-23).
+                    _unknown_text = f"error: unknown tool {fn_name!r}{granted_hint}"
+                    # Display identity for screening the event args preview: the
+                    # gateway-shaped pair when the hallucinated name parses, else
+                    # client/<name> (same attribution _incoming_tool_identity uses).
+                    _unk_ev_server, _unk_ev_tool = _incoming_tool_identity(fn_name, tc.get("id"))
+                    relay_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": _unknown_text,
+                        }
+                    )
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool_error",
+                                "id": tc.get("id", ""),
+                                "tool": fn_name,
+                                "detail": "not an MCP tool name",
+                                "args": _screened_event_args(
+                                    _preview(fn.get("arguments") or "{}"),
+                                    server=_unk_ev_server,
+                                    tool=_unk_ev_tool,
+                                ),
+                            }
+                        }
+                    )
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        tool=fn_name,
+                        ms=int((time.monotonic() - started) * 1000),
+                        status="error",
+                        # A4 payload half: the hallucinated call's raw argument JSON
+                        # (whatever the model emitted, parseable or not) plus the
+                        # refusal text it was handed back.
+                        tool_args=fn.get("arguments"),
+                        tool_result=_unknown_text,
+                    )
+                    # RELAY-8 (audit 2026-12-15): an unknown-tool refusal is a real
+                    # refusal and is recorded like every other refused call (ledger
+                    # row + bounded metric + chained mcp_call_audit row). There is
+                    # no granted pair to name, so derive a bounded identity from the
+                    # model's string (parse when it splits; else the fixed "unknown"
+                    # server bucket).
+                    _unk_parsed = parse_tool_name(fn_name)
+                    _unk_server, _unk_tool = (
+                        (_unk_parsed[0][:200], _unk_parsed[1][:200])
+                        if _unk_parsed is not None
+                        else ("unknown", (fn_name or "unknown")[:200])
+                    )
+                    await _record_tool_refusal(
+                        _unk_server, _unk_tool, fn.get("arguments"), outcome="error", detail="unknown_tool"
+                    )
+                    mcp_summaries.append(f"[tool result] {fn_name} → unknown tool (not an MCP name)\n")
+                    continue
+                server, tool = parsed
+                _raw_args = fn.get("arguments")
+                _args_error = ""
+                try:
+                    args = json.loads(_raw_args or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    _args_error = "not valid JSON"
+                    args = None
+                else:
+                    if not isinstance(args, dict):
+                        # RELAY-4 (audit 2026-12-15): json.loads succeeds on null,
+                        # arrays, strings and numbers. A tool call's arguments are
+                        # an OBJECT: a non-object used to reach the retrieve branch
+                        # (AttributeError out of the SSE generator), the arg-policy
+                        # stage (destination checks skipped) and the approval gate
+                        # (None fingerprinted like {}). Refuse it exactly like
+                        # malformed JSON, BEFORE anything executes or is gated.
+                        _args_error = "must be a JSON object"
+                        args = None
+                if _args_error:
+                    # Audit fix (no silent {} execution): malformed model output
+                    # used to become EMPTY arguments and the tool executed with
+                    # defaults — for all-defaulted tools that is an unintended
+                    # action. Feed the model an explicit role=tool error instead
+                    # so it self-corrects (same shape as the unknown-tool path).
+                    if _args_error == "not valid JSON":
+                        err_text = f"error: arguments for {server}/{tool} were not valid JSON — re-issue the call with a JSON object"
+                        event_detail = "arguments not valid JSON"
+                        audit_detail = "invalid_arguments_json"
+                        summary = f"[tool result] {server}__{tool} → invalid arguments JSON\n"
+                    else:
+                        err_text = f"error: arguments for {server}/{tool} must be a JSON object — re-issue the call with a JSON object"
+                        event_detail = "arguments must be a JSON object"
+                        audit_detail = "invalid_arguments_object"
+                        summary = f"[tool result] {server}__{tool} → arguments must be a JSON object\n"
+                    relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": err_text})
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool_error",
+                                "id": tc.get("id", ""),
+                                "server": server,
+                                "tool": tool,
+                                "detail": event_detail,
+                                "args": _screened_event_args(_preview(_raw_args or ""), server=server, tool=tool),
+                            }
+                        }
+                    )
+                    yield _reasoning_trace(server, tool, _preview(_raw_args or "{}", cap=200), "invalid arguments")
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server=server,
+                        tool=tool,
+                        ms=int((time.monotonic() - started) * 1000),
+                        status="error",
+                        # A4 payload half: the MALFORMED argument text verbatim (it is
+                        # the only record of what the model emitted — a parsed {} would
+                        # hide the defect) plus the error fed back for self-correction.
+                        tool_args=_raw_args,
+                        tool_result=err_text,
+                    )
+                    # RELAY-8: an invalid-arguments refusal is recorded like every
+                    # other refused call (ledger + metric + chained audit row).
+                    await _record_tool_refusal(server, tool, _raw_args, outcome="error", detail=audit_detail)
+                    mcp_summaries.append(summary)
+                    continue
+                # --- compressed-result retrieval (X-PCAI-Compress-Tools) -------
+                # Handled LOCALLY: `pcai__retrieve` is a synthetic tool, never a
+                # granted MCP tool, so the ACL path below would deny it. It is
+                # offered only on an ON turn, but a HISTORY that still names it
+                # from an earlier ON turn resolves too — the alternative is a
+                # model that followed the marker's instruction and got "denied".
+                if server == toolcompress.RETRIEVE_SERVER and tool == toolcompress.RETRIEVE_TOOL:
+                    _digest = str(args.get("digest") or "").strip()
+                    _stored: str | None = None
+                    if _digest and key_id is not None:
+                        try:
+                            from . import toolcompress_store
+
+                            _stored = await toolcompress_store.load(key_id, _digest)
+                        except Exception:
+                            log.exception("relay: tool_compress_store load failed")
+                    if not _digest:
+                        _retrieve_text = (
+                            "error: pcai__retrieve requires a digest — copy it from the compression marker "
+                            'on the result you are trying to expand, e.g. {"digest": "ab12cd34ef56"}'
+                        )
+                    elif _stored is None:
+                        _retrieve_text = toolcompress.retrieve_unknown_digest(_digest)
+                    else:
+                        _retrieve_text = toolcompress.retrieve_slice(
+                            _stored,
+                            offset=args.get("offset", 0),
+                            limit=args.get("limit", toolcompress.RETRIEVE_MAX_CHARS),
+                        )
+                    relay_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": _screen_tool_text(_relay_content(_retrieve_text), server=server, tool=tool),
+                        }
+                    )
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool_call",
+                                "id": tc.get("id", ""),
+                                "server": server,
+                                "tool": tool,
+                                "ok": _stored is not None,
+                                "ms": 0,
+                                "args": _screened_event_args(args, server=server, tool=tool),
+                                "result": _screened_result_preview(_retrieve_text, server=server, tool=tool),
+                            }
+                        }
+                    )
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server=server,
+                        tool=tool,
+                        ms=0,
+                        status="ok" if _stored is not None else "error",
+                        # A4 payload half: the digest/offset/limit the model asked for
+                        # and the slice (or the unknown-digest refusal) it got back.
+                        tool_args=args,
+                        tool_result=_retrieve_text,
+                    )
+                    if _stored is None:
+                        # RELAY-8 (audit 2026-12-15): a retrieve miss (no digest, or
+                        # an unknown/expired digest) is a refusal like any other —
+                        # record it in the ledger/metric/audit trail so a model
+                        # probing for stored results is visible.
+                        await _record_tool_refusal(server, tool, args, outcome="error", detail="retrieve_miss")
+                    mcp_summaries.append(
+                        f"[tool result] {server}__{tool} → "
+                        + ("ok" if _stored is not None else "no stored result")
+                        + "\n"
+                    )
+                    continue
+                # Wave B dispatch branch (flag-gated by the executor's presence):
+                # the "client" pseudo-server is NOT an entry in `grants` — its
+                # calls route to the client-tool dispatch executor, which carries
+                # its own gate chain (loop guard, rate, settle under
+                # local:<tool>, trace under server="client"). The remaining
+                # wall-clock budget bounds it below exactly like an MCP call.
+                if server == clientside.CLIENT_PSEUDO_SERVER and client_tool_execute is not None:
+                    try:
+                        async with asyncio.timeout(max(1.0, guard.deadline - time.monotonic())):
+                            exec_ok, content = await client_tool_execute(server, tool, args)
+                    except TimeoutError:
+                        exec_ok, content = False, "error: client tool exceeded the relay wall-clock budget"
+                    ms = int((time.monotonic() - started) * 1000)
+                    _client_text, _client_stats = await _prepare_tool_content(
+                        content, mode=compress_mode, key_id=key_id, server=server, tool=tool
+                    )
+                    relay_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": _client_text,
+                        }
+                    )
+                    if _client_stats is not None:
+                        if compress_stats_out is not None:
+                            compress_stats_out.append(_client_stats)
+                        yield _pcai({"pcai": {"event": "compress", **_client_stats}})
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool_call",
+                                "id": tc.get("id", ""),
+                                "server": server,
+                                "tool": tool,
+                                "ok": exec_ok,
+                                "ms": ms,
+                                "args": _screened_event_args(args, server=server, tool=tool),
+                                "result": _screened_result_preview(content, server=server, tool=tool),
+                            }
+                        }
+                    )
+                    yield _reasoning_trace(server, tool, args, "ok" if exec_ok else "error", ms=ms, content=content)
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server=server,
+                        tool=tool,
+                        ms=ms,
+                        status=_tool_trace_status(exec_ok, content),
+                        # A4 payload half: the dispatched call's parsed arguments and
+                        # whatever the client executor returned (ok or refusal text).
+                        tool_args=args,
+                        tool_result=content,
+                    )
+                    continue
+                if (server, tool) not in grants:
+                    # Named once: the ACL refusal the model reads and the refusal the
+                    # payload table stores must be the same text (A4, 2026-11-23).
+                    _denied_text = (
+                        f"denied: {server}/{tool} is not granted — granted tools: "
+                        + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
+                        if grants
+                        else f"denied: {server}/{tool} is not granted"
+                    )
+                    relay_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": _denied_text,
+                        }
+                    )
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool_error",
+                                "id": tc.get("id", ""),
+                                "server": server,
+                                "tool": tool,
+                                "detail": "denied by ACL",
+                                "args": _screened_event_args(args, server=server, tool=tool),
+                            }
+                        }
+                    )
+                    yield _reasoning_trace(server, tool, args, "denied")
+                    # F2 (audit w6 follow-up), via the shared refusal recorder
+                    # (RELAY-8): an in-loop ACL denial settles "denied" in the
+                    # ledger, ticks the REGISTRY-BOUNDED metric label and writes a
+                    # chained mcp_call_audit row — the executor's exact vocabulary,
+                    # model "*", 0 tokens, best-effort (a broken ledger must not
+                    # kill the turn). The trace row above already recorded the step.
+                    await _record_tool_refusal(server, tool, args, outcome="denied")
+                    _denied_ms = int((time.monotonic() - started) * 1000)
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server=server,
+                        tool=tool,
+                        ms=_denied_ms,
+                        status="denied",
+                        # A4 payload half — the headline case: what the model asked a
+                        # tool to do when the ACL refused it. args is the parsed call
+                        # body; the refusal text is what the model was told instead.
+                        tool_args=args,
+                        tool_result=_denied_text,
+                    )
+                    _emit_tool_span(server, tool, _denied_ms, "denied", iteration=iteration, args=args)
+                    mcp_summaries.append(f"[tool result] {server}__{tool} → denied by ACL\n")
+                    continue
+                # --- dispatch-time tool-pin gate (GAP 2, 2026-11-10) ----------
+                # The ACL admits the NAME; the pin decides whether the DEFINITION
+                # is still the one the grant approved. This is deliberately AFTER
+                # the grant check (an ungranted tool is an ACL denial, never a pin
+                # report) and BEFORE the executor: block mode removed a changed
+                # tool from the OFFERED surface, but a call replayed from
+                # conversation history never consults the offer, and this is the
+                # last point at which the gateway can still refuse it. The
+                # refusal is an ORDINARY role=tool error — same shape as every
+                # other in-loop tool error — so the loop keeps iterating and the
+                # model can self-correct instead of the turn dying.
+                _pin_refusal = await pin_dispatch_refusal_async(server, tool, _pin_verdicts)
+                if _pin_refusal is not None:
+                    _pin_vanished = "vanished from the listing" in _pin_refusal
+                    _pin_detail = (
+                        "vanished from the listing since approval"
+                        if _pin_vanished
+                        else "definition changed since approval"
+                    )
+                    relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": _pin_refusal})
+                    yield _pcai(
+                        {
+                            "pcai": {
+                                "event": "tool_error",
+                                "id": tc.get("id", ""),
+                                "server": server,
+                                "tool": tool,
+                                "detail": _pin_detail,
+                                "args": _screened_event_args(args, server=server, tool=tool),
+                            }
+                        }
+                    )
+                    yield _reasoning_trace(
+                        server, tool, args, "vanished from listing" if _pin_vanished else "definition changed"
+                    )
+                    # RELAY-8 (audit 2026-12-15): a dispatch-time pin refusal is a
+                    # SECURITY verdict and used to write only a trace step/span —
+                    # no ledger row, no metric, no mcp_call_audit row. Mirror the
+                    # ACL-denial record exactly: settle "denied", tick the bounded
+                    # metric label, and chain the audit row (detail "tool_pin",
+                    # the same marker /mcp's dispatch-pin refusal writes).
+                    await _record_tool_refusal(server, tool, args, outcome="denied", detail="tool_pin")
+                    _pin_ms = int((time.monotonic() - started) * 1000)
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server=server,
+                        tool=tool,
+                        ms=_pin_ms,
+                        status="error",
+                        # A4 payload half: the call that tripped the pin gate and the
+                        # exact refusal (vanished / definition changed) it received.
+                        tool_args=args,
+                        tool_result=_pin_refusal,
+                    )
+                    _emit_tool_span(server, tool, _pin_ms, "error", iteration=iteration, args=args)
+                    mcp_summaries.append(f"[tool result] {server}__{tool} → refused: {_pin_detail}\n")
+                    continue
+                try:
+                    # Bound the tool execution to the REMAINING wall-clock budget:
+                    # a hung MCP server previously parked the loop for the full
+                    # 600s per call (timeout_s=None on the MCP session).
                     async with asyncio.timeout(max(1.0, guard.deadline - time.monotonic())):
-                        exec_ok, content = await client_tool_execute(server, tool, args)
+                        ok, content = await execute(server, tool, args)
                 except TimeoutError:
-                    exec_ok, content = False, "error: client tool exceeded the relay wall-clock budget"
+                    ok, content = False, "error: tool execution exceeded the relay wall-clock budget"
+                except asyncio.CancelledError:
+                    raise  # the stream is being torn down — preserve the abort
+                except Exception as exc:
+                    # Audit fix: a non-timeout executor failure (a transient DB
+                    # error inside the executor's rate/settle chain, an upstream
+                    # protocol bug) previously propagated OUT of relay_stream —
+                    # killing the whole SSE stream with no error chunk, no
+                    # [DONE], no settle, destroying an otherwise healthy turn.
+                    # Convert to the standard (False, text) tool-result shape so
+                    # the model sees a tool error and can self-correct.
+                    log.warning("relay: executor %s/%s failed: %s", server, tool, type(exc).__name__)
+                    ok, content = False, f"error: tool execution failed ({type(exc).__name__})"
                 ms = int((time.monotonic() - started) * 1000)
-                _client_text, _client_stats = await _prepare_tool_content(
+                _tool_text, _tool_stats = await _prepare_tool_content(
                     content, mode=compress_mode, key_id=key_id, server=server, tool=tool
                 )
                 relay_msgs.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.get("id", ""),
-                        "content": _client_text,
+                        "content": _tool_text,
                     }
                 )
-                if _client_stats is not None:
+                if _tool_stats is not None:
                     if compress_stats_out is not None:
-                        compress_stats_out.append(_client_stats)
-                    yield _pcai({"pcai": {"event": "compress", **_client_stats}})
+                        compress_stats_out.append(_tool_stats)
+                    yield _pcai({"pcai": {"event": "compress", **_tool_stats}})
                 yield _pcai(
                     {
                         "pcai": {
@@ -4954,313 +5580,154 @@ async def relay_stream(
                             "id": tc.get("id", ""),
                             "server": server,
                             "tool": tool,
-                            "ok": exec_ok,
+                            "ok": ok,
                             "ms": ms,
-                            "args": args,
-                            "result": _preview(content),
+                            "args": _screened_event_args(args, server=server, tool=tool),
+                            "result": _screened_result_preview(content, server=server, tool=tool),
                         }
                     }
                 )
-                yield _reasoning_trace(server, tool, args, "ok" if exec_ok else "error", ms=ms, content=content)
+                yield _reasoning_trace(server, tool, args, "ok" if ok else "error", ms=ms, content=content)
+                _tool_status = _tool_trace_status(ok, content)
                 await _trace_step(
                     iteration,
                     "tool",
                     server=server,
                     tool=tool,
                     ms=ms,
-                    status=_tool_trace_status(exec_ok, content),
-                    # A4 payload half: the dispatched call's parsed arguments and
-                    # whatever the client executor returned (ok or refusal text).
+                    status=_tool_status,
                     tool_args=args,
                     tool_result=content,
                 )
-                continue
-            if (server, tool) not in grants:
-                # Named once: the ACL refusal the model reads and the refusal the
-                # payload table stores must be the same text (A4, 2026-11-23).
-                _denied_text = (
-                    f"denied: {server}/{tool} is not granted — granted tools: "
-                    + ", ".join(sorted(f"{s}{TOOLSEP}{t}" for s, t in grants))
-                    if grants
-                    else f"denied: {server}/{tool} is not granted"
+                _emit_tool_span(server, tool, ms, _tool_status, iteration=iteration, args=args)
+                mcp_summaries.append(
+                    f"[tool result] {server}__{tool} → {'ok' if ok else 'error'} ({ms}ms)\n"
+                    f"{_screened_result_preview(content, server=server, tool=tool)}\n"
                 )
-                relay_msgs.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", ""),
-                        "content": _denied_text,
-                    }
-                )
-                yield _pcai(
-                    {
-                        "pcai": {
-                            "event": "tool_error",
-                            "id": tc.get("id", ""),
-                            "server": server,
-                            "tool": tool,
-                            "detail": "denied by ACL",
-                            "args": args,
-                        }
-                    }
-                )
-                yield _reasoning_trace(server, tool, args, "denied")
-                # F2 (audit w6 follow-up), via the shared refusal recorder
-                # (RELAY-8): an in-loop ACL denial settles "denied" in the
-                # ledger, ticks the REGISTRY-BOUNDED metric label and writes a
-                # chained mcp_call_audit row — the executor's exact vocabulary,
-                # model "*", 0 tokens, best-effort (a broken ledger must not
-                # kill the turn). The trace row above already recorded the step.
-                await _record_tool_refusal(server, tool, args, outcome="denied")
-                _denied_ms = int((time.monotonic() - started) * 1000)
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server=server,
-                    tool=tool,
-                    ms=_denied_ms,
-                    status="denied",
-                    # A4 payload half — the headline case: what the model asked a
-                    # tool to do when the ACL refused it. args is the parsed call
-                    # body; the refusal text is what the model was told instead.
-                    tool_args=args,
-                    tool_result=_denied_text,
-                )
-                _emit_tool_span(server, tool, _denied_ms, "denied", iteration=iteration, args=args)
-                mcp_summaries.append(f"[tool result] {server}__{tool} → denied by ACL\n")
-                continue
-            # --- dispatch-time tool-pin gate (GAP 2, 2026-11-10) ----------
-            # The ACL admits the NAME; the pin decides whether the DEFINITION
-            # is still the one the grant approved. This is deliberately AFTER
-            # the grant check (an ungranted tool is an ACL denial, never a pin
-            # report) and BEFORE the executor: block mode removed a changed
-            # tool from the OFFERED surface, but a call replayed from
-            # conversation history never consults the offer, and this is the
-            # last point at which the gateway can still refuse it. The
-            # refusal is an ORDINARY role=tool error — same shape as every
-            # other in-loop tool error — so the loop keeps iterating and the
-            # model can self-correct instead of the turn dying.
-            _pin_refusal = pin_dispatch_refusal(server, tool, _pin_verdicts)
-            if _pin_refusal is not None:
-                _pin_vanished = "vanished from the listing" in _pin_refusal
-                _pin_detail = (
-                    "vanished from the listing since approval" if _pin_vanished else "definition changed since approval"
-                )
-                relay_msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": _pin_refusal})
-                yield _pcai(
-                    {
-                        "pcai": {
-                            "event": "tool_error",
-                            "id": tc.get("id", ""),
-                            "server": server,
-                            "tool": tool,
-                            "detail": _pin_detail,
-                            "args": args,
-                        }
-                    }
-                )
-                yield _reasoning_trace(
-                    server, tool, args, "vanished from listing" if _pin_vanished else "definition changed"
-                )
-                # RELAY-8 (audit 2026-12-15): a dispatch-time pin refusal is a
-                # SECURITY verdict and used to write only a trace step/span —
-                # no ledger row, no metric, no mcp_call_audit row. Mirror the
-                # ACL-denial record exactly: settle "denied", tick the bounded
-                # metric label, and chain the audit row (detail "tool_pin",
-                # the same marker /mcp's dispatch-pin refusal writes).
-                await _record_tool_refusal(server, tool, args, outcome="denied", detail="tool_pin")
-                _pin_ms = int((time.monotonic() - started) * 1000)
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server=server,
-                    tool=tool,
-                    ms=_pin_ms,
-                    status="error",
-                    # A4 payload half: the call that tripped the pin gate and the
-                    # exact refusal (vanished / definition changed) it received.
-                    tool_args=args,
-                    tool_result=_pin_refusal,
-                )
-                _emit_tool_span(server, tool, _pin_ms, "error", iteration=iteration, args=args)
-                mcp_summaries.append(f"[tool result] {server}__{tool} → refused: {_pin_detail}\n")
-                continue
-            try:
-                # Bound the tool execution to the REMAINING wall-clock budget:
-                # a hung MCP server previously parked the loop for the full
-                # 600s per call (timeout_s=None on the MCP session).
-                async with asyncio.timeout(max(1.0, guard.deadline - time.monotonic())):
-                    ok, content = await execute(server, tool, args)
-            except TimeoutError:
-                ok, content = False, "error: tool execution exceeded the relay wall-clock budget"
-            except asyncio.CancelledError:
-                raise  # the stream is being torn down — preserve the abort
-            except Exception as exc:
-                # Audit fix: a non-timeout executor failure (a transient DB
-                # error inside the executor's rate/settle chain, an upstream
-                # protocol bug) previously propagated OUT of relay_stream —
-                # killing the whole SSE stream with no error chunk, no
-                # [DONE], no settle, destroying an otherwise healthy turn.
-                # Convert to the standard (False, text) tool-result shape so
-                # the model sees a tool error and can self-correct.
-                log.warning("relay: executor %s/%s failed: %s", server, tool, type(exc).__name__)
-                ok, content = False, f"error: tool execution failed ({type(exc).__name__})"
-            ms = int((time.monotonic() - started) * 1000)
-            _tool_text, _tool_stats = await _prepare_tool_content(
-                content, mode=compress_mode, key_id=key_id, server=server, tool=tool
-            )
-            relay_msgs.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.get("id", ""),
-                    "content": _tool_text,
-                }
-            )
-            if _tool_stats is not None:
-                if compress_stats_out is not None:
-                    compress_stats_out.append(_tool_stats)
-                yield _pcai({"pcai": {"event": "compress", **_tool_stats}})
-            yield _pcai(
-                {
-                    "pcai": {
-                        "event": "tool_call",
-                        "id": tc.get("id", ""),
-                        "server": server,
-                        "tool": tool,
-                        "ok": ok,
-                        "ms": ms,
-                        "args": args,
-                        "result": _preview(content),
-                    }
-                }
-            )
-            yield _reasoning_trace(server, tool, args, "ok" if ok else "error", ms=ms, content=content)
-            _tool_status = _tool_trace_status(ok, content)
-            await _trace_step(
-                iteration,
-                "tool",
-                server=server,
-                tool=tool,
-                ms=ms,
-                status=_tool_status,
-                tool_args=args,
-                tool_result=content,
-            )
-            _emit_tool_span(server, tool, ms, _tool_status, iteration=iteration, args=args)
-            mcp_summaries.append(
-                f"[tool result] {server}__{tool} → {'ok' if ok else 'error'} ({ms}ms)\n{_preview(content)}\n"
-            )
 
-        if client_calls:  # rewrite_by_idx implies client_calls (mixed batch)
-            # Handback: client calls as-is + twin-rewritten cloud calls, in
-            # the model's original batch order. The client executes them all
-            # and replays proper role=tool results — protocol-true history.
-            handback_calls: list[tuple[dict, str]] = []
-            for i, tc in enumerate(tool_calls):
-                # A call already answered in-loop this iteration (a refused
-                # no-op run_code or a loop-guarded client call) is NOT handed
-                # back: the client would execute it and return a second
-                # role=tool result for an id the pending tail already answered.
-                if str(tc.get("id", "")) in answered_ids:
-                    continue
-                if i in rewrite_by_idx:
-                    handback_calls.append((tc, rewrite_by_idx[i]))
-                elif _is_client_call(tc):
-                    handback_calls.append((tc, tc.get("function", {}).get("name", "")))
-            # Handback rows: same discipline as the pure-client path — the
-            # CLIENT-facing name is what the client executes (a twin-rewritten
-            # cloud call hands back under the client's own name).
-            for _tc, final_name in handback_calls:
-                # Payload half (A4, 2026-11-23): raw argument JSON of the call as
-                # the model emitted it (the twin rewrite changes the NAME the
-                # client executes, never the arguments). NO tool_result: the
-                # client executes after this turn — same rule as the pure-client
-                # handback above.
-                await _trace_step(
-                    iteration,
-                    "tool",
-                    server="client",
-                    tool=str(final_name),
-                    status="handed_back",
-                    tool_args=_tc.get("function", {}).get("arguments"),
-                )
-                # Same as the pure-client terminal: the whole batch is handed
-                # back, so all of it needs a span.
-                _emit_tool_span(
-                    "client",
-                    str(final_name),
-                    None,
-                    "handed_back",
-                    iteration=iteration,
-                    args=_tc.get("function", {}).get("arguments"),
-                    reason="client_tool",
-                )
-            # NO content-delta echo of the executed MCP results on the
-            # handback path: OpenAI-spec clients (DSH) render delta.content
-            # VERBATIM into the visible answer, so "[tool result]
-            # mm-rag__search_memory → ok … {347k of raw JSON}" landed in main
-            # chat (2026-09-24 live report). The information is already
-            # delivered everywhere it matters: full results ride relay_msgs
-            # role=tool rows (the model), the tool_call pcai events carry
-            # {args, result preview} (the console chips), _trace_step rows
-            # (the trace card). Only the single consolidated iteration event
-            # survives, gated by stream_pcai_events like every other site.
-            if mcp_summaries:
-                yield _pcai({"pcai": {"event": "iteration", "iteration": iteration, "text": "\n".join(mcp_summaries)}})
-            handback_event_mixed: dict[str, Any] = {
-                "pcai": {
-                    "event": "handback",
-                    "tools": [name for _, name in handback_calls],
-                    "iteration": iteration,
-                    "thread": (_thread_key(relay_msgs, key_id) if key_id is not None else None),
+            if client_calls:  # rewrite_by_idx implies client_calls (mixed batch)
+                # Handback: client calls as-is + twin-rewritten cloud calls, in
+                # the model's original batch order. The client executes them all
+                # and replays proper role=tool results — protocol-true history.
+                handback_calls: list[tuple[dict, str]] = []
+                for i, tc in enumerate(tool_calls):
+                    # A call already answered in-loop this iteration (a refused
+                    # no-op run_code or a loop-guarded client call) is NOT handed
+                    # back: the client would execute it and return a second
+                    # role=tool result for an id the pending tail already answered.
+                    if str(tc.get("id", "")) in answered_ids:
+                        continue
+                    if i in rewrite_by_idx:
+                        handback_calls.append((tc, rewrite_by_idx[i]))
+                    elif _is_client_call(tc):
+                        handback_calls.append((tc, tc.get("function", {}).get("name", "")))
+                # Handback rows: same discipline as the pure-client path — the
+                # CLIENT-facing name is what the client executes (a twin-rewritten
+                # cloud call hands back under the client's own name).
+                for _tc, final_name in handback_calls:
+                    # Payload half (A4, 2026-11-23): raw argument JSON of the call as
+                    # the model emitted it (the twin rewrite changes the NAME the
+                    # client executes, never the arguments). NO tool_result: the
+                    # client executes after this turn — same rule as the pure-client
+                    # handback above.
+                    await _trace_step(
+                        iteration,
+                        "tool",
+                        server="client",
+                        tool=str(final_name),
+                        status="handed_back",
+                        tool_args=_tc.get("function", {}).get("arguments"),
+                    )
+                    # Same as the pure-client terminal: the whole batch is handed
+                    # back, so all of it needs a span.
+                    _emit_tool_span(
+                        "client",
+                        str(final_name),
+                        None,
+                        "handed_back",
+                        iteration=iteration,
+                        args=_tc.get("function", {}).get("arguments"),
+                        reason="client_tool",
+                    )
+                # NO content-delta echo of the executed MCP results on the
+                # handback path: OpenAI-spec clients (DSH) render delta.content
+                # VERBATIM into the visible answer, so "[tool result]
+                # mm-rag__search_memory → ok … {347k of raw JSON}" landed in main
+                # chat (2026-09-24 live report). The information is already
+                # delivered everywhere it matters: full results ride relay_msgs
+                # role=tool rows (the model), the tool_call pcai events carry
+                # {args, result preview} (the console chips), _trace_step rows
+                # (the trace card). Only the single consolidated iteration event
+                # survives, gated by stream_pcai_events like every other site.
+                if mcp_summaries:
+                    yield _pcai(
+                        {"pcai": {"event": "iteration", "iteration": iteration, "text": "\n".join(mcp_summaries)}}
+                    )
+                handback_event_mixed: dict[str, Any] = {
+                    "pcai": {
+                        "event": "handback",
+                        "tools": [name for _, name in handback_calls],
+                        "iteration": iteration,
+                        "thread": (_thread_key(relay_msgs, key_id) if key_id is not None else None),
+                    }
                 }
-            }
-            if continuation:
-                handback_event_mixed["pcai"]["continuation"] = True
-            if handback_out is not None:
-                # Mixed-batch handback terminal: same rule as the pure-client one
-                # above — the client runs the batch, a later request ends the turn.
-                handback_out.append(True)
-            yield _pcai(handback_event_mixed)
-            # NOTE: no reasoning delta here either — see the pure-client
-            # handback above (DSH re-appends reasoning blocks per cycle, and
-            # this line was the text it multiplied into UI storms).
-            for idx, (tc, final_name) in enumerate(handback_calls):
-                yield _tc_delta(tc, idx, final_name)
-            yield sse_event(
-                {
-                    "id": request_id,
-                    "object": "chat.completion.chunk",
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                }
-            )
-            # OpenAI-standard final usage chunk (audit 2026-10-26, F-7): the
-            # relay forces include_usage=True at the routes layer precisely so
-            # OpenAI-compatible clients (DSH's context meter) see per-call
-            # consumption — but BOTH handback terminals used to close with
-            # finish_reason + [DONE] and no usage chunk at all. DSH is a
-            # handback client, so every DSH turn hit it: measured over 140 real
-            # sessions, 21,693 of 21,696 relayed tool-call steps reported
-            # totalTokens=0 while direct glm53-flash reported usage on all 449.
-            if include_usage and last_usage:
+                if continuation:
+                    handback_event_mixed["pcai"]["continuation"] = True
+                if handback_out is not None:
+                    # Mixed-batch handback terminal: same rule as the pure-client one
+                    # above — the client runs the batch, a later request ends the turn.
+                    handback_out.append(True)
+                yield _pcai(handback_event_mixed)
+                # NOTE: no reasoning delta here either — see the pure-client
+                # handback above (DSH re-appends reasoning blocks per cycle, and
+                # this line was the text it multiplied into UI storms).
+                for idx, (tc, final_name) in enumerate(handback_calls):
+                    yield _tc_delta(tc, idx, final_name)
                 yield sse_event(
                     {
                         "id": request_id,
                         "object": "chat.completion.chunk",
                         "model": model,
-                        "choices": [],
-                        "usage": last_usage,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                     }
                 )
-            await _flush_conversation_state(iteration + 1)
-            if iterations_out is not None:
-                iterations_out[:] = [iteration + 1]
-            yield b"data: [DONE]\n\n"
-            return
+                # OpenAI-standard final usage chunk (audit 2026-10-26, F-7): the
+                # relay forces include_usage=True at the routes layer precisely so
+                # OpenAI-compatible clients (DSH's context meter) see per-call
+                # consumption — but BOTH handback terminals used to close with
+                # finish_reason + [DONE] and no usage chunk at all. DSH is a
+                # handback client, so every DSH turn hit it: measured over 140 real
+                # sessions, 21,693 of 21,696 relayed tool-call steps reported
+                # totalTokens=0 while direct glm53-flash reported usage on all 449.
+                if include_usage and last_usage:
+                    yield sse_event(
+                        {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [],
+                            "usage": last_usage,
+                        }
+                    )
+                await _flush_conversation_state(iteration + 1)
+                if iterations_out is not None:
+                    iterations_out[:] = [iteration + 1]
+                yield b"data: [DONE]\n\n"
+                return
 
-        iteration += 1
-        if iterations_out is not None:
-            # Published after EVERY completed call, not at the end: the caller
-            # may close this generator at any point (client disconnect), and a
-            # finally-style publish would never run then.
-            iterations_out[:] = [iteration]
+            iteration += 1
+            if iterations_out is not None:
+                # Published after EVERY completed call, not at the end: the caller
+                # may close this generator at any point (client disconnect), and a
+                # finally-style publish would never run then.
+                iterations_out[:] = [iteration]
+
+    finally:
+        # P2-12 (audit 2026-12-21): flush the turn's accumulated agent-trace
+        # rows in ONE DB round trip on EVERY exit (plain finish, handback,
+        # guard/budget abort, model error, wrap-up, exception, or client
+        # disconnect). Shielded so a delivered cancellation still writes the
+        # rows the turn already produced; best-effort (traces.record_many
+        # swallows a DB fault) so a trace problem can never fail the turn.
+        with anyio.CancelScope(shield=True):
+            await _flush_trace_rows()

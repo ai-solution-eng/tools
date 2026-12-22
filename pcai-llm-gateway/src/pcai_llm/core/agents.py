@@ -38,8 +38,9 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..db import db
 from .cascade import DEMAND_AWARE_ALIAS
@@ -143,6 +144,54 @@ SELECT a.id, a.name, a.description, a.servers, a.tools, a.model, a.system_prompt
 """
 
 
+# --- short-TTL cache for for_key (wave 2026-12-22; audit 2026-12-21 P3) -----
+# for_key is one indexed DB read per routed-agent request AND per /v1/models
+# presented-models listing; every sibling per-key read got a TTL cache in the
+# 2026-12-20 perf round except this one. Same pattern as the core.keys auth
+# cache: cache SUCCESSFUL reads for _FOR_KEY_CACHE_TTL_S (default 2 s — the
+# documented staleness bound), keyed by key_id, hard-capped at
+# _FOR_KEY_CACHE_MAX entries with insertion-order (FIFO) eviction, failures
+# NEVER cached (a fault propagates as AgentRegistryUnavailable and the next
+# call re-reads), and every return is a caller-owned copy (the Agent dataclass
+# is frozen, but its tools dict is mutable — copy it too, so no caller can
+# corrupt a cached entry).
+#
+# `_for_key_cache_db` remembers WHICH db handle produced each entry, compared
+# by IDENTITY (the core.keys / core.model_fallbacks pattern): tests swap
+# `agents.db` for a fake, and a cache keyed on key_id alone would serve one
+# handle's registry for another's read. In production `db` is the process-
+# wide Database singleton.
+#
+# BLAST RADIUS: the request-path callers are gated by
+# settings.routing_agents_enabled (default False); the /v1/models listing
+# benefits either way. Agent writes (routes_admin) do NOT invalidate this
+# cache — they live outside this wave's write scope — so the TTL is the
+# convergence bound (same per-process semantics as the auth cache across
+# pods). clear_for_key_cache() is the test seam and the hook a future
+# write-invalidation would call.
+_FOR_KEY_CACHE_TTL_S = 2.0
+_FOR_KEY_CACHE_MAX = 512
+_for_key_cache: dict[uuid.UUID, tuple[float, list[Agent]]] = {}
+_for_key_cache_db: dict[uuid.UUID, object] = {}
+
+
+def clear_for_key_cache() -> None:
+    """Drop every cached for_key listing for THIS process.
+
+    Test seam, and the hook a future agent-write invalidation (routes_admin
+    upsert/delete) would call; without it the TTL bound is the convergence
+    bound for admin mutations, exactly like the auth cache across pods.
+    """
+    _for_key_cache.clear()
+    _for_key_cache_db.clear()
+
+
+def _copy_agents(agents: list[Agent]) -> list[Agent]:
+    """A caller-owned copy: a fresh list and a fresh tools dict per agent
+    (the only mutable field on the frozen Agent)."""
+    return [replace(a, tools=dict(a.tools)) for a in agents]
+
+
 async def for_key(key_id: uuid.UUID) -> list[Agent]:
     """Every ENABLED agent, each flagged with whether THIS key may use it.
 
@@ -151,18 +200,49 @@ async def for_key(key_id: uuid.UUID) -> list[Agent]:
     what a key may use, which is the honesty contract the presented-models panel
     is built on (routes_admin.presented_models).
 
+    Served from a short-TTL per-process cache of SUCCESSFUL reads when fresh
+    (_FOR_KEY_CACHE_TTL_S, default 2.0 s; 2 s is the documented staleness
+    bound — an admin agent mutation reaches this pod within it). FAILURES ARE
+    NEVER CACHED and propagate exactly as before (AgentRegistryUnavailable —
+    the caller decides the fault posture); a DB fault must not pin an empty
+    or stale registry for a TTL. Every return is a caller-owned copy.
+
     A key with NO profile is offered EVERYTHING — the repo empty-ACL convention
     (api_keys.allowed_models empty = all models). Without it an admin/CLI key
     could never exercise an agent, and the alternative (invent a profile per
     operator) buys no security: the key own grants still bound every tool the
     agent could reach.
     """
+    ttl = _FOR_KEY_CACHE_TTL_S
+    handle = db
+    now = time.monotonic()
+    if ttl > 0:
+        entry = _for_key_cache.get(key_id)
+        if entry is not None and entry[0] > now:
+            # An entry written by for_key carries its db handle; one seeded
+            # directly (no _for_key_cache_db marker) is trusted as-is.
+            cached_handle = _for_key_cache_db.get(key_id)
+            if cached_handle is None or cached_handle is handle:
+                return _copy_agents(entry[1])
     try:
-        rows = await db.fetch(_FOR_KEY_SQL, key_id)
+        rows = await handle.fetch(_FOR_KEY_SQL, key_id)
     except Exception as exc:  # fail CLOSED — see the module docstring
         log.exception("agents: registry read failed for key %s", key_id)
         raise AgentRegistryUnavailable("agent registry unavailable") from exc
-    return [_row_to_agent(r) for r in rows or []]
+    agents = [_row_to_agent(r) for r in rows or []]
+    if ttl > 0:
+        # Opportunistically drop expired entries, then hard-cap by insertion
+        # order (FIFO): the dict can never grow past _FOR_KEY_CACHE_MAX.
+        for stale in [k for k, (exp, _) in _for_key_cache.items() if exp <= now]:
+            _for_key_cache.pop(stale, None)
+            _for_key_cache_db.pop(stale, None)
+        while len(_for_key_cache) >= _FOR_KEY_CACHE_MAX:
+            oldest = next(iter(_for_key_cache))
+            _for_key_cache.pop(oldest, None)
+            _for_key_cache_db.pop(oldest, None)
+        _for_key_cache[key_id] = (now + ttl, agents)
+        _for_key_cache_db[key_id] = handle
+    return _copy_agents(agents)
 
 
 async def list_all() -> list[Agent]:

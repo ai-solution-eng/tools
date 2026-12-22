@@ -28,17 +28,29 @@ EXTERNAL TAIL ANCHOR (P2-5, audit 2026-11-10): the chain alone is
 tamper-evident only against an attacker who cannot rewrite the trail - one
 WITH DB write access edits row N and recomputes (prev_hash, row_hash) for
 every later row, and verify passes as ok:true. The anchor closes that class:
-after each successful chained write the tail's (last id, last row_hash) is
-HMAC'd with a key derived from the secrets master key (the same
-PCAI_LLM_SECRETS_MASTER_KEY core.secretbox consumes - it lives in the pod
-env, never in the DB the attacker holds) and stored in audit_chain_anchor,
-a table OUTSIDE both chained trails. verify() compares the walked tail
-against the anchor and reports anchor-mismatch (ok:false) when a valid
-anchor no longer vouches for the trail. Without a master key the check
-degrades to today's chain-only behaviour and reports anchor_status
-"no-master-key" - honestly, not as verification. Residual: rows appended
-AFTER the last anchor are covered only once the next write re-anchors
-(reported as anchor_status "stale", with the anchored prefix still checked).
+the tail's (last id, last row_hash) is HMAC'd with a key derived from the
+secrets master key (the same PCAI_LLM_SECRETS_MASTER_KEY core.secretbox
+consumes - it lives in the pod env, never in the DB the attacker holds) and
+stored in audit_chain_anchor, a table OUTSIDE both chained trails. verify()
+compares the walked tail against the anchor and reports anchor-mismatch
+(ok:false) when a valid anchor no longer vouches for the trail. Without a
+master key the check degrades to today's chain-only behaviour and reports
+anchor_status "no-master-key" - honestly, not as verification.
+
+ANCHOR-AT-TIP (audit 2026-12-22 CORE-13): every chained write (write_mcp_call
+and audit_action, both the own-pool and caller-connection shapes) upserts the
+anchor in the SAME transaction as the chain row. The anchor upsert sits in a
+nested savepoint, so an anchor fault rolls back only the anchor and never
+loses the chain row. After a successful write the anchor therefore covers the
+chain TIP: deleting rows appended after the previous anchor is no longer
+invisible - the walk ends at a lower id than the anchor and verify reports
+anchor-mismatch. The only unanchored tail that remains is rows written by an
+older image during a rolling deploy (reported as anchor_status "stale", with
+the anchored prefix still checked) and degraded/unchained rows (row_hash ''
+or "unchained-*", which never advance the anchor and are reported as kind
+"unchained"). refresh_anchor(table, force=False) is kept for operators/tests
+to re-stamp the anchor from the current tail on demand; it no longer gates
+per-write anchoring.
 """
 
 from __future__ import annotations
@@ -47,8 +59,8 @@ import hashlib
 import hmac
 import json
 import logging
-import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 
 from ..config import settings
@@ -87,6 +99,15 @@ def chain_hash(prev_hash: str, parts: list[Any]) -> str:
 # prefix so a pre-v2 digest (computed over insertion order, not reproducible
 # from JSONB) is never misread as tamper; legacy rows are counted as
 # details_unverified in the verify result instead.
+#
+# CORE-4 downgrade vs ANCHOR-AT-TIP (audit 2026-12-22): a v2 row downgraded to
+# a bare-hex digest no longer recomputes to a v2 digest, but it can only be
+# PASSED OFF as legacy by rewriting that row's row_hash and every following
+# row_hash (the chain covers details_sha256). Because the anchor now covers the
+# chain tip at write time, that rewritten tail fails with anchor-mismatch
+# (ok:false) unless the attacker also holds the master-key HMAC. A bare-hex
+# digest is therefore only unverifiable-cryptographically — not invisible — on
+# a genuine legacy row whose chain and anchored tip still verify.
 DETAILS_DIGEST_PREFIX = "v2:"
 
 
@@ -107,6 +128,16 @@ def details_digest(details: Any) -> str:
     all, so an attacker with DB write access could rewrite or empty the
     details payload and verify_admin_audit_chain still reported ok — the
     chain covered the row FIELDS, not the payload they describe.
+
+    CORE-4 downgrade note (audit 2026-12-22): a non-v2 (bare-hex) digest
+    cannot be recomputed from the DB row (legacy rows hashed the writer's
+    insertion order before JSONB normalised key order), so verify() counts it
+    as details_unverified instead of reporting tamper. That is NOT a downgrade
+    bypass: details_sha256 is a chain field and the anchor covers the chain
+    TIP (ANCHOR-AT-TIP), so replacing a v2 digest with bare hex forces
+    recomputing that row's row_hash and every following row_hash — a rewritten
+    tail that fails as anchor-mismatch unless the attacker also holds the
+    master-key HMAC.
     """
     # The pool registers no JSONB codec (schema.py), so the verifier reads the
     # details column as a RAW JSON STRING while the writer hashed the Python
@@ -157,6 +188,20 @@ def args_digest(arguments: Any) -> tuple[str, int]:
             blob = "<undigestable>"
     raw = blob.encode("utf-8", "replace")
     return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+# The chained mcp_call_audit INSERT. prev_hash is read INSIDE the statement;
+# on the anchoring path run_chained_insert appends RETURNING id, row_hash so
+# the same transaction can stamp audit_chain_anchor at the inserted tip.
+_MCP_AUDIT_INSERT_SQL = """
+INSERT INTO mcp_call_audit
+    (key_id, server, tool, args_sha256, args_bytes, outcome, model,
+     request_id, detail, prev_hash, row_hash)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, p.prev_hash,
+       encode(sha256(convert_to(p.prev_hash || $10, 'UTF8')), 'hex')
+  FROM (SELECT coalesce((SELECT row_hash FROM mcp_call_audit
+                          ORDER BY id DESC LIMIT 1), '') AS prev_hash) p
+"""
 
 
 # NOTE (Python 3.14.6 parser gotcha, MEASURED twice on 2026-10-26 - once in a
@@ -219,38 +264,26 @@ async def write_mcp_call(
     # statement, so two concurrent writers would both chain from the same prev
     # and the trail would FORK - which the verifier correctly reports as
     # not-ok, making the tamper detector red from birth on a busy gateway.
-    # The schema now carries a partial UNIQUE index on prev_hash, so the loser
-    # of that race gets a unique violation instead; re-running the statement
+    # The schema carries a partial UNIQUE index on prev_hash, so the loser of
+    # that race gets a unique violation instead; re-running the statement
     # re-reads prev and chains onto the winner. Three attempts is generous: a
     # retry only loses when three writers land in the same instant.
-    last_exc: BaseException | None = None
-    for _attempt in range(3):
-        try:
-            await db.execute(
-                """
-                INSERT INTO mcp_call_audit
-                    (key_id, server, tool, args_sha256, args_bytes, outcome, model,
-                     request_id, detail, prev_hash, row_hash)
-                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, p.prev_hash,
-                       encode(sha256(convert_to(p.prev_hash || $10, 'UTF8')), 'hex')
-                  FROM (SELECT coalesce((SELECT row_hash FROM mcp_call_audit
-                                          ORDER BY id DESC LIMIT 1), '') AS prev_hash) p
-                """,
-                *chained_args,
-            )
-            # P2-5: re-anchor the tail (never fatal — refresh_anchor swallows
-            # its own failures). Skipped on the degraded path below: an
-            # unchained tail row is already reported as kind="unchained".
-            await refresh_anchor("mcp_call_audit")
-            return
-        except Exception as exc:
-            last_exc = exc
-            if not is_unique_violation(exc):
-                break
+    #
+    # ANCHOR-AT-TIP (audit 2026-12-22 CORE-13): run_chained_insert wraps the
+    # chain row AND its anchor upsert in ONE transaction (the anchor sits in a
+    # nested savepoint), so after success the anchor covers this row's tip.
+    # The fork-guard retry therefore wraps the WHOLE transaction: a unique
+    # violation rolls the attempt back and the retry re-anchors to the winner.
+    anchoring = await anchor_ready()
     try:
-        if last_exc is None:  # pragma: no cover - defensive
-            return
-        raise last_exc
+        await run_chained_insert(
+            db,
+            insert_sql=_MCP_AUDIT_INSERT_SQL,
+            table="mcp_call_audit",
+            args=chained_args,
+            anchoring=anchoring,
+        )
+        return
     except Exception:
         # DEGRADED PATH, deliberate: the chain is an ENHANCEMENT to a trail
         # that must exist. If the chained INSERT cannot run (a database
@@ -258,7 +291,9 @@ async def write_mcp_call(
         # the audit row would be strictly worse than losing its tamper
         # evidence - so retry WITHOUT the chain columns and say so loudly.
         # The verifier reports these rows as kind="unchained", which is the
-        # honest label for them.
+        # honest label for them. The anchor is NOT advanced past a degraded
+        # row: it stays at the last properly chained row (verify reports the
+        # unchained tail as degraded, never as anchored).
         log.warning(
             "mcp_call_audit: chained insert failed - retrying UNCHAINED (rows verify as kind=unchained)",
             exc_info=True,
@@ -295,10 +330,10 @@ ANCHOR_TABLE = "audit_chain_anchor"
 # the Fernet key itself, so the two uses cannot weaken each other.
 _ANCHOR_KEY_LABEL = b"pcai-llm:audit-chain-anchor:v1"
 
-# db/schema.py owns production DDL and is outside this remediation zone's
-# write scope, so the anchor table is ensured lazily per process. Adding the
-# same DDL to SCHEMA_SQL (the proper home) is reported to the Lead; the lazy
-# CREATE TABLE IF NOT EXISTS is idempotent and keeps working either way.
+# db/schema.py's SCHEMA_SQL (the proper home) already declares this table;
+# ANCHOR_DDL stays as the per-process lazy ensure so a boot against a
+# pre-migration schema (or a fake-db test seam) still works. The two
+# definitions are kept identical and are idempotent CREATE TABLE IF NOT EXISTS.
 ANCHOR_DDL = """CREATE TABLE IF NOT EXISTS audit_chain_anchor (
     table_name TEXT PRIMARY KEY,
     last_id BIGINT NOT NULL,
@@ -342,40 +377,189 @@ def _anchor_mac(table: str, last_id: int, last_row_hash: str) -> str | None:
     return hmac.new(key, material, hashlib.sha256).hexdigest()
 
 
-# Amortisation (cross-val fix, audit 2026-11-10): re-anchoring on EVERY
-# chained write cost a tail SELECT + an UPSERT per MCP tool call on the data
-# plane. The anchor is re-stamped at most once per this interval per table;
-# rows written in between are covered by verify()'s "stale" prefix check, so
-# the tamper window a lazy anchor opens is bounded by the interval, not by
-# write volume.
-_ANCHOR_REFRESH_S = 60.0
-_last_anchor_refresh: dict[str, float] = {}
+# --- anchor-at-tip write path (audit 2026-12-22 CORE-13) --------------------
+
+_ANCHOR_UPSERT_SQL = f"""
+INSERT INTO {ANCHOR_TABLE} (table_name, last_id, last_row_hash, mac)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (table_name)
+DO UPDATE SET last_id = EXCLUDED.last_id,
+              last_row_hash = EXCLUDED.last_row_hash,
+              mac = EXCLUDED.mac,
+              anchored_at = now()
+"""
 
 
-async def refresh_anchor(table: str, force: bool = False) -> None:
-    """Re-anchor the chain tail after a successful chained INSERT.
+@asynccontextmanager
+async def _chained_tx(db_obj: Any):
+    """Yield a connection inside a transaction for one chained write.
 
-    Best-effort BY CONTRACT (the audit write's own tradeoff): an anchor
-    failure logs loudly and never fails the write it follows — a stale anchor
-    is reported by verify() as "stale", never as a false tamper verdict.
-    Amortised: at most one refresh per _ANCHOR_REFRESH_S per table (force=True
-    overrides — used by operators/tests to re-anchor on demand).
+    Production (``Database``): ``acquire_bounded()`` (bounded pool wait, like
+    every request-path DB access — see conversations.py) + ``conn.transaction()``,
+    so the chain row and its anchor commit or roll back together. A handle
+    without ``acquire_bounded`` falls back to ``acquire()``; minimal test fakes
+    that expose only ``execute``/``fetch`` are used as their own connection
+    without a transaction boundary (there is no real commit to model).
+    """
+    acquire = getattr(db_obj, "acquire_bounded", None) or getattr(db_obj, "acquire", None)
+    if acquire is None:
+        yield db_obj
+        return
+    async with acquire() as conn:
+        txn = getattr(conn, "transaction", None)
+        if txn is None:
+            yield conn
+            return
+        async with txn():
+            yield conn
 
-    Call ONLY after the writer's own-pool commit (audit_action's conn-is-None
-    shape): an anchor written inside a caller transaction that later rolls
-    back would point past the real tail and flip every later verify() into a
-    false anchor-mismatch.
+
+@asynccontextmanager
+async def _transaction_cm(conn: Any):
+    """The connection's transaction context when it has one, else a no-op.
+
+    Called while a transaction is already open on ``conn``, asyncpg turns this
+    into a SAVEPOINT: a fault inside rolls back only this block's work.
+    """
+    txn = getattr(conn, "transaction", None)
+    if txn is None:
+        yield
+        return
+    async with txn():
+        yield
+
+
+async def anchor_ready() -> bool:
+    """True when per-write tail anchoring should be attempted.
+
+    Never raises (the audit write's never-fatal contract): False when no
+    master key is configured (anchoring unconfigured — skip anchor writes
+    exactly as before) or when the anchor table cannot be ensured (the chain
+    row must still persist).
     """
     try:
         if not settings.secrets_master_key.strip():
-            return  # anchoring not configured — the unanchored residual stands
-        if not force:
-            last = _last_anchor_refresh.get(table, 0.0)
-            if time.monotonic() - last < _ANCHOR_REFRESH_S:
+            return False
+        return await _ensure_anchor_table()
+    except Exception:
+        log.warning(
+            "audit_chain_anchor: anchor readiness check failed — tail anchoring skipped for this write",
+            exc_info=True,
+        )
+        return False
+
+
+async def _write_anchor_tip(conn: Any, table: str, row_id: int, row_hash: str) -> None:
+    """Upsert the anchor for (row_id, row_hash) on ``conn`` inside a SAVEPOINT.
+
+    A fault inside the savepoint rolls back ONLY the anchor statement and is
+    logged once; the caller's transaction still commits the chain row. The
+    anchor then stays at the previous tip and verify() reports the trail
+    "stale" (anchored prefix verified) instead of losing the row.
+    """
+    try:
+        async with _transaction_cm(conn):
+            mac = _anchor_mac(table, row_id, row_hash)
+            if mac is None:  # pragma: no cover - master key removed mid-write
                 return
+            await conn.execute(_ANCHOR_UPSERT_SQL, table, int(row_id), row_hash, mac)
+    except Exception:
+        log.warning(
+            "audit_chain_anchor: anchor upsert failed for %s row %s — chain row preserved; verify() will report it as stale",
+            table,
+            row_id,
+            exc_info=True,
+        )
+
+
+async def _insert_chained_row(
+    conn: Any,
+    *,
+    insert_sql: str,
+    table: str,
+    args: tuple[Any, ...],
+    anchoring: bool,
+) -> None:
+    """Insert one chain row on ``conn`` and stamp the anchor at the new tip.
+
+    ``RETURNING id, row_hash`` is used only on the anchoring path, where the
+    returned tip feeds ``_anchor_mac``; without a master key the plain INSERT
+    runs exactly as before (no extra round trip). A connection that cannot
+    fetch the returned row inserts the chain row without an anchor rather than
+    losing the audit line.
+    """
+    fetchrow = getattr(conn, "fetchrow", None)
+    if anchoring and fetchrow is not None:
+        row = await fetchrow(insert_sql.rstrip() + "\nRETURNING id, row_hash", *args)
+        row_hash = (row["row_hash"] or "") if row is not None else ""
+        # Degraded/unchained rows never advance the anchor past the last
+        # properly chained row (write_mcp_call's degraded path does not call
+        # this at all; this guard covers a RETURNING shape with an
+        # empty/tombstone hash).
+        if row is not None and row_hash and not str(row_hash).startswith("unchained-"):
+            await _write_anchor_tip(conn, table, int(row["id"]), row_hash)
+        return
+    await conn.execute(insert_sql, *args)
+
+
+async def run_chained_insert(
+    db_obj: Any,
+    *,
+    insert_sql: str,
+    table: str,
+    args: tuple[Any, ...],
+    anchoring: bool,
+) -> None:
+    """Insert one chain row and (when anchoring) its anchor, atomically.
+
+    The fork-guard retry wraps the WHOLE transaction: a UNIQUE violation on
+    the chain row rolls the attempt back (row + anchor) and the next attempt
+    re-reads the chain tip and re-anchors to the winner. Raises the last
+    exception when the chained write cannot complete, so the caller can fall
+    back to the unchained path.
+    """
+    last_exc: BaseException | None = None
+    for _attempt in range(3):
+        try:
+            async with _chained_tx(db_obj) as conn:
+                await _insert_chained_row(
+                    conn, insert_sql=insert_sql, table=table, args=args, anchoring=anchoring
+                )
+            return
+        except Exception as exc:
+            last_exc = exc
+            if not is_unique_violation(exc):
+                break
+    if last_exc is None:  # pragma: no cover - defensive
+        return
+    raise last_exc
+
+
+async def refresh_anchor(table: str, force: bool = False) -> None:
+    """Re-stamp the anchor from the current chain tip (operator/test helper).
+
+    Best-effort BY CONTRACT (the audit write's own tradeoff): a failure logs
+    loudly and never raises. Per-write anchoring no longer goes through this
+    function — every chained write stamps its own tip in the same transaction
+    (ANCHOR-AT-TIP, audit 2026-12-22 CORE-13) — so this is for operators and
+    tests re-anchoring on demand, e.g. after a master-key rotation.
+    ``force`` is accepted for call-site compatibility with the old amortised
+    signature; there is no throttle any more, so every call re-stamps.
+    Only the LAST properly chained row is eligible: a degraded/unchained tail
+    (row_hash '' or "unchained-*") never becomes the anchor, so the anchor
+    stays at the last real chain row.
+    """
+    del force  # kept for signature compatibility; refreshes are unthrottled now
+    try:
+        if not settings.secrets_master_key.strip():
+            return  # anchoring not configured — the unanchored residual stands
         if not await _ensure_anchor_table():
             return
-        rows = await db.fetch(f"SELECT id, row_hash FROM {table} ORDER BY id DESC LIMIT 1")
+        rows = await db.fetch(
+            f"SELECT id, row_hash FROM {table} "
+            "WHERE row_hash <> '' AND row_hash NOT LIKE 'unchained-%' "
+            "ORDER BY id DESC LIMIT 1"
+        )
         if not rows:
             return
         last_id = int(rows[0]["id"])
@@ -383,22 +567,7 @@ async def refresh_anchor(table: str, force: bool = False) -> None:
         mac = _anchor_mac(table, last_id, last_hash)
         if mac is None:  # pragma: no cover - key removed between the two checks
             return
-        await db.execute(
-            f"""
-            INSERT INTO {ANCHOR_TABLE} (table_name, last_id, last_row_hash, mac)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (table_name)
-            DO UPDATE SET last_id = EXCLUDED.last_id,
-                          last_row_hash = EXCLUDED.last_row_hash,
-                          mac = EXCLUDED.mac,
-                          anchored_at = now()
-            """,
-            table,
-            last_id,
-            last_hash,
-            mac,
-        )
-        _last_anchor_refresh[table] = time.monotonic()
+        await db.execute(_ANCHOR_UPSERT_SQL, table, last_id, last_hash, mac)
     except Exception:
         log.warning(
             "audit_chain_anchor: tail anchor refresh failed for %s — verify() will report it as stale",
@@ -420,6 +589,10 @@ async def _anchor_verdict(table: str, last_id: int, last_row_hash: str) -> dict[
       stale           the MAC is valid but covers an EARLIER tail, and the row
                       it covers still carries its anchored hash: rows were
                       appended after the last anchor; the anchored PREFIX holds.
+                      With anchor-at-tip (CORE-13) the live writer anchors every
+                      chained row, so this is the legitimate edge for rows
+                      written by an OLD image during a rolling deploy (or after
+                      an anchor-upsert fault), never a silent deletion window.
       anchor-mismatch the MAC is valid but no longer vouches for the trail
                       (an edited tail row, or deleted rows): TAMPER — ok:false.
       anchor-missing  a trail EXISTS but no anchor row vouches for it (never
@@ -630,6 +803,16 @@ async def _verify(table: str, fields: list[str], *, check_details: bool = False)
                         # order, so it cannot be recomputed from the DB row.
                         # Count it instead of flagging a legitimate row as
                         # tamper; new rows always carry the v2 prefix.
+                        #
+                        # CORE-4 downgrade (audit 2026-12-22): this branch is
+                        # why a bare-hex digest is accepted, and it is safe
+                        # ONLY because details_sha256 is a chain field AND the
+                        # anchor covers the chain tip (ANCHOR-AT-TIP): changing
+                        # a v2 digest to bare hex forces rewriting this row's
+                        # row_hash and every following row_hash, and that
+                        # rewritten tail fails as anchor-mismatch (ok:false). A
+                        # genuine legacy row keeps its original chain + anchored
+                        # tip and is counted here as unverifiable, not clean.
                         details_unverified += 1
                     else:
                         recomputed = details_digest(row.get("details"))

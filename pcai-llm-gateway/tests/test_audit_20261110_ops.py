@@ -148,10 +148,10 @@ def test_uq_api_keys_one_live_sso_gated_creation() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_embedding_cache_ttl_default_is_keep_forever() -> None:
-    """0 = keep forever, the retention-knob convention: nothing is deleted
-    until the operator opts in."""
-    assert settings.embedding_cache_ttl_s == 0
+def test_embedding_cache_ttl_default_is_bounded_seven_days() -> None:
+    """Bounded by default since 2026-12-21 (audit P1-5/Z6): 7 days (604800 s).
+    0 is still the operator's explicit keep-forever opt-out."""
+    assert settings.embedding_cache_ttl_s == 604800
 
 
 def test_embedcache_prune_gated_on_ttl() -> None:

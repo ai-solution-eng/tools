@@ -76,6 +76,14 @@ def params_label(kind: str, params: dict) -> str:
         users = _list("number_users")
         ctx = _list("context_length")
         tasks = str(p.get("tasks") or "").strip()
+        prof = str(p.get("profile") or "").strip()
+        if prof:
+            bits = [f"profile={prof}"]
+            if users:
+                bits.append(f"users={users}")
+            if p.get("slo_gate"):
+                bits.append("qa-gate")
+            return " ".join(bits)
         bits = []
         if users:
             bits.append(f"users={users}")

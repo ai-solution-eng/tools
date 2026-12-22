@@ -874,10 +874,25 @@ async def due_canonical_conversations(
     fetch_limit = max(1, limit)
     if settings.canonical_skip_title_requests:
         fetch_limit = min(fetch_limit * 4, 400)
+    # APPEND-ONLY STORE (audit 2026-12-21 P1-3): canonical_conversations.messages
+    # is the LEGACY column (NULL on new-style rows); the list lives in
+    # canonical_messages rows. COALESCE keeps legacy rows reading exactly as
+    # before and hydrates new-style rows in the same query, so the row shape
+    # the rest of this module (and routes_distill) consumes is unchanged:
+    # row["messages"] is the full list (JSONB text, decoded at the boundary
+    # below). The correlated subquery uses the canonical_messages PK prefix
+    # (key_id, thread_id).
     try:
         rows = await db.fetch(
             """
-            SELECT c.key_id, c.thread_id, c.messages, c.updated_at, d.distilled_content_hash,
+            SELECT c.key_id, c.thread_id,
+                   COALESCE(
+                       c.messages,
+                       (SELECT jsonb_agg(m.message ORDER BY m.seq)
+                          FROM canonical_messages m
+                         WHERE m.key_id = c.key_id AND m.thread_id = c.thread_id)
+                   ) AS messages,
+                   c.updated_at, d.distilled_content_hash,
                    d.gate_failed_at
             FROM canonical_conversations c
             JOIN api_keys k ON k.id = c.key_id

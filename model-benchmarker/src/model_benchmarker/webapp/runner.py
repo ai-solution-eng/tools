@@ -50,6 +50,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .. import workload_profiles as wp
+
 ENDPOINT_KEYS_ENV = "BENCH_ENDPOINT_API_KEYS"  # JSON object: target URL -> key
 TARGET_SUGGESTIONS_ENV = "BENCH_TARGET_SUGGESTIONS"  # JSON list: curated targets for the combobox
 CATALOG_PATH_ENV = "BENCH_CATALOG_PATH"  # optional: explicit seed_catalog.json location
@@ -103,6 +105,7 @@ _SELECTOR_RE = re.compile(r"^[A-Za-z0-9_=\"',.(){}~|!<>=+\- ]{1,300}$")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9_.:@+~/-]{1,200}")
 
 CHAT_TASKS = ("coding", "creative", "mixed", "custom")
+CHAT_PROFILES = tuple(wp.PROFILES) + tuple(wp.ALIASES)
 
 
 class BenchError(Exception):
@@ -140,9 +143,7 @@ _METADATA_NET_V4 = ipaddress.ip_network("169.254.0.0/16")  # AWS/Azure metadata 
 _METADATA_ADDR_V4 = ipaddress.ip_address("100.100.100.200")  # Alibaba metadata (not link-local)
 _METADATA_ADDR_V6 = ipaddress.ip_address("fd00:ec2::254")  # Azure metadata (IPv6)
 _METADATA_NET_V6 = ipaddress.ip_network("fe80::/10")  # IPv6 link-local
-_METADATA_HOSTS = frozenset(
-    {"metadata.google.internal", "metadata.goog", "instance-data", "kubernetes.default.svc"}
-)
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data", "kubernetes.default.svc"})
 
 
 def _address_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -823,6 +824,13 @@ def build_chat_argv(
         "--output",
         output_path,
     ]
+    profile_raw = _one_of(params, "profile", CHAT_PROFILES)
+    profile = wp.canonical_name(profile_raw) if profile_raw else None
+    slo_gate = _flag(params, "slo_gate")
+    if profile:
+        argv += ["--profile", profile]
+        if slo_gate:
+            argv.append("--slo-gate")
     if resume_from:
         argv += ["--resume-from", resume_from]
     if _usage_is_remote(params):
@@ -851,15 +859,17 @@ def build_chat_argv(
         argv += ["--model", model_id]
 
     rpu = _int_in(params, "requests_per_user", 1, 100)
-    if rpu is not None:
+    if rpu is not None and not profile:
+        # A profile owns its turn count (agentic=10); a stale UI field must not
+        # silently override it.
         argv += ["--requests_per_user", str(rpu)]
 
     contexts = _int_list(params, "context_length", 0, 1_000_000)
-    if contexts:
+    if contexts and not profile:
         argv += ["--context_length", ",".join(str(c) for c in contexts)]
 
     tasks_raw = params.get("tasks")
-    if tasks_raw:
+    if tasks_raw and not profile:
         tasks = [t.strip().lower() for t in str(tasks_raw).split(",") if t.strip()]
         if not tasks or len(tasks) > 4:
             raise BenchError("tasks: choose 1-4 of coding, creative, mixed, custom")
@@ -869,9 +879,11 @@ def build_chat_argv(
         argv += ["--tasks", ",".join(tasks)]
 
     arrival = _one_of(params, "arrival_mode", ("closed", "open"))
-    if arrival:
+    if profile and arrival == "open":
+        raise BenchError("profiles are closed-loop only; use arrival_mode=closed with a profile")
+    if arrival and not profile:
         argv += ["--arrival_mode", arrival]
-    if arrival == "open":
+    if arrival == "open" and not profile:
         rate = _float_in(params, "request_rate", 0.01, 1000.0)
         if rate is None:
             raise BenchError("request_rate is required with arrival_mode=open")
@@ -890,7 +902,8 @@ def build_chat_argv(
         argv += ["--goodput", goodput]
 
     max_tokens = _int_in(params, "max_tokens", 1, 65536)
-    if max_tokens is not None:
+    if max_tokens is not None and not profile:
+        # --max_tokens is rejected with --profile; the profile OSL wins.
         argv += ["--max_tokens", str(max_tokens)]
     temperature = _float_in(params, "temperature", 0.0, 2.0)
     if temperature is not None:
@@ -908,19 +921,17 @@ def build_chat_argv(
     if tlevel:
         argv += ["--thinking_level", tlevel]
 
-    if _flag(params, "multiturn"):
+    if _flag(params, "multiturn") and not profile:
         argv.append("--multiturn")
-    if _flag(params, "no_nonce"):
+    if _flag(params, "no_nonce") and not profile:
         argv.append("--no-nonce")
     if _flag(params, "prewarm"):
         argv.append("--prewarm")
-    if _flag(params, "separate_tasks"):
+    if _flag(params, "separate_tasks") and not profile:
         argv.append("--separate_tasks")
 
     prompt = _capped_str(params, "prompt", 20000)
-
-    prompt = _capped_str(params, "prompt", 20000)
-    if prompt:
+    if prompt and not profile:
         argv += ["--prompt", prompt]
 
     seed = _int_in(params, "seed", 0, 2**31 - 1)
@@ -1742,19 +1753,35 @@ class RunManager:
         if rec.kind != "chat":
             return None
         p = rec.params if isinstance(rec.params, dict) else {}
-        sweep = (
-            str(p.get("arrival_mode") or "closed"),
-            str(p.get("requests_per_user") or ""),
-            str(p.get("tasks") or ""),
-            str(bool(p.get("multiturn"))),
-            str(bool(p.get("no_nonce"))),
-            str(bool(p.get("separate_tasks"))),
-            str(p.get("request_rate") or ""),
-            str(p.get("level_duration") or ""),
-            str(p.get("max_tokens") or ""),
-            str(p.get("temperature") or ""),
-            str(p.get("top_p") or ""),
-        )
+        prof = str(p.get("profile") or "").strip().lower()
+        sweep: tuple[str, ...]
+        if prof:
+            # A profile is its own experiment identity: shape, gap, cache arm
+            # and seed live in the engine fingerprint; the UI's task/ctx/rpu
+            # fields are ignored by the builder and must not split or fuse runs.
+            sweep = (
+                "profile",
+                wp.canonical_name(prof),
+                str(bool(p.get("slo_gate"))),
+                str(bool(p.get("prewarm"))),
+                str(p.get("temperature") or ""),
+                str(p.get("top_p") or ""),
+                str(p.get("seed") or ""),
+            )
+        else:
+            sweep = (
+                str(p.get("arrival_mode") or "closed"),
+                str(p.get("requests_per_user") or ""),
+                str(p.get("tasks") or ""),
+                str(bool(p.get("multiturn"))),
+                str(bool(p.get("no_nonce"))),
+                str(bool(p.get("separate_tasks"))),
+                str(p.get("request_rate") or ""),
+                str(p.get("level_duration") or ""),
+                str(p.get("max_tokens") or ""),
+                str(p.get("temperature") or ""),
+                str(p.get("top_p") or ""),
+            )
         model = _report_model_identity(self._read_text_artifact(rec.run_id, "report.md"), p)
         if not model:
             model = rec.target_url.rstrip("/")

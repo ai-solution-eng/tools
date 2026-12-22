@@ -86,6 +86,7 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1400,6 +1401,50 @@ STALE_MARKER_MAX = 3
 # One injected recall call: (task_signature, k) -> the MCP tool result TEXT.
 RecallPlaybooks = Callable[[str, int], Awaitable[str]]
 
+# --- injection screening of recalled records (audit 2026-12-21 P2-2) ------ #
+# The recalled block is untrusted store text that lands in the SYSTEM PREFIX,
+# the highest-authority prompt region; the quality gate has no override/exfil
+# rule. The scanner lives in the gateway's tool_injection module, which this
+# module must not import (STDLIB-ONLY, copied verbatim into the overlay), so
+# the relay INJECTS a pure screen callable exactly like the recall callable
+# and the outcome reporter. The callable receives two views of ONE record's
+# untrusted text - the rendered form the block would emit, and the raw fields
+# joined with blank lines (so role-label / prompt-tag detectors can fire across
+# field boundaries) - and returns a verdict:
+#
+#   None                                 clean, warn, or off -> render unchanged
+#   RecordScreenVerdict("annotate", ...) prepend a provenance marker to this
+#                                        record's TASK line
+#   RecordScreenVerdict("withhold")      drop the record from the block; a
+#                                        neutral note says one was withheld
+#
+# CLEAN RECORDS RENDER BYTE-IDENTICALLY to the pre-screen block (the marker
+# and the withheld note only appear when a record actually triggers a mode),
+# and a screen fault FAILS OPEN (the record renders unchanged).
+_SCREEN_ACTION_ANNOTATE = "annotate"
+_SCREEN_ACTION_WITHHOLD = "withhold"
+INJECTION_WITHHELD_NOTE = "- (one recalled procedure withheld by the injection screen)"
+INJECTION_WITHHELD_NOTE_MANY = "- ({n} recalled procedures withheld by the injection screen)"
+
+
+@dataclass(frozen=True)
+class RecordScreenVerdict:
+    """What the injected screen decided for ONE recalled record.
+
+    action: _SCREEN_ACTION_ANNOTATE (mark the record, keep its text) or
+    _SCREEN_ACTION_WITHHOLD (drop it). severity / hits / families are the
+    scanner's bounded vocabulary and are rendered into the provenance marker
+    for annotate; they are re-sanitised by _screen_marker before rendering.
+    """
+
+    action: str
+    severity: str = ""
+    hits: int = 0
+    families: tuple[str, ...] = ()
+
+
+PlaybookRecordScreen = Callable[[str, str], RecordScreenVerdict | None]
+
 # --- injection outcomes (the metric's bounded label vocabulary) ------------
 # ONE outcome is reported per recall attempt through the injected on_outcome
 # reporter, so the gateway can count injected vs empty_recall vs timeout vs
@@ -1522,8 +1567,8 @@ def playbook_success_rate(record: dict) -> float:
     """The record's smoothed success rate: (success + 1) / (success + fail + 2).
 
     This is the GATEWAY's evidence-label / min_success_rate input, NOT the
-    store's ranking key. Since 2026-12-18 mm-rag playbook.rank_playbooks ranks
-    by utility = relevance * (0.5 + 0.5 * Wilson lower-bound confidence) over
+    store's ranking key. Since 7.2.0 (2026-12-18) mm-rag playbook.rank_playbooks
+    ranks by utility = relevance * (0.6 + 0.4 * Wilson lower-bound confidence) over
     the evidence counters; the store still echoes "score" as this smoothed rate
     for back-compat and the operator's min_success_rate floor only (it is not
     the ranking key). The fallback recomputes the same smoothed formula from
@@ -1964,7 +2009,64 @@ def parse_recall_records(
     return fresh + withheld
 
 
-def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
+def _screen_marker(verdict: RecordScreenVerdict) -> str:
+    """The deterministic provenance marker prepended to an ANNOTATED record.
+
+    PURE, bounded, renderer-owned: severity / families come from the injected
+    screen (the gateway's tool_injection vocabulary) but are re-sanitised here
+    to a lowercase token charset and a bounded length so a faulty screen can
+    never inject newlines, brackets or unbounded text into the system prefix.
+    No random nonce: the same record screens byte-identically on every render
+    (prefix-cache stable, mirroring tool_injection's content-bound token).
+    """
+    severity = re.sub(r"[^a-z0-9_-]", "", str(verdict.severity or "").lower())[:24] or "unknown"
+    families = (
+        ",".join(
+            token
+            for token in (
+                re.sub(r"[^a-z0-9_-]", "", str(family).lower())[:24] for family in (verdict.families or ())[:8]
+            )
+            if token
+        )
+        or "-"
+    )
+    try:
+        hits = max(0, int(verdict.hits or 0))
+    except (TypeError, ValueError):
+        hits = 0
+    return "[pcai:playbook-screen severity=" + severity + " hits=" + str(hits) + " families=" + families + "]"
+
+
+def _screen_record(
+    screen: PlaybookRecordScreen | None,
+    rendered: str,
+    unwrapped: str,
+) -> RecordScreenVerdict | None:
+    """Run the injected screen for ONE record; None means render it unchanged.
+
+    FAIL OPEN: no screen bound (feature off / overlay copy), an exception from
+    the injected callable, or a non-verdict return all mean "clean" - a screen
+    fault must never drop a recalled procedure.
+    """
+    if screen is None:
+        return None
+    try:
+        verdict = screen(rendered, unwrapped)
+    except Exception:  # pragma: no cover - defensive: never raise
+        return None
+    if not isinstance(verdict, RecordScreenVerdict):
+        return None
+    if verdict.action in (_SCREEN_ACTION_WITHHOLD, _SCREEN_ACTION_ANNOTATE):
+        return verdict
+    return None
+
+
+def render_playbook_block(
+    records: list[dict],
+    *,
+    max_chars: int = 2000,
+    screen: PlaybookRecordScreen | None = None,
+) -> str:
     """The compact preamble block for recalled records; "" when none render.
 
     One header line, one untrusted-data line, then per playbook: its task
@@ -1979,6 +2081,15 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
     TRUNCATION_MARKER appended, so a pathological store can never grow the
     preamble without limit. A cap with no room for even the marker yields ""
     (no block beats a mutilated one).
+
+    INJECTION SCREEN (audit 2026-12-21 P2-2): when the relay binds a `screen`
+    callable, each record's untrusted text (signature, steps, failure_modes)
+    is screened BEFORE it enters the block. `withhold` drops the record and
+    adds one neutral note at the end; `annotate` prepends the renderer-owned
+    [pcai:playbook-screen ...] provenance marker to the record's TASK line;
+    clean records render BYTE-IDENTICALLY to the unscreened block. The marker
+    sits before the signature, so extract_playbook_ids / extract_playbook_evidence
+    (anchored to the TASK opener and the line END) keep working unchanged.
     """
     cap = max(0, int(max_chars))
     if not records or cap <= 0:
@@ -1991,15 +2102,18 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
         ),
     ]
     rendered = 0
+    withheld_by_screen = 0
     for record in records:
         if not isinstance(record, dict):
             continue
-        # UNTRUSTED TEXT (audit 2026-12-15 CORE-5): signature / steps /
-        # failure modes are store-supplied and rendered raw — the handle
-        # marker is defused out of all three so the block text can never
-        # present a forged "| id:" handle (see _defuse_handle_marker).
-        signature = _defuse_handle_marker(" ".join(str(record.get("task_signature") or "").split()))
-        steps = [_defuse_handle_marker(s) for s in _text_list(record.get("steps"))]
+        # UNTRUSTED TEXT (audit 2026-12-15 CORE-5, audit 2026-12-21 P3/P2-2):
+        # signature / steps / failure modes are store-supplied and rendered
+        # raw — the handle marker, evidence-label literal and our own screen
+        # marker are defused out of all three so the block text can never
+        # present a forged handle, a forged evidence label or a forged screen
+        # marker (see _defuse_untrusted).
+        signature = _defuse_untrusted(" ".join(str(record.get("task_signature") or "").split()))
+        steps = [_defuse_untrusted(s) for s in _text_list(record.get("steps"))]
         if not signature or not steps:
             continue
         if record.get("stale"):
@@ -2007,8 +2121,15 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
             # procedure are exactly what must not reach the preamble, but the
             # block has to say that something was withheld and why, or an
             # operator sees a known playbook simply never appear.
+            # Only the rendered signature is screened (the steps do not render).
+            verdict = _screen_record(screen, "- TASK: " + signature, signature)
+            if verdict is not None and verdict.action == _SCREEN_ACTION_WITHHOLD:
+                withheld_by_screen += 1
+                continue
+            marker = _screen_marker(verdict) + " " if verdict is not None else ""
             lines.append(
                 "- TASK: "
+                + marker
                 + signature
                 + _evidence_label(record)
                 + _inherited_label(record)
@@ -2017,14 +2138,40 @@ def render_playbook_block(records: list[dict], *, max_chars: int = 2000) -> str:
             )
             rendered += 1
             continue
-        lines.append("- TASK: " + signature + _evidence_label(record) + _inherited_label(record) + _id_label(record))
+        failure_modes = [_defuse_untrusted(f) for f in _text_list(record.get("failure_modes"))]
+        # Two views of the same untrusted fields for the screen: the rendered
+        # form the block would emit, and the raw concatenation joined with
+        # blank lines so role-label / prompt-tag detectors fire across field
+        # boundaries (a step that IS "### Instructions" is one line in the
+        # rendered form but a blank-line-delimited block in the raw form).
+        rendered_record = "\n".join(
+            [
+                "- TASK: " + signature,
+                *("  " + str(index) + ". " + step for index, step in enumerate(steps, 1)),
+                *(["  AVOID: " + "; ".join(failure_modes)] if failure_modes else []),
+            ]
+        )
+        unwrapped_record = "\n\n".join([signature, *steps, *failure_modes])
+        verdict = _screen_record(screen, rendered_record, unwrapped_record)
+        if verdict is not None and verdict.action == _SCREEN_ACTION_WITHHOLD:
+            withheld_by_screen += 1
+            continue
+        marker = _screen_marker(verdict) + " " if verdict is not None else ""
+        lines.append(
+            "- TASK: " + marker + signature + _evidence_label(record) + _inherited_label(record) + _id_label(record)
+        )
         for index, step in enumerate(steps, 1):
             lines.append("  " + str(index) + ". " + step)
-        failure_modes = [_defuse_handle_marker(f) for f in _text_list(record.get("failure_modes"))]
         if failure_modes:
             lines.append("  AVOID: " + "; ".join(failure_modes))
         rendered += 1
-    if not rendered:
+    if withheld_by_screen:
+        lines.append(
+            INJECTION_WITHHELD_NOTE
+            if withheld_by_screen == 1
+            else INJECTION_WITHHELD_NOTE_MANY.format(n=withheld_by_screen)
+        )
+    if not rendered and not withheld_by_screen:
         return ""
     block = "\n".join(lines) + "\n"
     if len(block) <= cap:
@@ -2075,6 +2222,33 @@ _HANDLE_ZWSP = "\u200b"
 def _defuse_handle_marker(text: str) -> str:
     """Break every "| id:" literal in untrusted text (see _HANDLE_MARKER_RE)."""
     return _HANDLE_MARKER_RE.sub("|" + _HANDLE_ZWSP + " id:", text)
+
+
+# Evidence-label literal (audit 2026-12-21 P3): the renderer prints the real
+# counters as "[N ok / M failed]" / "[unproven]", and extract_playbook_evidence
+# reads them back from the FINAL block. A store-supplied signature or step can
+# carry the SAME literal, so it is neutralised out of untrusted fields at render
+# time (a zero-width space after "[", exactly like the handle marker): every
+# regex match breaks, the text stays visually unchanged, and the renderer-owned
+# label is the only one that can occur in its suffix position.
+# Our own screen provenance marker is defused the same way so a store record
+# cannot present a forged [pcai:playbook-screen ...] marker.
+_SCREEN_MARKER_LITERAL_RE = re.compile(r"\[(?=pcai:playbook-screen\b)")
+
+
+def _defuse_evidence_literal(text: str) -> str:
+    """Break every "[N ok / M failed]" literal in untrusted text (P3)."""
+    return _PLAYBOOK_EVIDENCE_RE.sub("[" + _HANDLE_ZWSP + r"\1 ok / \2 failed]", text)
+
+
+def _defuse_screen_marker(text: str) -> str:
+    """Break every "[pcai:playbook-screen" literal in untrusted text (P2-2)."""
+    return _SCREEN_MARKER_LITERAL_RE.sub("[" + _HANDLE_ZWSP + "pcai:playbook-screen", text)
+
+
+def _defuse_untrusted(text: str) -> str:
+    """All untrusted-field defusals applied before a record renders."""
+    return _defuse_screen_marker(_defuse_evidence_literal(_defuse_handle_marker(text)))
 
 
 def _id_label(record: dict) -> str:
@@ -2171,6 +2345,43 @@ TAIL_NOTE_PREFIX = "[pcai] Playbook evidence update"
 _TAIL_OUTCOME_FIELDS = {"success": 0, "fail": 1}
 
 
+def _renderer_evidence_suffix(prefix_part: str) -> tuple[int, int]:
+    """Read (success, fail) from the RENDERER-OWNED suffix of one TASK prefix.
+
+    P3 (audit 2026-12-21): the old extractor took the LAST "[N ok / M failed]"
+    literal ANYWHERE in the prefix, so a store-supplied signature could forge
+    the evidence label ("[99 ok / 0 failed] in signature" snapshot as (99, 0)).
+    The renderer emits its label as the SUFFIX of the prefix (immediately before
+    the optional inherited marker and the scoring handle), so this parses ONLY
+    from the right: strip the optional renderer-owned inherited marker, then
+    accept a trailing "[unproven]" or a trailing "[N ok / M failed]". Untrusted
+    text earlier in the prefix is never parsed (and the renderer additionally
+    defuses such literals out of untrusted fields - see _defuse_evidence_literal).
+    Anything that does not end in a renderer-owned label reads as (0, 0).
+    """
+    tail = prefix_part.rstrip()
+    for marker in (INHERITED_EVIDENCE_TEXT_CHANGED_MARKER, INHERITED_EVIDENCE_MARKER):
+        suffix = " " + marker
+        if tail.endswith(suffix):
+            tail = tail[: -len(suffix)].rstrip()
+            break
+    if tail.endswith(" [unproven]"):
+        return (0, 0)
+    counter = None
+    for counter_match in _PLAYBOOK_EVIDENCE_RE.finditer(tail):
+        # ANCHORED TO THE END: only a literal that finishes the prefix is the
+        # renderer's label; an earlier one is untrusted text.
+        if counter_match.end() == len(tail):
+            counter = counter_match
+            break
+    if counter is None:
+        return (0, 0)
+    try:
+        return (max(0, int(counter.group(1))), max(0, int(counter.group(2))))
+    except (TypeError, ValueError):  # pragma: no cover - regex guarantees digits
+        return (0, 0)
+
+
 def extract_playbook_evidence(block: str) -> dict[str, tuple[int, int]]:
     """The (success, fail) counters the rendered block shows, by memory id.
 
@@ -2180,6 +2391,11 @@ def extract_playbook_evidence(block: str) -> dict[str, tuple[int, int]]:
     same anchor and terminator rules as extract_playbook_ids); an unproven
     record (no numeric label) maps to (0, 0). A duplicate id keeps its first
     line. NEVER raises; a non-string block yields {}.
+
+    COUNTER SPOOF (P3, audit 2026-12-21): counters are read ONLY from the
+    renderer-owned suffix via _renderer_evidence_suffix - an untrusted
+    "[99 ok / 0 failed]" inside task_signature/steps/failure_modes can neither
+    be parsed as the label nor break a real label parsed from the right.
     """
     if not isinstance(block, str) or not block:
         return {}
@@ -2195,16 +2411,7 @@ def extract_playbook_evidence(block: str) -> dict[str, tuple[int, int]]:
             if not memory_id or memory_id in found:
                 continue
             prefix_part = block[line_start : match.start()]
-            counter = None
-            for counter_match in _PLAYBOOK_EVIDENCE_RE.finditer(prefix_part):
-                counter = counter_match
-            if counter is None:
-                found[memory_id] = (0, 0)
-                continue
-            try:
-                found[memory_id] = (max(0, int(counter.group(1))), max(0, int(counter.group(2))))
-            except (TypeError, ValueError):
-                found[memory_id] = (0, 0)
+            found[memory_id] = _renderer_evidence_suffix(prefix_part)
     except Exception:  # pragma: no cover - defensive: never raise
         return {}
     return found
@@ -2404,6 +2611,7 @@ async def recall_playbook_block(
     require_match: bool = False,
     on_outcome: InjectionOutcome | None = None,
     ids_out: list[str] | None = None,
+    screen: PlaybookRecordScreen | None = None,
 ) -> str:
     """The rendered pre-task block for one turn; "" on ANY failure (FAIL OPEN).
 
@@ -2440,6 +2648,13 @@ async def recall_playbook_block(
     injected vs empty_recall vs no_match vs timeout vs error without this module
     importing the metrics layer. A reporter fault is swallowed (FAIL OPEN applies
     to observability too).
+
+    screen (optional) is the INJECTION SCREEN for recalled records (audit
+    2026-12-21 P2-2): a pure callable bound by the relay from
+    core.tool_injection and the operator's tool_injection_screen mode. It is
+    passed through to render_playbook_block and applied AFTER filtering (only
+    records that would actually be injected are examined). None = no screen
+    (byte-identical to the pre-screen block; the overlay copy runs unscreened).
     """
     try:
         wanted = int(k)
@@ -2500,7 +2715,7 @@ async def recall_playbook_block(
         if not records:
             _report_injection(on_outcome, INJECTION_NO_MATCH)
             return ""
-    block = render_playbook_block(records, max_chars=cap)
+    block = render_playbook_block(records, max_chars=cap, screen=screen)
     if block and ids_out is not None:
         # RENDERED ids, never the candidate list: the cap may have cut whole
         # records out of the block, and only what the model saw may be scored.

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -999,9 +1000,13 @@ def test_junk_body_flags_off_still_403(mint_env, monkeypatch: pytest.MonkeyPatch
     assert r_junk.content == r_nobody.content
 
 
-def test_mint_with_broken_tenant_profile_is_503_naming_the_profile(mint_env) -> None:
-    """A tenant SSO default whose STORED preset is invalid yields a 503 that
-    NAMES the profile — not the opaque 500 a bare raise produced.
+def test_mint_with_broken_tenant_profile_is_503_generic_detail(mint_env, caplog: pytest.LogCaptureFixture) -> None:
+    """ENR-3 (audit 2026-12-21 P3) — UPDATED from the old "names the profile"
+    contract: a tenant SSO default whose STORED preset is invalid yields a
+    503 with a GENERIC detail. The old behaviour leaked the tenant's profile
+    NAME and the preset-validation text to an SSO BROWSER caller; the audit
+    requires the generic refusal ('ask an operator') with the full detail
+    LOGGED SERVER-SIDE instead (with the request path + subject).
 
     The wire-time gate in PUT /admin/tenants/{id}/sso-default-profile is the
     first line of defence; this is the second, for a profile broken AFTER it
@@ -1014,11 +1019,20 @@ def test_mint_with_broken_tenant_profile_is_503_naming_the_profile(mint_env) -> 
         "name": "wired-broken",
         "defaults_json": json.dumps({"budgets": [{"model": "*", "period": "month", "limit_usd": 5e12}]}),
     }
-    r = _mint(tc)
+    with caplog.at_level(logging.ERROR, logger="pcai_llm.api.routes_enroll"):
+        r = _mint(tc)
     assert r.status_code == 503, r.text
     detail = r.json()["detail"]
-    assert "wired-broken" in detail
-    assert "column maximum" in detail
+    # The GENERIC refusal — and nothing internal in the response bytes.
+    assert detail == routes_enroll._FOR_ME_PROFILE_UNAVAILABLE_MSG
+    assert "wired-broken" not in r.text
+    assert "column maximum" not in r.text
+    # The full detail stays SERVER-SIDE: the log line carries the profile
+    # name, the preset-validation text, the request path and the subject.
+    assert "wired-broken" in caplog.text
+    assert "column maximum" in caplog.text
+    assert "/v1/keys/for-me" in caplog.text
+    assert "alice" in caplog.text
     # The transaction rolled back. The fake cannot un-insert a row (this
     # suite's documented convention: assert the ROLLBACK CONTRACT marker,
     # not a mutated ledger) — so the marker is the assertion.
@@ -1026,6 +1040,32 @@ def test_mint_with_broken_tenant_profile_is_503_naming_the_profile(mint_env) -> 
     # The ConfigError is TRANSLATED to the 503 inside the transaction, so the
     # marker carries the HTTPException — which is the point: the client gets
     # a status it can act on and the transaction still unwinds.
+    assert isinstance(fake.rolled_back[-1], HTTPException)
+
+
+def test_rotate_with_broken_tenant_profile_is_503_generic_detail(mint_env, caplog: pytest.LogCaptureFixture) -> None:
+    """The ROTATE site of ENR-3 (the second leak the audit cited): the same
+    generic 503 + server-side detail on the rotation path — a wired-broken
+    tenant default discovered at rotate time must not name the profile to
+    the browser either, and the old key must survive (rollback contract).
+    """
+    tc, fake = mint_env
+    _mint(tc)  # clean mint, no profile wired yet
+    fake.tenant_profile_row = {
+        "id": "00000000-0000-0000-0000-0000000000fd",
+        "name": "wired-broken-rotate",
+        "defaults_json": json.dumps({"budgets": [{"model": "*", "period": "month", "limit_usd": 5e12}]}),
+    }
+    with caplog.at_level(logging.ERROR, logger="pcai_llm.api.routes_enroll"):
+        r = tc.post("/v1/keys/for-me", json={"rotate": True}, headers=BROWSER_H)
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"] == routes_enroll._FOR_ME_PROFILE_UNAVAILABLE_MSG
+    assert "wired-broken-rotate" not in r.text
+    assert "column maximum" not in r.text
+    # server-side detail retained
+    assert "wired-broken-rotate" in caplog.text
+    assert "/v1/keys/for-me" in caplog.text
+    assert fake.rolled_back, "the rotate transaction must roll back (old key survives)"
     assert isinstance(fake.rolled_back[-1], HTTPException)
 
 
@@ -1072,3 +1112,105 @@ def test_rotate_carries_grants_and_memory_credentials(mint_env) -> None:
     )
     assert cred, "the SSO rotate must carry the memory attachment (mcp_server_creds)"
     assert "SELECT $1, server_name, headers_enc FROM mcp_server_creds WHERE key_id = $2" in cred[-1]
+
+
+# ---------------------------------------------------------------------------
+# 6. CSRF shape guard on POST /v1/keys/for-me (audit 2026-12-21 P3)
+# ---------------------------------------------------------------------------
+#
+# The mint POST is the ONLY write surface authenticated by the ambient
+# oauth2-proxy cookie; every other door rides a bearer header a cross-site
+# form cannot forge. The guard (_reject_cross_site_mint) refuses a
+# cross-site Origin / Sec-Fetch-Site BEFORE anything is minted; absent
+# Origin (curl/legacy) stays allowed — the audit's documented residual.
+
+
+def test_mint_absent_origin_allowed(mint_env) -> None:
+    """The curl/legacy shape: NO Origin header — allowed, the mint proceeds
+    exactly as before (an attacker already holding the victim's cookies is
+    past this gate; that residual is the audit's own scope statement).
+    """
+    tc, _fake = mint_env
+    r = tc.post("/v1/keys/for-me", headers=BROWSER_H)
+    assert r.status_code == 201, r.text
+
+
+def test_mint_same_origin_allowed(mint_env) -> None:
+    """The SPA's own origin (TestClient's default host) — allowed."""
+    tc, _fake = mint_env
+    r = tc.post("/v1/keys/for-me", headers={**BROWSER_H, "Origin": "http://testserver"})
+    assert r.status_code == 201, r.text
+
+
+def test_mint_cross_site_origin_403(mint_env) -> None:
+    """THE CSRF SHAPE: a cross-site Origin is refused BEFORE anything is
+    written — the victim's browser would have ridden the ambient SSO cookie
+    into a mint/rotate bound to the VICTIM.
+    """
+    tc, fake = mint_env
+    r = tc.post("/v1/keys/for-me", headers={**BROWSER_H, "Origin": "https://evil.example"})
+    assert r.status_code == 403, r.text
+    assert fake.keys == [] and fake.users == []  # nothing was written
+
+
+def test_mint_null_origin_403(mint_env) -> None:
+    """The 'null' origin (sandboxed iframe / file: page) is not a shape this
+    endpoint serves — refused like a cross-site Origin.
+    """
+    tc, fake = mint_env
+    r = tc.post("/v1/keys/for-me", headers={**BROWSER_H, "Origin": "null"})
+    assert r.status_code == 403
+    assert fake.keys == [] and fake.users == []  # nothing was written
+
+
+def test_mint_cross_site_sec_fetch_site_403(mint_env) -> None:
+    """Sec-Fetch-Site: cross-site is refused WHEN PRESENT even without an
+    Origin (modern browsers always send the header; the guard checks it
+    independently — belt and braces, per the audit's fix text).
+    """
+    tc, fake = mint_env
+    r = tc.post("/v1/keys/for-me", headers={**BROWSER_H, "Sec-Fetch-Site": "cross-site"})
+    assert r.status_code == 403
+    assert fake.keys == []
+
+
+def test_mint_same_site_sec_fetch_site_allowed(mint_env) -> None:
+    """A same-origin fetch marker passes (the guard only refuses the
+    cross-site value).
+    """
+    tc, _fake = mint_env
+    r = tc.post("/v1/keys/for-me", headers={**BROWSER_H, "Sec-Fetch-Site": "same-origin"})
+    assert r.status_code == 201, r.text
+
+
+def test_mint_forwarded_host_posture(mint_env) -> None:
+    """Proxy-rewritten Host: when the external origin rides the FIRST
+    X-Forwarded-Host entry, an Origin naming it is same-origin (the mint
+    proceeds — proven by the follow-up 409: the subject now holds a key).
+    The SAME Origin with no matching Host and no XFH is cross-site.
+    """
+    tc, _fake = mint_env
+    ok = tc.post(
+        "/v1/keys/for-me",
+        headers={**BROWSER_H, "Origin": "https://gw.example.com", "X-Forwarded-Host": "gw.example.com"},
+    )
+    assert ok.status_code == 201, ok.text
+    again = tc.post(
+        "/v1/keys/for-me",
+        headers={**BROWSER_H, "Origin": "https://gw.example.com", "X-Forwarded-Host": "gw.example.com"},
+    )
+    assert again.status_code == 409  # the first mint REALLY happened
+    bad = tc.post("/v1/keys/for-me", headers={**BROWSER_H, "Origin": "https://gw.example.com"})
+    # Host is 'testserver', no XFH -> the Origin matches nothing -> cross-site.
+    assert bad.status_code == 403
+
+
+def test_get_for_me_unaffected_by_cross_origin(mint_env) -> None:
+    """The GET sibling stays READ-ONLY and ungated (the audit scoped the
+    fix to the mint POST; a GET mints nothing).
+    """
+    tc, _fake = mint_env
+    r = tc.get("/v1/keys/for-me", headers={**BROWSER_H, "Origin": "https://evil.example"})
+    assert r.status_code == 200
+    assert r.json() == {"exists": False}
+

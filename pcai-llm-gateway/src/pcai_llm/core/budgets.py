@@ -125,6 +125,29 @@ _COST_USD_MAX = 999_999.999999
 MAX_LIMIT_TOKENS = 2**63 - 1
 MAX_LIMIT_USD = 99_999_999.9999
 
+# --- per-turn budget-gate memo (audit 2026-12-21 P2-13) ----------------------
+# check_budgets(memo=...) reuses the RAW spend rows it fetched for one relay
+# turn instead of re-paying the EXISTS probe + lineage read + two windowed
+# usage_ledger SUMs per iteration over a never-pruned ledger. The freshness
+# TTL and the far-from-limit reserve decide when a reused view is trusted:
+# near a limit the gate re-reads EVERY iteration (exact); far from limits a
+# <=5 s view is tolerated. Within a relay turn the view is kept EXACT for the
+# turn's OWN settled spend (settle(..., memo=) folds each costed model call's
+# billable delta into the cached rows; an all-clear entry is dropped on the
+# first costed settle). That fold is exact for the rows PRESENT AT SNAPSHOT:
+# a budget row CREATED mid-turn has no cached row to fold into and reaches
+# the gate on the next full read. What can still differ from the DB is OTHER
+# concurrent same-key traffic settled inside the window (a hit may admit up
+# to the snapshot's headroom plus that spend — the reserve is a trust
+# threshold, NOT an overshoot bound) and admin edits to budget rows/limits
+# (including a NEW row; they land on the next full read, <= _MEMO_TTL_S, or
+# immediately near a limit). Spend still SETTLES to the ledger per call as
+# today — only the READ is memoised.
+_MEMO_TTL_S = 5.0  # a memo entry older than this is a MISS (full re-read)
+_MEMO_RESERVE_FRACTION = 0.10  # per-axis reserve = max(floor, 10% of the limit)
+_MEMO_RESERVE_MIN_TOKENS = 2000  # token-axis reserve floor (tokens)
+_MEMO_RESERVE_MIN_USD = 0.50  # USD-axis reserve floor (dollars)
+
 
 def split_preset_budgets(
     entries: Iterable[Mapping[str, Any]],
@@ -193,8 +216,13 @@ def _minute_window_start(now: datetime | None = None) -> datetime:
     """The fixed-window key for the CURRENT one-minute TPM window.
 
     One helper for every site that reads or writes rate_windows (check_rate_limit,
-    _reconcile_predicted_charge, release_admission_charge) so the minute math
-    cannot drift between admission, settle and a rejected-charge release.
+    the _reconcile_predicted_charge and release_admission_charge FALLBACKS, and
+    the _refund_window_tokens default) so the minute math cannot drift between
+    admission, settle and a rejected-charge release. BUD-10 (audit 2026-12-21):
+    a release refunds the window RECORDED on the admission-charge record; CV2
+    P3-8 (audit 2026-12-22): the predicted-charge reconcile likewise refunds the
+    window recorded on ITS record; this current-window computation is only the
+    fallback for records without one.
     """
     moment = now or datetime.now(UTC)
     return _window_start(moment, "day").replace(hour=moment.hour, minute=moment.minute)
@@ -493,7 +521,9 @@ async def _team_for_key(key_id: uuid.UUID) -> teams.TeamEnrollment | None:
         return None
 
 
-async def check_budgets(key_id: uuid.UUID, model: str, est_tokens: int = 0) -> GateResult:
+async def check_budgets(
+    key_id: uuid.UUID, model: str, est_tokens: int = 0, *, memo: dict | None = None
+) -> GateResult:
     """Refuse the call if any matching period budget is exhausted.
 
     GateResult.warn carries the highest crossed threshold (80/95) when a
@@ -532,9 +562,53 @@ async def check_budgets(key_id: uuid.UUID, model: str, est_tokens: int = 0) -> G
     tokens another teammate may never use. The per-key gate (which does charge
     the estimate) is the surface that protects against one big call. Same
     reasoning as the post-paid USD gate.
+
+    PER-TURN MEMO (audit 2026-12-21 P2-13, KEYWORD-ONLY `memo`): a relay
+    turn gates every iteration (the failover walk and the mid-loop gate),
+    and each gate used to re-pay the EXISTS probe + lineage read + two
+    windowed ledger SUMs for a budgeted key over a never-pruned ledger. A
+    caller that passes `memo` (one dict per relay turn, caller-owned) lets
+    the RAW fetched rows be reused while FRESH (<= _MEMO_TTL_S) and every
+    row FAR FROM ITS LIMIT (headroom after charging this call's est_tokens
+    > reserve: max(_MEMO_RESERVE_MIN_TOKENS, 10%) tokens /
+    max(_MEMO_RESERVE_MIN_USD, 10%) USD; a NULL/0 limit = unlimited = far).
+    THE TRADE (corrected after CV wave-1 P1, wording refined after CV wave 2):
+    within one relay turn the memo is kept exact for THIS turn's OWN settled
+    spend AGAINST THE ROWS PRESENT AT SNAPSHOT — settle() receives the same
+    memo and adds the billable token/cost delta of every costed model call
+    (ok/error/guardrail_blocked) right after the ledger INSERT, and _memo_drop
+    discards the entry on any full-path re-read (a refusal or a partial fetch
+    never leaves a stale far entry behind). Near a limit the gate re-reads
+    every iteration; an all-clear entry (probe=False) only answers
+    est_tokens == 0 calls, because a budget row created mid-turn can refuse a
+    non-zero estimate — and a costed settle DROPS the all-clear entry for the
+    key, so that turn's own spend forces a re-read even at est=0. What is
+    STILL accepted: OTHER concurrent traffic on the same key settled within
+    <=5 s is not in this turn's memo (a hit may admit up to the snapshot's
+    headroom plus that concurrent spend — the reserve is a trust threshold,
+    NOT an overshoot bound); an admin edit to budget rows/limits — including
+    a NEW budget row created mid-turn, which has no cached row to fold into —
+    takes effect on the next full read (<=5 s, or immediately near a limit);
+    and a forged memo dict is an internal-caller-only concern (the relay owns
+    its dict; external callers pass no memo). Spend still SETTLES to the
+    ledger per call as today (only the READ is memoised).
+    A hit RE-EVALUATES the cached rows with the same pure math for THIS
+    call's (model, est_tokens) — never a cached verdict. memo=None is
+    byte-identical to the pre-memo gate. TEAM KEYS ARE NOT MEMOISED: a key
+    whose team carries a budget runs the envelope with memo=None, so the
+    envelope's fetch shape, warn-band joining and fault behaviour (lookup
+    fault degrades to own-budget-only; envelope read faults propagate) are
+    unchanged.
     """
     team = await _team_for_key(key_id)
-    own = await _check_own_budgets(key_id, model, est_tokens)
+    # P2-13: the memo is the NON-TEAM own-budget fast path ONLY. A key whose
+    # team carries a budget gets memo=None: the envelope path (and its fault
+    # semantics) is byte-identical to the pre-memo gate. A team lookup that
+    # faults degrades team to None (unchanged), and the memo then applies to
+    # the own-budget verdict exactly as it would for any teamless key.
+    own = await _check_own_budgets(
+        key_id, model, est_tokens, memo=None if (team is not None and team.has_budget) else memo
+    )
     if team is None or not team.has_budget:
         return own
     return await _apply_team_envelope(team, own, model)
@@ -651,7 +725,204 @@ def _token_headroom(rows: Iterable[Any]) -> int | None:
     return remaining
 
 
-async def _check_own_budgets(key_id: uuid.UUID, model: str, est_tokens: int = 0) -> GateResult:
+def _memo_put(memo: Any, key: Any, entry: dict[str, Any]) -> None:
+    """Store one memo entry, tolerating a read-only/odd caller container.
+
+    The memo is a CALLER-OWNED dict (internal callers pass a plain dict); a
+    MappingProxy or a mapping that refuses assignment must degrade to "no
+    memo" rather than crash the gate after the DB read (CV wave-1 P3).
+    """
+    try:
+        memo[key] = entry
+    except Exception:
+        log.debug("budgets: memo container is not writable - running without the memo", exc_info=True)
+
+
+def _memo_drop(memo: Any, key: Any) -> None:
+    """Drop a stale entry before the full DB path (CV wave-1 P2 F3).
+
+    A memo entry that was NOT a legal hit (refusal path, fault, incomplete
+    fetch) must not survive: the previous far entry would otherwise let the
+    NEXT gate hit a snapshot older than the refusal (observed: a token
+    refusal left the old spent=0 entry alive, and the next call was admitted
+    from it while the DB path refused).
+    """
+    try:
+        memo.pop(key, None)
+    except Exception:
+        pass
+
+
+def _memo_note_spend(
+    memo: Any, key_id: uuid.UUID, model: str, token_delta: float, cost_delta: float
+) -> None:
+    """Add THIS turn's settled billable spend to cached memo rows (CV wave-1 P1).
+
+    WHY: a memo entry holds the RAW budget rows fetched at snapshot time. A
+    relay turn that settles its own model calls (settle() -> usage_ledger)
+    would otherwise leave the cached spent frozen for up to _MEMO_TTL_S, so
+    the next iteration's cached gate could admit past a cap the DB path would
+    refuse (limit 1M, snapshot spent 0, this turn settles 1.5M -> cache said
+    "far", DB says spent >= limit). settle() calls this right after the ledger
+    INSERT with the row's billable token value and cost contribution; rows of
+    the entry that the row contributes to (model == settled model, or the
+    wildcard '*') get the delta. Other models' rows are untouched. This makes
+    the cached view exact for THIS turn's own spend; OTHER concurrent traffic
+    still only lands on the next full read (<= 5 s, or immediately near a
+    limit) - documented in check_budgets. Any probe=False (all-clear) entry
+    for the key is DROPPED here rather than adjusted: an all-clear has no row
+    to fold into, and a budget row created mid-turn must be re-read, not
+    masked by the old all-clear (CV wave-2).
+    """
+    try:
+        items = list(memo.items())
+    except Exception:
+        log.debug("budgets: memo own-spend adjustment skipped (unreadable memo)", exc_info=True)
+        return
+    for key, entry in items:
+        # Per-entry isolation: a malformed key/row in a forged or poisoned memo
+        # must not stop the valid entries from being adjusted (the relay's own
+        # dict only ever holds (key_id, model) tuple keys).
+        try:
+            k, _m = key
+        except (TypeError, ValueError):
+            continue
+        if k != key_id or not isinstance(entry, dict):
+            continue
+        if entry.get("probe") is False:
+            # CV wave-2: an ALL-CLEAR entry cannot survive this turn's own
+            # settled spend. A budget row created mid-turn would be missing
+            # from the all-clear, so the entry is dropped and the next gate
+            # re-reads the DB (est=0 or not): the full path sees both the new
+            # row and the spend this settle just recorded.
+            _memo_drop(memo, key)
+            continue
+        if entry.get("probe") is not True:
+            continue
+        for field, delta in (("token_rows", token_delta), ("usd_rows", cost_delta)):
+            rows = entry.get(field)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                try:
+                    if row.get("model") not in (model, "*"):
+                        continue
+                    spent = float(row.get("spent") or 0)
+                    row["spent"] = spent + float(delta)
+                except Exception:
+                    continue
+
+
+def _memo_entry_usable(entry: Any, est_tokens: int) -> bool:
+    """Can this memo entry answer the gate WITHOUT a re-read? (P2-13)
+
+    A hit needs ALL of: FRESH (the entry's monotonic age <= _MEMO_TTL_S),
+    COMPLETE (both budget families fetched — an entry stored after a token
+    refusal never fetched the cost family), and FAR FROM ITS LIMIT on every
+    row after charging THIS call's est_tokens. An ALL-CLEAR entry
+    (probe=False: no matching row in either family at fetch time) is reusable
+    ONLY for a ZERO estimate — a non-zero estimate must re-read, because a
+    budget row created mid-turn would refuse it on the DB path (CV wave-1
+    P1). The far-check rows:
+
+      tokens: limit - spent - est_billable > max(_MEMO_RESERVE_MIN_TOKENS,
+              ceil(_MEMO_RESERVE_FRACTION * limit))   (NULL/0 limit = unlimited = far)
+      usd:    limit - spent > max(_MEMO_RESERVE_MIN_USD,
+              _MEMO_RESERVE_FRACTION * limit)         (NULL/0 limit = unlimited = far)
+
+    Near a limit (or on ANY uncertainty — a missing key, a non-finite row, a
+    shape this helper cannot read) the answer is False and the caller runs
+    the full DB path: the gate re-reads every iteration where it matters.
+    """
+    try:
+        if time.monotonic() - float(entry["fetched_at"]) > _MEMO_TTL_S:
+            return False  # stale: the exact path re-reads
+        probe = entry["probe"]
+        if probe is False:
+            # No matching row in either family at fetch time. Reusable only for
+            # a ZERO-estimate gate (the relay's per-iteration gate, est=0): the
+            # full path would also allow (no row -> no refusal), and a budget row
+            # created mid-turn cannot refuse a spent==0, est==0 call. A non-zero
+            # estimate must re-read: a cap created mid-turn WOULD refuse it on
+            # the DB path (CV wave-1 P1).
+            return est_tokens == 0
+        if probe is not True:
+            return False
+        token_rows = entry["token_rows"]
+        usd_rows = entry["usd_rows"]
+        if token_rows is None or usd_rows is None:
+            return False  # incomplete fetch (e.g. the token family refused): re-read
+        _frac = min(1.0, max(0.0, float(settings.budget_cached_exempt_fraction)))
+        est_billable = int(est_tokens * (1.0 - _frac))  # the SAME charge the evaluator applies
+        for row in token_rows:
+            limit = row["limit_tokens"]
+            if limit is None or int(limit) <= 0:
+                continue  # NULL/0 limit on this axis: unlimited = far
+            reserve = max(_MEMO_RESERVE_MIN_TOKENS, math.ceil(_MEMO_RESERVE_FRACTION * int(limit)))
+            if int(limit) - int(row["spent"]) - est_billable <= reserve:
+                return False
+        for row in usd_rows:
+            limit = row["limit_usd"]
+            if limit is None or float(limit) <= 0:
+                continue  # NULL/0 limit on this axis: unlimited = far
+            limit_f = float(limit)
+            spent = float(row["spent"] or 0)
+            if not math.isfinite(limit_f) or not math.isfinite(spent):
+                return False  # the gate REFUSES non-finite rows: never a cached admit
+            reserve_usd = max(_MEMO_RESERVE_MIN_USD, _MEMO_RESERVE_FRACTION * limit_f)
+            if limit_f - spent <= reserve_usd:
+                return False
+        return True
+    except Exception:
+        return False  # any uncertainty -> the full DB path (the memo never swallows faults)
+
+
+def _memo_verdict(entry: Any, est_tokens: int) -> GateResult | None:
+    """RE-EVALUATE a memo entry's RAW rows for THIS call's est_tokens (P2-13).
+
+    The cache holds DATA, never a verdict: the failover gate calls with a
+    different model and each call has its own est_tokens, so a hit re-runs
+    the SAME pure evaluation the DB path runs (_eval_token_rows /
+    _eval_usd_rows — same refusal reasons, same warn bands, same
+    BUDGET_REJECTIONS bumps). The rows are read-only there — the est charge
+    is computed inside the evaluator and never stored back — so cached rows
+    are shared safely and never double-charged. (The stored rows are mutable
+    DICT COPIES owned by the memo: settle() folds this turn's own spend into
+    row["spent"] via _memo_note_spend; a hit only reads them.)
+
+    Returns None on ANY uncertainty (the entry cannot answer this call); the
+    caller then runs the full DB path unchanged.
+    """
+    try:
+        probe = entry["probe"]
+        if probe is False:
+            return GateResult(True, warn=0)
+        if probe is not True:
+            return None
+        token_rows = entry["token_rows"]
+        if token_rows is None:
+            return None
+        token_refusal, token_warn = _eval_token_rows(token_rows, est_tokens)
+        if token_refusal is not None:
+            # Same metric bump as the DB path: the refusal is real traffic
+            # being re-answered from cached data, not a reason to skip it.
+            _metrics.BUDGET_REJECTIONS.labels(kind="tokens").inc()
+            return token_refusal
+        usd_rows = entry["usd_rows"]
+        if usd_rows is None:
+            return None  # the cost family was never fetched: cannot answer, re-read
+        usd_refusal, usd_warn = _eval_usd_rows(usd_rows)
+        if usd_refusal is not None:
+            _metrics.BUDGET_REJECTIONS.labels(kind="usd").inc()
+            return usd_refusal
+        return GateResult(True, warn=max(token_warn, usd_warn))
+    except Exception:
+        return None  # any uncertainty -> the full DB path
+
+
+async def _check_own_budgets(
+    key_id: uuid.UUID, model: str, est_tokens: int = 0, *, memo: dict | None = None
+) -> GateResult:
     """The PER-KEY gate: every budget row on THIS key, first refusal wins.
 
     The pre-team body of check_budgets, moved here verbatim (comments and all)
@@ -660,7 +931,34 @@ async def _check_own_budgets(key_id: uuid.UUID, model: str, est_tokens: int = 0)
     the FIRST refusal (that is the row that stopped the key) or the max warn
     band when nothing refused — the envelope branch decides whether a refusal
     is terminal, so "first refusal" is exactly what it needs.
+
+    memo (P2-13, keyword-only): the caller's per-turn memo dict — see
+    check_budgets for the contract. A FRESH + COMPLETE + FAR entry answers
+    the call by RE-EVALUATING the cached RAW rows (_memo_verdict: same pure
+    math, same metrics — never a cached verdict); anything else — miss,
+    stale, near-limit, incomplete, uncertain — DROPS the old entry
+    (_memo_drop, CV wave-1 F3) and runs the full path below UNCHANGED,
+    storing the freshly fetched rows on success. memo=None (or an unusable
+    entry) is byte-identical to the pre-memo gate apart from the drop: same
+    queries, same verdicts, same fault propagation. A read-only memo
+    container (MappingProxy) writes nothing (the store is best-effort) and
+    still returns the right verdict.
     """
+    # P2-13 memo hit: re-evaluate the cached RAW rows for THIS call's
+    # (model, est_tokens). Any uncertainty answers None -> full path below.
+    if memo is not None:
+        entry = memo.get((key_id, model))
+        if entry is not None and _memo_entry_usable(entry, est_tokens):
+            verdict = _memo_verdict(entry, est_tokens)
+            if verdict is not None:
+                return verdict
+        # CV wave-1 P2 (F3): this call runs the FULL DB path below — the entry
+        # was stale, near a limit, incomplete, or could not answer this
+        # (model, est_tokens). Drop it NOW so a refusal (or a partial fetch)
+        # can never leave the previous far snapshot alive for the next call to
+        # hit: a token refusal must not be followed by an est=0 call that
+        # admits from the old spent figure. The full path re-stores on success.
+        _memo_drop(memo, (key_id, model))
     # REMEDIATION P4 (budget-gate EXISTS short-circuit): the overwhelming
     # majority of keys carry NO budget rows at all, yet the gate used to pay
     # for BOTH windowed ledger-SUMs on every admission and every relay
@@ -683,28 +981,69 @@ async def _check_own_budgets(key_id: uuid.UUID, model: str, est_tokens: int = 0)
     except Exception:
         any_rows = None
     if any_rows is False:
+        if memo is not None:
+            # P2-13: no matching row in either family — nothing to re-read
+            # inside the TTL window (an all-clear cannot go stale near a
+            # limit). Stored ONLY when the probe really answered: a faulted
+            # or unsupported probe (any_rows None) leaves every call on the
+            # full path, exactly as today.
+            _memo_put(
+                memo,
+                (key_id, model),
+                {
+                    "fetched_at": time.monotonic(),
+                    "probe": False,
+                    "token_rows": None,
+                    "usd_rows": None,
+                },
+            )
         return GateResult(True, warn=0)
 
     # ONE lineage read for BOTH budget families (audit P2-31): each
     # _budget_sums call used to re-read the same api_keys row, so a budgeted
     # admission paid two identical PK round trips for it.
     with _shared_lineage(key_id):
-        token_refusal, token_warn = _eval_token_rows(
-            await _budget_sums("budgets", "limit_tokens", "total_tokens", key_id, model), est_tokens
-        )
+        token_rows = await _budget_sums("budgets", "limit_tokens", "total_tokens", key_id, model)
+        token_refusal, token_warn = _eval_token_rows(token_rows, est_tokens)
         if token_refusal is not None:
             # WHICH budget family refused — the metric label (tokens|usd) lets an
             # operator tell "tenant hit its token cap" from "tenant hit its dollar
             # cap" without joining the ledger. Bumped HERE, not in the pure
             # evaluator: model_capacity runs the same math for VISIBILITY and must
             # never move a counter that describes refused traffic.
+            # P2-13: nothing is stored — a token refusal leaves the cost family
+            # UNFETCHED (the entry could never be a legal hit), and the refusing
+            # row is by definition at/near its limit, so the next call re-reads:
+            # the exact path.
             _metrics.BUDGET_REJECTIONS.labels(kind="tokens").inc()
             return token_refusal
         # SEQUENTIAL SEMANTICS (pinned by tests/test_budget_gate_cache.py): the
         # cost-family aggregate is fetched ONLY when the token family did not
         # refuse — a token refusal returns before the second SUM ever runs.
-        usd_refusal, usd_warn = _eval_usd_rows(
-            await _budget_sums("cost_budgets", "limit_usd", "cost_usd", key_id, model)
+        usd_rows = await _budget_sums("cost_budgets", "limit_usd", "cost_usd", key_id, model)
+        usd_refusal, usd_warn = _eval_usd_rows(usd_rows)
+    if memo is not None and any_rows is True:
+        # P2-13: store the RAW rows (not the verdict) so a hit can RE-EVALUATE
+        # them for a different model/est_tokens (_memo_verdict). Only a
+        # COMPLETE fetch is stored (the token-refusal branch above returned
+        # without fetching the cost family), and only when the probe actually
+        # answered (any_rows None = unsupported seam / fault: no entry, every
+        # call runs the full path). The rows are read-only from here on.
+        # CV wave-1 P1: store MUTABLE COPIES of the rows. The memo stays
+        # authoritative-looking after settle() folds this turn's own spend into
+        # it (_memo_note_spend mutates row["spent"]); asyncpg Records are
+        # immutable, and the rows handed to _eval_* above were read-only. A
+        # read-only caller container (MappingProxy / frozen mapping) degrades
+        # to "no memo" via _memo_put rather than crashing the gate.
+        _memo_put(
+            memo,
+            (key_id, model),
+            {
+                "fetched_at": time.monotonic(),
+                "probe": True,
+                "token_rows": [dict(r) for r in token_rows],
+                "usd_rows": [dict(r) for r in usd_rows],
+            },
         )
     if usd_refusal is not None:
         _metrics.BUDGET_REJECTIONS.labels(kind="usd").inc()
@@ -1084,9 +1423,15 @@ async def check_rate_limit(
     # predicted= (charge != est_tokens) is EXACTLY the condition under which
     # _remember_charge records a predicted charge — carried on the admission
     # record so settle's mechanism choice survives the pop that entry gets.
-    _remember_admission_charge(request_id, charge, predicted=charge != est_tokens)
+    # window_start=start (BUD-10, audit 2026-12-21): the window THIS charge
+    # landed in, so a post-gate release refunds the right row even when it
+    # runs after the minute has rolled over.
+    _remember_admission_charge(request_id, charge, predicted=charge != est_tokens, window_start=start)
     if charge != est_tokens:
-        _remember_charge(request_id, charge)
+        # CV2 P3-8 (audit 2026-12-22): record the window this charge landed
+        # in (the same `start` the rate_windows upsert below charges) so a
+        # post-rollover reconcile settles the delta into the RIGHT minute.
+        _remember_charge(request_id, charge, window_start=start)
     row = await db.fetchrow(
         """
         INSERT INTO rate_windows (key_id, window_start, requests, tokens)
@@ -1232,17 +1577,26 @@ async def predicted_charge(key_id: uuid.UUID, model: str, est_tokens: int) -> in
     return int(est_tokens * (1.0 - ratio))
 
 
-# The charge actually applied per in-flight request (request_id -> est charged
-# at admission). Bounded: entries are popped at settle or expire by TTL, so a
-# lost settle cannot grow this without bound.
-_predict_charges: dict[str, tuple[int, float]] = {}
+# The charge actually applied per in-flight request (request_id ->
+# (est charged at admission, monotonic expiry, the minute window the charge
+# ACTUALLY landed in)). Bounded: entries are popped at settle or expire by
+# TTL, so a lost settle cannot grow this without bound.
+# CV2 P3-8 (audit 2026-12-22): the window rides the record (mirroring
+# _AdmissionCharge.window_start / BUD-10) so _reconcile_predicted_charge can
+# settle the predicted-vs-actual delta into the ADMISSION window even when
+# the reconcile runs after the minute rolled over; None on a legacy record
+# -> the reconcile falls back to the current-window path.
+_predict_charges: dict[str, tuple[int, float, datetime | None]] = {}
 
 
-def _remember_charge(request_id: str, est_tokens: int) -> None:
+def _remember_charge(request_id: str, est_tokens: int, *, window_start: datetime | None = None) -> None:
     if not request_id:
         return
     now = time.monotonic()
-    _predict_charges[request_id] = (int(est_tokens), now + 3600.0)
+    # CV2 P3-8 (audit 2026-12-22): carry the window this charge ACTUALLY
+    # landed in (the caller check_rate_limit computes it with the same
+    # _minute_window_start it charges); None keeps the legacy call shape.
+    _predict_charges[request_id] = (int(est_tokens), now + 3600.0, window_start)
     if len(_predict_charges) > 8192:
         for k in [k for k, v in _predict_charges.items() if v[1] <= now]:
             _predict_charges.pop(k, None)
@@ -1275,12 +1629,20 @@ class _AdmissionCharge:
                  iterations look unpredicted and take the refund branch — i.e.
                  BOTH mechanisms ran for one request, the double-count the
                  settle comment forbids.
+      window_start the minute window this request's charge ACTUALLY landed in
+                 (audit 2026-12-21 BUD-10): release_admission_charge refunds
+                 THIS window, not the window current at release time, so a
+                 charge admitted at :59.9 and released at :00.1 of the next
+                 minute cannot refund (and under-count) the NEW minute's row.
+                 None on records built without one (displaced tombstones):
+                 those keep the legacy release-against-current-window path.
     """
 
     charge: int
     refunded: int = 0
     expires_at: float = 0.0
     predicted: bool = False
+    window_start: datetime | None = None
 
 
 # How long one admission-charge record lives (audit 2026-12-15 P1-9).
@@ -1325,7 +1687,9 @@ _displaced_charges: dict[str, _AdmissionCharge] = {}
 _DISPLACED_CHARGES_MAX = _ADMISSION_CHARGES_MAX
 
 
-def _remember_admission_charge(request_id: str, charge: int, *, predicted: bool = False) -> None:
+def _remember_admission_charge(
+    request_id: str, charge: int, *, predicted: bool = False, window_start: datetime | None = None
+) -> None:
     if not request_id:
         return
     now = time.monotonic()
@@ -1336,6 +1700,10 @@ def _remember_admission_charge(request_id: str, charge: int, *, predicted: bool 
         charge=int(charge),
         expires_at=now + _ADMISSION_CHARGE_TTL_S,
         predicted=predicted,
+        # BUD-10 (audit 2026-12-21): the window this charge ACTUALLY landed
+        # in, so release_admission_charge can refund the right row even when
+        # the release lands in the next minute.
+        window_start=window_start,
     )
     # Expire from the FRONT only, stopping at the first live entry: O(1)
     # amortized instead of the old full-dict scan on every insert past 8192.
@@ -1402,10 +1770,31 @@ def _claim_refund(request_id: str, wanted: int) -> int:
     return allowed
 
 
+def _update_rowcount(tag: Any) -> int | None:
+    """Rows affected by an UPDATE, parsed from db.execute's command tag.
+
+    CV wave-1 P2 (the >2-min sibling of CV2 P3-8): asyncpg returns a tag like
+    'UPDATE 1' / 'UPDATE 0'; a test seam or legacy fake returns 'OK', None or
+    an int, which carries NO row count. Only a real UPDATE tag with an
+    explicit count is trusted — anything else returns None so the fallback in
+    _reconcile_predicted_charge NEVER fires on an unknown tag.
+    """
+    try:
+        text = str(tag or "").strip()
+    except Exception:
+        return None
+    if not text.startswith("UPDATE "):
+        return None
+    try:
+        return int(text.split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
 async def _reconcile_predicted_charge(
     key_id: uuid.UUID, request_id: str, prompt_tokens: int, cached_tokens: int
 ) -> None:
-    """Settle the predicted-vs-actual difference into the CURRENT window.
+    """Settle the predicted-vs-actual difference into the ADMISSION window.
 
     WHY: the admission charge used a PREDICTED cache ratio. The true billable
     tokens are known at settle. Charging the delta closes the loop: a caller
@@ -1416,6 +1805,32 @@ async def _reconcile_predicted_charge(
     Sign: positive = undercharged at admission (charge the difference),
     negative = overcharged (refund it). Clamped at 0 on the refund side by
     the same UPDATE the cache refund uses.
+
+    CV2 P3-8 (audit 2026-12-22, the BUD-10 sibling class): the delta lands
+    on the window RECORDED on the predicted-charge record (where the
+    admission charge actually landed), not the window current at settle time
+    — a charge admitted at :59.9 and reconciled at :00.1 used to apply its
+    delta to the NEW minute's row (one minute under-charged, the next
+    over-charged). Records without a window keep the legacy current-window
+    path.
+
+    CV wave-1 P2 (P3-8's >2-min sibling): housekeeping prunes rate_windows
+    older than 2 minutes, so for a 600-900 s stream the recorded admission
+    window is GONE by settle time and the positive-delta UPDATE matches 0
+    rows. The delta used to be silently dropped (the request's true billable
+    tokens never hit any window). The UPDATE's command tag now decides: when
+    the tag is a real UPDATE with count 0 and the delta is POSITIVE, the
+    same charge is re-charged into the CURRENT window via an UPSERT — the
+    only live bucket left to carry it; the UPSERT CREATES the current-window
+    row (requests=0, tokens=delta) when that minute has seen no admission
+    yet, and adds the delta to it otherwise (a plain UPDATE would match 0
+    rows for a key running a single long stream, silently dropping the
+    under-charge again). A NEGATIVE delta (refund) still targets the recorded
+    window only — if that row is pruned the over-charge is unrecoverable and
+    crediting a different minute would mint window tokens from nothing (the
+    drop is reported by _refund_window_tokens' discarded metric). A non-
+    UPDATE tag ('OK' from a legacy fake) carries no row count and never
+    triggers the retry.
     """
     # RELEASE FIRST, DECIDE SECOND (audit C3, 2026-10-29): the guards below
     # return without popping, and every 429/refusal path settles with
@@ -1453,11 +1868,18 @@ async def _reconcile_predicted_charge(
     delta = true_billable - charged
     if delta == 0:
         return
-    now = datetime.now(UTC)
-    start = _minute_window_start(now)
+    # CV2 P3-8 (audit 2026-12-22, the BUD-10 sibling class): settle the delta
+    # into the window the ADMISSION charge ACTUALLY landed in (recorded on
+    # the predicted-charge record at check_rate_limit admission), NOT the
+    # window current at settle time — a charge admitted at :59.9 and
+    # reconciled at :00.1 used to apply its delta to the NEW minute's row.
+    # The 3rd record element is that window; a legacy 2-tuple record (or one
+    # recorded without a window) keeps the current-window path.
+    window = remembered[2] if len(remembered) > 2 else None
+    start = window if window is not None else _minute_window_start()
     try:
         if delta > 0:
-            await db.execute(
+            tag = await db.execute(
                 """
                 UPDATE rate_windows SET tokens = tokens + $3
                 WHERE key_id = $1 AND window_start = $2
@@ -1466,8 +1888,37 @@ async def _reconcile_predicted_charge(
                 start,
                 delta,
             )
+            # CV wave-1 P2: the recorded admission window may have been pruned
+            # (housekeeping keeps 2 minutes of rate_windows). A positive
+            # under-charge must still be paid somewhere: when the UPDATE
+            # matched 0 rows, charge the delta into the CURRENT window with an
+            # UPSERT. The UPSERT (not a second UPDATE) matters: for a key
+            # running a single long stream, no request was admitted in the
+            # current minute either, so a plain UPDATE would match 0 rows too
+            # and the under-charge would be dropped AGAIN. The new row carries
+            # requests=0 (the counter is the anti-hammer axis and this is not
+            # an admission); an existing current-window row just gains the
+            # delta. Only a real UPDATE tag is trusted (a fake's 'OK'/None
+            # never triggers the fallback).
+            if _update_rowcount(tag) == 0:
+                log.warning(
+                    "settle: predicted-charge window %s no longer exists (pruned) — charging the positive delta %d to the current window",
+                    start,
+                    delta,
+                )
+                await db.execute(
+                    """
+                    INSERT INTO rate_windows (key_id, window_start, requests, tokens)
+                    VALUES ($1, $2, 0, $3)
+                    ON CONFLICT (key_id, window_start)
+                    DO UPDATE SET tokens = rate_windows.tokens + EXCLUDED.tokens
+                    """,
+                    key_id,
+                    _minute_window_start(),
+                    delta,
+                )
         else:
-            await _refund_window_tokens(key_id, -delta)
+            await _refund_window_tokens(key_id, -delta, window_start=start)
     except Exception:
         log.warning("settle: predicted-charge reconciliation failed (non-fatal)", exc_info=True)
 
@@ -1485,12 +1936,26 @@ async def release_admission_charge(key_id: uuid.UUID, model: str, est_tokens: in
     refusal, recomputing the same minute start and predicted charge
     check_rate_limit applied. The request counter is deliberately NOT released
     (anti-hammer axis), and a release fault is best-effort and non-fatal.
+
+    BUD-10 rollover (audit 2026-12-21): the refunded window is the one
+    RECORDED on the admission-charge record, not the window current at release
+    time — a charge admitted at :59.9 whose refusal lands at :00.1 used to
+    refund the NEW minute's row (under-counting it) and leave this request's
+    charge behind. Records without a window (no request_id, a displaced
+    tombstone, a pre-fix record) fall back to the current window: the legacy
+    path, unchanged.
     """
-    start = _minute_window_start()
     # Cross-validation follow-up: use the charge check_rate_limit ACTUALLY
     # recorded for this request when available; recomputing predicted_charge
     # could disagree under rate_limit_predict_cached (TTL expiry / DB fault).
     _recorded = _admission_charges.get(request_id) if request_id else None
+    # BUD-10 (audit 2026-12-21): refund the window the charge ACTUALLY landed
+    # in (recorded at admission), never the window current at RELEASE time —
+    # the two differ whenever a refusal lands just past a minute boundary.
+    if _recorded is not None and _recorded.window_start is not None:
+        start = _recorded.window_start
+    else:
+        start = _minute_window_start()
     charge = _recorded.charge if _recorded is not None else await predicted_charge(key_id, model, est_tokens)
     await _release_rejected_charge(key_id, start, charge)
 
@@ -1527,8 +1992,16 @@ async def _release_rejected_charge(key_id: uuid.UUID, start: datetime, est_token
         log.warning("rate_limit: rejected-charge release failed (non-fatal)", exc_info=True)
 
 
-async def _refund_window_tokens(key_id: uuid.UUID, tokens: int) -> None:
-    """Refund up to `tokens` from the key's CURRENT one-minute TPM window.
+async def _refund_window_tokens(
+    key_id: uuid.UUID, tokens: int, *, window_start: datetime | None = None
+) -> None:
+    """Refund up to `tokens` from one minute TPM window.
+
+    window_start (keyword-only): the window to refund. None (the default)
+    computes the CURRENT minute window — the legacy settle cache-refund
+    path. The predicted-charge reconciliation passes the window recorded at
+    admission (CV2 P3-8, audit 2026-12-22) so a post-rollover refund lands
+    where its charge did instead of on the release-time window.
 
     WHY (cache-aware TPM): the admission gate charged the len//4 ESTIMATE -
     it cannot know how much of the prompt the upstream prefix cache served.
@@ -1559,16 +2032,26 @@ async def _refund_window_tokens(key_id: uuid.UUID, tokens: int) -> None:
     negative, and can never create one) while no longer throwing away the
     part that does fit.
 
-    Window-rollover edge: a long streaming call can settle in the window
-    AFTER the one its admission charged. Nothing is adjusted then (the
-    UPDATE matches no row) - the refund is dropped and reported via
-    metrics.observe_tpm_cache_refund(outcome=discarded). Refunds are
-    best-effort; the LEDGER row always carries the true usage either way.
+    Window-rollover edge (CURRENT-window path only): a long streaming call
+    can settle in the window AFTER the one its admission charged. Nothing
+    is adjusted then (the UPDATE matches no row) - the refund is dropped
+    and reported via metrics.observe_tpm_cache_refund(outcome=discarded).
+    Refunds are best-effort; the LEDGER row always carries the true usage
+    either way. A caller that passes window_start (CV2 P3-8 predicted-
+    charge reconciliation) targets the ADMISSION window instead: in the
+    normal (<2 min) case that row still exists, so the refund lands where
+    the charge was instead of being dropped on rollover. CV wave-1 P2: for a
+    >2-min stream housekeeping may already have pruned the admission row;
+    the UPDATE then matches nothing, the refund is reported through
+    observe_tpm_cache_refund(discarded=True) and is deliberately NOT redrawn
+    against another minute (that would mint window tokens from nothing).
     """
     if tokens <= 0:
         return
-    now = datetime.now(UTC)
-    start = _window_start(now, "day").replace(hour=now.hour, minute=now.minute)
+    # CV2 P3-8 (audit 2026-12-22): the caller may carry the window this
+    # request's ADMISSION charge landed in; None keeps the legacy current-
+    # window computation (same _minute_window_start math as before).
+    start = window_start if window_start is not None else _minute_window_start()
     # One statement: FOR UPDATE pins the row so the prior balance and the
     # decrement cannot interleave with a concurrent admission, and
     # UPDATE ... FROM only matches an EXISTING row (never an UPSERT, so a
@@ -1664,6 +2147,7 @@ async def settle(
     routing_probabilities: str = "",
     billable_units: float | None = None,
     unit_kind: str | None = None,
+    memo: dict | None = None,
 ) -> None:
     """Write the immutable usage row. Called for every request outcome.
 
@@ -1718,6 +2202,22 @@ async def settle(
     lost. 'routing' rows are priced like _COSTED_STATUSES (real GPU spend)
     but deliberately stay OUT of that tuple: the budget SUMs must not
     consume the caller's token/completion envelope for the routing turn.
+
+    memo (KEYWORD-ONLY, default None): the caller's per-turn budget memo
+    (see check_budgets). When given and the row is COSTED (status in
+    _COSTED_STATUSES — exactly the rows the budget SUMs count), the memo's
+    cached rows are adjusted by THIS row's billable token/cost contribution
+    right after the ledger INSERT, so the turn's own spend is visible to its
+    next gate immediately (CV wave-1 P1: the cached spent used to stay
+    frozen for up to _MEMO_TTL_S, so a far-from-limit hit could admit past a
+    cap the DB path would refuse). The fold reaches the rows PRESENT AT
+    SNAPSHOT only: a budget row created mid-turn is not in the cached rows and
+    lands on the next full read. A costed settle also DROPS any probe=False
+    (all-clear) memo entry for the key (there is no row to fold into), so the
+    next gate re-reads even at est=0 while a budget row may have been created
+    mid-turn. Best-effort: a broken memo never fails the settle. cache_hit /
+    routing / budget_exceeded rows never adjust it (the budget SUMs exclude
+    them too).
     """
     cost = None
     # Unit-aware rows (P10, hardened by cross-validation wave 2): the EFFECTIVE
@@ -1890,6 +2390,27 @@ async def settle(
         units_to_store,
         unit_kind,
     )
+    # CV wave-1 P1 (memo soundness): a relay turn's OWN settled spend must be
+    # visible to that turn's budget memo immediately. The memo holds raw budget
+    # rows fetched at snapshot time; without this adjustment the cached spent
+    # stayed frozen for up to _MEMO_TTL_S, so a far-from-limit hit could admit
+    # past a cap the DB path would refuse (limit 1M, snapshot spent 0, this
+    # turn settles 1.5M -> the cache still said "far"). Keep the cached rows
+    # exact for THIS turn's own spend: the billable token value is the SAME
+    # formula the budget SUM uses (cache-discounted, billing_fraction-weighted
+    # — _budget_token_value), the cost contribution is cost_usd *
+    # billing_fraction. Best-effort: a broken memo must never fail the ledger
+    # write that just succeeded.
+    if memo is not None and status in _COSTED_STATUSES:
+        try:
+            _frac = min(1.0, max(0.0, float(settings.budget_cached_exempt_fraction)))
+            _total = prompt_tokens + completion_tokens
+            _billable = max(0.0, _total - min(cached_tokens, _total) * _frac)
+            _token_delta = _billable * billing_fraction
+            _cost_delta = float(cost) * billing_fraction if cost is not None else 0.0
+            _memo_note_spend(memo, key_id, model, _token_delta, _cost_delta)
+        except Exception:
+            log.debug("settle: memo own-spend adjustment failed (non-fatal)", exc_info=True)
     # Cache-aware TPM (rate_limit_exclude_cached_tokens): give the key's
     # minute window back the tokens the upstream prefix cache served.
     # status='cache_hit' is EXCLUDED deliberately: the embeddings cache path

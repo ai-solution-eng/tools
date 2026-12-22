@@ -54,19 +54,22 @@ def _fake_registry(monkeypatch: pytest.MonkeyPatch, servers: list[dict[str, Any]
 def _fake_opener(
     monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]], result: Any = None, error: Exception | None = None
 ) -> None:
-    """Replace offpeak._call_tool (the session/opener seam) with a script."""
+    """Replace offpeak._call_tools (the batched monitoring seam, audit P2-11)
+    with a script. One record per query keeps existing per-query assertions
+    meaningful; a batch error raises, a result is mirrored to every slot."""
 
     async def fake_call(
-        url: str, headers: dict[str, str], tool: str, arguments: dict[str, Any], timeout_s: float
-    ) -> Any:
-        calls.append(
-            {"url": url, "headers": dict(headers), "tool": tool, "arguments": arguments, "timeout_s": timeout_s}
-        )
+        url: str, headers: dict[str, str], tool: str, argument_list: list[dict[str, Any]], timeout_s: float
+    ) -> list[Any]:
+        for arguments in argument_list:
+            calls.append(
+                {"url": url, "headers": dict(headers), "tool": tool, "arguments": arguments, "timeout_s": timeout_s}
+            )
         if error is not None:
             raise error
-        return result
+        return [result for _ in argument_list]
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    monkeypatch.setattr(offpeak, "_call_tools", fake_call)
 
 
 # ---------------------------------------------------------------------------
@@ -975,15 +978,19 @@ def test_evaluate_once_samples_global_and_per_model_queries(monkeypatch: pytest.
     monkeypatch.setattr(settings, "offpeak_model_promql", {"GLM-5.3-Flash": "q-glm"})
     _fake_registry(monkeypatch, [{"name": "prometheus", "url": "http://prom:9090"}])
 
-    async def fake_call(url, headers, tool, arguments, timeout_s):
-        q = arguments["query"]
-        if q == "q-glm":
-            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="10")])  # low -> active
-        if q == settings.offpeak_promql:
-            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="90")])  # high -> idle
-        raise AssertionError(f"unexpected query {q!r}")
+    async def fake_call(url, headers, tool, argument_list, timeout_s):
+        out = []
+        for arguments in argument_list:
+            q = arguments["query"]
+            if q == "q-glm":
+                out.append(SimpleNamespace(isError=False, content=[SimpleNamespace(text="10")]))  # low -> active
+            elif q == settings.offpeak_promql:
+                out.append(SimpleNamespace(isError=False, content=[SimpleNamespace(text="90")]))  # high -> idle
+            else:
+                raise AssertionError(f"unexpected query {q!r}")
+        return out
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    monkeypatch.setattr(offpeak, "_call_tools", fake_call)
     monkeypatch.setattr(offpeak, "_model_evals", {"GLM-5.3-Flash": ("q-glm", offpeak._State(label="GLM-5.3-Flash"))})
     asyncio.run(offpeak.evaluate_once())
 
@@ -1003,12 +1010,16 @@ def test_evaluate_once_model_failure_is_isolated(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(settings, "offpeak_model_promql", {"GLM-5.3-Flash": "q-glm"})
     _fake_registry(monkeypatch, [{"name": "prometheus", "url": "http://prom:9090"}])
 
-    async def fake_call(url, headers, tool, arguments, timeout_s):
-        if arguments["query"] == "q-glm":
-            raise _httpx2.ConnectError("prometheus unreachable")
-        return SimpleNamespace(isError=False, content=[SimpleNamespace(text="10")])  # global low -> active
+    async def fake_call(url, headers, tool, argument_list, timeout_s):
+        out = []
+        for arguments in argument_list:
+            if arguments["query"] == "q-glm":
+                out.append(_httpx2.ConnectError("prometheus unreachable"))  # one slot fails
+            else:
+                out.append(SimpleNamespace(isError=False, content=[SimpleNamespace(text="10")]))  # global low -> active
+        return out
 
-    monkeypatch.setattr(offpeak, "_call_tool", fake_call)
+    monkeypatch.setattr(offpeak, "_call_tools", fake_call)
     monkeypatch.setattr(offpeak, "_model_evals", {"GLM-5.3-Flash": ("q-glm", offpeak._State(label="GLM-5.3-Flash"))})
     asyncio.run(offpeak.evaluate_once())
 

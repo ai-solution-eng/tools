@@ -92,7 +92,12 @@ log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-VALID_SCOPES = {"proxy", "mcp", "admin"}
+# "admin" REMOVED (audit 2026-12-21 P3): no route ever required it (the
+# scope gates only ever ask "proxy"/"mcp"), so a key carrying it gained zero
+# authority — a misleading posture for reviewers. Historical rows that stored
+# it stay inert; new/edited keys cannot carry it (the console never offered a
+# admin checkbox anyway).
+VALID_SCOPES = {"proxy", "mcp"}
 VALID_PERIODS = {"day", "week", "month", "quarter", "year"}
 MAX_LIST_LEN = 100  # reject absurd payloads early, before they hit the DB
 # Bounded registration-time DNS lookup for the SSRF gate (see _check_url):
@@ -600,14 +605,19 @@ _MCP_SERVER_NAME_PATTERN = r"""^[^/?#%\x00-\x1f]+$"""
 
 class McpServerUpsert(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    url: str
+    # Length caps (audit 2026-12-21 P3): the url and the panel token are
+    # stored Fernet-encrypted and replayed per call (the token as an
+    # Authorization header) — a megabyte-scale value is an upstream 431/400
+    # generator and an encrypted-blob bloat. 2048/4096 are the conventional
+    # URL/token ceilings; over-long is refused at the pydantic layer (422).
+    url: str = Field(max_length=2048)
     headers: dict[str, str] = {}
     # K8s Secret NAME (by-ref) whose `password`/`api-key` content is the
     # server's Bearer token — the fleet MCP servers all require one.
     auth_secret: str | None = None
     # Panel-managed token: None = keep, "" = clear, "..." = set/replace.
     # Stored Fernet-encrypted; NEVER returned by any endpoint.
-    auth_token: str | None = None
+    auth_token: str | None = Field(None, max_length=4096)
     # Tool policy: 'all' = every exposed tool grantable (the right default —
     # registering a server means its tools are grantable); 'allowlist' =
     # opt-in restriction for sensitive servers.

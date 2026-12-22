@@ -12,13 +12,14 @@
 
 A header tab (`/deployments`) that lists the deployments MLIS knows about,
 creates one from a catalog entry, and then operates it: edit, pause, resume,
-scale, canary a model switch, delete. It talks to MLIS's own REST API
+scale, canary, set a priority class, delete. It talks to MLIS's own REST API
 (`/api/v1/deployments`, `/api/v1/models`) over HTTP from the app pod. Its
 sibling (`/packaged-models`, §10) manages the packaged models those deployments
 are built from.
 
 It is deliberately a thin client: no local deployment state, no Kubernetes
-objects, no background reconciler. Everything the page shows is read from MLIS
+objects of its own (the chart owns the optional PriorityClasses), no background
+reconciler. Everything the page shows is read from MLIS
 on request and written back through MLIS, which is the only writer of the
 objects it owns.
 
@@ -180,6 +181,7 @@ show a catalog entry rather than an opaque version string.
 | `GET /api/mlis/status` | none — always 200 | `enabled`, `configured`, `api_url`, `writes_enabled`, `token_source`, `token_present`, `reachable`, `deployment_count`, `error`, `hint`. Never the token. |
 | `GET /api/mlis/deployments` | none | `{api_url, deployments: [...]}`; 503 when disabled/unconfigured, otherwise MLIS's own error (401 for a rejected token, 502 for a 5xx or a connection failure). |
 | `GET /api/mlis/models` | none | `{models: [{id, name, version, image, project}]}`. |
+| `GET /api/mlis/priority-classes` | none — cluster list, admin-owned | `{classes: [{name, value, description}]}` sorted by value (the K8s client sorts); a Kubernetes API denial (403 — e.g. the read-only rule is missing because `mlis.enabled` was false when RBAC was applied, or was trimmed) is passed through with its detail, and the dialogs degrade to **Default**. |
 | `POST /api/mlis/deployments` | writes | 201 `{deployment}`; 400 when `name`, `namespace` or the model is missing. |
 | `PUT /api/mlis/deployments/{id}` | writes | 200 `{deployment}`; only the provided fields are sent. |
 | `DELETE /api/mlis/deployments/{id}` | writes | 200 `{ok: true, id}`. |
@@ -231,9 +233,12 @@ row that nothing reconciles, so writing it is the registry's own input path; a
 deployment is reconciled state, so the API is the only safe writer. Push to
 MLIS is unchanged by this feature.
 
-The HTTP-only choice also keeps the chart's footprint unchanged: the app talks
-to MLIS, not to the Kubernetes API, so this feature adds no RBAC
-([helm/values.yaml](../helm/values.yaml)).
+The HTTP-only choice also keeps deployment writes off the Kubernetes API: the
+app talks to MLIS, not to KServe. The Kubernetes-API reads the feature needs
+are both read-only and rendered under `mlis.enabled` — the deploy preflight's
+`resourcequotas get/list` and the priority picker's
+`scheduling.k8s.io/priorityclasses get/list`; the chart, not the app, creates
+the PriorityClasses (§9).
 
 ## 6. The token story
 
@@ -339,6 +344,7 @@ verified-subject requirement in §10.5 is the authorization instead.
 | `reachable: false` in `/api/mlis/status` | red banner with `error` + `hint` | `mlis.apiUrl` does not resolve from the pod, TLS fails, or the token is refused. The `hint` names the value to change: `mlis.apiUrl` / `mlis.verifyTls` for a connection problem, the token fix for a 401. |
 | 401 with the hint "sign in through the PCAI gateway, or configure mlis.tokenSecret" | error on the call | No token to forward (reached outside oauth2-proxy, or a direct call) and `tokenSource: caller`; or MLIS refused the token it was given. Reach the UI through the ingress, or configure `mlis.tokenSource: secret` (§6). |
 | 403 naming `mlis.writes.enabled` | error on the action | Intended: writes are off (§7). |
+| Priority picker shows only **Default** | note in the dialog quoting the Kubernetes 403 | The app's ServiceAccount cannot list PriorityClasses: the chart's read-only `scheduling.k8s.io/priorityclasses` rule is missing (`mlis.enabled` was false when RBAC was applied, or the rule was trimmed). Restore the ClusterRole rule or re-import the chart; a deploy still works with MLIS's default class. |
 | MLIS's own 4xx, or a 502 | error with MLIS's status, or 502 for a 5xx/connection failure | MLIS refused the request (validation, delete-while-in-use, ...) or could not be reached. The body text is MLIS's own reason, truncated to 400 characters. |
 | Packaged Models: delete refused with 409 `v16 is used by deployment '...'` | the delete dialog stays open with the server's detail | A deployment still references that version, and the guard runs before the MLIS call because MLIS's delete would revoke access for the service rather than refuse. Delete the deployment or repoint it to another version in the Deployments tab, then delete the version (§10.4). |
 | Packaged Models: delete refused with 409 `cannot verify whether v16 is in use` | the delete dialog stays open with the server's detail | MLIS is unreachable, so the deployment association cannot be read and the guard fails closed rather than treating unknown as undeployed. This is the designed outcome, not a transient error to retry blindly: fix MLIS reachability (the banner names the value), refresh, and retry (§10.4). |
@@ -381,6 +387,13 @@ still displays instead of crashing.
 The ClusterRole gains a read-only `scheduling.k8s.io/priorityclasses` rule when
 `mlis.enabled` is true so the picker can show each class's value. A denial
 degrades the picker to **Default** and says so in the dialog.
+
+The classes are cluster-scoped and fixed: a class's `.value` is immutable once
+created, the names are not release-scoped (a second Model Manager release on
+the same cluster collides), and `helm.sh/resource-policy: keep` keeps them
+after uninstall — delete them manually once no deployment references them.
+Change a tier by deleting and recreating the class, or set `create: false` and
+own the classes as an admin.
 
 `catalog.mlisUrl` is unchanged and unrelated: it is the human-facing link to
 the MLIS UI on the catalog page. `mlis.apiUrl` is the API.
@@ -586,8 +599,9 @@ passed through. No new values: the tab rides `mlis.enabled` and
   token and RBAC visibility without a write path.
 - **Phase 2 — writes, per site.** Flip `mlis.writes.enabled` once the read-only
   list matches MLIS's own UI. Operationally, pause/resume and scale are the
-  safe first writes; canary next; delete last, because it is the only
-  irreversible action and the one other people notice.
+  safe first writes; a priority change rolls the pod and may preempt lower-priority
+  workloads, so try it on a scratch deployment; canary next; delete last, because
+  it is the only irreversible action and the one other people notice.
 - **The packaged-model tab (this release, same switch).** With writes off it
   lists every version and its deployment association; with
   `mlis.writes.enabled` on, create, edit and delete join the same per-site
@@ -603,17 +617,27 @@ passed through. No new values: the tab rides `mlis.enabled` and
 
 ## 12. Tests and verification
 
+- [tests/test_helm_render.py](../tests/test_helm_render.py) pins the chart
+  render, including the `model-manager-gpu-*` PriorityClasses (names, 7000 /
+  10000, preemption policy, `helm.sh/resource-policy: keep`), their `create`
+  and `mlis.enabled` gates, `--set-json` class overrides, and the read-only
+  `scheduling.k8s.io/priorityclasses` RBAC rule.
 - [tests/test_mlis_api.py](../tests/test_mlis_api.py) pins the pure layer: URL
   resolution (including an unsubstituted `${...}` placeholder), payload
   building for create and update, normalization tolerance, the error mapping
   (401/403 to unauthorized, 5xx to a typed error carrying MLIS's text, connect
   errors to a hint naming the values), the writes gate, and the bearer header.
+  Priority class coverage: create omits a blank `priority_class_name`, update
+  sends `""` to clear it and echoes `priorityClassName`/`nodeSelectors`, and
+  normalization exposes `priority_class_name`.
   It runs the client against `httpx.MockTransport`; no cluster.
 - [tests/test_mlis_deploy_wiring.py](../tests/test_mlis_deploy_wiring.py) pins
   the routes: `/api/mlis/status` in the ok/unreachable/disabled shapes, the list
   plus the catalog join, POST/PUT/DELETE happy paths, 403 with writes off, 401
   with no token, 503 when unconfigured, and the `/deployments` page rendering
-  its tab and banner.
+  its tab and banner; priority adds `/api/mlis/priority-classes` (sorted list,
+  Kubernetes 403 detail passed through), `priorityClassName` captured on
+  create/update, and the deploy + row Priority dialog hooks.
 - [tests/test_packaged_models.py](../tests/test_packaged_models.py) pins the
   packaged-model routes: the list shape, the deployment association (id match,
   the `name.vN` fallback, unknown when the deployment list fails), the create

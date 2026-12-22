@@ -126,8 +126,12 @@ Limits come from the key record (`rate_limit_rpm`, default 60;
 10k-RPM runaway agent — the 1-minute window does. Over-limit requests are
 refused (429, `Retry-After`) and ledgered as `rate_limited`; admitted calls
 carry `X-RateLimit-Remaining-Requests` / `-Tokens` so OpenAI-compatible SDK
-clients back off natively. MCP tool calls (0 tokens) consume the RPM axis
-only — TPM is blind to them.
+clients back off natively. Flat-surface MCP tool calls (0 tokens) consume the
+RPM axis only — TPM is blind to them. Relay-executed tool SUB-calls do not
+re-charge RPM or TPM: the relay request itself was admitted through the
+RPM/TPM gate and its tool calls are part of that one request (charging each
+tool call was write amplification on the hot rate_windows row, not admission
+control — audit 2026-12-21 P2-12).
 
 - **Cached tokens leave the window** (`settings.cache.metering.excludeCachedTokens`, default
   true): the settle refunds what the upstream served from its prefix cache,
@@ -162,8 +166,9 @@ only — TPM is blind to them.
 - **Storage**: SHA-256 hash only (`key_hash`, UNIQUE); the first 10 chars
   are kept as `key_prefix` for UI display. **Plaintext is returned exactly
   once at creation or rotation and never recoverable.**
-- **Scopes**: `scopes TEXT[]` — `{proxy, mcp, admin}`; a request is 403 if
-  it needs a scope the key lacks.
+- **Scopes**: `scopes TEXT[]` — `{proxy, mcp}`; a request is 403 if
+  it needs a scope the key lacks. (`admin` was never required by any route and
+  was removed from the valid set on 2026-12-21; legacy rows carrying it are inert.)
 - **`allowed_models`**: empty = all registered models; non-empty = a hard
   boundary (also intersected with profile cascade orderings — ordering
   entries the key may not use are skipped, not denied).
@@ -265,8 +270,9 @@ only — TPM is blind to them.
   servers for mcp-scoped keys — only for deployments that grant mcp scope
   deliberately. Default-deny holds INSIDE the loop: a tool
   the key lacks is reported to the model as denied, never executed. The
-  relay executor re-enforces the per-server tool policy and the key's RPM
-  window — the automated path is never a policy bypass.
+  relay executor re-enforces the per-server tool policy (the relay request's
+  own RPM/TPM admission already charged the key's window; tool sub-calls do
+  not re-charge it) — the automated path is never a policy bypass.
 - **Guards** (AgentBuilder lessons, ported): max iterations (16 — one
   iteration is ONE model round, which may batch several parallel tool calls,
   not one tool call; sized for serial research turns: search + a fetch per
@@ -529,9 +535,21 @@ assistant text post-call; tool output is the third channel and was unguarded.
   server, tool and finding count WITHOUT removing content; `block` replaces
   the body with a short refusal that keeps the tool-call shape valid. Applied
   in `_prepare_tool_content` (in-cluster, discovery meta-tool and client
-  results) and on the `pcai__retrieve` path, so a withheld original cannot be
-  re-fetched unscreened. Unknown values fall back to `warn` (and log once —
-  a typo like `enforce` must not silently disable the gate).
+  results), on the `pcai__retrieve` path (so a withheld original cannot be
+  re-fetched unscreened), at the relay's input boundary for client `role=tool`
+  handback bodies, on plain-chat `role=tool` messages, on Responses
+  `function_call_output`/`custom_tool_call_output` items, on error tool
+  results in the `/v1/responses` relay, on the recalled-playbook block and the
+  distiller transcript, and on `/mcp` result fields (bounded scan). Unknown
+  values fall back to `warn` (and log once — a typo like `enforce` must not
+  silently disable the gate).
+- **No unscreened copies on the relay path.** The screened result is also what
+  the reasoning-stream tombstone, the `pcai` `tool_call`/`tool_error` events and
+  the effective-prompt capture carry; the raw arguments still go to the audit
+  chain's args digest by design (the audit trail records what was actually
+  sent). Incoming client `role=tool` bodies and `/mcp` result text are
+  bounded before scanning (32k model-facing cap on handback bodies; 128 KiB
+  full-scan bound on `/mcp`), so the screen cannot be turned into a slow-loris.
 - **Two shapes are screened, not one.** The detector runs over the
   JSON-serialized envelope AND the unwrapped single-text-block candidate, and
   takes the worst severity. Screening only the envelope was a real blind spot:
@@ -542,11 +560,15 @@ assistant text post-call; tool output is the third channel and was unguarded.
   phrase matching, with reasons quoted back from the ORIGINAL text. Without
   this, `іgnore` (Cyrillic і), `ig\u200bnore`, `ig\u00adnore` and
   `ignore\nall\nprevious\ninstructions` all scored clean in every mode.
-- **The provenance header is not forgeable.** `annotate` emits a fresh
-  per-result `token=<16 hex>` that appears only in the real header, and a body
-  that hand-writes the gateway's own header shape is itself a
-  `provenance_spoof` finding — otherwise the model would see two
-  indistinguishable headers and could be talked into trusting the forged one.
+- **The provenance header is not forgeable.** `annotate` emits a
+  deterministic, content-bound `token=<16 hex>` derived from the attribution +
+  the screened body, and a body that hand-writes the gateway's own header
+  shape is itself a `provenance_spoof` finding — otherwise the model would see
+  two indistinguishable headers and could be talked into trusting the forged
+  one. Determinism keeps the same flagged result byte-identical across turns
+  (prompt-prefix cache stability); a genuine gateway annotation is recognised
+  on re-screen and the body re-screened instead of the header (no double
+  header / no false forgery verdict).
 
 ## Scorecard enablement (2026-11-23)
 
@@ -905,7 +927,10 @@ each hop take".
   ms, prompt/completion tokens, status `ok|error|budget_exceeded`) and
   phase `tool` per tool call (server, tool, ms, status
   `ok|error|denied|rate_limited`), all grouped by `request_id`, attributed
-  to key + user.
+  to key + user. A relay turn buffers its steps and writes them in ONE
+  batched INSERT at turn end (including abort/error exits) instead of one
+  round-trip per step (audit 2026-12-21 P2-12); non-relay callers keep the
+  single-row `record()`.
 - **Best-effort writes**: `record()` swallows its own failures — a broken
   trace pipeline must never fail a request the ledger already settled.
   Keyless (unit-test) relay runs write nothing.
@@ -2635,6 +2660,49 @@ plane, when".
   capped at 500, `format=csv` export) and the console's Audit tab.
   The trail is append-only and never pruned — like the usage ledger.
 
+## Housekeeping and retention
+
+The housekeeping loop (`src/pcai_llm/core/housekeeping.py`, 60 s cadence,
+every step error-swallowed separately) is what bounds the operational
+tables. **Since 2026-12-21 the prunes are bounded by default** (audit
+P1-5/P2-21): the shipped defaults are conservative windows chosen slightly
+aligned to the G2 live site since 2026-12-21 (G2 keeps only the 2-day
+effective-prompt preview window tighter), so an untouched site converges instead
+of growing without bound. Every knob is `0 = keep forever` — the explicit
+opt-out for the old keep-everything behaviour.
+
+| Knob (env / chart key) | Default | What it prunes |
+|---|---|---|
+| `retention_trace_days` (`PCAI_LLM_RETENTION_TRACE_DAYS`, `settings.retention.traceDays`) | 30 d | `agent_traces` relay-step rows |
+| `retention_conversation_days` (`PCAI_LLM_RETENTION_CONVERSATION_DAYS`, `settings.retention.conversationDays`) | 90 d | `conversations` + cascade to `conversation_messages` |
+| `retention_canonical_days` (`PCAI_LLM_RETENTION_CANONICAL_DAYS`, `settings.retention.canonicalDays`) | 30 d | `canonical_conversations` — DISTILLED-ONLY (a row is deletable only once a `canonical_distills` marker proves a memory was written) |
+| `retention_canonical_undistilled_days` (`PCAI_LLM_RETENTION_CANONICAL_UNDISTILLED_DAYS`, `settings.retention.canonicalUndistilledDays`) | 14 d | never-distilled canonical rows — **the one prune that can discard un-distilled input** (gate skips, abandoned sessions) |
+| `retention_agent_eval_days` (`PCAI_LLM_RETENTION_AGENT_EVAL_DAYS`, `settings.retention.agentEvalDays`) | 30 d | `agent_eval_verdicts` |
+| `retention_stickiness_days` (`PCAI_LLM_RETENTION_STICKINESS_DAYS`, code-only) | 14 d | `model_stickiness` routing-state rows |
+| `effective_prompt_retain_s` (`PCAI_LLM_EFFECTIVE_PROMPT_RETAIN_S`, `settings.retention.effectivePromptRetainDays`) | 7 d | `effective_prompts` debug previews |
+| `embedding_cache_ttl_s` (`PCAI_LLM_EMBEDDING_CACHE_TTL_S`, `settings.cache.embedding.ttlS`) | 604800 s (7 d) | `embedding_cache` stored vectors |
+
+The **never-pruned** set: `usage_ledger` (the budget/audit artifact — the
+budget engine sums it), `admin_audit` and `mcp_call_audit` (hash-chained
+and anchor-verified at `GET /admin/audit/chain`; an age prune would break
+verification — neither is pruned by any knob), and `audit_chain_anchor`
+(the anchored tail of those chains). Prunes run on the housekeeping loop's
+own 60 s sweep (started at boot); the canonical prunes are throttled hourly
+and batched (ctid/LIMIT, under a `pg_try_advisory_xact_lock`) so a post-deploy
+sweep cannot issue one unbounded DELETE inside the data-plane loop;
+housekeeping logs its delete counts and never fails the request path.
+`responses_store` (1-day TTL) has its own reaper step, and `tool_jobs` is
+reaped at its expiry — neither is one of the retention knobs.
+
+**Model-facing tool-result bounds (2026-12-21).** A relay-injected tool result
+AND an incoming handback `role=tool` body are both capped at
+`RELAY_TOOL_RESULT_CAP_CHARS` (32 000 chars + a `…[truncated by the gateway…]`
+marker — request narrower output) BEFORE the injection screen runs, so the
+bounded scan (head 32k + tail 4k) covers everything the model sees. Incoming
+multi-part bodies keep non-text parts (image/audio/file) and cap only their
+text. The `/mcp` result screen full-scans texts up to 128 KiB and falls back
+to head+tail above that (accepted residual, pinned by test).
+
 ## Ledger schema
 
 `CREATE TABLE IF NOT EXISTS` (+ guarded additive migrations) — applied
@@ -2654,7 +2722,7 @@ prior release), existing tables untouched.
 | `model_endpoints` | Pool entries per virtual model name (priority/weight/`model_type`, by-ref `api_key_secret` or Fernet `auth_token_enc`). |
 | `mcp_servers` | Federated server registry (name, URL, static headers by-ref, auth modes, `tool_policy` + allowlist, `priority` — lower = preferred, orders listing + failover, enabled). |
 | `mcp_tool_acls` | Per-tool ACLs (PK key+server+tool). |
-| `embedding_cache` | Embedding cache (PK cache_key = sha256(model+input); JSONB vector). No TTL/eviction today — sized for the corpus, the known trade-off. |
+| `embedding_cache` | Embedding cache (PK cache_key = sha256(model+input); JSONB vector). TTL-bounded since 2026-12-21 (`embedding_cache_ttl_s`, default 604800 s = 7 days; `0` = keep forever) — see § Housekeeping and retention. |
 | `agent_traces` | One row per relay step (request_id, key, user, model, iteration, phase chat\|tool, server/tool, ms, tokens, status). |
 | `conversations`, `conversation_messages` | Key-scoped saved transcripts (caps app-enforced; messages seq-numbered, UNIQUE per conversation). |
 | `enrollments` | Invite codes (code_hash UNIQUE, label, tenant, profile, `max_uses`/`uses`, expiry, revocation). |
@@ -2665,14 +2733,14 @@ prior release), existing tables untouched.
 | `subjects` | Identity Phase A: the resolved identity a request acted as (kind `user\|service\|anonymous`; Phase A writes `user` only). A self-asserted subject is a CLAIM, not a verified identity — surfaced honestly in the UI ("self-asserted" chip). |
 | `response_cache` | Exact-match response cache (§ Response cache): (key_id, model, sha256 request-hash) → BYTEA body, so replay is byte-identical and one tenant's answer can never serve another. |
 | `offpeak_model_config` | Per-model off-peak pricing-RATIO overrides (console-editable, the Off-peak panel; ratio in (0,1]). Runtime-editable — unlike `offpeak_model_promql`, which stays env-config because it needs validated PromQL. |
-| `canonical_conversations`, `canonical_distills` | The distiller's INPUT store (full message history as JSONB, fed automatically by every harness that relays through the gateway) and its distilled marker (the "already distilled at this transcript state" record). Deliberately SEPARATE from console-shaped `conversations`/`conversation_messages` — do not merge them. |
+| `canonical_conversations`, `canonical_messages`, `canonical_distills` | The distiller's INPUT store (full message history, fed automatically by every harness that relays through the gateway) and its distilled marker (the "already distilled at this transcript state" record). `canonical_conversations` is the head row (`iterations`, the `pending` handback tail, `updated_at`); since 2026-12-22 the message list is **append-only** in `canonical_messages` (`key_id`, `thread_id`, `seq` 0-based, `message` JSONB) — a growing handback step writes only its new tail rows instead of re-serialising the whole conversation JSONB, while a reset/shrink replaces the rows. Legacy rows still carry a `messages` JSONB column: it is read first (authoritative) and migrated + cleared lazily on the next append; rows cascade-delete with the head row. Deliberately SEPARATE from console-shaped `conversations`/`conversation_messages` — do not merge them. |
 | `distiller_config` | DB-backed runtime config for the distiller (model, off-peak-only, debounce, cap); overrides the env defaults, audited. |
 | `routing_config` | Routing runtime overrides as tagged TEXT rows ("b:"/"i:"/"s:" tags, "j:" for the one list) — the tags are what stop asyncpg's bool-through-TEXT round-trip from inverting a flag. Operator prose, not a chart value. |
 | `conversation_distills` | Per-conversation distill markers for the console-shaped transcript path. |
 | `tool_compress_store` | Originals of compressed tool results, keyed under their content digest and KEY-SCOPED by primary key (a globally addressable store would be a cross-tenant read primitive); expiry is housekeeping's job, never the lookup's. |
 | `enrollments` (+ `enrollment_topup_requests`) | Invite codes (code_hash UNIQUE, label, tenant, profile, `max_uses`/`uses`, expiry, revocation) + the team tier: budget envelope (`budget_tokens`/`budget_usd`/`budget_period`), `overflow_enabled`, `team_leader_key_hash`, `team_leader_key_last_used_at`; and the top-up queue (`pending\|approved\|denied`). `api_keys.enrollment_id` is ON DELETE SET NULL — deleting an enrollment must not delete the keys its teammates still hold. |
 | `mcp_call_audit` | Per-MCP-call audit row (the twin of the usage ledger for tool calls), chained by hash with `details_sha256` over the REDACTED payload — chaining over the JSONB column itself would bet the trail on jsonb's text rendering. |
-| `audit_chain_anchor` | The HMAC-anchored tail of the audit chains (last_id, last_row_hash), keyed from the master key (an env SECRET, never in this database) — a re-tailed trail no longer matches the anchored tail. |
+| `audit_chain_anchor` | The HMAC-anchored TAIL of the audit chains (last_id, last_row_hash), keyed from the master key (an env SECRET, never in this database) — a re-tailed trail no longer matches the anchored tail. Since 2026-12-22 the anchor is updated in the SAME transaction as every chained row (anchor-at-tip): deleting or editing any row — including the newest — fails verification as `anchor-mismatch`; only rows written by an older image during a rolling deploy, or a degraded (unchained) row, sit outside the anchored tip, and those are reported as `stale` / `unchained`. |
 | `model_groups` | Named sets of equivalent chat models, load-selected (§ Model groups); members may not nest; NOT a budget or ACL boundary — the SELECTED member bills and its allowed_models gate applies. |
 | `model_stickiness` | Conversation → cascade-head (`cascade:`) and → endpoint (`ep:`) pins, validated against the live pool on every read (the allowed/registered set is authoritative, never the stored preference); pruned after `retention_stickiness_days` (14). |
 | `agent_profiles`, `profile_agents` | Named tool surfaces as model endpoints (§ Agent profiles) and the per-profile agent menu. `profile_agents` is deliberately its OWN table, not a `defaults_json` key — create_profile rebuilds defaults_json from the request body, so a binding stored there is silently deleted by any older console POST. |

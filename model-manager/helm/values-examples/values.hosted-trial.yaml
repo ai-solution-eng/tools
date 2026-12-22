@@ -33,7 +33,7 @@ fullnameOverride: ""
 # Tags are packaged with the chart — change only if you build your own images.
 image:
   repository: ghcr.io/ai-solution-eng/model-manager
-  tag: v3.2.2
+  tag: v3.2.3
   # IfNotPresent is the fleet default (releases ship new tags). A tag overwrite
   # alone is not enough: the job-template ConfigMap needs the chart upgrade too.
   pullPolicy: IfNotPresent
@@ -278,6 +278,22 @@ mlis:
     name: ""
     namespace: ""
     key: "AUTH_TOKEN"
+  # Cluster-scoped PriorityClasses offered by the deploy and priority dialogs.
+  # Model Manager owns these objects: the names carry the app prefix and never
+  # collide with MLIS's mlis-gpu* classes. Helm cannot adopt an existing object
+  # it does not own, so set create: false (or omit a class) on a site that has
+  # already created these names by hand. Only names starting with
+  # "model-manager-gpu-" appear in the picker; the rest of the ladder is yours
+  # to extend.
+  priorityClasses:
+    create: true
+    classes:
+      - name: model-manager-gpu-low-priority
+        value: 7000
+        description: "Below the MLIS default for model deployments (mlis-gpu = 9000)."
+      - name: model-manager-gpu-high-priority
+        value: 10000
+        description: "Above the MLIS default for model deployments (mlis-gpu = 9000)."
 
 # ============================================================================
 # MLIS database

@@ -243,7 +243,9 @@ def _wire_relay(
     async def _denies(key_id: uuid.UUID) -> set[tuple[str, str]]:
         return set()
 
-    async def _catalog(key, relay_grants, requested_servers=None):
+    async def _catalog(key, relay_grants, requested_servers=None, denies=None):
+        # denies kwarg (audit 2026-12-22 P3): _relay_catalog accepts the caller's
+        # already-loaded deny set so scope mode does not read it twice.
         return [dict(entry) for entry in catalog], set(grants)
 
     async def _no_audit(**kwargs: Any) -> None:

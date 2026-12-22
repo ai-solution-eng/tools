@@ -6,14 +6,15 @@ fires on BOOT and on ADMIN MCP/MODEL MUTATIONS ONLY. A busy data plane with
 an untouched admin API grew one row per key per minute for the process
 lifetime (~1.4M rows/day at 1000 keys), degrading autovacuum and the
 /v1/usage read. The retention prunes (agent_traces / conversations) had the
-same dependency. effective_prompts prunes piggybacked its own capture write
-(fine — it writes on every model call), so it stays where it is.
+same dependency. effective_prompts also used to piggyback its prune on its
+capture write — inline on the relay settle path; since audit P2-7 its batched
+prune lives here too.
 
 CONTRACT: the usage LEDGER is never pruned (it is the audit AND the budget
 engine — deleting rows would silently raise every key's headroom). Retention
 deletes ONLY what the operator opted into (retention_*_days > 0), with ONE
 deliberate exception: the canonical undistilled age-out
-(retention_canonical_undistilled_days, default 7; 0 = keep forever), added
+(retention_canonical_undistilled_days, default 14; 0 = keep forever), added
 2026-12-20 to bound the biggest table — it removes only rows whose CURRENT
 state no marker proves was distilled. Hash-chained audit trails (admin_audit,
 mcp_call_audit — core/chain_audit.py) are never pruned here: an age delete
@@ -33,10 +34,12 @@ from ..db import db
 from ..routing.router import router as model_router
 from . import (
     context_window,
+    effective,
     embedcache,
     playbook_evidence_store,
     prefix_freeze_store,
     response_cache,
+    responses_store,
     tool_promote_store,
     toolcompress_store,
     trace_payloads,
@@ -49,25 +52,45 @@ CADENCE_S = 60.0
 
 # Retention defaults for the two tables added in waves 5-6 (2026-11-23):
 # tool_approval_requests (the approval gate's observations) and judge_verdicts
-# (the agent judge's quality record). Neither knob exists in config.py YET —
-# that file belongs to the Lead — so both steps read their knob with
-# getattr(settings, <name>, <default>): today the default below is what runs,
-# and the day the setting lands the operator's value overrides it with no
-# second edit here (the same "knob not deployed yet" shape core/approval.py
-# uses for tool_approval_mode). Unlike the retention_*_days knobs, which ship 0
-# = off, these two default ON: both tables are unbounded-growth tables and the
-# point of this wave is that they stop growing. An explicit 0 still disables
-# either prune (0 = keep forever, the operator contract shared with every
-# other retention knob).
+# (the agent judge's quality record). Both knobs NOW EXIST in config.py
+# (tool_approval_retention_days = 30, judge_verdict_retention_days = 90) and the
+# real Settings object always supplies them; the getattr fallback below is kept
+# only so old fake-Settings test harnesses keep working, and its value mirrors
+# the config.py default. Both steps ship ON: both tables are unbounded-growth
+# tables. An explicit 0 still disables either prune (0 = keep forever, the
+# operator contract shared with every other retention knob).
 DEFAULT_TOOL_APPROVAL_RETENTION_DAYS = 30
 # Verdicts are the QUALITY RECORD — the only evidence of what the judge said
 # about a turn — so they are kept far longer than the trace payloads (7d).
 DEFAULT_JUDGE_VERDICT_RETENTION_DAYS = 90
-# Canonical undistilled age-out default (2026-12-20). The knob is declared in
-# config.py (retention_canonical_undistilled_days = 7); the getattr fallback
-# below keeps old fake-Settings test harnesses working, the same shape as the
-# two DEFAULT_* constants above.
-DEFAULT_CANONICAL_UNDISTILLED_RETENTION_DAYS = 7
+# Canonical undistilled age-out default (2026-12-20; raised to 14 days
+# 2026-12-21, audit P1-5/Z6): mirrors config.py
+# retention_canonical_undistilled_days = 14. The getattr fallback below keeps
+# old fake-Settings test harnesses working, the same shape as the two
+# DEFAULT_* constants above.
+DEFAULT_CANONICAL_UNDISTILLED_RETENTION_DAYS = 14
+
+# Bounded batches for the canonical-store prunes (audit P2-8): every DELETE
+# statement removes at most _CANONICAL_PRUNE_BATCH_SIZE rows by ctid, and the
+# loop stops on a short batch, after _CANONICAL_PRUNE_MAX_BATCHES statements, or
+# once _CANONICAL_PRUNE_TIME_BUDGET_S has elapsed — whichever comes first — so
+# a backlog (retention change / long outage / HPA scale-up) drains over ticks
+# instead of as one unbounded DELETE inside the data-plane loop.
+_CANONICAL_PRUNE_BATCH_SIZE = 2000
+_CANONICAL_PRUNE_MAX_BATCHES = 50
+_CANONICAL_PRUNE_TIME_BUDGET_S = 20.0
+# Transaction-scoped advisory lock for each canonical prune batch: the lock is
+# taken inside the SAME statement as the DELETE, so it is held for exactly that
+# statement and released at its implicit transaction end. Multi-pod guard: an
+# HPA scale-up pod runs its own first tick immediately, and this makes the
+# second pod's batch delete 0 rows and stop quietly — the holder is already
+# draining the backlog. No other advisory lock in the repo uses this key.
+_CANONICAL_PRUNE_LOCK_KEY = "pcai_llm_canonical_prune"
+# tool_jobs reaper (core/tooljobs.JobStore.reap_expired, limit=100): the batch
+# size matches that method's default; the loop is bounded like the canonical
+# prunes.
+_TOOL_JOBS_REAP_BATCH_SIZE = 100
+_TOOL_JOBS_REAP_MAX_BATCHES = 20
 
 # The canonical-store prune is throttled: the loop ticks every CADENCE_S, but a
 # delete over the biggest table does not need to run every minute (and the
@@ -97,6 +120,37 @@ async def _sweep_once() -> None:
     #     lookup already ignores them, so this is pure space reclamation).
     #     Not an operator retention knob — the TTL is the policy.
     await response_cache.purge_expired()
+
+    # 1b-2) gateway-side Responses API store (audit P2-4): rows carry an
+    #       expires_at (responses_store.DEFAULT_TTL_S = 1 day) and load()
+    #       already ignores expired rows, but NOTHING ever reclaimed them —
+    #       the one advertised TTL with no reaper, on a DB whose PVC alert
+    #       warns about table growth. Batched inside the store; error-swallowed
+    #       here like every other sweep step.
+    try:
+        reclaimed = await responses_store.purge_expired()
+        if reclaimed:
+            log.info("housekeeping: pruned %d expired responses_store rows", reclaimed)
+    except Exception:
+        log.debug("housekeeping: responses_store prune skipped", exc_info=True)
+
+    # 1b-3) effective_prompts (audit P2-7): the bounded prompt-capture preview
+    #       the admin transparency view reads. Its prune used to piggyback
+    #       record() as an UNBOUNDED DELETE awaited inline on the relay settle
+    #       path, behind a 0.0-vs-monotonic sentinel that skipped the first
+    #       prune on a fresh host. record() is capture-only now; this is the
+    #       sole reaper, batched inside effective.prune and error-swallowed
+    #       here. Knob: effective_prompt_retain_s (seconds; default 7 d,
+    #       0 = keep forever). getattr keeps old fake-Settings harnesses
+    #       working; the real Settings object always carries the field.
+    try:
+        retain_s = float(getattr(settings, "effective_prompt_retain_s", 0) or 0)
+        if retain_s > 0:
+            reclaimed = await effective.prune(retain_s)
+            if reclaimed:
+                log.info("housekeeping: pruned %d effective prompt rows", reclaimed)
+    except Exception:
+        log.debug("housekeeping: effective_prompts prune skipped", exc_info=True)
 
     # 1c) embedding cache (audit P2-28, 2026-11-10): the one cache table
     #     with no TTL and no prune — unbounded growth on RAG-heavy fleets.
@@ -209,7 +263,8 @@ async def _sweep_once() -> None:
     #     prompt, never the live one. The token table (tool_approvals) is never
     #     pruned here: a grant's lifetime is the operator's expiry, and
     #     expiring a live token by age would silently discard a human decision.
-    #     The knob is not in config.py yet, hence the getattr default; 0 still
+    #     Knob exists in config.py (tool_approval_retention_days = 30); the
+    #     getattr fallback keeps old fake-Settings harnesses working. 0 still
     #     means keep forever (the prune re-checks that itself).
     try:
         days = int(getattr(settings, "tool_approval_retention_days", DEFAULT_TOOL_APPROVAL_RETENTION_DAYS))
@@ -237,8 +292,23 @@ async def _sweep_once() -> None:
     except Exception:
         log.debug("housekeeping: judge_verdicts prune skipped", exc_info=True)
 
-    # 2) operator-opted retention (0 = disabled — nothing is deleted until
-    #    the policy exists, the roadmap contract).
+    # 1h) async tool-call jobs (core/tooljobs.py, audit P3 / feature-gap 5):
+    #     JobStore.reap_expired was declared but never wired; this 60 s tick is
+    #     the host its docstring names. No route writes tool_jobs yet, so today
+    #     this is one indexed DELETE 0 per sweep (idx_tool_jobs_expiry) and the
+    #     table is bounded from the first job. Same semantics as reap_expired
+    #     (expired rows, oldest expires_at first, LIMIT 100 per statement),
+    #     looped in bounded batches and error-swallowed.
+    try:
+        reclaimed = await prune_tool_jobs()
+        if reclaimed:
+            log.info("housekeeping: pruned %d expired tool_jobs rows", reclaimed)
+    except Exception:
+        log.debug("housekeeping: tool_jobs prune skipped", exc_info=True)
+
+    # 2) retention prunes for the plain operational tables. Bounded by default
+    #    since 2026-12-21 (Z6: trace 30d / conversation 90d / stickiness 14d /
+    #    agent_eval 30d); 0 = keep forever (the operator opt-out).
     for table, days, cutoff_col in (
         ("agent_traces", settings.retention_trace_days, "ts"),
         ("conversations", settings.retention_conversation_days, "updated_at"),
@@ -248,12 +318,13 @@ async def _sweep_once() -> None:
         ("model_stickiness", settings.retention_stickiness_days, "updated_at"),
         # agent_eval_verdicts (deterministic turn verdicts, core/agent_eval.py):
         # one row per verdict per scored turn, JSON evidence — no prune existed.
-        # Operator-opted like the knobs above (0 = keep forever); the getattr
-        # keeps old fake-Settings harnesses working. admin_audit / mcp_call_audit
+        # Bounded by default (30 d since 2026-12-21); 0 = keep forever, and
+        # the getattr fallback mirrors config.py for old fake-Settings
+        # harnesses. admin_audit / mcp_call_audit
         # are DELIBERATELY absent: both are hash-chained + anchor-verified
         # (core/chain_audit.py), and an age delete would make the chain walk
         # fail from the first surviving row.
-        ("agent_eval_verdicts", int(getattr(settings, "retention_agent_eval_days", 0)), "ts"),
+        ("agent_eval_verdicts", int(getattr(settings, "retention_agent_eval_days", 30)), "ts"),
     ):
         if days <= 0:
             continue
@@ -274,13 +345,13 @@ async def _sweep_once() -> None:
     #    history as JSONB, so on a busy gateway it is the biggest table. Two
     #    INDEPENDENT prunes bound it (one shared hourly throttle):
     #
-    #    * DISTILLED-ONLY (retention_canonical_days, default 0 = off): delete a
-    #      row only when a canonical_distills marker proves a memory write
-    #      landed for its CURRENT state. Cannot lose an un-distilled
+    #    * DISTILLED-ONLY (retention_canonical_days, default 30 = on; 0 = off):
+    #      delete a row only when a canonical_distills marker proves a memory
+    #      write landed for its CURRENT state. Cannot lose an un-distilled
     #      conversation; age is measured from the MARKER's distilled_at so a
     #      conversation that keeps growing is only eligible once its latest
     #      distill is itself old.
-    #    * UNDISTILLED AGE-OUT (retention_canonical_undistilled_days, default 7;
+    #    * UNDISTILLED AGE-OUT (retention_canonical_undistilled_days, default 14;
     #      0 = off): delete rows with NO current-state marker once older than
     #      the window — gate-skipped / extraction-gap / abandoned rows that
     #      would otherwise grow without bound. This CAN discard input no
@@ -288,29 +359,44 @@ async def _sweep_once() -> None:
     #      marked rows are never touched here (the distilled-only prune owns
     #      them).
     #
-    #    canonical_distills has NO foreign key to canonical_conversations
+    #    canonical_messages HAS a foreign key to canonical_conversations
+    #    ON DELETE CASCADE (audit 2026-12-21 P1-3 append-only store): deleting
+    #    parent rows removes their message rows in the SAME statement, one FK
+    #    lookup per deleted parent by the (key_id, thread_id) PK prefix — a
+    #    prune of a long conversation now costs N message-row deletes.
+    #    canonical_distills still has NO foreign key to canonical_conversations
     #    (schema.py: PRIMARY KEY only — the old "FK ON DELETE CASCADE" comment
-    #    here was wrong), so a delete does NOT cascade; the undistilled prune
-    #    explicitly removes the orphaned marker rows for what it deleted.
+    #    here was wrong about distills), so a delete does NOT cascade to
+    #    markers; the undistilled prune explicitly removes the orphaned marker
+    #    rows for what it deleted.
+    #
+    #    BATCHED + LOCKED since audit P2-8: each prune deletes by ctid in
+    #    bounded batches (_CANONICAL_PRUNE_BATCH_SIZE per statement, capped by
+    #    _CANONICAL_PRUNE_MAX_BATCHES and a time budget) and each statement
+    #    holds a transaction-scoped pg_try_advisory_xact_lock so HPA sibling
+    #    pods do not stampede the same backlog; a pod that loses the lock skips
+    #    quietly (the holder is draining it). The first tick after boot still
+    #    runs (None sentinel, audit C8).
     await _prune_canonical_store()
 
 
 async def _prune_canonical_store() -> None:
     """Run the two INDEPENDENT canonical-store prunes under one hourly throttle.
 
-    * retention_canonical_days (0 = off): the original distilled-only prune —
-      delete rows a canonical_distills marker proves were distilled at their
-      CURRENT state (see _prune_distilled_canonical; SQL unchanged).
-    * retention_canonical_undistilled_days (default 7; 0 = off): age out rows
+    * retention_canonical_days (default 30; 0 = off): the original distilled-
+      only prune — delete rows a canonical_distills marker proves were
+      distilled at their CURRENT state (see _prune_distilled_canonical).
+    * retention_canonical_undistilled_days (default 14; 0 = off): age out rows
       with NO current-state marker (see _prune_undistilled_canonical).
 
     Throttled to _CANONICAL_PRUNE_INTERVAL_S (one run per window; the first
-    tick after boot runs thanks to the None sentinel, audit C8). Each prune is
+    tick after boot runs thanks to the None sentinel, audit C8). Both prunes
+    are batched and advisory-locked per statement (audit P2-8). Each prune is
     error-swallowed separately, so a fault in one never skips the other and
     never fails the sweep."""
     global _last_canonical_prune
 
-    days = int(getattr(settings, "retention_canonical_days", 0))
+    days = int(getattr(settings, "retention_canonical_days", 30))
     undistilled_days = int(
         getattr(
             settings,
@@ -340,61 +426,90 @@ async def _prune_canonical_store() -> None:
 async def _prune_distilled_canonical(days: int) -> int:
     """Delete distilled canonical rows older than `days` (distilled-only).
 
-    The original prune, unchanged: a row is deletable ONLY when a
+    The safety predicate is unchanged: a row is deletable ONLY when a
     canonical_distills marker proves a memory write landed for its CURRENT
-    state, and the marker's own distilled_at is older than the window. Run by
-    _prune_canonical_store under the shared throttle; error-swallowed like
-    every other housekeeping step: a prune fault must never fail the sweep."""
+    state, and the marker's own distilled_at is older than the window. Since
+    audit P2-8 the delete runs in bounded ctid batches (at most
+    _CANONICAL_PRUNE_BATCH_SIZE rows per statement; stops on a short batch,
+    _CANONICAL_PRUNE_MAX_BATCHES statements, or the time budget) and each
+    statement takes the shared transaction-scoped advisory lock, so concurrent
+    replicas never drain the same backlog at once — a pod that loses the lock
+    deletes 0 rows and stops quietly. Each parent row delete CASCADES to its
+    canonical_messages rows (FK ON DELETE CASCADE, audit 2026-12-21 P1-3), so
+    one statement deletes at most _CANONICAL_PRUNE_BATCH_SIZE parent rows plus
+    their message rows. Run by _prune_canonical_store under the shared hourly
+    throttle; error-swallowed like every other housekeeping step: a prune
+    fault must never fail the sweep."""
+    total = 0
+    started = time.monotonic()
     try:
-        tag = await db.execute(
-            """
-            DELETE FROM canonical_conversations c
-            WHERE c.updated_at < now() - make_interval(days => $1)
-              AND EXISTS (
-                    SELECT 1 FROM canonical_distills d
-                    WHERE d.key_id = c.key_id
-                      AND d.thread_id = c.thread_id
-                      -- THE PROOF MUST BE ABOUT THIS CONTENT (audit F3,
-                      -- 2026-10-29): canonical_distills has a PRIMARY KEY and
-                      -- NO foreign key to canonical_conversations, so a marker
-                      -- can outlive the row it described and be re-created for
-                      -- a NEW conversation that reuses the (key_id, thread_id)
-                      -- pair — e.g. the marker left behind by an earlier
-                      -- capture, or one written before the row was replaced.
-                      -- Such a marker proves nothing about the CURRENT text,
-                      -- and matching it deleted never-distilled transcripts,
-                      -- defeating the "cannot lose an un-distilled
-                      -- conversation" contract this prune is built on. The
-                      -- state snapshot must be the row's CURRENT updated_at
-                      -- (the exact value mark_canonical_distilled stores, and
-                      -- the complement of the due query's
-                      -- "distilled_row_state < c.updated_at"). A marker whose
-                      -- snapshot was stamped with now() by an older build never
-                      -- matches, so that row is simply not reclaimed — the
-                      -- conservative direction for the one prune that can lose
-                      -- input data.
-                      AND d.distilled_row_state = c.updated_at
-                      AND d.distilled_at < now() - make_interval(days => $1)
-                      -- a row currently suppressed by a gate skip was never
-                      -- re-distilled after its last change: pruning it here
-                      -- would discard content that still owes a memory
-                      -- (audit P0-2)
-                      AND d.gate_failed_at IS NULL
-              )
-            """,
-            days,
-        )
-        reclaimed = _reclaimed_rows(tag)
-        if reclaimed > 0:
+        for _ in range(_CANONICAL_PRUNE_MAX_BATCHES):
+            tag = await db.execute(
+                """
+                WITH lock AS MATERIALIZED (
+                    SELECT pg_try_advisory_xact_lock(hashtext($3)) AS acquired
+                )
+                DELETE FROM canonical_conversations c
+                WHERE (SELECT acquired FROM lock)
+                  AND c.ctid IN (
+                    SELECT c.ctid FROM canonical_conversations c
+                    WHERE c.updated_at < now() - make_interval(days => $1)
+                      AND EXISTS (
+                            SELECT 1 FROM canonical_distills d
+                            WHERE d.key_id = c.key_id
+                              AND d.thread_id = c.thread_id
+                              -- THE PROOF MUST BE ABOUT THIS CONTENT (audit F3,
+                              -- 2026-10-29): canonical_distills has a PRIMARY
+                              -- KEY and NO foreign key to
+                              -- canonical_conversations, so a marker can outlive
+                              -- the row it described and be re-created for a NEW
+                              -- conversation that reuses the (key_id,
+                              -- thread_id) pair — e.g. the marker left behind by
+                              -- an earlier capture, or one written before the
+                              -- row was replaced. Such a marker proves nothing
+                              -- about the CURRENT text, and matching it deleted
+                              -- never-distilled transcripts, defeating the
+                              -- "cannot lose an un-distilled conversation"
+                              -- contract this prune is built on. The state
+                              -- snapshot must be the row's CURRENT updated_at
+                              -- (the exact value mark_canonical_distilled stores,
+                              -- and the complement of the due query's
+                              -- "distilled_row_state < c.updated_at"). A marker
+                              -- whose snapshot was stamped with now() by an older
+                              -- build never matches, so that row is simply not
+                              -- reclaimed — the conservative direction for the
+                              -- one prune that can lose input data.
+                              AND d.distilled_row_state = c.updated_at
+                              AND d.distilled_at < now() - make_interval(days => $1)
+                              -- a row currently suppressed by a gate skip was
+                              -- never re-distilled after its last change: pruning
+                              -- it here would discard content that still owes a
+                              -- memory (audit P0-2)
+                              AND d.gate_failed_at IS NULL
+                      )
+                    LIMIT $2
+                  )
+                """,
+                days,
+                _CANONICAL_PRUNE_BATCH_SIZE,
+                _CANONICAL_PRUNE_LOCK_KEY,
+            )
+            reclaimed = _reclaimed_rows(tag)
+            total += reclaimed
+            if reclaimed < _CANONICAL_PRUNE_BATCH_SIZE:
+                break
+            if time.monotonic() - started >= _CANONICAL_PRUNE_TIME_BUDGET_S:
+                break
+        if total > 0:
             log.info(
                 "housekeeping: pruned %d distilled canonical row(s) (>%dd, distilled-only)",
-                reclaimed,
+                total,
                 days,
             )
-        return reclaimed
+        return total
     except Exception:
         log.warning("housekeeping: canonical-store prune skipped", exc_info=True)
-        return 0
+        return total
 
 
 async def _prune_undistilled_canonical(days: int) -> int:
@@ -416,59 +531,82 @@ async def _prune_undistilled_canonical(days: int) -> int:
         lands, the row becomes current-state marked; otherwise a later tick
         collects it).
 
-    Deleting a canonical row does NOT cascade to canonical_distills:
-    schema.py declares canonical_distills with a PRIMARY KEY and NO foreign
-    key (the old "FK ON DELETE CASCADE" comment was wrong). Orphan marker GC
-    lives in `_gc_orphan_canonical_markers`, called by `_prune_canonical_store`
-    whenever EITHER prune reclaimed rows — that also collects orphans the
-    distilled-only prune leaves behind (an orphan marker is inert for the due
-    query and was the audit-F3 hazard class).
+    Deleting a canonical row DOES cascade to canonical_messages (audit
+    2026-12-21 P1-3: FK ON DELETE CASCADE — the parent DELETE removes the
+    row's message rows in the same statement), and does NOT cascade to
+    canonical_distills: schema.py declares canonical_distills with a PRIMARY
+    KEY and NO foreign key (the old "FK ON DELETE CASCADE" comment was wrong).
+    Orphan marker GC lives in `_gc_orphan_canonical_markers`, called by
+    `_prune_canonical_store` whenever EITHER prune reclaimed rows — that also
+    collects orphans the distilled-only prune leaves behind (an orphan marker
+    is inert for the due query and was the audit-F3 hazard class).
 
     Returns the number of canonical rows deleted (0 on fault / nothing to do).
     Error-swallowed like every other housekeeping step: a prune fault must
-    never fail the sweep."""
+    never fail the sweep. Batched by ctid + advisory-locked per statement since
+    audit P2-8, exactly like the distilled-only sibling."""
+    total = 0
+    started = time.monotonic()
     try:
-        tag = await db.execute(
-            """
-            DELETE FROM canonical_conversations c
-            WHERE c.updated_at < now() - make_interval(days => $1)
-              AND NOT EXISTS (
-                    SELECT 1 FROM canonical_distills d
-                    WHERE d.key_id = c.key_id
-                      AND d.thread_id = c.thread_id
-                      -- CURRENT-STATE marker only (same snapshot contract as
-                      -- the distilled-only prune): the state snapshot equals
-                      -- the row's CURRENT updated_at. A marker whose state is
-                      -- stale, or a gate-skip/lease sentinel, proves nothing
-                      -- about the current transcript and leaves it undistilled.
-                      AND d.distilled_row_state = c.updated_at
-              )
-              -- a LIVE sweep lease means a pod is distilling this row right
-              -- now: skip it this tick (lease rows carry distilled_row_state
-              -- '-infinity', so without this guard they count as undistilled)
-              AND NOT EXISTS (
-                    SELECT 1 FROM canonical_distills d
-                    WHERE d.key_id = c.key_id
-                      AND d.thread_id = c.thread_id
-                      AND d.lease_until > now()
-              )
-            """,
-            int(days),
-        )
-        reclaimed = _reclaimed_rows(tag)
-        if reclaimed > 0:
+        for _ in range(_CANONICAL_PRUNE_MAX_BATCHES):
+            tag = await db.execute(
+                """
+                WITH lock AS MATERIALIZED (
+                    SELECT pg_try_advisory_xact_lock(hashtext($3)) AS acquired
+                )
+                DELETE FROM canonical_conversations c
+                WHERE (SELECT acquired FROM lock)
+                  AND c.ctid IN (
+                    SELECT c.ctid FROM canonical_conversations c
+                    WHERE c.updated_at < now() - make_interval(days => $1)
+                      AND NOT EXISTS (
+                            SELECT 1 FROM canonical_distills d
+                            WHERE d.key_id = c.key_id
+                              AND d.thread_id = c.thread_id
+                              -- CURRENT-STATE marker only (same snapshot
+                              -- contract as the distilled-only prune): the state
+                              -- snapshot equals the row's CURRENT updated_at. A
+                              -- marker whose state is stale, or a gate-skip/
+                              -- lease sentinel, proves nothing about the current
+                              -- transcript and leaves it undistilled.
+                              AND d.distilled_row_state = c.updated_at
+                      )
+                      -- a LIVE sweep lease means a pod is distilling this row
+                      -- right now: skip it this tick (lease rows carry
+                      -- distilled_row_state '-infinity', so without this guard
+                      -- they count as undistilled)
+                      AND NOT EXISTS (
+                            SELECT 1 FROM canonical_distills d
+                            WHERE d.key_id = c.key_id
+                              AND d.thread_id = c.thread_id
+                              AND d.lease_until > now()
+                      )
+                    LIMIT $2
+                  )
+                """,
+                int(days),
+                _CANONICAL_PRUNE_BATCH_SIZE,
+                _CANONICAL_PRUNE_LOCK_KEY,
+            )
+            reclaimed = _reclaimed_rows(tag)
+            total += reclaimed
+            if reclaimed < _CANONICAL_PRUNE_BATCH_SIZE:
+                break
+            if time.monotonic() - started >= _CANONICAL_PRUNE_TIME_BUDGET_S:
+                break
+        if total > 0:
             log.info(
                 "housekeeping: pruned %d undistilled canonical row(s) (>%dd)",
-                reclaimed,
+                total,
                 days,
             )
-        return reclaimed
+        return total
     except Exception:
         log.warning("housekeeping: canonical-store undistilled prune skipped", exc_info=True)
-        return 0
+        return total
 
 
-async def _gc_orphan_canonical_markers() -> None:
+async def _gc_orphan_canonical_markers() -> int:
     """Drop canonical_distills markers whose canonical row no longer exists.
 
     NO FK/cascade from canonical_distills (schema.py: PK only), so both the
@@ -477,16 +615,70 @@ async def _gc_orphan_canonical_markers() -> None:
     P2-1: gating only on the undistilled reclaim missed the distilled-only
     prune and the healthy steady state where every row is marked). An orphan
     marker is never useful (the due query joins existing rows only) and was
-    the audit-F3 hazard class. Error-swallowed: a GC fault must never fail
-    the sweep."""
+    the audit-F3 hazard class. Batched by ctid like the row prunes (audit
+    P2-8) so an orphan backlog is never one unbounded DELETE; error-swallowed:
+    a GC fault must never fail the sweep."""
+    total = 0
     try:
-        await db.execute(
-            "DELETE FROM canonical_distills d WHERE NOT EXISTS ("
-            "SELECT 1 FROM canonical_conversations c "
-            "WHERE c.key_id = d.key_id AND c.thread_id = d.thread_id)"
-        )
+        for _ in range(_CANONICAL_PRUNE_MAX_BATCHES):
+            tag = await db.execute(
+                """
+                WITH lock AS MATERIALIZED (
+                    SELECT pg_try_advisory_xact_lock(hashtext($1)) AS acquired
+                )
+                DELETE FROM canonical_distills d
+                WHERE (SELECT acquired FROM lock)
+                  AND d.ctid IN (
+                    SELECT d.ctid FROM canonical_distills d
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM canonical_conversations c
+                        WHERE c.key_id = d.key_id AND c.thread_id = d.thread_id
+                    )
+                    LIMIT $2
+                  )
+                """,
+                _CANONICAL_PRUNE_LOCK_KEY,
+                _CANONICAL_PRUNE_BATCH_SIZE,
+            )
+            reclaimed = _reclaimed_rows(tag)
+            total += reclaimed
+            if reclaimed < _CANONICAL_PRUNE_BATCH_SIZE:
+                break
+        return total
     except Exception:
         log.warning("housekeeping: orphan canonical marker GC skipped", exc_info=True)
+        return total
+
+
+async def prune_tool_jobs(
+    batch_size: int = _TOOL_JOBS_REAP_BATCH_SIZE,
+    max_batches: int = _TOOL_JOBS_REAP_MAX_BATCHES,
+) -> int:
+    """Reap expired async tool jobs (core/tooljobs.JobStore.reap_expired).
+
+    Feature-gap 5 (audit 2026-12-21): JobStore.reap_expired was declared but
+    never called from housekeeping — the 60 s tick its docstring names as the
+    host. No route writes tool_jobs yet, so today this is an indexed DELETE 0
+    per sweep (idx_tool_jobs_expiry) and the table is bounded from the first
+    job. Semantics match reap_expired: rows with expires_at < now(), oldest
+    expiry first, LIMIT 100 per statement — looped in bounded batches so a
+    backlog never becomes one unbounded DELETE. Raises on a DB fault; the
+    housekeeping step is error-swallowed like every other one there.
+    """
+    total = 0
+    size = max(1, int(batch_size))
+    for _ in range(max(1, int(max_batches))):
+        tag = await db.execute(
+            "DELETE FROM tool_jobs WHERE job_id IN ("
+            "SELECT job_id FROM tool_jobs WHERE expires_at < now() "
+            "ORDER BY expires_at LIMIT $1)",
+            size,
+        )
+        reclaimed = _reclaimed_rows(tag)
+        total += reclaimed
+        if reclaimed < size:
+            break
+    return total
 
 
 def _reclaimed_rows(tag: str) -> int:
@@ -556,10 +748,10 @@ async def prune_judge_verdicts(days: int) -> int:
 
     days <= 0 is a no-op returning 0, re-checked here as at the call site
     (defence in depth). Raises on a DB fault; the housekeeping step is
-    error-swallowed like every other one there. The predicate is a sequential
-    scan — neither shipped index leads with judged_at alone — which is
-    acceptable for a table that starts empty and a sweep that runs once a
-    minute.
+    error-swallowed like every other one there. The predicate is served by
+    idx_judge_verdicts_judged_at (schema.py, added for exactly this DELETE) —
+    the other indexes lead with request_id / (dimension, judged_at), so they
+    could not serve it.
     """
     if days <= 0:
         return 0

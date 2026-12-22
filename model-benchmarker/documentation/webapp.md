@@ -7,7 +7,7 @@ API-key-gated benchmark launcher pages, a public results page, and the
 | Page | Path | Access | What it does |
 |---|---|---|---|
 | **LLM memory estimator** (the default page) | / | public | Deterministic fit / KV-token / concurrency math from a model's config.json + your serving parameters. The same math as the memory-estimate CLI. |
-| **Chat benchmark** | /benchmark/chat | API key | Fire benchmark_chat (TTFT / tokens-s / ITL / TPOT / goodput) at an OpenAI-compatible endpoint -- closed- or open-loop; now, or **scheduled** for a named date/time. |
+| **Chat benchmark** | /benchmark/chat | API key | Fire benchmark_chat (TTFT / tokens-s / ITL / TPOT / goodput) at an OpenAI-compatible endpoint -- closed- or open-loop; **workload profiles** (`chat`/`rag`/`coding`/`agentic`/`batch`/`probe`, synthetic tool gap) and an optional **QA SLO gate**; now, or **scheduled** for a named date/time. |
 | **Endpoint benchmark** | /benchmark/endpoint | API key | Fire endpoint_benchmarker (any REST endpoint or MCP server, sweeps, GPU scaling curve) at a validated target; now, or **scheduled** for a named date/time. |
 | **Results** | /results | public | Every run on the PVC + the committed library, the compare flow and the atom browser (measurement store). |
 | **Unlock** | /unlock | public | The key form browsers use once; stores the key in the mb-key cookie. |

@@ -15,6 +15,5 @@ __pycache__/
 *.egg-info/
 
 # run artifacts + archives
-results/
 *.tgz
 .mb.zip

@@ -624,6 +624,47 @@ def combine_range_series(series: list[dict[str, Any]]) -> tuple[list[list[Any]],
 # ---------------------------------------------------------------------------
 
 
+async def _call_tools(
+    url: str,
+    headers: dict[str, str],
+    tool: str,
+    argument_list: list[dict[str, Any]],
+    timeout_s: float,
+) -> list[Any]:
+    """N MCP tool calls over ONE pooled upstream session, CONCURRENTLY.
+
+    Audit P2-11 (BUD-6): monitoring used to build a fresh httpx client + TLS +
+    MCP session + initialize() PER query (3 queries every 5 s for load_rows,
+    1+3 every 30 s for evaluate_once). routes_mcp's session pool now reuses
+    sessions across ticks, and this helper collapses one tick's fan-out onto a
+    SINGLE session: the MCP SDK's JSON-RPC dispatcher correlates concurrent
+    requests by id, so the gather inside `do` keeps the old concurrency (and
+    each request keeps its own timeout via ClientSession's read_timeout) while
+    opening one session instead of N.
+
+    Returns one slot per argument dict: the call's result OR the Exception it
+    raised (asyncio.gather(return_exceptions=True) semantics), so one bad
+    PromQL query cannot poison the others. A failure to OPEN/initialize the
+    session propagates (every query failed for the same reason).
+
+    `offpeak._call_tool` remains the single-query seam (history range queries,
+    tests); `_call_tools` is the batched monitoring seam.
+    """
+    from mcp import ClientSession
+
+    from ..api.routes_mcp import _upstream_session  # lazy: avoids import cycles
+
+    async def do(session: ClientSession) -> list[Any]:
+        return list(
+            await asyncio.gather(
+                *(session.call_tool(tool, arguments) for arguments in argument_list),
+                return_exceptions=True,
+            )
+        )
+
+    return await _upstream_session(url, headers, do, timeout_s=timeout_s)
+
+
 async def _call_tool(
     url: str,
     headers: dict[str, str],
@@ -631,10 +672,9 @@ async def _call_tool(
     arguments: dict[str, Any],
     timeout_s: float,
 ) -> Any:
-    """One MCP tool call in a fresh streamable session — the same per-call
-    client + metadata-timeout pattern routes_mcp uses (15s: a hung
-    prometheus must not park the evaluator; the session/opener is the
-    monkeypatch seam for tests)."""
+    """One MCP tool call over routes_mcp's pooled upstream session — the
+    same metadata-timeout pattern (15 s: a hung prometheus must not park the
+    evaluator; the session/opener is the monkeypatch seam for tests)."""
     from mcp import ClientSession
 
     from ..api.routes_mcp import _upstream_session  # lazy: avoids import cycles
@@ -667,25 +707,19 @@ def _fail(message: str) -> None:
     _fail_state(state, message)
 
 
-async def _eval_one(name: str, promql: str, st: _State, url: str, headers: dict[str, str]) -> None:
-    """One target's fetch + parse + state switch — the gather slot body.
+def _apply_eval_result(name: str, st: _State, result: Any) -> None:
+    """One target's batch slot -> state switch (isolated, total).
 
-    The per-target semantics are byte-for-byte the sequential loop's:
-    isError content, unparseable results, and transport failures all fail
-    safe via _fail_state (that target only — full price + last_error + the
-    per-state WARNING dedupe); a good sample rides _apply_state (hysteresis,
-    override, history) and logs the same INFO line. Raises nothing a caller
-    outside the evaluator could distinguish: every Exception is normalized
-    to a _fail_state call, so the gather's return_exceptions slots stay
-    None in every ordinary path."""
+    The per-target semantics are byte-for-byte the sequential loop's: a slot
+    exception (transport failure), isError content, and an unparseable result
+    all fail safe via _fail_state (that target only — full price + last_error
+    + the per-state WARNING dedupe); a good sample rides _apply_state
+    (hysteresis, override, history) and logs the same INFO line. Never raises:
+    every slot outcome is normalized so one target cannot affect another."""
+    if isinstance(result, BaseException):
+        _fail_state(st, str(result) or type(result).__name__)
+        return
     try:
-        result = await _call_tool(
-            url,
-            headers,
-            settings.offpeak_tool,
-            {"query": promql},
-            _EVAL_TIMEOUT_S,
-        )
         # MCP tools may report failure as CONTENT with isError=True (the
         # prometheus server wraps upstream HTTP 4xx/5xx this way). Treating
         # that content as data once made first_float parse "400" out of
@@ -701,7 +735,7 @@ async def _eval_one(name: str, promql: str, st: _State, url: str, headers: dict[
         _apply_state(st, value, override)
         label = f"offpeak evaluator[{name}]" if name else "offpeak evaluator"
         log.info("%s: value=%.2f active=%s fraction=%.2f", label, value, st.active, st.fraction)
-    except Exception as exc:
+    except Exception as exc:  # pragma: no cover - parsers are total; belt-and-braces
         _fail_state(st, str(exc) or type(exc).__name__)
 
 
@@ -797,28 +831,35 @@ async def evaluate_once() -> None:
             _fail_state(st, str(exc) or type(exc).__name__)
         return
 
-    # REMEDIATION P5: the per-target fetches run CONCURRENTLY (asyncio.gather,
-    # return_exceptions=True) instead of sequentially — N models can no longer
-    # serialise N × _EVAL_TIMEOUT_S inside the 30 s cadence. Error isolation is
-    # identical to the sequential version: every failure lands in that target's
-    # _State via _fail_state (log dedupe per state), and other targets keep
-    # their results. Per-fetch timeout unchanged. _call_tool builds a FRESH
-    # client per call (_upstream_session), so the concurrent calls share no
-    # connection state — gather-safe by construction.
-    results = await asyncio.gather(
-        *(_eval_one(name, promql, st, url, headers) for name, promql, st in targets),
-        return_exceptions=True,
-    )
-    # Belt-and-braces for a return_exceptions leak (a non-Exception BaseException
-    # would surface here): every target either landed in its own state or —
-    # should one somehow not — fails safe to full price. A leaked slot FAILS
-    # THAT STATE SAFE (it does not propagate): the tick's zero-failure contract
-    # holds even if a gather slot raised something _eval_one's own try/except
-    # could not normalize. (CancelledError of the gather itself still
-    # propagates through await — only slot-level leaks land here.)
-    for (_name, _promql, st), slot_result in zip(targets, results, strict=True):
-        if isinstance(slot_result, BaseException):
-            _fail_state(st, str(slot_result) or type(slot_result).__name__)
+    # REMEDIATION P5 + audit P2-11: the per-target fetches still run
+    # CONCURRENTLY (asyncio.gather over the MCP calls, each with its own
+    # _EVAL_TIMEOUT_S bound) but now ride ONE pooled upstream session per tick
+    # instead of a fresh TLS/MCP session per query. Error isolation is
+    # identical to the sequential version: a failed slot (exception, isError
+    # content, unparseable result) lands in that target's _State via
+    # _fail_state, and other targets keep their results. A session-open failure
+    # fails every target safe with that reason. (CancelledError of the tick
+    # itself still propagates through await.)
+    try:
+        results = await _call_tools(
+            url,
+            headers,
+            settings.offpeak_tool,
+            [{"query": promql} for _name, promql, _st in targets],
+            _EVAL_TIMEOUT_S,
+        )
+    except Exception as exc:
+        for _name, _promql, st in targets:
+            _fail_state(st, str(exc) or type(exc).__name__)
+        return
+    # _call_tools returns one slot per target (result or Exception). A short /
+    # malformed batch still fails the missing states SAFE rather than raising
+    # out of a NEVER-raises evaluator.
+    for idx, (name, _promql, st) in enumerate(targets):
+        if isinstance(results, list) and idx < len(results):
+            _apply_eval_result(name, st, results[idx])
+        else:
+            _fail_state(st, f"evaluator batch returned no result for {name or 'global'}")
 
 
 # ---------------------------------------------------------------------------

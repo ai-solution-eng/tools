@@ -406,5 +406,9 @@ async def test_the_sweep_deletes_from_no_other_table(monkeypatch: pytest.MonkeyP
     await _sweep(monkeypatch, db)  # both defaults ON
 
     deleted = {match.group(1) for sql in db.sql if (match := re.search(r"DELETE\s+FROM\s+(\w+)", sql))}
-    assert deleted == {"rate_windows", "console_cache", *OWNED}, f"unexpected DELETE targets: {sorted(deleted)}"
+    # tool_jobs joined the sweep with the audit-2026-12-21 P3 reaper wiring
+    # (expired async tool-call jobs, per-row expires_at — pure working state).
+    assert deleted == {"rate_windows", "console_cache", "tool_jobs", *OWNED}, (
+        f"unexpected DELETE targets: {sorted(deleted)}"
+    )
     assert "DELETE FROM tool_approvals" not in "\n".join(db.sql)

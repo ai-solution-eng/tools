@@ -16,6 +16,51 @@
 
   Migration table: documentation/DEPLOYMENT.md section "Values migration".
 */ -}}
+{{- /* AUDIT-2026-12-21 P3(f): a MISSPELLED TOP-LEVEL key is the same silent
+     discard one level up — 'hpa:' where the chart means 'autoscaling:', 'pdb:'
+     where it means 'podDisruptionBudget', 'promRules:' where it means
+     'metrics.prometheusRule'. Helm's merge IGNORES a key the chart does not
+     know, so the site file configures NOTHING and the render looks clean.
+     Fail on any top-level key outside the chart's contract. The list mirrors
+     values.yaml's top level; adding a chart section means adding it here. */ -}}
+{{- $knownTop := dict
+  "deployment" true
+  "image" true
+  "imagePullSecrets" true
+  "hostAliases" true
+  "adminApiKey" true
+  "database" true
+  "extraEnv" true
+  "upstreamKeySecrets" true
+  "mcpKeySecrets" true
+  "secretsMasterKey" true
+  "settings" true
+  "kyverno" true
+  "metrics" true
+  "service" true
+  "ingress" true
+  "resources" true
+  "affinity" true
+  "topologySpreadConstraints" true
+  "podDisruptionBudget" true
+  "autoscaling" true
+  "podSecurityContext" true
+  "containerSecurityContext" true
+  "serviceAccount" true
+  "rbac" true
+  "proxy" true
+  "networkPolicy" true
+  "ezua" true
+-}}
+{{- $unknownTop := list -}}
+{{- range $k, $v := .Values -}}
+{{- if not (hasKey $knownTop $k) -}}
+{{- $unknownTop = append $unknownTop $k -}}
+{{- end -}}
+{{- end -}}
+{{- if $unknownTop -}}
+{{- fail (printf "values: unknown TOP-LEVEL key(s) [%s] — the chart does not know them, so Helm's merge IGNORES them and they configure NOTHING (the 'hpa' vs 'autoscaling' / 'pdb' / 'promRules' typo class). Known top-level keys: [%s]. Rename the key, or delete it if it belongs to another chart." (join ", " $unknownTop) (join ", " (keys $knownTop))) -}}
+{{- end -}}
 {{- $settings := .Values.settings | default dict -}}
 {{- $legacyTop := list
   "adminGroups"
@@ -315,5 +360,28 @@
 {{- $hpaBudget := or (int .Values.database.embedded.maxConnections) 100 }}
 {{- if gt $hpaDemand $hpaBudget }}
 {{- fail (printf "autoscaling.maxReplicas (%d) x settings.dbPool.max (%d) = %d exceeds database.embedded.maxConnections budget (%d): pods would fail to acquire Postgres connections at the scale-up spike. Raise database.embedded.maxConnections and/or lower maxReplicas or settings.dbPool.max so the product fits the budget." (int .Values.autoscaling.maxReplicas) (int .Values.settings.dbPool.max) $hpaDemand $hpaBudget) }}
+{{- end }}
+{{- end }}
+
+{{- /* AUDIT-2026-12-21 P3(f): ezua.virtualService.timeout MUST be >= settings.upstream.timeoutS
+     or Istio 504s long streams while the app is still working them (values.yaml documents the
+     coupling; the defaults 960s >= 900s are coherent). A site lowering it silently 504s.
+     Parse the Istio duration (s/m/h suffix; bare number = seconds); an UNPARSEABLE value is
+     skipped (fail-open) rather than break on an exotic-but-valid spelling. */}}
+{{- if .Values.ezua.enabled }}
+{{- $vsRaw := printf "%v" .Values.ezua.virtualService.timeout | trim }}
+{{- $vsSecs := 0 }}
+{{- if hasSuffix "s" $vsRaw }}
+{{- $vsSecs = int (trimSuffix "s" $vsRaw) }}
+{{- else if hasSuffix "m" $vsRaw }}
+{{- $vsSecs = mul (int (trimSuffix "m" $vsRaw)) 60 }}
+{{- else if hasSuffix "h" $vsRaw }}
+{{- $vsSecs = mul (int (trimSuffix "h" $vsRaw)) 3600 }}
+{{- else }}
+{{- $vsSecs = int $vsRaw }}
+{{- end }}
+{{- $upstreamSecs := int .Values.settings.upstream.timeoutS }}
+{{- if and (gt $vsSecs 0) (lt $vsSecs $upstreamSecs) }}
+{{- fail (printf "ezua.virtualService.timeout (%s = %ds) is SHORTER than settings.upstream.timeoutS (%ds): Istio cuts the stream at the VS timeout while the app is still working — long completions 504 at the mesh. Raise ezua.virtualService.timeout to >= settings.upstream.timeoutS (+ headroom; the chart default is 960s vs 900s) or lower settings.upstream.timeoutS." $vsRaw $vsSecs $upstreamSecs) }}
 {{- end }}
 {{- end }}

@@ -1,14 +1,62 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $gwApp := printf "%s-pg" .Values.deployment.appName }}
-{{- /* Fail loud on a hollow posture: 0.0.0.0/0 (or ::/0) in probeCidrs
-     without excepts admits EVERY cluster source on the app port — the
-     opposite of the default-deny this policy exists to express. Require
-     the pod-CIDR carve-out explicitly. */}}
+{{- /* CV3 P3-3 (2026-12-21): $gwReal = ingressGatewayLabels with NIL values dropped.
+     A site nulling a key (the documented 'app: null' idiom) must not leave a
+     null-valued label in the selector, and an ALL-NULL/empty map must FAIL below
+     rather than render an empty podSelector (matches every pod in the gateway
+     namespace) or literal null. */}}
+{{- $gwLabels := .Values.networkPolicy.ingressGatewayLabels | default dict }}
+{{- $gwReal := dict }}
+{{- range $k, $v := $gwLabels }}
+{{- if not (kindIs "invalid" $v) }}
+{{- $_ := set $gwReal $k $v }}
+{{- end }}
+{{- end }}
+{{- /* HELM-1 (AUDIT-2026-12-21 P2-17): the DEFAULT ingressGatewayLabels
+     {app: ezaf-gateway} matches NO pod on G2 (verified 2026-11-02 — see
+     authorizationpolicy.yaml + NOTES.txt): the ezaf-gateway Gateway resource
+     is served by the istio-ingressgateway pods (label istio=ingressgateway).
+     With the BASELINE rules active (networkPolicy.ingress empty), rule (i)
+     selects an EMPTY pod set and netpol-on-defaults blackholes the public
+     path silently. Fail the render instead of shipping a hollow allow: set
+     the real gateway pod labels, or replace the baseline via
+     networkPolicy.ingress (non-empty REPLACES — the labels are then unused
+     and the guard stands down). */}}
+{{- /* CV2 P3-4 (2026-12-21): the guard covers ANY public path — an ezua
+     VirtualService OR a plain Ingress (ingress.enabled) is served by ingress
+     controller pods, which do not carry app=ezaf-gateway either. */}}
+{{- if and (or .Values.ezua.enabled .Values.ingress.enabled) (not .Values.networkPolicy.ingress) }}
+{{- /* Fires on the known-empty key in ANY merged combination: Helm MAP-MERGES
+     site labels INTO the chart default, so adding istio=ingressgateway alone
+     leaves app=ezaf-gateway in the selector (AND-match — still no pod). The
+     site must REMOVE the default key explicitly: app: null. */}}
+{{- if and (hasKey $gwReal "app") (eq (index $gwReal "app") "ezaf-gateway") }}
+{{- fail "networkPolicy: ingressGatewayLabels carries the known-empty key app=ezaf-gateway — no pod on G2 carries that label (verified 2026-11-02), so baseline rule (i) would select an EMPTY pod set (the podSelector AND-matches, so extra labels do not help) and the public path blackholes silently. Helm map-merges your labels INTO the chart default: REMOVE it explicitly with 'ingressGatewayLabels: {app: null, istio: ingressgateway}' (G2's real gateway-pod label — discover with kubectl -n istio-system get pod -l istio=ingressgateway --show-labels), or replace the baseline via networkPolicy.ingress." }}
+{{- end }}
+{{- if not $gwReal }}
+{{- fail "networkPolicy: ingressGatewayLabels is EMPTY (every key null/absent) while a public path is enabled and the baseline rules are active — an empty podSelector.matchLabels matches EVERY pod in ingressGatewayNamespace on the app port (or renders null). Set the real gateway pod labels — e.g. 'ingressGatewayLabels: {app: null, istio: ingressgateway}' — or replace the baseline via networkPolicy.ingress." }}
+{{- end }}
+{{- end }}
+{{- /* HELM-2 (AUDIT-2026-12-21 P2-17): netpol ON with EMPTY probeCidrs renders
+     NO probe rule (rule (iii) is with-gated) — kubelet probes originate at
+     the NODE and no pod/namespace selector can match them, so the pod never
+     passes readiness. Fail unless the site explicitly acknowledges the empty
+     case (networkPolicy.allowNoProbeRule: true — e.g. the Istio sidecar
+     exempts the probe port instead). */}}
+{{- if not .Values.networkPolicy.probeCidrs }}
+{{- if not .Values.networkPolicy.allowNoProbeRule }}
+{{- fail "networkPolicy.enabled=true with an EMPTY networkPolicy.probeCidrs renders no kubelet-probe allowance: kubelet probes and kubectl port-forward originate at the NODE (no selector matches them), so the pod never becomes Ready. Set networkPolicy.probeCidrs to your node CIDR(s) (e.g. /32s per worker — values-examples/values.g2.yaml), or acknowledge the deliberate empty case with networkPolicy.allowNoProbeRule: true (e.g. the Istio sidecar exempts the probe port)." }}
+{{- end }}
+{{- end }}
+{{- /* HELM-3 (AUDIT-2026-12-21 P2-17): 0.0.0.0/0 (or ::/0) in probeCidrs is
+     WORLD-ACCESSIBLE on the app port — probeExceptCidrs only carves out the
+     pod CIDR(s) listed there (a 10/8 except still admits every other public
+     address AND 172.16/12 + 192.168/16). The hosted-trial examples shipped
+     exactly that under "default-deny" headers. Fail even WITH excepts: use
+     real node CIDRs, or replace the baseline via networkPolicy.ingress. */}}
 {{- range .Values.networkPolicy.probeCidrs }}
 {{- if or (eq . "0.0.0.0/0") (eq . "::/0") }}
-{{- if not $.Values.networkPolicy.probeExceptCidrs }}
-{{- fail (printf "networkPolicy: probeCidrs contains %s with an EMPTY probeExceptCidrs — that admits every cluster source on the app port. Set networkPolicy.probeExceptCidrs to your pod CIDR(s), or use real node CIDRs in probeCidrs." .) }}
-{{- end }}
+{{- fail (printf "networkPolicy: probeCidrs contains %s — a default-route allowance on the app port is world-accessible (probeExceptCidrs only carves out the pod CIDR(s) listed there; every other public address stays admitted). Use real NODE CIDRs (e.g. /32s per worker, as values-examples/values.g2.yaml does), or replace the baseline via networkPolicy.ingress." .) }}
 {{- end }}
 {{- end }}
 # NetworkPolicy — ADDITIVE and OFF by default (values.networkPolicy.enabled,
@@ -63,7 +111,7 @@ spec:
               kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressGatewayNamespace }}
           podSelector:
             matchLabels:
-              {{- toYaml .Values.networkPolicy.ingressGatewayLabels | nindent 14 }}
+              {{- toYaml $gwReal | nindent 14 }}
       ports:
         - port: {{ .Values.service.targetPort }}
           protocol: TCP

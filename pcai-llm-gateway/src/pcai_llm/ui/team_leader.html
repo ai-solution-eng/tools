@@ -1852,6 +1852,10 @@ function activateTab(name) {
   document.querySelectorAll('nav button').forEach(x => x.classList.remove('active'));
   document.querySelectorAll('section').forEach(x => x.classList.remove('active'));
   btn.classList.add('active'); $(`tab-${name}`).classList.add('active');
+  // Deep links (2026-12-21): the hash makes a panel linkable — Back/Forward
+  // work, and a reload lands on the same panel. Storage/history can both be
+  // blocked (iframe, file://) — neither failure may break the switch.
+  try { history.replaceState(null, '', '#' + name); } catch (e) {}
   if (name === 'keys') loadKeys().catch(e => banner(e.message, 'error', 5000));
   if (name === 'advertised') loadPresentedModels().catch(e => banner(e.message, 'error', 5000));
   if (name === 'usage') {
@@ -1875,6 +1879,9 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
   activateTab(b.dataset.tab);
 });
 function restoreSavedTab() {
+  // A deep link (#traces) is an explicit ask and outranks the remembered tab.
+  const hash = (location.hash || '').replace('#', '');
+  if (hash && activateTab(hash)) return;
   const saved = sessionStore.get('pcai-team-leader-tab');
   if (!saved || saved === 'keys') return;
   try { if (activateTab(saved)) return; } catch { /* fall through to Keys */ }

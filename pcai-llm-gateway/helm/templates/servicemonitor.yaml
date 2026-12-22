@@ -13,6 +13,12 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: {{ .Values.deployment.appName }}
+    # Extra labels hook (AUDIT-2026-12-21 P3, mirrors metrics.prometheusRule.labels):
+    # a site with a restrictive serviceMonitorSelector (e.g. release:
+    # kube-prometheus-stack) can adopt the ServiceMonitor without forking the chart.
+    {{- with .Values.metrics.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   selector:
     matchLabels:

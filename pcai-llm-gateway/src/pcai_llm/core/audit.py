@@ -31,6 +31,15 @@ CONTRACTS (enforced here, documented in schema.py):
   callers that need mutation+audit atomicity would need a different design
   (in-transaction audit inserts), deliberately not chosen so an audit
   outage/degradation can never take the admin plane down.
+
+- HASH-CHAINED + ANCHOR-AT-TIP (audit P2-2 2026-10-26, CORE-13 2026-12-22):
+  every row carries prev_hash/row_hash and, when a master key is configured,
+  the new tail's (id, row_hash) is HMAC-stamped into audit_chain_anchor in the
+  SAME transaction as the row (anchor upsert inside a nested savepoint: an
+  anchor fault rolls back only the anchor and never loses the audit row).
+  With the caller's ``conn`` shape the caller's commit/rollback covers the
+  row and its anchor together — a rolled-back admin mutation never leaves an
+  anchor pointing past the real trail.
 """
 
 from __future__ import annotations
@@ -43,11 +52,11 @@ from typing import Any
 from ..db import db
 from .chain_audit import (  # noqa: F401  (ADMIN_AUDIT_CHAIN_FIELDS = the chain contract)
     ADMIN_AUDIT_CHAIN_FIELDS,
+    anchor_ready,
     canonical,
     details_canonical_json,
     details_digest,
-    is_unique_violation,
-    refresh_anchor,
+    run_chained_insert,
     unchained_tombstone,
 )
 
@@ -196,14 +205,19 @@ async def audit_action(
     - ``None`` (the default and the shape every route uses): the audit row
       commits on THIS module's own pool seam (``audit.db``), AFTER the
       operation's transaction — the operation is already durable when the
-      audit runs (see the NEVER-FATAL tradeoff above). A dedicated seam
-      (not the caller's ``db`` handle) is deliberate: unit tests fake the
-      OPERATION seams (routes_admin.db / core.keys.db) and must keep
-      passing un-edited; faking ``audit.db`` is how audit tests observe
-      the trail, and in production both resolve to the same pool.
+      audit runs (see the NEVER-FATAL tradeoff above). The row and its
+      audit_chain_anchor stamp run in ONE transaction on that seam, so a
+      successful chained write leaves the anchor at the chain tip. A dedicated
+      seam (not the caller's ``db`` handle) is deliberate: unit tests fake
+      the OPERATION seams (routes_admin.db / core.keys.db) and must keep
+      passing un-edited; faking ``audit.db`` is how audit tests observe the
+      trail, and in production both resolve to the same pool.
     - a live transaction connection: the audit row joins the operation's
-      transaction. Used only where partial-failure analysis says the row
-      must not appear for a rolled-back operation.
+      transaction (the anchor upsert runs on the same connection inside a
+      nested savepoint), so the caller's commit/rollback covers row + anchor
+      together — a rolled-back mutation leaves no anchor ahead of the trail.
+      If the connection is autocommit, the row and anchor are two separate
+      best-effort statements, like the own-pool path.
 
     ``details`` passes through details_redact() here — callers do not have
     to remember; redaction-at-the-single-writer is the enforceable point.
@@ -235,16 +249,23 @@ async def audit_action(
             source_ip,
         ]
     )
-    # FORK GUARD (wave-2 review P2-3): the schema carries a partial UNIQUE index
-    # on admin_audit.prev_hash, so a concurrent admin mutation that loses the
+    # FORK GUARD (wave-2 review P2-3) + ANCHOR-AT-TIP (audit 2026-12-22
+    # CORE-13): one transaction inserts the chain row and upserts
+    # audit_chain_anchor at its tip (the anchor upsert sits in a nested
+    # savepoint so an anchor fault rolls back only the anchor and NEVER loses
+    # the audit row). The schema carries a partial UNIQUE index on
+    # admin_audit.prev_hash, so a concurrent admin mutation that loses the
     # read-modify-write race gets a unique violation instead of forking the
-    # chain; re-running re-reads prev and chains onto the winner.
-    last_exc: BaseException | None = None
-    for _attempt in range(3):
-        try:
-            target = db if conn is None else conn
-            await target.execute(
-                """
+    # chain; run_chained_insert retries the WHOLE transaction, re-reads prev,
+    # chains onto the winner and re-anchors to the winner's tip.
+    # anchor_ready() is False when no master key is configured or the anchor
+    # table cannot be ensured: the chain row is then written exactly as
+    # before and no anchor is stamped.
+    anchoring = await anchor_ready()
+    try:
+        await run_chained_insert(
+            db if conn is None else conn,
+            insert_sql="""
                 INSERT INTO admin_audit
                     (actor_key_id, actor_subject, actor_source, action,
                      resource_type, resource_id, details, request_id, source_ip,
@@ -254,6 +275,8 @@ async def audit_action(
                   FROM (SELECT coalesce((SELECT row_hash FROM admin_audit
                                           ORDER BY id DESC LIMIT 1), '') AS prev_hash) p
                 """,
+            table="admin_audit",
+            args=(
                 actor_key_id,
                 actor_subject or "",
                 actor_source,
@@ -265,25 +288,10 @@ async def audit_action(
                 source_ip,
                 details_sha,
                 "|" + chain_parts,
-            )
-            # P2-5 (audit 2026-11-10): re-anchor the chain tail outside the
-            # chained tables so a DB-write attacker who recomputes the tail
-            # cannot pass verify as ok:true. Only on this module's own pool
-            # seam — the row must already be committed, and an anchor written
-            # inside a caller transaction that later rolls back would point
-            # past the real tail. Best-effort: refresh_anchor never raises.
-            if conn is None:
-                await refresh_anchor("admin_audit")
-            return
-        except Exception as exc:
-            last_exc = exc
-            if not is_unique_violation(exc):
-                break
-    if last_exc is not None:
-        pass  # fall through to the degraded path below
-    try:
-        if last_exc is not None:
-            raise last_exc
+            ),
+            anchoring=anchoring,
+        )
+        return
     except Exception:
         # DEGRADED PATH, deliberate: the chain is an ENHANCEMENT to a trail
         # that must exist. If the chained INSERT cannot run (a database
@@ -291,6 +299,9 @@ async def audit_action(
         # the audit row would be strictly worse than losing its tamper
         # evidence - retry WITHOUT the chain columns and say so loudly. The
         # verifier reports these rows as kind="unchained", the honest label.
+        # The anchor is NOT advanced past a degraded row: it stays at the last
+        # properly chained row, so verify reports the unchained tail as
+        # degraded (kind="unchained"), never as anchored-at-tip.
         log.warning(
             "admin_audit: chained insert failed - retrying UNCHAINED (rows verify as kind=unchained)",
             exc_info=True,

@@ -152,7 +152,7 @@ def _env(
     async def fake_effective(*a: Any, **k: Any) -> None:
         return None
 
-    async def fake_budgets(key_id: Any, model: str, est: Any) -> Any:
+    async def fake_budgets(key_id: Any, model: str, est: Any, memo: Any = None) -> Any:
         from pcai_llm.core.budgets import GateResult
 
         return GateResult(True)
@@ -166,7 +166,7 @@ def _env(
 
     monkeypatch.setattr(toolrelay, "_playbook_recall_client", _client)
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay.effective, "record", fake_effective)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
     monkeypatch.setattr(toolrelay, "_promoted_load", fake_promoted_load)

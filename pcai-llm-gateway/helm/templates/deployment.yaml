@@ -182,15 +182,20 @@ spec:
             - name: PCAI_LLM_EFFECTIVE_PROMPT_TOTAL_CAP
               value: {{ .Values.settings.retention.effectivePromptTotalCap | int | quote }}
             {{- end }}
-            {{- if .Values.settings.retention.traceDays }}
+            # Retention day windows — hasKey, NOT truthiness (AUDIT-2026-12-21
+            # defaults coordination): the chart now ships NON-ZERO windows
+            # (bounded-by-default), and an explicit 0 (keep forever) must still
+            # render — a truthiness guard would drop it and the pod would fall
+            # back to the code default the operator just opted out of.
+            {{- if hasKey (.Values.settings.retention | default dict) "traceDays" }}
             - name: PCAI_LLM_RETENTION_TRACE_DAYS
               value: {{ .Values.settings.retention.traceDays | int | quote }}
             {{- end }}
-            {{- if .Values.settings.retention.conversationDays }}
+            {{- if hasKey (.Values.settings.retention | default dict) "conversationDays" }}
             - name: PCAI_LLM_RETENTION_CONVERSATION_DAYS
               value: {{ .Values.settings.retention.conversationDays | int | quote }}
             {{- end }}
-            {{- if .Values.settings.retention.canonicalDays }}
+            {{- if hasKey (.Values.settings.retention | default dict) "canonicalDays" }}
             - name: PCAI_LLM_RETENTION_CANONICAL_DAYS
               value: {{ .Values.settings.retention.canonicalDays | int | quote }}
             {{- end }}
@@ -672,6 +677,16 @@ spec:
             # re-rendering the frozen prefix block. false = snapshot-only.
             - name: PCAI_LLM_PLAYBOOK_TAIL_UPDATES_ENABLED
               value: {{ dig "memory" "playbookTailUpdates" "enabled" true .Values.settings | quote }}
+            # Playbook staleness floor (AUDIT-2026-12-21 P2-20): a procedure older
+            # than this many days is NOT injected (0 = never expire). config.py
+            # carries playbook_stale_after_days (code default 90) but the chart
+            # never rendered it — a site setting settings.memory.playbookStaleAfterDays
+            # was silently ignored (DEPLOYMENT.md:490 documented the key). hasKey so
+            # an explicit 0 reaches the pod instead of vanishing.
+            {{- if hasKey (.Values.settings.memory | default dict) "playbookStaleAfterDays" }}
+            - name: PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS
+              value: {{ .Values.settings.memory.playbookStaleAfterDays | int | quote }}
+            {{- end }}
             # --- off-peak billing (optional; safe defaults, off by default) ---
             - name: PCAI_LLM_OFFPEAK_ENABLED
               value: {{ .Values.settings.offpeak.enabled | quote }}
@@ -746,6 +761,14 @@ spec:
             # stays additive/conditional on the same key.
             - name: PCAI_LLM_METRICS_ENABLED
               value: {{ .Values.metrics.enabled | quote }}
+            {{- if .Values.metrics.enabled }}
+            # Public-mount gate (config metrics_public, AUDIT-2026-12-21): the app
+            # serves /metrics ONLY when metrics_enabled AND metrics_public are both
+            # on. Rendered when the surface is on; metrics.enabled=false already
+            # means the app does not serve /metrics at all (chart-off = app-off).
+            - name: PCAI_LLM_METRICS_PUBLIC
+              value: {{ .Values.metrics.public | quote }}
+            {{- end }}
             # OpenTelemetry tracing (OTLP/HTTP JSON, no SDK dependency): one
             # server span per request, path-only attributes. Rendered ALWAYS so
             # chart-off means app-off. The ratio is a per-trace hash, not a

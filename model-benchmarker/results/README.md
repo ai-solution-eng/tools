@@ -42,7 +42,10 @@ Filenames follow the convention `<GPU>[xN][_sglang|_vllm][_MTP][_weights][_hicac
 |---|---|
 | `deepseek_v4_flash_0731/H200Sx4_hicachex2.md` | DeepSeek-V4-Flash-0731, 4× H200, HiCache ×2 |
 | `deepseek_v4_flash_0731/RTXPRO6000x2_hicachex16.md` | 2× RTX PRO 6000 (memory-tight), HiCache ×16 |
-| `deepseek_v41_flash/H200x4_engram_offload.md` | DeepSeek-V4.1-Flash, 4× H200, weight/ expert-offload serving (webapp run 20261004T193334Z, fused with its two resume-source attempts) |
+| `deepseek_v41_flash/H200x4_engram_offload_seed_v0521.md` | DeepSeek-V4.1-Flash (original), 4× H200, **seed image = SGLang v0.5.21-cu130**, 2–4 Oct 2026 (recovered run 20261004T193334Z, fused from six 2–4 Oct attempts; engine/checkpoint provenance in the image comparison below) |
+| `deepseek_v41_flash/H200x4_engram_offload.md` | DeepSeek-V4.1-Flash-1017, 4× H200, **SGLang v0.5.22-cu130**, 18 Oct 2026 (run 20261018T133227Z). This is the file historically called the “5.23” results; it is v0.5.22, not v0.5.23 — see the image comparison below |
+| `deepseek_v41_flash/H200x4_engram_offload_sglang_1_0.md` | DeepSeek-V4.1-Flash-1017-era, 4× H200, **SGLang v1.0.0-cu130**, 13 Dec 2026 + four 128-user rows added 15 Dec (raw console table saved from the run; 20 rows) |
+| `deepseek_v41_flash/H200x4_engram_offload_sglang_1_0_gateway.md` | DeepSeek-V4.1-Flash-1214, 4× H200, SGLang v1.0.0-class, **20 Dec gateway arm** (16 levels; 2 failures at 32K/4 coding) — not one of the three direct image states |
 | `inkling-2-small/H200x4_hicache.md` | Inkling-2-Small, 4× H200, SGLang TP4/EP4 with hierarchical cache (running-request cap 32) |
 | `qwen_38_27b/H200.md` | Qwen3.8-27B, 1× H200 |
 | `qwen_38_27b/H200_sglang_dflash2_hicachex1.md` | Qwen3.8-27B, 1× H200, SGLang + DFlash2, HiCache ×1 |
@@ -62,6 +65,8 @@ Filenames follow the convention `<GPU>[xN][_sglang|_vllm][_MTP][_weights][_hicac
 | `benchmark_report.html` | Generated — re-run `results_to_html.py` after adding files |
 | `prefill_inferred/H200x4_32k_logs.md` | Prefill throughput inferred from SGLang server logs (not a `benchmark_chat` run); see below |
 | `prefill_inferred/H200x4_32k_logs.log` | Reconstructed `Prefill batch` step records behind the above |
+
+The three direct image states for DeepSeek-V4.1-Flash — **seed (0521 custom DeepSeek image)**, **0.5.22** and **1.0** — are compared in [`deepseek_v41_flash/IMAGE_COMPARISON.md`](deepseek_v41_flash/IMAGE_COMPARISON.md), with machine-readable companions [`image_comparison.csv`](deepseek_v41_flash/image_comparison.csv) and [`image_comparison.json`](deepseek_v41_flash/image_comparison.json), generated in place by [`../documentation/make_v41_sglang_comparison.py`](../documentation/make_v41_sglang_comparison.py). The 18 Oct file (`H200x4_engram_offload.md`) is **0.5.22**, not 0.5.23 (no 0.5.23 benchmark exists); the seed file was recovered from the benchmarker run artifacts because the 18 Oct run had replaced it in `results/`. Ad-hoc profiles live in [`../documentation/profiles.md`](../documentation/profiles.md); `--profile` runs are labelled by their `PROFILE:` header (legacy natural-prompt files have none).
 
 ## Reading a file
 
@@ -111,7 +116,7 @@ task-matched with the rest:
 | Inkling-2-Small 4× H200, SGLang TP4/EP4 | 15,509 | 20,351 |
 | Qwen3.8-27B 1× H200 (plain) | 13,633 | 17,055 |
 | GLM-5.3-Flash 4× H200 dual-NVLink, HiCache ×6 | 11,903 | 12,698 |
-| DeepSeek-V4.1-Flash 4× H200, offload | 11,516 | 11,918 |
+| DeepSeek-V4.1-Flash-1017 4× H200, offload (18 Oct v0.5.22 run) | 11,516 | 11,918 |
 | Qwen3.8-27B 1× RTX PRO 6000, vLLM NVFP4 | 12,022 | 14,118 |
 | Qwen3.8-27B 3 replicas, SGLang HiCache ×3 | 11,518 | 35,084 |
 | Qwen3.8-27B 1× H200, SGLang HiCache ×1 | 10,980 | 6,338 ⚠ |

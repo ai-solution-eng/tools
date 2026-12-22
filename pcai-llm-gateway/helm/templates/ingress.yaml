@@ -1,3 +1,10 @@
+{{- /* AUDIT-2026-12-21 P3(d): ingress.enabled AND ezua.enabled both true used to
+     render NOTHING — the Ingress is gated off by the ezua check below, so the
+     site believed it had exposed the gateway and had no object at all (a silent
+     no-op). Fail loud instead: the chart exposes exactly ONE path. */}}
+{{- if and .Values.ingress.enabled .Values.ezua.enabled }}
+{{- fail "ingress.enabled=true AND ezua.enabled=true: the chart exposes exactly ONE path — the plain Ingress renders ONLY when ezua is off, so enabling both silently exposed NOTHING. Pick one: ezua.enabled=true (Istio VirtualService path), or ingress.enabled=true with ezua.enabled=false." }}
+{{- end }}
 {{- if and .Values.ingress.enabled (not .Values.ezua.enabled) }}
 {{- $svc := printf "%s-service.%s.svc.cluster.local" .Values.deployment.name .Release.Namespace }}
 apiVersion: networking.k8s.io/v1

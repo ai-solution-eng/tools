@@ -356,6 +356,16 @@ async def load_row(db: Any, key_id: Any, thread_id: str) -> tuple[list[dict] | N
     tool_relay_max_iterations bounds one turn, not the whole conversation
     (0 on any uncertainty — a missing/legacy/corrupt row never invents
     budget). Messages follow load()'s fail-safe shape.
+
+    Storage shape (audit 2026-12-21 P1-3): the head row's messages column is
+    populated ONLY for LEGACY rows written before canonical_messages existed.
+    A new-style row has messages NULL and its list lives in canonical_messages
+    rows (seq 0..N-1), hydrated here in ONE query. A head row with messages
+    NULL and zero message rows is treated as absent (None) — the same
+    fail-safe posture as a corrupt row (the caller reconciles as "new" and
+    replaces), never a crash. A legacy head is authoritative while it is
+    non-NULL, even if stray rows exist: the old value is what callers have
+    been reconciling against, and the next append migrates+clears it.
     """
     row = await db.fetchrow(
         "SELECT messages, iterations FROM canonical_conversations WHERE key_id = $1 AND thread_id = $2",
@@ -369,12 +379,18 @@ async def load_row(db: Any, key_id: Any, thread_id: str) -> tuple[list[dict] | N
     except (KeyError, TypeError, ValueError):
         # Legacy row / fake without the column: 0 (never invents budget)
         iters = 0
+    try:
+        raw = row["messages"]
+    except (KeyError, IndexError, TypeError):
+        raw = None
+    if raw is None:
+        # New-style row: hydrate from canonical_messages (single query).
+        return await _load_message_rows(db, key_id, thread_id), iters
     return _messages_from_row(row, thread_id), iters
 
 
-def _messages_from_row(row: Any, thread_id: str) -> list[dict] | None:
-    """Decode the stored JSONB list (tolerates str/decoded/corrupt)."""
-    raw = row["messages"]
+def _decode_messages(raw: Any, thread_id: str) -> list[dict] | None:
+    """Decode a stored JSONB list (tolerates str/decoded/corrupt)."""
     if isinstance(raw, str):  # asyncpg JSONB arrives as text (no codec)
         try:
             raw = json.loads(raw)
@@ -382,6 +398,41 @@ def _messages_from_row(row: Any, thread_id: str) -> list[dict] | None:
             log.warning("canonical: corrupt JSONB row for thread %s — treating as absent", thread_id)
             return None
     return raw if isinstance(raw, list) else None
+
+
+def _messages_from_row(row: Any, thread_id: str) -> list[dict] | None:
+    """Decode a LEGACY head row's stored JSONB list (tolerates str/decoded/corrupt)."""
+    try:
+        raw = row["messages"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    return _decode_messages(raw, thread_id)
+
+
+async def _load_message_rows(db: Any, key_id: Any, thread_id: str) -> list[dict] | None:
+    """Hydrate a new-style row from canonical_messages, in ONE query.
+
+    jsonb_agg(message ORDER BY seq) rebuilds the exact list (asyncpg returns
+    JSONB as text; _decode_messages parses it). No rows => jsonb_agg is NULL
+    => None (fail-safe: head with messages NULL and no rows is absent). A
+    corrupt aggregate decodes to None for the same reason a corrupt legacy
+    row did.
+    """
+    row = await db.fetchrow(
+        "SELECT jsonb_agg(message ORDER BY seq) AS messages, count(*) AS n"
+        " FROM canonical_messages WHERE key_id = $1 AND thread_id = $2",
+        key_id,
+        thread_id,
+    )
+    if row is None:
+        return None
+    try:
+        raw = row["messages"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if raw is None:
+        return None
+    return _decode_messages(raw, thread_id)
 
 
 async def load(db: Any, key_id: Any, thread_id: str) -> list[dict] | None:
@@ -450,13 +501,78 @@ async def save(
     thread_id: str,
     messages: list[dict],
     iterations: int = 0,
+    *,
+    append_from: int | None = None,
 ) -> None:
-    """Upsert the canonical message list for (key_id, thread_id).
+    """Persist the canonical message list for (key_id, thread_id).
 
-    One row per (key, conversation) — last-writer-wins, which is exactly
-    the reconciliation contract: every mode adopts the incoming list, so
-    the newest successfully reconciled turn IS the canonical state. The
-    upsert (not delete+insert) keeps the write idempotent under retries.
+    Storage shape (audit 2026-12-21 P1-3): one row per message in
+    canonical_messages(key_id, thread_id, seq, message); the head row in
+    canonical_conversations carries iterations/updated_at and, for NEW-style
+    rows, a NULL messages column. A LEGACY head row (messages populated by
+    the old single-JSONB writer) is migrated lazily: the first append copies
+    its list into seq rows, appends the tail, then clears the column; the
+    first replace deletes any rows and rewrites both rows and head.
+
+    Two write modes, selected by the keyword-only `append_from`:
+
+    - APPEND (`append_from` is not None): the caller states that
+      `messages[:append_from]` is the list ALREADY stored — reconcile's
+      prefix hash walk proved it, or a continuation merged
+      stored+pending+results — so only `messages[append_from:]` is written,
+      as rows at seq append_from..; the stored prefix is never re-serialised
+      or re-written. Order: (a) ensure the head row exists (ON CONFLICT DO
+      NOTHING, so a legacy head keeps its messages for step b); (b) migrate
+      the legacy prefix rows if the head still carries messages; (b2) clear
+      every row at seq >= append_from (last-writer-wins over the tail — see
+      the comment there; a 0-row no-op for a single writer); (c) upsert the
+      tail rows (skipped when empty — an iterations-only refresh); (d) clear
+      messages and write iterations/updated_at. Crash-safe against the
+      LEGACY-HANDOFF hazard: until (d) a legacy head is authoritative
+      (load_row prefers a non-NULL messages column), so a crash before (d)
+      leaves the legacy list readable, and a retry re-runs b as a no-op
+      (ON CONFLICT DO NOTHING), re-clears (b2), re-upserts (c) (DO UPDATE)
+      and clears d. NOT crash-safe between (b2) and (c): a crash (or a
+      concurrent reader) in that window sees the PREFIX ONLY — rows at seq
+      >= append_from are gone until the retry re-inserts them (CV wave-2 P3
+      residual; the seam has no multi-statement transaction, and closing the
+      window is a head-row lock / transaction follow-up). Each statement is
+      one db.execute (the db seam and its fakes only implement
+      execute/fetchrow/fetchval).
+    - REPLACE (`append_from` is None): new conversation, reset, or a
+      trimmed/shrunk incoming list — the client is authoritative on content.
+      Order: upsert the head FIRST (messages NULL, iterations, updated_at) ->
+      delete the row's old message rows -> insert all messages as rows. The
+      head-first order is required by the FK: a FRESH conversation has no
+      canonical_conversations row yet, so inserting canonical_messages rows
+      first raised a foreign-key violation on every first save (live-PG
+      harness 2026-12-22). Between the statements the visible list is never
+      a mixture: the old rows stay readable after the head upsert (a
+      new-style head hydrates them), the list is absent between DELETE and
+      INSERT, and the new rows land in one atomic INSERT. A new/reset/trimmed
+      verdict on a LEGACY head clears that head's messages column at the
+      first statement, so a crash before the row INSERT loses the legacy
+      value (there is no multi-statement transaction on this db seam: the
+      seam and its fakes only implement execute/fetchrow/fetchval); the next
+      turn reconciles as absent/new and saves the client's list again.
+
+    `append_from` outside 0..len(messages) raises ValueError (a caller bug
+    must not write a mis-numbered list; the routes layer's reconcile
+    try/except then degrades to raw incoming and the next turn replaces).
+
+    Last-writer-wins is still the reconciliation contract: every mode adopts
+    the incoming list, so the newest successfully reconciled turn IS the
+    canonical state; both paths are idempotent under retries. The APPEND path
+    enforces it over the tail: it deletes every row at seq >= append_from
+    before writing its own tail (a 0-row no-op for a single writer), so a
+    slower concurrent append on the same thread cannot leave a mixed-branch
+    tail past the winner's list (CV wave-1 P2; the deterministic sequential
+    race is fixed). The hint is TRUSTED, not verified, so the guarantee is
+    per-snapshot: writers starting from DIFFERENT snapshot lengths, a hint
+    longer than the stored list after a trim/replace, and a true statement
+    interleave of the clear + insert remain accepted residuals (CV wave-2 P3;
+    see the (b2) comment — the full fix is an optimistic-concurrency token on
+    the head).
 
     NUL bytes are stripped before serialization: a JSON string may carry
     the \\u0000 escape, but Postgres text/jsonb REJECTS it ("unsupported
@@ -469,18 +585,133 @@ async def save(
     any tool returns; the model-facing wire path is untouched. Every
     non-NUL payload json.dumps produces inserts into jsonb verbatim
     (verified against PG 16 + asyncpg 0.31: backslash-space, backslash-pipe,
-    literal \\u0000 text all parse fine).
+    literal \\u0000 text all parse fine). On append only the tail is
+    serialised; the stored prefix was stripped when it was first written.
     """
-    payload = json.dumps(_strip_nuls(messages), default=str)
+    iters = max(0, int(iterations or 0))
+    if append_from is None:
+        payload = json.dumps(_strip_nuls(messages), default=str)
+        # HEAD FIRST (FK parent for the child rows): on a fresh conversation
+        # this is the row's only INSERT; on an existing head it clears the
+        # legacy messages column and records iterations/updated_at.
+        await db.execute(
+            """
+            INSERT INTO canonical_conversations (key_id, thread_id, messages, iterations, updated_at)
+            VALUES ($1, $2, NULL, $3, now())
+            ON CONFLICT (key_id, thread_id)
+            DO UPDATE SET messages = NULL, iterations = $3, updated_at = now()
+            """,
+            key_id,
+            thread_id,
+            iters,
+        )
+        # Then replace the message rows: delete the old tail, insert the new
+        # list (one atomic statement; DO UPDATE keeps a retry idempotent).
+        await db.execute(
+            "DELETE FROM canonical_messages WHERE key_id = $1 AND thread_id = $2",
+            key_id,
+            thread_id,
+        )
+        await db.execute(
+            """
+            INSERT INTO canonical_messages (key_id, thread_id, seq, message)
+            SELECT $1, $2, (t.ordinality - 1)::int, t.value
+            FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS t
+            ON CONFLICT (key_id, thread_id, seq) DO UPDATE SET message = EXCLUDED.message
+            """,
+            key_id,
+            thread_id,
+            payload,
+        )
+        return
+
+    if append_from < 0 or append_from > len(messages):
+        raise ValueError(
+            f"canonical.save: append_from={append_from} is out of range for {len(messages)} message(s)"
+        )
+    # (a) Ensure the head row exists. DO NOTHING (not an upsert): a legacy
+    # head must keep its authoritative messages until step (b) has copied it.
     await db.execute(
         """
         INSERT INTO canonical_conversations (key_id, thread_id, messages, iterations, updated_at)
-        VALUES ($1, $2, $3, $4, now())
-        ON CONFLICT (key_id, thread_id)
-        DO UPDATE SET messages = $3, iterations = $4, updated_at = now()
+        VALUES ($1, $2, NULL, $3, now())
+        ON CONFLICT (key_id, thread_id) DO NOTHING
         """,
         key_id,
         thread_id,
-        payload,
-        max(0, int(iterations or 0)),
+        iters,
+    )
+    # (b) Lazy legacy migration: copy the stored JSONB list into seq rows.
+    # No-op for new-style rows (messages IS NOT NULL predicate); idempotent
+    # on retry (DO NOTHING keeps the rows a first attempt already wrote).
+    await db.execute(
+        """
+        INSERT INTO canonical_messages (key_id, thread_id, seq, message)
+        SELECT $1, $2, (t.ordinality - 1)::int, t.value
+        FROM canonical_conversations c, jsonb_array_elements(c.messages) WITH ORDINALITY AS t
+        WHERE c.key_id = $1 AND c.thread_id = $2 AND c.messages IS NOT NULL
+        ON CONFLICT (key_id, thread_id, seq) DO NOTHING
+        """,
+        key_id,
+        thread_id,
+    )
+    # (b2) LAST-WRITER-WINS over the tail: drop every row at seq >= append_from
+    # BEFORE writing our tail. The append path used to leave rows beyond its
+    # own tail in place, so a slower concurrent append on the same thread (two
+    # requests both loading the same snapshot, then saving different tails)
+    # produced a MIXED-BRANCH list past the winner's tail (CV wave-1 P2 on live
+    # PG: base[5] + A[3] + B[2] -> 8 messages [base, B0, B1, A2]). The clear is
+    # a 0-row no-op in the single-writer steady state (no rows exist beyond the
+    # stored prefix) and restores the pre-append-only contract: the newest
+    # successfully reconciled turn IS the canonical state, tail included.
+    # ACCEPTED RESIDUALS (CV wave-2 P3, live-PG probes): last-writer-wins now
+    # holds when concurrent writers share the same base prefix length (the
+    # deterministic race CV wave 1 found: append_from == the stored count).
+    # Three narrow cases remain because the hint is TRUSTED, not verified:
+    # (1) differing stale boundaries — B saves from a SHORTER snapshot first
+    #     (append_from=3), A (snapshot len 5) then appends at append_from=5:
+    #     rows 3,4 are B's and A's assumed prefix is never checked;
+    # (2) stale hint longer than the stored list — after a trim/replace to 3
+    #     rows an append at append_from=5 writes seq 5.. and leaves a gap;
+    # (3) a true statement-level interleave (both DELETEs land before either
+    #     INSERT — the seam is per-statement autocommit).
+    # Closing (1)/(2) needs an optimistic-concurrency token on the head (the
+    # load's version/count passed to save, falling back to a full replace
+    # when the head moved); closing (3) needs a head-row lock or a transaction
+    # around (b2)+(c). Both are seam/round-trip changes — a follow-up, not
+    # this wave.
+    await db.execute(
+        "DELETE FROM canonical_messages WHERE key_id = $1 AND thread_id = $2 AND seq >= $3",
+        key_id,
+        thread_id,
+        append_from,
+    )
+    # (c) Append the tail rows at seq append_from.. . DO UPDATE: a retry after
+    # a crash re-writes the same seq positions with the same/latest value.
+    tail = messages[append_from:]
+    if tail:
+        await db.execute(
+            """
+            INSERT INTO canonical_messages (key_id, thread_id, seq, message)
+            SELECT $1, $2, ($3 + t.ordinality - 1)::int, t.value
+            FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS t
+            ON CONFLICT (key_id, thread_id, seq) DO UPDATE SET message = EXCLUDED.message
+            """,
+            key_id,
+            thread_id,
+            append_from,
+            json.dumps(_strip_nuls(tail), default=str),
+        )
+    # (d) Commit point: rows are the single source of the list now; the head
+    # keeps iterations/updated_at and clears the legacy column. Runs even when
+    # the tail was empty (iterations-only refresh + legacy migration finish).
+    await db.execute(
+        """
+        UPDATE canonical_conversations
+           SET messages = NULL, iterations = $3, updated_at = now()
+         WHERE key_id = $1 AND thread_id = $2
+        """,
+        key_id,
+        thread_id,
+        iters,
     )

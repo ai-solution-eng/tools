@@ -478,6 +478,37 @@ async def test_executor_gates_rate_and_settles_local() -> None:
     assert ("local:bash", "error") in settled, "refusals settle too (ledger truth)"
 
 
+async def test_executor_without_rate_gate_skips_per_call_rpm() -> None:
+    """AUDIT-2026-12-21 P2-12 (CV wave-1 P3): a relay-executed client tool is
+    a SUB-CALL of an already-admitted relay request, so with rate_gate=None
+    the executor dispatches without any per-call rate_windows upsert (the MCP
+    executor follows the same rule). Revert-sensitive: the old code called
+    rate_gate(...) unconditionally, so None raised TypeError and the
+    fail-closed handler refused the call with "rate gate unavailable"."""
+    settled: list[tuple] = []
+
+    async def settle(key_id, model, endpoint, prompt, completion, status, latency, request_id):
+        settled.append((endpoint, status))
+
+    clientside.hub.offer(KEY_A, [clientside.ClientTool(name="bash", description="shell")], 900)
+    exec_fn = clientside.build_client_tool_executor(KEY_A, "req-norate", rate_gate=None, settle_fn=settle)
+
+    async def answer_when_claimed() -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            job = clientside.hub.claim(KEY_A)
+            if job is not None:
+                assert clientside.hub.settle_result(KEY_A, job.dispatch_id, True, "ok-out")
+                return
+            await asyncio.sleep(0.01)
+
+    answerer = asyncio.ensure_future(answer_when_claimed())
+    ok, content = await asyncio.wait_for(exec_fn(clientside.CLIENT_PSEUDO_SERVER, "bash", {"command": "ls"}), 5)
+    await asyncio.wait_for(answerer, 5)
+    assert ok and content == "ok-out", f"rate_gate=None must dispatch without a per-call gate: {(ok, content)!r}"
+    assert ("local:bash", "ok") in settled, "settle still lands under local:<tool>"
+
+
 async def test_executor_loop_guard_denies() -> None:
     async def rate_ok(key_id, rpm, tpm, est):
         return _Gate(True)

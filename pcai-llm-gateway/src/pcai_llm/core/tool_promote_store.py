@@ -37,6 +37,13 @@ from ..db import db
 
 log = logging.getLogger(__name__)
 
+# Read-with-touch throttle (audit P2-6), same 300 s as tool_pin.TOUCH_INTERVAL_S.
+# load() refreshes the TTL window only when the row's updated_at is older than
+# this (and never later than half the TTL, so a short operator TTL still sees
+# activity before it expires); a steady-state non-frozen turn is then a plain
+# SELECT instead of an UPDATE-write per relayed request.
+TOUCH_INTERVAL_S = 300.0
+
 
 def _thread(value: Any) -> str:
     """The conversation column value; empty string when the caller has none.
@@ -49,14 +56,18 @@ def _thread(value: Any) -> str:
 
 
 async def load(key_id: uuid.UUID | None, thread: Any, ttl_s: float) -> set[str]:
-    """Servers already promoted for this scope, unexpired — and REFRESH the window.
+    """Servers already promoted for this scope, unexpired — and refresh the window.
 
-    The read is an UPDATE ... RETURNING on purpose (2026-12-04). The TTL has to
-    mean "this scope has been active recently", not "someone described a server
-    recently": a model that describes k8s-ops and then spends twenty minutes
-    reading files still needs k8s-ops on the next step. Refreshing on every
-    relayed request makes an ACTIVE scope keep its memory and an abandoned one
-    expire, which is the behaviour the surface needs.
+    The TTL has to mean "this scope has been active recently", not "someone
+    described a server recently": a model that describes k8s-ops and then
+    spends twenty minutes reading files still needs k8s-ops on the next step.
+    An ACTIVE scope therefore keeps its memory and an abandoned one expires.
+
+    ONE CTE does the read-with-touch (audit P2-6): the UPDATE only runs when the
+    row is older than the touch throttle (min(TOUCH_INTERVAL_S, ttl_s / 2), so
+    an active scope is always refreshed before its TTL lapses); otherwise the
+    statement is a plain SELECT and a steady-state non-frozen relay turn issues
+    NO write. The TTL is still enforced by the LOOKUP itself.
 
     Returns an empty set — never raises — when the request is keyless, the
     feature is off (ttl_s <= 0), the row is older than the TTL, or the database
@@ -64,19 +75,33 @@ async def load(key_id: uuid.UUID | None, thread: Any, ttl_s: float) -> set[str]:
     """
     if key_id is None or ttl_s <= 0.0:
         return set()
+    touch_interval = min(TOUCH_INTERVAL_S, float(ttl_s) / 2.0)
     try:
         row = await db.fetchrow(
             """
-            UPDATE tool_promotions
-               SET updated_at = now()
+            WITH touched AS (
+                UPDATE tool_promotions
+                   SET updated_at = now()
+                 WHERE key_id = $1
+                   AND thread = $2
+                   AND updated_at > now() - make_interval(secs => $3)
+                   AND updated_at < now() - make_interval(secs => $4)
+                RETURNING servers
+            )
+            SELECT servers FROM touched
+            UNION ALL
+            SELECT servers
+              FROM tool_promotions
              WHERE key_id = $1
                AND thread = $2
                AND updated_at > now() - make_interval(secs => $3)
-            RETURNING servers
+               AND NOT EXISTS (SELECT 1 FROM touched)
+            LIMIT 1
             """,
             key_id,
             _thread(thread),
             float(ttl_s),
+            touch_interval,
         )
     except Exception:
         log.warning("tool_promote_store: load failed — falling back to per-request promotion", exc_info=True)

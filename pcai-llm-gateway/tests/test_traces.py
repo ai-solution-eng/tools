@@ -64,6 +64,8 @@ class TraceFakeDB:
 
     def __init__(self) -> None:
         self.inserts: list[tuple] = []
+        # P2-12: one entry per traces.record_many round trip (unpacked below)
+        self.batches: list[tuple] = []
         self.grouped: list[dict] = []
         self.queries: list[tuple[str, tuple]] = []
         self.fail = False
@@ -73,7 +75,16 @@ class TraceFakeDB:
         if self.fail:
             raise RuntimeError("db down")
         if "agent_traces" in sql:
-            self.inserts.append(args)
+            if args and isinstance(args[0], list):
+                # P2-12 batch: INSERT ... SELECT FROM unnest($1..$14 arrays).
+                # Unpack column arrays into per-row tuples so assertions keep
+                # reading the same column-order rows (COL indexes) while
+                # .batches counts the round trips.
+                self.batches.append(args)
+                for i in range(len(args[0])):
+                    self.inserts.append(tuple(col[i] for col in args))
+            else:
+                self.inserts.append(args)
         return "INSERT 0 1"
 
     async def fetch(self, sql: str, *args: Any):
@@ -121,6 +132,11 @@ def relay_fake(monkeypatch: pytest.MonkeyPatch) -> tuple[TraceFakeDB, list[tuple
         request_id: str,
         cached_tokens: int = 0,
         billing_fraction: float = 1.0,
+        # CV wave-1 P1: the relay now passes its per-turn budget memo to every
+        # model-call settle (settle(..., memo=...)); this fake owns the TRACING
+        # contract, so accept and ignore it (the memo's own contract is pinned
+        # by tests/test_audit_2026_12_22_budget.py).
+        memo: dict | None = None,
     ) -> None:
         settles.append((key_id, model, endpoint, prompt, completion, status, latency_ms, request_id, billing_fraction))
 
@@ -128,7 +144,7 @@ def relay_fake(monkeypatch: pytest.MonkeyPatch) -> tuple[TraceFakeDB, list[tuple
 
     from pcai_llm.core.budgets import GateResult
 
-    async def fake_check_budgets(key_id: Any, model: str, est_tokens: int = 0) -> GateResult:
+    async def fake_check_budgets(key_id: Any, model: str, est_tokens: int = 0, memo: dict | None = None) -> GateResult:
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "check_budgets", fake_check_budgets)
@@ -400,7 +416,7 @@ def test_relay_stream_records_budget_exceeded_marker(relay_fake, monkeypatch: py
     budget_exceeded chat trace, and the loop stops cleanly."""
     fake, settles = relay_fake
 
-    async def exhausted(key_id: Any, model: str, est: int) -> GateResult:
+    async def exhausted(key_id: Any, model: str, est: int, memo: dict | None = None) -> GateResult:
         return GateResult(False, "month budget 5 exceeded (spent 8)")
 
     monkeypatch.setattr(toolrelay, "check_budgets", exhausted)

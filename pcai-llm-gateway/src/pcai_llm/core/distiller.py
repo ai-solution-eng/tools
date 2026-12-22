@@ -32,6 +32,8 @@ single-pass path unchanged.
 from __future__ import annotations
 
 import json
+import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -45,6 +47,8 @@ except ImportError:  # pragma: no cover - overlay module removed: stock behaviou
     OPTIONAL_SECTIONS = ()  # type: ignore[assignment]
     PLAYBOOK_PROMPT = ""
 # --- pcai-llm-playbook overlay END ---
+
+log = logging.getLogger(__name__)
 
 # Prompt version stamped into every memory metadata payload - rebuild and
 # audit attribution ("which prompt produced this memory"). Bump on ANY
@@ -245,6 +249,87 @@ MAP_SYSTEM_PROMPT = (
 LlmOnce = Callable[[str, str, int], Awaitable[str]]
 
 
+def _tool_screen_identity(msg: dict[str, Any]) -> tuple[str, str]:
+    """(server, tool) attribution for ONE role=tool transcript row, bounded.
+
+    P2-2 (audit 2026-12-21): labels ride in the annotate provenance header and
+    the block placeholder, so they are sanitised to a short token charset.
+    A gateway tool name (`<server>__<tool>`) maps to its pair; a bare client
+    tool name / tool_call_id rides as the tool under the generic "transcript"
+    server; anything missing or hostile reads ("transcript", "tool").
+    """
+
+    def _token(value: str, default: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9._:-]", "", value)[:48]
+        return cleaned or default
+
+    raw = msg.get("name")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = msg.get("tool_call_id")
+    text = str(raw or "").strip()
+    server, tool = "transcript", "tool"
+    if "__" in text:
+        head, _, tail = text.partition("__")
+        if head and tail:
+            server, tool = head, tail
+    elif text:
+        tool = text
+    return _token(server, "transcript"), _token(tool, "tool")
+
+
+def _screen_tool_body(text: str, msg: dict[str, Any]) -> str:
+    """Apply the tool-result injection screen to ONE role=tool transcript body.
+
+    P2-2 (audit 2026-12-21): raw handback tool results persist unscreened into
+    the canonical store (prefix equality depends on the raw relay_input), and
+    build_transcript rendered role=tool bodies straight into the summarizer
+    prompt — so an injection withheld from the model on the live turn still
+    reached the distiller model (and could be re-emitted as a playbook). This
+    runs the SAME tool_injection modes as the relay (settings.
+    tool_injection_screen: off / warn / annotate / block) on the bounded body
+    the distiller will show:
+      * off      -> inert
+      * warn     -> log a WARNING and pass the body through
+      * annotate -> prepend the deterministic provenance header, keep the body
+      * block    -> replace the whole body with the withheld placeholder
+
+    CLEAN text / warn / off return the input unchanged (clean transcripts render
+    byte-identically). NEVER raises: an import or scanner fault passes the body
+    through (fail open, like every distillation helper).
+    """
+    if not text:
+        return text
+    try:
+        from ..config import settings
+        from . import tool_injection
+    except Exception:  # pragma: no cover - stripped deployment: stock transcript
+        return text
+    mode = tool_injection.resolve_mode(getattr(settings, "tool_injection_screen", tool_injection.DEFAULT_MODE))
+    if mode == tool_injection.MODE_OFF:
+        return text
+    try:
+        result = tool_injection.scan(text)
+        if result.severity == tool_injection.SEVERITY_NONE:
+            return text
+        server, tool = _tool_screen_identity(msg)
+        reasons = "; ".join(result.reasons)
+        if mode == tool_injection.MODE_BLOCK:
+            log.error("distiller: role=tool body WITHHELD by the injection screen (%s/%s: %s)", server, tool, reasons)
+        elif mode == tool_injection.MODE_ANNOTATE:
+            log.info("distiller: role=tool body annotated by the injection screen (%s/%s: %s)", server, tool, reasons)
+        else:
+            log.warning(
+                "distiller: injection screen hit on a role=tool body (%s/%s: %s) — passing through (warn)",
+                server,
+                tool,
+                reasons,
+            )
+        return tool_injection.render(text, result, server=server, tool=tool, mode=mode)
+    except Exception:
+        log.exception("distiller: role=tool injection screen failed — passing the body through")
+        return text
+
+
 def build_transcript(messages: list[dict[str, Any]], title: str = "") -> str:
     """Render message rows into the distiller transcript document.
 
@@ -433,8 +518,25 @@ def build_transcript(messages: list[dict[str, Any]], title: str = "") -> str:
         elif role == "tool":
             text = _text_of(content)
             if text.strip():
-                block = f"### Tool result\n\n{_neutralize(text.strip())[:600]}" + (
-                    "  …[truncated]" if len(text.strip()) > 600 else ""
+                raw_body = text.strip()
+                # P2-2 (audit 2026-12-21): screen the bounded body the summarizer
+                # will read BEFORE it reaches the prompt. The 600-char render cap
+                # is applied first so the screen is both bounded (a multi-MB
+                # canonical tool row cannot stall the sweep) and faithful to what
+                # the model sees; the screen runs on the raw text (before
+                # _neutralize) so role/prompt-tag detectors see the real lines.
+                shown = raw_body[:600]
+                screened = _screen_tool_body(shown, msg)
+                if screened == shown:
+                    # CLEAN (or warn/off): the historical rendering byte-for-byte.
+                    rendered_body = _neutralize(raw_body)[:600]
+                else:
+                    # FINDING: block placeholder or annotated body; neutralize the
+                    # rendered result defensively (annotate keeps the body, so its
+                    # transcript-authored structure is still block-quoted).
+                    rendered_body = _neutralize(screened)
+                block = f"### Tool result\n\n{rendered_body}" + (
+                    "  …[truncated]" if len(raw_body) > 600 else ""
                 )
         if not block:
             continue

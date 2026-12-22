@@ -14,10 +14,11 @@ inference engines on different days.  These tests pin down four things:
 * the engine block is OUTSIDE the MLIS configuration fingerprint -- recording
   provenance must never mint an MLIS version on its own; changing the image is
   what does that;
-* the seed fleet is on ONE official release (v1.0.0-cu130 since 2026-12-08),
-  apart from the day-0 custom images named in CUSTOM_SGLANG_IMAGES: nothing
-  slips back to the superseded engine, and no entry on the 1.0 image keeps a
-  flag spelling 1.0 removed or narrowed.
+* the seed fleet is on current official releases (v1.0.0-cu130 for most rows
+  since 2026-12-08; the Qwen4 rows moved to v1.0.1 on 2026-12-22), apart from
+  the day-0 custom images named in CUSTOM_SGLANG_IMAGES: nothing slips back to
+  the superseded engine, and no entry on a current 1.0 image keeps a flag
+  spelling 1.0 removed or narrowed.
 """
 
 from __future__ import annotations
@@ -47,6 +48,20 @@ SEED = json.loads((REPO / "src" / "model_manager" / "app" / "seed_catalog.json")
 
 PINNED_IMAGE = "lmsysorg/sglang:v1.0.0-cu130"
 SGLANG_DIGEST = "sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97"
+
+# Qwen4-35B-A3B shipped in SGLang v1.0.1 (GitHub release 2026-12-22; the image
+# tag was pushed 2026-12-19), so the Qwen4 rows moved off the day-0 :qwen4 tag
+# and onto it.  v1.0.0-cu130 predates Qwen4 and must not carry these rows.
+QWEN4_IMAGE = "lmsysorg/sglang:v1.0.1"
+QWEN4_DIGEST = "sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850"
+
+# Official SGLang releases the seed may carry, mapped to the engine block they
+# require.  The rest of the fleet is still on the v1.0.0-cu130 pin.
+OFFICIAL_SGLANG_RELEASES = {
+    PINNED_IMAGE: ("v1.0.0-cu130", SGLANG_DIGEST),
+    QWEN4_IMAGE: ("v1.0.1", QWEN4_DIGEST),
+}
+
 VALID_ENGINE = {
     "version": "v1.0.0-cu130",
     "digest": SGLANG_DIGEST,
@@ -59,13 +74,10 @@ VALID_ENGINE = {
 SUPERSEDED_IMAGE = "lmsysorg/sglang:v0.5.23-cu130"
 SUPERSEDED_DIGEST = "sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f"
 
-# Images that are DELIBERATELY not the official 1.0 release tag: day-0 model
-# builds whose support is not in an upstream release yet.  An entry leaves this
-# set only when upstream ships the model, not because the tag looks stale.
+# Images that are DELIBERATELY not an official release tag: day-0 model builds
+# whose support is not in an upstream release yet.  An entry leaves this set
+# only when upstream ships the model, not because the tag looks stale.
 CUSTOM_SGLANG_IMAGES = {
-    # Qwen4 support is sgl-project/sglang PR #55182 (open, unreleased), so the
-    # Qwen4 entries carry a day-0 tag instead of v1.0.0-cu130.
-    "lmsysorg/sglang:qwen4",
     # Mistral 5 support is sgl-project/sglang PR #59465 (open, unreleased), so
     # the Mistral 5 entries carry the day-0 mistral5 tag instead of
     # v1.0.0-cu130 (index digest sha256:2a8851e6..., pushed 2026-12-18).
@@ -200,28 +212,46 @@ def test_allowlist_entries_still_exist_and_still_float():
         assert entry_pinned(by_id[catalog_id]) is False, f"{catalog_id!r} is now pinned -- drop it from KNOWN_UNPINNED"
 
 
-def test_every_official_sglang_entry_is_on_the_1_0_engine():
-    """The fleet runs ONE official SGLang release; a partial upgrade is a bug.
+def test_every_official_sglang_entry_is_on_a_current_release():
+    """The fleet runs current official SGLang releases; a partial upgrade is a bug.
 
-    Every seed entry on an lmsysorg/sglang image must carry the same release tag
-    and digest, apart from the documented day-0 builds in CUSTOM_SGLANG_IMAGES.
+    Every seed entry on an lmsysorg/sglang image must carry one of the current
+    official release tags and its matching digest, apart from the documented
+    day-0 builds in CUSTOM_SGLANG_IMAGES.  Most rows stay on the v1.0.0-cu130
+    fleet pin; the Qwen4 rows are on v1.0.1, the first release carrying Qwen4
+    and its DFlash2 support.
     """
     official = [
         e for e in SEED if "sglang" in str(e.get("image") or "").lower() and e.get("image") not in CUSTOM_SGLANG_IMAGES
     ]
     assert official, "expected the official sglang entries in the seed"
     for entry in official:
-        assert entry["image"] == PINNED_IMAGE, f"{entry['catalog_id']!r}: not on {PINNED_IMAGE}"
+        assert entry["image"] in OFFICIAL_SGLANG_RELEASES, (
+            f"{entry['catalog_id']!r}: unknown official image {entry['image']!r}"
+        )
+        expected_version, expected_digest = OFFICIAL_SGLANG_RELEASES[entry["image"]]
         engine = entry_engine(entry)
         assert engine is not None, f"{entry['catalog_id']!r}: pinned without an engine block"
-        assert engine["version"] == "v1.0.0-cu130"
-        assert engine["digest"] == SGLANG_DIGEST
+        assert engine["version"] == expected_version
+        assert engine["digest"] == expected_digest
         # validated is either an ISO date (boot-verified) or empty (not yet).
 
         # Only the boot-tested entries carry a date (the DeepSeek-V4.1 Mooncake
         # one since 2026-12-08); everything else is resolved provenance only --
         # see each entry's notes.
         assert engine["validated"] == "" or len(engine["validated"]) == 10
+
+
+def test_qwen4_entries_are_on_v1_0_1():
+    """v1.0.0-cu130 predates Qwen4; the Qwen4 rows must stay on v1.0.1."""
+    qwen4 = [e for e in SEED if "qwen4" in str(e.get("catalog_id") or "")]
+    assert qwen4, "expected the Qwen4 seed rows"
+    for entry in qwen4:
+        assert entry["image"] == QWEN4_IMAGE, f"{entry['catalog_id']!r}: not on {QWEN4_IMAGE}"
+        engine = entry_engine(entry)
+        assert engine is not None, f"{entry['catalog_id']!r}: pinned without an engine block"
+        assert engine["version"] == "v1.0.1"
+        assert engine["digest"] == QWEN4_DIGEST
 
 
 def test_custom_sglang_images_still_exist_and_stay_off_the_release_pin():
@@ -244,7 +274,7 @@ def test_seed_1_0_entries_use_canonical_flag_spellings():
     """1.0 removed/narrowed these spellings; a seed entry that still passes one
     would fail at startup (argparse: unknown or ambiguous option)."""
     for entry in SEED:
-        if entry.get("image") != PINNED_IMAGE:
+        if entry.get("image") not in OFFICIAL_SGLANG_RELEASES:
             continue
         args = [str(a) for a in entry.get("arguments") or []]
         offenders = CANONICAL_FLAG_SPELLINGS.intersection(args)

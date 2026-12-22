@@ -6,7 +6,10 @@ The relay loop previously settled NOTHING for its model calls — token AND
 USD budgets were fully bypassed for X-PCAI-Execute-Tools requests. These
 tests pin the new contract: every relay model call produces a ledger row,
 mid-loop budget exhaustion stops the loop cleanly, and the relay executor
-enforces the same policy/rate gates /mcp does.
+enforces the same policy gates /mcp does. The RPM window is admission-time
+(P2-12, audit 2026-12-21): a relayed tool call is a sub-call of an already-
+admitted request and no longer calls check_rate_limit per tool call; the
+relay REQUEST's own admission gate still rate-limits.
 """
 
 from __future__ import annotations
@@ -354,20 +357,25 @@ def test_relay_executor_denies_by_server_policy(relay_env) -> None:
     assert denied_rows, "policy denial must settle a denied row (mirrors /mcp)"
 
 
-def test_relay_executor_enforces_rate_limit(relay_env, monkeypatch: pytest.MonkeyPatch) -> None:
-    """security#8: the relay's tool bursts consume the key's RPM window —
-    an exhausted window refuses the tool call (and never hits upstream)."""
-    make, _fake, calls, upstream = relay_env
+def test_relay_tool_call_does_not_consume_rate_window(relay_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-12 (audit 2026-12-21): a relayed tool call is a SUB-CALL of a request
+    that already passed the key's RPM/TPM admission gate, so the executor no
+    longer runs check_rate_limit per tool call (that upserted the key's
+    rate_windows row for every relayed tool call and serialised concurrent
+    traffic on the hot row). The relay REQUEST's own admission gate still
+    rate-limits: a refused admission never reaches the model or a tool."""
+    make, fake, calls, upstream = relay_env
 
     rate_calls = {"n": 0}
+    refuse_admission = {"on": False}
 
-    async def exhausted_rate(key_id, rpm, tpm, est, request_id="", model=""):
+    async def rate_spy(key_id, rpm, tpm, est, request_id="", model=""):
         rate_calls["n"] += 1
-        if rate_calls["n"] == 1:  # the request's own gate: room left
-            return budgets_mod.GateResult(True, remaining_requests=1, remaining_tokens=100)
-        return budgets_mod.GateResult(False, "RPM limit 1 exceeded (2 this minute)")
+        if refuse_admission["on"]:
+            return budgets_mod.GateResult(False, "RPM limit 1 exceeded (2 this minute)")
+        return budgets_mod.GateResult(True, remaining_requests=1, remaining_tokens=100)
 
-    monkeypatch.setattr(routes_proxy, "check_rate_limit", exhausted_rate)
+    monkeypatch.setattr(routes_proxy, "check_rate_limit", rate_spy)
     calls["model"] = 0
     handler = _model_stream(
         [
@@ -401,7 +409,28 @@ def test_relay_executor_enforces_rate_limit(relay_env, monkeypatch: pytest.Monke
         headers=RELAY_HEADERS,
     )
     assert r.status_code == 200, r.text
-    assert upstream["n"] == 0, "rate-limited tool must never reach upstream"
+    assert rate_calls["n"] == 1, (
+        "only the relay REQUEST's own admission gate may consult the RPM window; "
+        f"check_rate_limit ran {rate_calls['n']} times for one admission + one tool call"
+    )
+    assert upstream["n"] == 1, "the relayed tool call is not RPM-gated per call and reaches upstream"
+    assert '"ok": true' in r.text, "the tool_call event reports the successful execution"
+    tool_rows = [t for t in fake.settles() if str(t[2]) == "mcp:logsearch:search_logs"]
+    assert tool_rows and tool_rows[0][8] == "ok", "the relayed tool call still settles its own ledger row"
+
+    # The REQUEST admission is unchanged: an exhausted window refuses the whole
+    # request before any model or tool call runs.
+    refuse_admission["on"] = True
+    calls["model"] = 0
+    r2 = tc.post(
+        "/v1/chat/completions",
+        json={"model": MODEL, "messages": [{"role": "user", "content": "hi again"}]},
+        headers=RELAY_HEADERS,
+    )
+    assert r2.status_code == 429, r2.text
+    assert rate_calls["n"] == 2, "the second request's admission gate consulted the RPM window"
+    assert upstream["n"] == 1, "a rate-limited request must never run the tool"
+    assert calls["model"] == 0, "a rate-limited request must never call the model"
 
 
 def test_relay_catalog_fetch_uses_bounded_timeout(relay_env) -> None:

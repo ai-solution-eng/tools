@@ -11,7 +11,15 @@ re-applied. Spelled out:
   import — EzAppConfig is PCAI's custom resource for a vendor-packaged app;
   PCAI uploads the chart to its ChartMuseum — the in-cluster Helm chart
   registry — and its controller installs it). The packaged artifact is
-  `pcai-llm-gateway-<ver>.tar.gz`; this document matches chart 4.2.1.
+  `pcai-llm-gateway-<ver>.tar.gz`; this document matches chart 4.11.1.
+  Releases run from the host: `./automation.sh <version>` bumps the version
+  fields (`bump_version.sh`), stamps the five operator docs via
+  `scripts/stamp_docs.py`, runs the four release gates on the interpreter it
+  resolves — preferring the release venv (`.venv31410`, Python 3.14.10) and
+  refusing to run on any Python below the image floor 3.14.10 (override with
+  `PY` / `RELEASE_PY`; the script asserts the floor before stamping, and the
+  Dockerfile asserts it at build time) — then builds/pushes the image and
+  packages the chart.
 - **The operator's only surface is the values editor.** Every site-specific
   decision must be a value. No template edits, no post-render patching, no
   editing rendered manifests.
@@ -292,8 +300,8 @@ values, exact commands, verified starting state, per-step verification) is
 | `database.existingSecret` / `existingSecretKey` | **EXTERNAL mode only** (`database.embedded.enabled=false`, the default) — the Postgres URL (carries credentials) comes from the Secret by reference; the chart never renders a connection string. Ignored in embedded mode. | `pcai-llm-gateway-db` / `database-url` |
 | `ezua.enabled` + `ezua.virtualService.endpoint` | Gateway exposure through the PCAI Istio gateway: routes `/v1`, `/mcp`, `/admin`, `/health`, `/ready`, (`/metrics` when enabled), `/ui`, `/` (chat UI). `endpoint` is **required exactly** when enabled — the literal route host (PCAI resolves `${DOMAIN_NAME}` before rendering; CLI deploys must sed-resolve it first — § Gateway exposure). | `false` (ClusterIP-only) |
 | `ingress.enabled` / `className` / `host` / `tlsSecretName` | Alternative plain-k8s Ingress flavor (ADDITIVE, off by default) — for non-PCAI units with an Ingress controller. Enable only together with `ezua.enabled: false`; `host` is required when enabled; `/admin` is intentionally not routed. | `false` / `nginx` / `""` / `""` |
-| `settings.*` | Runtime knobs rendered as `PCAI_LLM_*` env, grouped by subsystem (complete list in the env table below): `server.*` (`host`, `port` 9200, `logLevel`, `keepAliveTimeoutS`, `limitConcurrency`, `maxBodyBytes` 32 MiB), `upstream.*` (`timeoutS` 900, `caBundle` "" — private-CA sites, § Upstream CA bundle, `breakerFailureThreshold` 5, `breakerCooldownS` 60, `failoverTtftS` 45, `zeroCompletionRetry` false), `dbPool.*` (`min`/`max`/`acquireTimeoutS` 5/25/2), `retention.*` (`traceDays`/`conversationDays`/`canonicalDays` 0/0/0 — traces + conversations + distilled-only canonical-store TTL prunes; the ledger is never pruned), `cache.*` (`embedding.enabled`/`.maxInputBytes`, `response.mode`/`.ttlS`, `metering.*`, `console.refreshS` 300 — shared Postgres console read-cache TTL for the Usage + Traces `24h`/`7d`/`max` levels; `0` disables), `relay.*` (incl. `grantMode`: `explicit` default \| `scope` legacy, `streamWireTools`: false, `compress.*`, `prefixFreeze.enabled`/`.ttlS` true/604800 — frozen prompt prefix + offered tools, `clientDispatch.enabled`/`.timeoutS` false/120 — client tool-server dispatch), `mcp.*` (`flatTools`/`catalogCacheS`/`failoverAttempts` — the `/mcp` flat per-tool surface, `callerAttribution`, `argPolicy.*`, `selfService`), `routing.*` (complexity-routing pseudo-models, on by default; `fallbackMax` 2 — per-model fallback chains), `models.maxTokensCeiling`, `healthProbe.*`, `auth.*` (`trustProxyIdentity` + `adminGroups` — identity Phase A, `tokenValidation.*` — issuer/jwksUrl/audience/jwksCacheS/leewayS, INERT until all three of issuer+jwksUrl+audience are set, `tokenShadow.*` — lazy key provisioning for first-seen token subjects, default off, `ssoKeyCreate.enabled` — POST /v1/keys/for-me, default off), `memory.*` (`enroll.provisionDataset`/`.server`/`.nameRetries` — enrollment-time memory datasets, default false / mm-rag / 3; `distiller.*` — the session memory distiller: `enabled` false, server/tool/probe-tool, `gateBackoffS` 900, `rawFallback` true — full rows in the env table below), `offpeak.*` (all, default-off, incl. `modelPromql` per-model queries and `rangeTool` for the on-demand history chart, default `prom_query_range`), `audio.*`, `tracing.*` — full rows in the env table below; flat-layout site files: § Values migration. | sane defaults; rarely touched |
-| `metrics.enabled` / `interval` | **ADDITIVE and OFF by default** — `false` renders NOTHING (no ServiceMonitor, no `/metrics` VirtualService route; the default render stays byte-identical to the baseline). This key also gates the app: `PCAI_LLM_METRICS_ENABLED` is rendered from it unconditionally — **chart-off = app-off**. `true` ships the prometheus-operator ServiceMonitor; the server serves `/metrics` on the same port and exports the app's own series (`gateway_requests_total{model,status,kind}`, latency/TTFT histograms, breaker/budget/rate/ACL counters — defined in `src/pcai_llm/core/metrics.py`). Requires the ServiceMonitor CRD in-cluster. | `false` / `30s` |
+| `settings.*` | Runtime knobs rendered as `PCAI_LLM_*` env, grouped by subsystem (complete list in the env table below): `server.*` (`host`, `port` 9200, `logLevel`, `keepAliveTimeoutS`, `limitConcurrency`, `maxBodyBytes` 32 MiB), `upstream.*` (`timeoutS` 900, `caBundle` "" — private-CA sites, § Upstream CA bundle, `breakerFailureThreshold` 5, `breakerCooldownS` 60, `failoverTtftS` 45, `zeroCompletionRetry` false), `dbPool.*` (`min`/`max`/`acquireTimeoutS` 5/25/2), `retention.*` (`traceDays`/`conversationDays`/`canonicalDays` 30/90/30 — traces + conversations + distilled-only canonical-store TTL prunes; the ledger is never pruned), `cache.*` (`embedding.enabled`/`.maxInputBytes`, `response.mode`/`.ttlS`, `metering.*`, `console.refreshS` 300 — shared Postgres console read-cache TTL for the Usage + Traces `24h`/`7d`/`max` levels; `0` disables), `relay.*` (incl. `grantMode`: `explicit` default \| `scope` legacy, `streamWireTools`: false, `compress.*`, `prefixFreeze.enabled`/`.ttlS` true/604800 — frozen prompt prefix + offered tools, `clientDispatch.enabled`/`.timeoutS` false/120 — client tool-server dispatch), `mcp.*` (`flatTools`/`catalogCacheS`/`failoverAttempts` — the `/mcp` flat per-tool surface, `callerAttribution`, `argPolicy.*`, `selfService`), `routing.*` (complexity-routing pseudo-models, on by default; `fallbackMax` 2 — per-model fallback chains), `models.maxTokensCeiling`, `healthProbe.*`, `auth.*` (`trustProxyIdentity` + `adminGroups` — identity Phase A, `tokenValidation.*` — issuer/jwksUrl/audience/jwksCacheS/leewayS, INERT until all three of issuer+jwksUrl+audience are set, `tokenShadow.*` — lazy key provisioning for first-seen token subjects, default off, `ssoKeyCreate.enabled` — POST /v1/keys/for-me, default off), `memory.*` (`enroll.provisionDataset`/`.server`/`.nameRetries` — enrollment-time memory datasets, default false / mm-rag / 3; `distiller.*` — the session memory distiller: `enabled` false, server/tool/probe-tool, `gateBackoffS` 900, `rawFallback` true — full rows in the env table below), `offpeak.*` (all, default-off, incl. `modelPromql` per-model queries and `rangeTool` for the on-demand history chart, default `prom_query_range`), `audio.*`, `tracing.*` — full rows in the env table below; flat-layout site files: § Values migration. | sane defaults; rarely touched |
+| `metrics.enabled` / `interval` | **ADDITIVE and OFF by default** — `false` renders NOTHING (no ServiceMonitor, no `/metrics` VirtualService route; the default render stays byte-identical to the baseline). This key also gates the app: `PCAI_LLM_METRICS_ENABLED` is rendered from it unconditionally — **chart-off = app-off** — and the chart renders `PCAI_LLM_METRICS_PUBLIC` from `metrics.public` (default true) so scrapes keep working; `/metrics` is mounted only when BOTH are set (see the `PCAI_LLM_METRICS_PUBLIC` env-table row). `true` ships the prometheus-operator ServiceMonitor; the server serves `/metrics` on the same port and exports the app's own series (`gateway_requests_total{model,status,kind}`, latency/TTFT histograms, breaker/budget/rate/ACL counters — defined in `src/pcai_llm/core/metrics.py`). Requires the ServiceMonitor CRD in-cluster. | `false` / `30s` |
 | `metrics.prometheusRule.enabled` / `.rules` | PrometheusRule for the gateway's OWN series — ADDITIVE and OFF by default; requires `metrics.enabled: true` AND the prometheus-operator PrometheusRule CRD. `rules: []` renders the default ruleset (GatewayHighErrorRatio, GatewayBreakerOpen, GatewayBudgetRejectionsSpike); a non-empty `rules:` list replaces it wholesale. The default ruleset is spelled out in `helm/values.yaml`'s comment block; the hosted-trial example enables it. | `false` / `[]` |
 | `replicaCount` | Stateless (all state in Postgres) — replicas share the ledger with no coordination; raise freely (see [Sizing](#sizing-and-scale-signals) for when to). | `1` |
 | `terminationGracePeriodSeconds` | SIGTERM grace for in-flight SSE streams to settle their ledger rows before exit (`_StreamLedger.finish`); a `preStop` sleep of 5s lets endpoint removal precede SIGTERM. Sized to cover the long-stream deadline: VirtualService `timeout` 960s ≥ `settings.upstream.timeoutS` 900 / `settings.relay.wallClockS` 900 (a stream longer than the grace is SIGKILLed mid-flight and its ledger row never settles — under-billing). Raise if your upstream streams routinely outlive the default. Counts the preStop sleep against the grace. | `960` |
@@ -342,7 +350,10 @@ with the `${DOMAIN_NAME}` placeholder PCAI resolves before rendering).
 `helm/values.yaml` does not template env vars (Helm cannot template inside a
 values file), so `templates/deployment.yaml` renders them; you normally never
 touch these directly. Every app knob in `src/pcai_llm/config.py` is
-`PCAI_LLM_*`-prefixed and chart-wired:
+`PCAI_LLM_*`-prefixed, but the chart renders only the subset wired in
+`templates/deployment.yaml` — the table and the tagged sections below
+name everything the chart wires; knobs the chart does not render are
+marked code-only below (set them via env only):
 
 | Env var | Rendered from |
 |---|---|
@@ -397,6 +408,7 @@ touch these directly. Every app knob in `src/pcai_llm/config.py` is
 | `PCAI_LLM_ENDPOINT_METRICS_DISK_SELECTOR` | `settings.offpeak.diskSelector` (default `""`) — the Off-peak tab's all-models cache summary DISK tier: a PromQL label selector over `kubelet_volume_stats_*` naming the volumes backing the KV cache's L3 store (the inference engine exports no storage-occupancy gauge). Two extra Prometheus queries per snapshot ONLY when set; unset/empty/unknown reads null, never 0%. G2 example: `'namespace="mooncake",persistentvolumeclaim=~"ssd-mooncake-store-.*"'` (Mooncake SSD offload, 3 × 350 Gi) |
 | `PCAI_LLM_URL_DENY_CIDRS` | extra SSRF-deny CIDRs for admin-registered upstream URLs, JSON array env (e.g. `'["10.0.0.0/8"]'`). Loopback + link-local/metadata (169.254.169.254) are ALWAYS denied; RFC1918 and `*.svc.cluster.local` stay ALLOWED by default — in-cluster upstreams ARE private addresses here. Not rendered by the chart (app default `[]`); set via env only on stricter sites |
 | `PCAI_LLM_METRICS_ENABLED` | `metrics.enabled` — always rendered (chart-off = app-off; this row appears once — the app env and the ServiceMonitor gate are the same key) |
+| `PCAI_LLM_METRICS_PUBLIC` | `metrics.public` (chart default **true**) — rendered only when `metrics.enabled`; app default **false**. `/metrics` is mounted only when `PCAI_LLM_METRICS_ENABLED=true` AND `PCAI_LLM_METRICS_PUBLIC=true`; without it, `/metrics` is not mounted at all. The chart cannot honour this alone — the app must read the setting (see the `metrics_public` field in `config.py`) |
 | `PCAI_LLM_TOKEN_ISSUER` / `PCAI_LLM_TOKEN_JWKS_URL` / `PCAI_LLM_TOKEN_AUDIENCE` | `settings.auth.tokenValidation.issuer` / `.jwksUrl` / `.audience` (all default `""`) — identity Phase B: validate Keycloak-issued JWTs on the `Authorization: Bearer` header via the IdP's JWKS endpoint. **ALL THREE must be set** for the token rung to engage; empty (the default) leaves it INERT — every request resolves exactly as before. An invalid/expired token falls through the ladder when a virtual key is also presented (the ~30-min token TTL stays invisible to headless key holders); it 401s only when the token was the sole credential. The gateway only VALIDATES tokens — it never issues, refreshes, or stores them |
 | `PCAI_LLM_TOKEN_JWKS_CACHE_S` / `PCAI_LLM_TOKEN_LEEWAY_S` | `settings.auth.tokenValidation.jwksCacheS` (default 300.0) / `.leewayS` (default 5.0) — TTL seconds for the cached JWKS signing keys, and clock leeway seconds for JWT exp/nbf checks |
 | `PCAI_LLM_TOKEN_SHADOW_KEYS` / `PCAI_LLM_TOKEN_SHADOW_TENANT_ID` / `PCAI_LLM_TOKEN_SHADOW_KEY_NAME` | `settings.auth.tokenShadow.enabled` (default **false**) / `.tenantId` (default `""`) / `.keyName` (default `token-shadow`) — token shadow-keys: a first-seen VALID token subject lazily gets a user + ledger key (`bound_via='token-shadow'`, scopes proxy+mcp) so usage attribution keeps its `key_id` anchor. Requires `auth.tokenShadow.tenantId` — without it the flag is inert. Off = tokens validate but never provision (anonymous-fp posture) |
@@ -408,8 +420,16 @@ touch these directly. Every app knob in `src/pcai_llm/config.py` is
 | `PCAI_LLM_MCP_SEPARATE_READ_EGRESS` | `settings.mcp.argPolicy.separateReadEgress` (default `warn`) — read+egress separation (P0-3): flag or refuse a key whose grant set holds BOTH a read-class server (k8s-ops, logsearch, mm-rag, prometheus, seaborn, sqlhandler read tools) and an egress-class server (searxng) — the read-data-then-send-it combination. Server classes come from ONE constant, `mcpf/federation.py::MCP_SERVER_CLASSES`. **`warn` (default):** the call PROCEEDS; ticks metric `gateway_mcp_policy_blocked_total{reason="read+egress-warn"}` (the `-warn` suffix is deliberate — the series name says *blocked* and warn does not block) + one WARNING naming the key id and the offending (read, egress) pair. **`enforce`:** ticks `{reason="read+egress"}` and refuses EVERY call from a both-classes key (the whole grant set is the violation — the key is mis-scoped, not the individual call), so the rollout order is: run `warn`, review the flagged pairs, RE-SCOPE/split the keys (preset stamps via POST /admin/profiles `mcp_grant_preset`, or per-key PUT /admin/keys/{id}/mcp-grants) until warn is silent, THEN flip to `enforce`. `off` disables. The admin-tool hard stop (sqlhandler `admin_*` refused on the MCP surface unless the key carries `mcp_admin=TRUE`, default FALSE) is NOT behind this knob — it is unconditional |
 | `PCAI_LLM_ADMIN_GROUPS` | `settings.auth.adminGroups` (default `""`) — admin gate second path: a trusted browser identity in ANY of these groups (comma-separated) may call the admin API. Empty = the group path is off; the bearer admin-key path is unchanged and always works. Same deployment precondition as `settings.auth.trustProxyIdentity` |
 | `PCAI_LLM_ENROLL_MEMORY_DEFAULT` / `PCAI_LLM_ENROLL_MEMORY_SERVER` / `PCAI_LLM_ENROLL_MEMORY_NAME_RETRIES` *(see [MEMORY.md](MEMORY.md) for the end-to-end configuration walkthrough)* | `settings.memory.enroll.provisionDataset` (default **false**) / `.server` (default `mm-rag`) / `.nameRetries` (default 3) — enrollment-time per-user memory datasets (FEATURES.md § Enrollment-time memory datasets): when a redeemer opts in (`POST /v1/enroll` `memory_opt_in`, or a profile `"memory": {"provision": true}` preset), the gateway creates a private RAG dataset `mem-<tenant>-<user>-<key6>` and stamps `X-Memory-Dataset` / `X-Dataset-Password` onto the key's per-server credential row. The server name resolves through the `mcp_servers` REGISTRY (its URL is admin-registered + SSRF-guarded — no free-form RAG URL env); the row must be registered and enabled for provisioning to work. Provisioning failure never fails a redemption; requires `PCAI_LLM_SECRETS_MASTER_KEY` (without it nothing is created and the response says so) |
-| `PCAI_LLM_RETENTION_TRACE_DAYS` / `PCAI_LLM_RETENTION_CONVERSATION_DAYS` | `settings.retention.traceDays` / `.conversationDays` (defaults 0/0 = disabled, the same opt-in contract) — TTL prunes for the OPERATIONAL tables (relay-step traces / saved chat transcripts). The usage LEDGER is never pruned — it is the audit/budget artifact |
-| `PCAI_LLM_RETENTION_CANONICAL_DAYS` | `settings.retention.canonicalDays` (default 0 = disabled) — TTL prune for `canonical_conversations`, the distiller's INPUT store (full message history as JSONB; the biggest table on a busy gateway, pruned by nothing else). **DISTILLED-ONLY**: a row is deleted only once a `canonical_distills` marker proves a memory was written for it, so un-distilled conversations are never lost. 0 = keep forever, same opt-in contract as the two knobs above |
+| `PCAI_LLM_RETENTION_TRACE_DAYS` | `settings.retention.traceDays` (default **30**) — TTL prune for `agent_traces` (relay-step traces; observability, not the audit artifact). The usage LEDGER is never pruned — it is the audit/budget artifact |
+| `PCAI_LLM_RETENTION_CONVERSATION_DAYS` | `settings.retention.conversationDays` (default **90**) — TTL prune for `conversations` / `conversation_messages` (saved chat transcripts; messages cascade) |
+| `PCAI_LLM_RETENTION_CANONICAL_DAYS` | `settings.retention.canonicalDays` (default **30**) — TTL prune for `canonical_conversations`, the distiller's INPUT store (full message history as JSONB; the biggest table on a busy gateway, pruned by nothing else). **DISTILLED-ONLY**: a row is deleted only once a `canonical_distills` marker proves a memory was written for it, so un-distilled conversations are never lost by this knob. 0 = keep forever |
+| `PCAI_LLM_RETENTION_CANONICAL_UNDISTILLED_DAYS` | `settings.retention.canonicalUndistilledDays` (default **14**) — age-out for canonical rows NEVER marked distilled (gate skips, abandoned sessions). **This is the one prune that can discard un-distilled input** — the deliberate exception to the DISTILLED-ONLY design, bounding the biggest table. Distinct from the distilled-only knob; the two prunes are independent. 0 = keep forever |
+| `PCAI_LLM_RETENTION_AGENT_EVAL_DAYS` | `settings.retention.agentEvalDays` (default **30**) — age-out for `agent_eval_verdicts` (one row per relay turn, JSON evidence). 0 = keep forever |
+| `PCAI_LLM_RETENTION_STICKINESS_DAYS` | **code-only** (no chart key; set via env only) — age-out for `model_stickiness` routing-state rows (pure routing state; shipped ON by design, default **14**). 0 = keep forever |
+| `PCAI_LLM_EFFECTIVE_PROMPT_RETAIN_S` | `settings.retention.effectivePromptRetainDays` (default **7 days**, stored as seconds) — TTL for the `effective_prompts` debug previews (≤64 KB per REAL model call). Independent of the day knobs; 0 = keep forever |
+| `PCAI_LLM_EMBEDDING_CACHE_TTL_S` | `settings.cache.embedding.ttlS` (default **604800** = 7 days) — TTL for stored embedding vectors in `embedding_cache` (seconds). Pure storage reclamation, not a freshness policy — a row that outlives its TTL is still correct to serve. 0 = keep forever |
+
+All retention/cache TTL knobs are **bounded by default as of 2026-12-21** (audit P1-5/P2-21); **0 = keep forever** is always the explicit opt-out. The usage LEDGER, the hash-chained audit trails (`admin_audit`, `mcp_call_audit`) and the `audit_chain_anchor` tail are **never pruned** by any of these knobs. Housekeeping prunes run on the 60 s sweep (the canonical prunes are throttled hourly and batched).
 | `PCAI_LLM_DISTILLER_ENABLED` | `settings.memory.distiller.enabled` (default **false**) — master switch for the session memory distiller surface (§ FEATURES.md "Session memory distiller"). `false` renders no distiller attachment and `/v1/distill` answers inert no-ops |
 | `PCAI_LLM_DISTILLER_MEMORY_SERVER` / `PCAI_LLM_DISTILLER_MEMORY_TOOL` / `PCAI_LLM_DISTILLER_MEMORY_PROBE_TOOL` | `settings.memory.distiller.server` / `.tool` / `.probeTool` (defaults `mm-rag` / `add_memory` / `memory_status`) — which registered MCP server writes memories for the distiller, which tool writes them, and which capability probe gates attachment (any backend with an identity-routed write tool integrates, not just mm-rag) |
 | `PCAI_LLM_DISTILLER_GATE_BACKOFF_S` | `settings.memory.distiller.gateBackoffS` (default 900; 0 = retry every pass, not recommended) — skip backoff (2026-10-09 stall fix): a row the engine skips (memory gate down, transcript collapsed) leaves the oldest-first due window for this long before retry, so a broken dependency can no longer pin the window and starve newer rows. NOT a distilled marker: the row returns to the due set when the window lapses |
@@ -487,7 +507,7 @@ The G2 site values are the worked example of the aggressive posture.
 | `settings.relay.toolInjectionScreen` (`PCAI_LLM_TOOL_INJECTION_SCREEN`) | `annotate` | Screening of tool RESULTS (`off \| warn \| annotate \| block`) on the relay, the compressed-original retrieval path AND `/mcp`. `annotate` prepends a provenance header and keeps the content |
 | `settings.relay.toolSearchMaxResults` (`PCAI_LLM_TOOL_SEARCH_MAX_RESULTS`) | `10` | Cap on the `search` action of the `pcai_tools` discovery tool (BM25 over server/tool/description). `0` disables the action with an explicit error rather than an empty result the model reads as "no such tool" |
 | `settings.memory.playbookInject.*` (`PCAI_LLM_PLAYBOOK_INJECT_*`) | false / 3 / 2000 / 800 / 0.0 | Pre-task playbook injection: recall top-k procedures for the task signature and prepend them to the system preamble. **FAILS OPEN** past `timeoutMs`; disabled is byte-identical. G2 runs `timeoutMs: 3000` — at 800 the live rollout timed out on every turn |
-| `settings.memory.playbookStaleAfterDays` (`PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS`) | 90 | A procedure older than this is WITHHELD and labelled `[stale]` rather than injected — playbooks are the one memory kind protected from decay, so they are the one most likely to drift. 0 = never expire |
+| `settings.memory.playbookStaleAfterDays` (`PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS`) | 90 | A procedure older than this is WITHHELD and labelled `[stale]` rather than injected — playbooks are the one memory kind protected from decay, so they are the one most likely to drift. 0 = never expire. Chart-wired as `settings.memory.playbookStaleAfterDays` (env `PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS`; added 2026-12-21) |
 | `settings.tracing.tracePayload.*` (`PCAI_LLM_TRACE_PAYLOAD_*`) | 0.0 / 7 / 2000 / true | `agent_trace_payloads`: what the agent SAW beside what it did. Sampled PER REQUEST so a captured turn is whole; at `sampling: 0` the path is a no-op before any hash/serialise/DB write. Redaction is best-effort, NOT a guarantee |
 | `settings.tracing.agentEval.*` (`PCAI_LLM_AGENT_EVAL_*`) | false / 40 / 3 | Deterministic, model-free scoring: `not_granted`, `tool_error`, `loop`, `step_budget`, else `clean`. Handbacks are not failures; a DENIED call still counts toward `loop`. `0` disables a rule rather than flagging everything |
 | `settings.mcp.toolApproval.*` (`PCAI_LLM_TOOL_APPROVAL_*`) | off / destructive globs / 900 / 1 | The destructive-tool approval gate (`off \| warn \| enforce`). `warn` records `tool_approval_requests` and never blocks; `enforce` refuses without a live token. **FAILS CLOSED on a store fault — deliberately the opposite of pinning.** An unknown mode coerces to `off`: a typo must not start refusing |
@@ -1100,14 +1120,21 @@ token, even in-cluster. Three modes, first hit wins:
    Rotation = paste the new key + Save — **no pod restart**. Per-endpoint
    keys are the normal case: every model can have its own.
 
-   **Rotating the MASTER key also invalidates the audit-chain tail anchors.**
-   The chains themselves stay valid (their hashes are keyless), but each
-   trail's HMAC anchor is keyed from the master key, so after a rotation
-   `GET /admin/audit/chain` reports `anchor_status: "no-master-key"` /
-   `"unanchored"` until the next chained write re-anchors it (bounded by the
-   60 s anchor-refresh interval). Treat "unanchored" as *not verified* rather
-   than as a failure — a genuinely tampered chain reports
-   `anchor-mismatch`/`anchor-invalid`, which the console renders in red. The same panel
+   **Rotating the MASTER key invalidates the audit-chain tail anchors.** The
+   chains themselves stay valid (their hashes are keyless), but each trail's
+   HMAC anchor is keyed from the master key. After a rotation,
+   `GET /admin/audit/chain` reports `anchor_status: "anchor-invalid"` for the
+   already-anchored tip (the old MAC no longer verifies; `"no-master-key"` is
+   only for a deployment with no master key configured at all) until the next
+   chained write re-anchors it. Since 2026-12-22 the anchor is written in the
+   SAME transaction as every chained row (anchor-at-tip), so the next
+   successful audit write — an admin mutation or an MCP tool call — re-anchors
+   immediately; there is no 60 s refresh interval. `refresh_anchor(table,
+   force=True)` remains as an operator/test helper to re-stamp on demand.
+   Treat `anchor-invalid` / `stale` as *not verified* rather than as a
+   failure — a genuinely tampered chain reports `anchor-mismatch` (or
+   `anchor-missing` when the anchor row itself was deleted), which the console
+   renders in red. The same panel
    path stores per-KEY MCP header overrides (Admin ▸ Keys ▸ `creds`) —
    e.g. the memory-MCP `X-API-Key` that gives each tenant its own identity
    (the legacy `X-Memory-Dataset` / `X-Dataset-Password` pair also works).
@@ -1269,23 +1296,60 @@ audit artifact: the migration deletes nothing; if you later want bounded
 ledger retention, that is a separate, deliberate decision (dropping old
 partitions is instant DDL once partitioned).
 
-## Retention for operational tables (optional — off by default)
+## Retention for operational tables (bounded by default — 2026-12-21)
 
-`agent_traces` (one row per relay step) and `conversations` (transcripts;
-messages follow via ON DELETE CASCADE) grow forever without a policy. Two
-values opt in (0 = disabled, the default — nothing is deleted until you
-ask):
+As of 2026-12-21 the operational-table prunes ship **bounded by default**
+(audit P1-5/P2-21; change date 2026-12-21). A site that never touches the
+knobs converges instead of growing forever. Every retention knob is
+`0 = keep forever` — the operator's explicit opt-out, the inverse of the
+old opt-in contract:
 
 ```yaml
 settings:
   retention:
-    traceDays: 30          # relay-step traces
-    conversationDays: 90   # saved chat transcripts
+    traceDays: 30                      # agent_traces (relay-step traces)
+    conversationDays: 90               # saved chat transcripts
+    canonicalDays: 30                  # canonical_conversations — DISTILLED-ONLY
+    canonicalUndistilledDays: 14       # never-distilled canonical rows — THE exception
+    agentEvalDays: 30                  # agent_eval_verdicts
+    effectivePromptRetainDays: 7       # effective_prompts previews (604800 s in env)
+  cache:
+    embedding:
+      ttlS: 604800                    # 7 days — embedding_cache stored vectors
 ```
 
-Prunes piggyback the registry-refresh housekeeping hook (errors swallowed,
-never fatal) and log their delete counts. The usage LEDGER is never pruned
-regardless — it is the audit and budget artifact.
+What each knob does:
+
+- `traceDays` (**30**) — `agent_traces`, one row per relay step. Observability, not the audit artifact.
+- `conversationDays` (**90**) — `conversations` + `conversation_messages` (messages follow via cascade). Saved transcripts are kept longer than traces on purpose.
+- `canonicalDays` (**30**) — `canonical_conversations`, the distiller's INPUT store and the biggest table on a busy gateway. **DISTILLED-ONLY**: a row is deletable only once a `canonical_distills` marker proves a memory was written for it, so un-distilled conversations are never lost BY THIS KNOB.
+- `canonicalUndistilledDays` (**14**) — the deliberate exception: rows NEVER marked distilled (attachment-gate skips, extraction-shape gaps, abandoned sessions) age out after two weeks. This is the one prune that can discard un-distilled input — it bounds the biggest table and is independent of `canonicalDays`.
+- `agentEvalDays` (**30**) — `agent_eval_verdicts` (one row per relay turn, JSON evidence).
+- `retention_stickiness_days` (**14**, code-only — no chart key) — `model_stickiness` routing-state rows.
+- `effectivePromptRetainDays` (**7**; rendered as seconds in `PCAI_LLM_EFFECTIVE_PROMPT_RETAIN_S`) — `effective_prompts` debug previews; independent of the day knobs.
+- `settings.cache.embedding.ttlS` (**604800 s = 7 days**) — `embedding_cache` stored vectors; pure storage reclamation, not a freshness policy.
+
+The usage LEDGER is never pruned regardless — it is the audit and budget
+artifact — and neither are the hash-chained audit trails (`admin_audit`,
+`mcp_call_audit`, anchored at `GET /admin/audit/chain`) or the
+`audit_chain_anchor` tail; an age prune there would break chain
+verification. `responses_store` is a 1-day TTL store with its OWN reaper
+(housekeeping expires rows at the TTL — not one of these knobs), and
+`tool_jobs` is reaped at its own expiry. Housekeeping steps run on the
+loop's own 60 s sweep (started at boot — not piggybacked on registry
+refresh; errors swallowed, never fatal), with the canonical prunes throttled
+hourly and batched, and log their delete counts.
+
+G2's live retention was tightened on 2026-12-20 (trace 30 / conversation 30 /
+canonical 30 / undistilled 7 / agentEval 30 / embedding ttl 86400 s = 1 day)
+while the embedded-PG PVC sat at 77% used. On 2026-12-21, with pgdata at
+~19% of 20 GiB (4.15 GB), the site file was aligned to these conservative
+defaults: `conversationDays: 90`, `canonicalUndistilledDays: 14`,
+`cache.embedding.ttlS: 604800`; only the 2-day effective-prompt preview
+window stays tighter than the fleet default (7 d) on purpose. ROLLBACK for
+any of the three is a one-line site change back to 30 / 7 / 86400 — the
+`GatewayPostgresPVCAlmostFull` (80%) and `GatewayPostgresPVCFull` (95%)
+alerts guard the trade.
 
 ## Upstream CA bundle (optional — private-CA sites)
 

@@ -57,6 +57,21 @@ INSERT INTO agent_traces
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 """
 
+# One statement for N rows (P2-12, audit 2026-12-21): the relay used to await
+# one single-row INSERT per model call and per tool step (10-40 round trips per
+# relayed turn). Column order matches _INSERT_SQL; each list is one column.
+_INSERT_MANY_SQL = """
+INSERT INTO agent_traces
+    (request_id, key_id, user_id, model, iteration, phase,
+     server, tool, ms, prompt_tokens, completion_tokens, status, thread_id,
+     cached_tokens)
+SELECT * FROM unnest(
+    $1::text[], $2::uuid[], $3::uuid[], $4::text[], $5::int[], $6::text[],
+    $7::text[], $8::text[], $9::int[], $10::int[], $11::int[], $12::text[],
+    $13::text[], $14::int[]
+)
+"""
+
 
 async def record(
     request_id: str,
@@ -134,6 +149,84 @@ async def record(
             args=tool_args,
             result=tool_result,
         )
+
+
+async def record_many(rows: list[dict[str, Any]]) -> None:
+    """Write N trace rows in ONE DB round trip. BEST-EFFORT, same contract as record().
+
+    P2-12 (audit 2026-12-21): the relay used to await one INSERT per model call
+    and per tool step (10-40 single-row writes per relayed turn). relay_stream
+    now accumulates its step rows in emission order and flushes them here once
+    at turn end — ONE Acquire + ONE INSERT ... SELECT FROM unnest(...) — while
+    every non-relay caller keeps calling record() unchanged.
+
+    Each entry is a dict with record()'s field names: request_id, key_id,
+    user_id, model, iteration, phase, server, tool, ms, prompt_tokens,
+    completion_tokens, status, thread_id, cached_tokens, and the optional
+    tool_args / tool_result payload half. Missing keys take record()'s
+    defaults. Rows keep the order of the list (the relay appends in emission
+    order, which is the order the per-step writes used to land in).
+
+    Returns None and NEVER raises: a batch failure is logged at WARNING and
+    swallowed exactly like record() — a broken trace pipeline must never fail
+    a turn whose model calls already settled. An empty list is a no-op with no
+    DB round trip. On success the payload hook runs per tool row (after the
+    rows have landed, same contract as record(): trace_payloads owns sampling,
+    redaction and truncation, and a payload fault is swallowed too).
+    """
+    batch = list(rows or [])
+    if not batch:
+        return
+    try:
+        await db.execute(
+            _INSERT_MANY_SQL,
+            [str(r.get("request_id") or "") for r in batch],
+            [r.get("key_id") for r in batch],
+            [r.get("user_id") for r in batch],
+            [str(r.get("model") or "") for r in batch],
+            [int(r.get("iteration") or 0) for r in batch],
+            [str(r.get("phase") or "") for r in batch],
+            [str(r.get("server") or "") for r in batch],
+            [str(r.get("tool") or "") for r in batch],
+            [r.get("ms") for r in batch],
+            [int(r.get("prompt_tokens") or 0) for r in batch],
+            [int(r.get("completion_tokens") or 0) for r in batch],
+            [str(r.get("status") or "ok") for r in batch],
+            [r.get("thread_id") for r in batch],
+            [max(0, int(r.get("cached_tokens") or 0)) for r in batch],
+        )
+    except Exception:
+        log.warning(
+            "agent trace batch write failed (%d rows) — continuing",
+            len(batch),
+            exc_info=True,
+        )
+        return
+    # Payload hook (same discipline as record()): only tool rows that carry a
+    # payload, only AFTER the rows landed, each call best-effort.
+    for r in batch:
+        if r.get("phase") != "tool":
+            continue
+        tool_args = r.get("tool_args")
+        tool_result = r.get("tool_result")
+        if tool_args is None and tool_result is None:
+            continue
+        try:
+            await trace_payloads.record_step(
+                str(r.get("request_id") or ""),
+                int(r.get("iteration") or 0),
+                str(r.get("server") or ""),
+                str(r.get("tool") or ""),
+                args=tool_args,
+                result=tool_result,
+            )
+        except Exception:
+            log.warning(
+                "agent trace payload hook failed (request_id=%s iteration=%s) — continuing",
+                r.get("request_id"),
+                r.get("iteration"),
+                exc_info=True,
+            )
 
 
 def _shape(row: dict[str, Any]) -> dict[str, Any]:

@@ -5,7 +5,7 @@ description: Use when updating or upgrading the DeepSeek Harness deployment (git
 
 # harness-update (DeepSeek Harness update discipline)
 
-Running deployment (verified 2026-12-17): **0.2.3-alpha.4**, checkout at HEAD `9cdf75daa4` (2026-12-09), build marker built at that HEAD. Profile files are read-only from agent shells.
+Running deployment (verified 2026-12-21): **0.3.0-rc.4**, checkout at HEAD `bbca4fdb02` on branch `update/0.3.0-rc.4` (= tag `dsh-v0.3.0-rc.4` + relay-line commit), build marker built 2026-12-17 16:00:07 at that HEAD. The live checkout is NOT clean: 15 uncommitted paths under `packages/client/ui-workspace/` (the ui-workspace WIP) - never reset/clean/checkout over them. Profile files are read-only from agent shells.
 
 ## Why this hurts (the failure model)
 
@@ -26,6 +26,8 @@ The host runs FROM the working repo (`apps/cli/lib/bin.js`), not from an install
 - **Note the running sessions** worth preserving: durable teammates survive restarts via `session-persistence`; anonymous background children do NOT. Collect or note them as lost.
 
 ### 1. Pull
+
+**This deployment's practice (2026-12-21):** the last hops used staging kits under `~/Projects/dsh-update-<tag>/` (latest `dsh-update-rc4/`), not a plain in-place `git pull --ff-only` in the live checkout. The live checkout is a read-only mount in agent shells, sits on a local `update/0.3.0-rc.4` branch, and currently carries 15 uncommitted `packages/client/ui-workspace/` WIP paths; park WIP before touching it and never `reset --hard`/`clean` over it. Rollback target for the current release: `9cdf75daa43bc86a9b829c27da8690ce2cabb030` in `dsh-update-rc4/pre-update-HEAD.txt`.
 
 `git -C $DSH_REPO pull --ff-only`. A non-fast-forward means local commits — resolve deliberately (rebase user commits onto origin), never with merge-blind defaults. If the lockfile changed, run `pnpm install` in the repo BEFORE building. Check for repo migration notes (`docs/`, upgrade guides, session-format bumps) — a session-format version change means sessions need the migration script BEFORE the new host reads them.
 
@@ -99,7 +101,7 @@ In order, each step a real probe, not an assumption:
 
 Resolve your own equivalents — nothing here is a default:
 
-- Repo: your checkout of `github.com/deepseek-ai/deepseek-harness` (`$DSH_REPO`); the host runs `apps/cli/lib/bin.js web` from the repo working tree. Reference deployment 2026-12-17: 0.2.3-alpha.4, HEAD `9cdf75daa4`.
+- Repo: your checkout of `github.com/deepseek-ai/deepseek-harness` (`$DSH_REPO`); the host runs `apps/cli/lib/bin.js web` from the repo working tree. Reference deployment (verified 2026-12-21): 0.3.0-rc.4, HEAD `bbca4fdb02` (built 2026-12-17 16:00:07).
 - `$DSH_HOME` is your harness home (commonly `~/.dsh`); the profile is `$DSH_PROFILE_DIR` (`$DSH_HOME/profiles/<name>`). Its `node_modules/@deepseek-ai/*` entries are symlinks INTO the repo, so repo rebuilds flow through with no install step.
 - Launchers: two wrapper scripts — one sandboxed (bwrap), one not. Each must export `NODE_EXTRA_CA_CERTS=$DSH_HOME/certs/dsh-trust-bundle.pem`, activate your Python env, set `DSH_HOME`, and run the task-board stale-lock check.
 - Update probes: `$DSH_HOME/.dsh_update_preset_check.mjs` (read-only; exits 0 with `preset-drift:` lines), `$DSH_HOME/.dsh_update_heal.mjs`; build marker: `$DSH_HOME/.dsh_update_build_marker` (hash + built-at + HEAD).

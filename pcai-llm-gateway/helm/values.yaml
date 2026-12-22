@@ -39,7 +39,7 @@ image:
   repository: ghcr.io/ai-solution-eng/pcai-llm-gateway
   # tag: "" inherits appVersion. The tag is MUTABLE: pin with tag@sha256:<digest>
   # (or pullPolicy: Always) for a reproducible supply chain.
-  tag: v4.10.3
+  tag: v4.11.1
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -100,6 +100,13 @@ database:
     # Budget for the AUTOSCALED gateway (maxReplicas x settings.dbPool.max + its own
     # sessions); changing it RESTARTS the StatefulSet. 0 = image default (100).
     maxConnections: 0
+
+    # Pod grace period for the StatefulSet (AUDIT-2026-12-21 P3): PG taking SIGTERM
+    # mid-checkpoint is SIGKILLed after the grace -> crash-recovery window (WAL-safe,
+    # but the gateway is unavailable until PG is back). The gateway pod itself gets
+    # 960s; 120s lets a busy checkpoint finish cleanly. Omitted/null in a site
+    # file -> the Kubernetes default (30s) renders instead (with-gated).
+    terminationGracePeriodSeconds: 120
 
     resources:
       requests: {cpu: 250m, memory: 512Mi}
@@ -190,21 +197,27 @@ settings:
     effectivePromptTailMessages: 40        # last N messages kept; 0 = keep the whole list
     effectivePromptMessageCap: 2000        # per-message preview cap (chars)
     effectivePromptTotalCap: 65536         # assembled payload cap (chars); 0 = uncapped
-    traceDays: 0            # agent_traces — observability, not the audit artifact; 0 = never prune
-    conversationDays: 0
-    canonicalDays: 0        # distiller input store; DISTILLED-ONLY deletes (this knob never loses un-distilled rows); 0 = off
+    # BOUNDED-BY-DEFAULT retention (AUDIT-2026-12-21 defaults coordination, agreed
+    # with Z6): every window ships NON-ZERO so a fresh install cannot grow these
+    # tables without bound. 0 = keep forever for that knob and is an opt-out that
+    # reaches the pod (the env guards are hasKey, never truthiness — an explicit 0
+    # renders "0"; the app CODE defaults match these values — config.py is bounded
+    # by default too since 2026-12-21: 30 / 90 / 30 / 14 / 30 / 604800).
+    traceDays: 30           # agent_traces — observability, not the audit artifact; 0 = never prune
+    conversationDays: 90    # conversations; 0 = keep forever
+    canonicalDays: 30       # distiller input store; DISTILLED-ONLY deletes (this knob never loses un-distilled rows); 0 = off
     # Undistilled canonical age-out (2026-12-20): rows NEVER marked distilled (gate
     # skips, abandoned sessions) go after this many days; 0 = keep forever. Independent
-    # of canonicalDays above. Default 7 bounds the biggest table.
-    canonicalUndistilledDays: 7
-    agentEvalDays: 0        # agent_eval_verdicts age-out (0 = keep forever); admin_audit / mcp_call_audit are hash-chained and never age-pruned
+    # of canonicalDays above. 14 bounds the biggest table.
+    canonicalUndistilledDays: 14
+    agentEvalDays: 30       # agent_eval_verdicts age-out (0 = keep forever); admin_audit / mcp_call_audit are hash-chained and never age-pruned
 
   # --- Cache: embeddings, exact-match answers, cache-aware metering ----------
   cache:
     embedding:
       enabled: true
       maxInputBytes: 65536
-      ttlS: 0                 # stored-vector TTL (seconds); 0 = keep forever; a RAG-heavy site can set e.g. 86400
+      ttlS: 604800            # stored-vector TTL (seconds) = 7 days; bounded-by-default (AUDIT-2026-12-21); 0 = keep forever
     # Exact-match cache for NON-STREAMING chat, deterministic requests only
     # (temperature 0, not streamed, not relayed):
     #   off = legacy path | shadow = count would-be hits, serve nothing | active = serve
@@ -520,6 +533,13 @@ settings:
       # canonical rows and bogus "session summary" memories. Detection is structural.
       skipTitleRequests: true
 
+    # A procedure older than this many days is NOT injected (0 = never expire).
+    # AUDIT-2026-12-21 P2-20: config.py carries playbook_stale_after_days (code
+    # default 90) but the chart never rendered it — a site setting the key was
+    # silently ignored. PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS is hasKey-guarded, so
+    # an explicit 0 (never expire) reaches the pod.
+    playbookStaleAfterDays: 90
+
     # Procedural memory, READ half (2026-11-23): the distiller already WRITES
     # outcome-labelled playbooks and mm-rag exposes recall_playbooks, but nothing put
     # one in front of a model before it started work. Enabled = recall the top-k
@@ -686,6 +706,15 @@ metrics:
   # (chart-off = app-off). Requires the prometheus-operator ServiceMonitor CRD.
   enabled: false
   interval: 30s
+  # Public-mount gate for /metrics (config metrics_public, AUDIT-2026-12-21):
+  # the app serves /metrics ONLY when metrics_enabled AND metrics_public are
+  # both on. Rendered as PCAI_LLM_METRICS_PUBLIC when metrics.enabled (the env
+  # is skipped when the surface is off — chart-off = app-off).
+  public: true
+  # Extra labels on the ServiceMonitor (e.g. release: kube-prometheus-stack) so a
+  # site with a restrictive serviceMonitorSelector can adopt it without forking
+  # the chart — consumed by servicemonitor.yaml, mirroring prometheusRule.labels.
+  labels: {}
   # PrometheusRule for the gateway's own series; requires the PrometheusRule CRD.
   # A non-empty rules: replaces the shipped default ruleset wholesale.
   prometheusRule:
@@ -795,12 +824,32 @@ proxy: {}
 networkPolicy:
   enabled: false
   ingressGatewayNamespace: istio-system
+  # Pod labels of the Istio ingress-gateway pods (baseline rule (i)).
+  # ⚠️ {app: ezaf-gateway} matches NO pod on G2 (verified 2026-11-02 — see
+  # authorizationpolicy.yaml + NOTES.txt): the ezaf-gateway Gateway resource is
+  # served by the istio-ingressgateway pods, whose real label is
+  # {istio: ingressgateway} (discover: kubectl -n istio-system get pod
+  # -l istio=ingressgateway --show-labels). The known-empty key FAILS the render
+  # in ANY combination when ezua.enabled and networkPolicy.ingress is empty
+  # (HELM-1, AUDIT-2026-12-21): the baseline would blackhole the public path
+  # silently. Helm MAP-MERGES site labels INTO this default — remove the key
+  # explicitly: ingressGatewayLabels: {app: null, istio: ingressgateway}
+  # (see values-examples/values.hosted-trial.yaml), or replace the baseline via
+  # networkPolicy.ingress (non-empty REPLACES; the labels go unused).
   ingressGatewayLabels:
     app: ezaf-gateway
 
-  # Node CIDRs allowed on the app port. Empty = no probe allowance; 0.0.0.0/0
-  # REQUIRES probeExceptCidrs (the template fails rendering otherwise).
+  # Node CIDRs allowed on the app port (kubelet probes + port-forward originate
+  # at the NODE — no selector can match them). ENABLED + EMPTY probeCidrs FAILS
+  # the render unless allowNoProbeRule acknowledges it (HELM-2, AUDIT-2026-12-21:
+  # the probe rule silently vanished and the pod never became Ready).
+  # 0.0.0.0/0 / ::/0 FAILS the render EVEN WITH probeExceptCidrs (HELM-3): a
+  # default-route allowance is world-accessible on the app port. Use real node
+  # CIDRs (e.g. /32s per worker, as values-examples/values.g2.yaml does).
   probeCidrs: []
+  # HELM-2 acknowledgement: true = the empty-probeCidrs render is deliberate
+  # (e.g. the Istio sidecar exempts the probe port). Default false = fail loud.
+  allowNoProbeRule: false
   # Pod CIDR(s) excluded from the probe allowance so pod traffic stays governed by
   # rules (i)/(ii): kubectl cluster-info dump | grep -m1 cluster-cidr
   probeExceptCidrs: []

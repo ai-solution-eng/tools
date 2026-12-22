@@ -10,7 +10,7 @@ It is a consolidated deep-dive: the same facts appear in
 rationale). If this document and the code disagree, **the code wins** — every
 section links to it.
 
-Verified against the 4.2.1 working tree (2026-11-20).
+Verified against the 4.11.1 working tree (2026-12-22).
 
 ## At a glance
 
@@ -346,8 +346,10 @@ likes. The gateway never sees the execution.
   network path) bypasses the gateway entirely. This is what the relay's
   shadow/twin logic exists for: the same server is reachable in-cluster, so a
   client tool named like a granted gateway tool is shadowed by its faster twin.
-- Non-chat endpoints (`/v1/embeddings`, `/v1/responses`, audio, rerank) never
-  relay.
+- Non-chat endpoints: `/v1/embeddings`, audio and rerank never relay.
+  `/v1/responses` has its OWN server-side tool relay, gated on
+  `X-PCAI-Execute-Tools` / the key's `relay_default` — see
+  [API.md](API.md) § 2.11 (`POST /v1/responses`).
 
 ### Summary
 

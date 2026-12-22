@@ -108,6 +108,26 @@
       </div>
     </div>
     <div class="grid g3" style="margin-top:12px">
+      <div><label for="c-profile">Workload profile (replaces tasks/context/turns when set)</label>
+        <select id="c-profile">
+          <option value="" selected>custom — natural prompts / tasks</option>
+          <option value="chat">chat — ISL 1024 / OSL 256</option>
+          <option value="rag">rag — 8192 / 256, retrieval gap</option>
+          <option value="coding">coding — 512 / 2048</option>
+          <option value="agentic">agentic — 32768 / 512, 10 turns, shared prefix, tool gap</option>
+          <option value="batch">batch — 2048 / 512</option>
+          <option value="probe">probe — 10 / 1 (ingress probe)</option>
+        </select>
+      </div>
+      <div style="display:flex;flex-direction:column;justify-content:flex-end">
+        <label style="display:flex;align-items:center;gap:6px;margin:0 0 6px;font-size:13px;color:var(--text)">
+          <input type="checkbox" id="c-slo-gate" style="width:auto"> QA gate — fail this run on a profile SLO violation / missing test / failed request
+        </label>
+        <span class="muted" style="font-size:12px">Profile runs emit a PROFILE header, E2E column and QA GATE line; see documentation/profiles.md. Closed-loop only.</span>
+      </div>
+      <div></div>
+    </div>
+    <div class="grid g3" style="margin-top:12px">
       <div><label for="c-users">Concurrency levels (users)</label><input id="c-users" value="1,4,32,64"></div>
       <div><label for="c-rpu">Requests per user (closed-loop)</label><input id="c-rpu" type="number" min="1" max="100" value="5"></div>
       <div><label for="c-tasks">Tasks</label>
@@ -382,6 +402,8 @@
     if ($("c-thinking").value) params.thinking = $("c-thinking").value;
     if ($("c-tlevel").value) params.thinking_level = $("c-tlevel").value;
     if ($("c-prompt").value.trim()) params.prompt = $("c-prompt").value;
+    if ($("c-profile").value) params.profile = $("c-profile").value;
+    if ($("c-slo-gate").checked) params.slo_gate = true;
     if ($("c-resume").checked) {
       params.resume = true;
       params.resume_run = $("c-resume-src").value.trim();

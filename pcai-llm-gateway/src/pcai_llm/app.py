@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import re
@@ -186,6 +187,127 @@ class ServerSpanMiddleware:
             # context would make the NEXT request on this task inherit this
             # one's trace id, which is worse than no propagation at all.
             tracing.reset_context(context_token)
+
+
+class RequestBodyCapMiddleware:
+    """Global request-body cap: 413 BEFORE any router buffers a body (audit 2026-12-21 P2-1).
+
+    WHY: the "HARD byte cap" discipline (settings.max_body_bytes, 32 MiB) lived
+    ONLY inside routes_proxy's _json_body/_raw_body (~8 doors). The ~40
+    pydantic-body routes — FastAPI/Starlette buffer the WHOLE body before
+    validation, with no limit — including the UNAUTHENTICATED POST /v1/enroll
+    and _parse_for_me_body's raw request.body() read, let an unauthenticated
+    remote stream an unbounded body per connection (memory pressure -> OOM).
+    This layer bounds EVERY http request body at settings.max_body_bytes,
+    whatever the route does with it. An ingress cap may exist upstream, but
+    it is not in this tree and must not be relied on (the audit's own caveat).
+
+    HOW (pure ASGI, the same discipline as the two middlewares below — NOT
+    BaseHTTPMiddleware, whose task/memory-stream layer would reintroduce
+    exactly the streaming overhead this stack avoids):
+
+    * declared Content-Length over the cap -> 413 JSON immediately, BEFORE
+      the app runs: nothing is buffered, the handler is never entered;
+    * otherwise wrap the receive channel with a byte counter: the moment a
+      body (chunked, or a lying Content-Length) passes the cap, raise
+      HTTPException(413) FROM receive — it propagates through the router's
+      body read exactly like a handler-raised 413 and ExceptionMiddleware
+      answers with the same {"detail": ...} body the _json_body doors have
+      always produced. Reading stops there: no further data reaches the app.
+
+    WHAT IT DOES NOT DO (deliberately):
+
+    * never reads the body itself — a route that never calls receive (every
+      GET/HEAD, an auth-refused request) pays nothing beyond one closure;
+    * never touches the response side — streaming responses (SSE) pass
+      through byte-identical;
+    * passes non-http scopes (lifespan, websocket) through untouched;
+    * reads settings.max_body_bytes PER REQUEST (tests monkeypatch it).
+
+    POSITION: registered FIRST in create_app() so it is the outermost layer
+    of every ROUTER, but INSIDE the span/duration middlewares in
+    user_middleware — their positions are pinned (registered[0] must stay
+    DurationHeaderMiddleware: tests/test_backend_hardening.py; registered[1]
+    ServerSpanMiddleware: tests/test_tracing.py). Nothing is lost: the 413
+    this layer produces still passes through the span/duration layers (they
+    see the status code), and no layer outside this one ever touches a
+    request body.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":  # pass-through for lifespan/websocket
+            await self.app(scope, receive, send)
+            return
+        cap = settings.max_body_bytes  # per request: monkeypatchable in tests
+
+        # 1) Declared size: refuse before a single byte is buffered. A
+        #    MALFORMED header is not refused here — the existing convention
+        #    (routes_proxy._guard_body_size) lets the body read surface it.
+        #    First Content-Length wins; a duplicate is a protocol violation
+        #    the server layer rejects before this point in practice.
+        for name, value in scope.get("headers") or []:
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = None
+                if declared is not None and declared > cap:
+                    await _send_413(send, cap, declared)
+                    return
+                break
+
+        # 2) Counting receive: bounds chunked bodies and lying lengths.
+        total = 0
+        overflowed = False
+
+        async def capped_receive() -> Message:
+            nonlocal total, overflowed
+            message = await receive()
+            if message["type"] == "http.request":
+                if overflowed:
+                    # Defensive: an app that caught the 413 and kept reading
+                    # gets an empty terminal message instead of more body.
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                total += len(message.get("body", b""))
+                if total > cap:
+                    overflowed = True
+                    # Raise FROM receive: the router's body read (pydantic or
+                    # raw) propagates it out, ExceptionMiddleware turns it
+                    # into the 413 JSON — same shape as the capped-read doors.
+                    raise HTTPException(413, f"request body too large: exceeds limit {cap}")
+            return message
+
+        await self.app(scope, capped_receive, send)
+
+
+async def _send_413(send: Send, cap: int, declared: int | None) -> None:
+    """The pre-check 413: JSON in the shape the capped-read doors use.
+
+    Sent WITHOUT calling the app — that is the point: no buffering, no
+    handler. The request body is deliberately NOT drained, so tell the
+    client the connection will not be reused (a keep-alive retry on it
+    would desync the stream).
+    """
+    if declared is None:
+        detail = f"request body too large: exceeds limit {cap}"
+    else:
+        detail = f"request body too large: {declared} bytes exceeds limit {cap}"
+    payload = json.dumps({"detail": detail}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+                (b"connection", b"close"),
+            ],
+        },
+    )
+    await send({"type": "http.response.body", "body": payload})
 
 
 @asynccontextmanager
@@ -410,6 +532,15 @@ def create_app() -> FastAPI:
         app.include_router(routes_dispatch.router)
     mount_mcp(app)  # MCP federation mounts its own routes/middleware
 
+    # Global request-body cap (audit 2026-12-21 P2-1): bounds EVERY request
+    # body at settings.max_body_bytes BEFORE any router buffers it — the ~40
+    # pydantic-body routes (including the unauthenticated POST /v1/enroll and
+    # _parse_for_me_body's raw read) had no cap; only routes_proxy's
+    # _json_body/_raw_body enforced one. Registered FIRST so the two
+    # middlewares below keep their PINNED user_middleware positions; this
+    # layer is still the outermost layer of every ROUTER (class docstring).
+    app.add_middleware(RequestBodyCapMiddleware)
+
     # OpenTelemetry server spans: ONE span per HTTP request (class docstring
     # has the WHY). Registered BEFORE the duration middleware so that one stays
     # the OUTERMOST layer — its position is pinned by
@@ -588,7 +719,16 @@ def create_app() -> FastAPI:
         joiner = "&" if "?" in configured else "?"
         return RedirectResponse(f"{configured}{joiner}rd={quote(target, safe='')}", status_code=302)
 
-    if settings.metrics_enabled:
+    # /metrics has NO authentication (its labels carry model names, MCP
+    # server/tool names and admin-auth-failure reasons — audit 2026-12-21
+    # P3). Mount it ONLY when the operator has ALSO declared it public:
+    # metrics_enabled keeps its meaning (the metrics stack is wired),
+    # metrics_public (env PCAI_LLM_METRICS_PUBLIC, default False — the Z6
+    # config field, read via getattr so this is robust while it lands) is
+    # the explicit "unauthenticated scrapes are intended HERE" switch. The
+    # chart sets it whenever it enables metrics (Z7), so enabled deployments
+    # keep scraping; a bare app flag no longer exposes the surface by itself.
+    if settings.metrics_enabled and getattr(settings, "metrics_public", False):
         # Import-guarded per the fleet's additive-metrics convention: an
         # optional dependency must never take the whole gateway down.
         try:
@@ -597,6 +737,13 @@ def create_app() -> FastAPI:
             app.mount("/metrics", make_asgi_app())
         except ImportError:
             log.warning("prometheus_client not installed; /metrics disabled")
+    elif settings.metrics_enabled:
+        log.warning(
+            "PCAI_LLM_METRICS_ENABLED is on but PCAI_LLM_METRICS_PUBLIC is not: "
+            "/metrics stays UNMOUNTED (it has no authentication). Set "
+            "PCAI_LLM_METRICS_PUBLIC=true only where unauthenticated scrapes are "
+            "intended (the chart sets it when metrics.enabled is true)."
+        )
 
     def _json_safe(value: Any) -> Any:
         """Replace non-finite floats so a 422 body can always be serialized.

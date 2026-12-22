@@ -345,7 +345,9 @@ def test_the_relay_executes_tools_and_returns_the_final_answer(monkeypatch: pyte
     monkeypatch.setattr(federation, "load_grants", _grants)
     monkeypatch.setattr(federation, "load_denies", _denies)
 
-    async def _catalog(key, relay_grants, requested_servers=None):
+    async def _catalog(key, relay_grants, requested_servers=None, denies=None):
+        # denies kwarg (audit 2026-12-22 P3): _relay_catalog accepts the caller's
+        # already-loaded deny set so scope mode does not read it twice.
         return (
             [
                 {

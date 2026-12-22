@@ -269,12 +269,13 @@ def _anchor_for(table: str, last_id: int, last_hash: str) -> dict:
 
 @pytest.fixture(autouse=True)
 def _reset_anchor_state(monkeypatch):
+    # Anchor-at-tip (audit 2026-12-22 CORE-13): the per-write path no longer
+    # has a throttle, so there is no _last_anchor_refresh state to reset; only
+    # the lazy anchor-table-ensured flag remains process-global.
     chain_audit._anchor_ensured = False
-    chain_audit._last_anchor_refresh.clear()
     monkeypatch.setattr(settings, "secrets_master_key", "test-master-key", raising=False)
     yield
     chain_audit._anchor_ensured = False
-    chain_audit._last_anchor_refresh.clear()
 
 
 @pytest.mark.asyncio
@@ -452,22 +453,32 @@ async def test_p2_5_write_mcp_call_reanchors(monkeypatch):
     monkeypatch.setattr(chain_audit, "db", db)
     await chain_audit.write_mcp_call(key_id=None, server="s", tool="t", arguments={}, outcome="ok")
     upserts = [e for e in db.executed if f"INSERT INTO {chain_audit.ANCHOR_TABLE}" in e[0]]
-    assert len(upserts) == 1, "a successful chained write must re-anchor the tail"
+    assert len(upserts) == 1, "a successful chained write must anchor the tail it just appended"
+    # CHANGED (audit 2026-12-22 CORE-13): the stamp must cover the row just
+    # inserted (anchor-at-tip), not merely some tail read after the commit.
+    table, last_id, last_hash, _mac = upserts[0][1]
+    assert (table, last_id, last_hash) == ("mcp_call_audit", 1, db.rows[-1]["row_hash"])
 
 
 @pytest.mark.asyncio
-async def test_p2_5_anchor_refresh_is_amortised(monkeypatch):
-    """CROSS-VAL: the anchor used to cost a tail SELECT + an UPSERT on EVERY
-    chained write (2 extra round trips per MCP tool call on the data plane).
-    It must re-stamp at most once per _ANCHOR_REFRESH_S per table."""
+async def test_p2_5_anchor_at_tip_on_every_write(monkeypatch):
+    """ANCHOR-AT-TIP (audit 2026-12-22 CORE-13; replaces the old amortisation
+    assertion): the anchor used to be re-stamped at most once per
+    _ANCHOR_REFRESH_S, leaving rows appended in between as an unanchored tail
+    that could be deleted invisibly. Every chained write now stamps its own
+    tip in the same transaction; refresh_anchor(force=True) still re-stamps on
+    demand."""
     db = ChainSimDB()
     monkeypatch.setattr(chain_audit, "db", db)
     for _ in range(3):
         await chain_audit.write_mcp_call(key_id=None, server="s", tool="t", arguments={}, outcome="ok")
     upserts = [e for e in db.executed if f"INSERT INTO {chain_audit.ANCHOR_TABLE}" in e[0]]
-    assert len(upserts) == 1
-    await chain_audit.refresh_anchor("mcp_call_audit", force=True)  # force overrides the interval
-    assert len([e for e in db.executed if f"INSERT INTO {chain_audit.ANCHOR_TABLE}" in e[0]]) == 2
+    assert len(upserts) == 3, "every chained write must anchor its own tip (no amortised tail)"
+    assert [(e[1][1], e[1][2]) for e in upserts] == [(r["id"], r["row_hash"]) for r in db.rows]
+    await chain_audit.refresh_anchor("mcp_call_audit", force=True)
+    upserts = [e for e in db.executed if f"INSERT INTO {chain_audit.ANCHOR_TABLE}" in e[0]]
+    assert len(upserts) == 4, "refresh_anchor(force=True) still re-stamps from the tail"
+    assert upserts[-1][1][1:3] == (3, db.rows[-1]["row_hash"])
 
 
 # ---------------------------------------------------------------------------
@@ -794,8 +805,11 @@ def test_p3_master_key_env_rendered_only_when_secret_named():
 
 class ChainSimDB:
     """Models the chained table's rows PLUS the uq_*_audit_prev partial unique
-    index (prev_hash unique where <> ''). Like the real statements, the prev
-    coalesce read happens INSIDE execute."""
+    index (prev_hash unique where <> ''), and the pool/connection shape the
+    anchor-at-tip write path uses (acquire()+transaction(); the chained INSERT
+    runs through fetchrow because the anchoring path appends RETURNING id,
+    row_hash). Like the real statements, the prev coalesce read happens INSIDE
+    the insert."""
 
     UNIQUE_VIOLATION = 'duplicate key value violates unique constraint "uq_mcp_call_audit_prev"'
 
@@ -807,24 +821,48 @@ class ChainSimDB:
         self._race_prev: str | None = None  # emulates a stale concurrent read
         self._next_id = 1
 
+    # -- pool/connection seam (the write path acquires one connection + tx) --
+    def acquire(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc: object):
+        return False
+
+    def transaction(self):
+        return self
+
     def seed_degraded(self, prev: str, row: str) -> None:
         self.rows.append({"id": self._next_id, "prev_hash": prev, "row_hash": row})
         self._next_id += 1
+
+    def _chained_insert(self, args: tuple) -> dict:
+        prev = self._race_prev if self._race_prev is not None else (self.rows[-1]["row_hash"] if self.rows else "")
+        self._race_prev = None
+        self.attempted_prevs.append(prev)
+        if prev and any(r["prev_hash"] == prev for r in self.rows):
+            self.index_violations += 1
+            raise RuntimeError(self.UNIQUE_VIOLATION)  # the partial unique index
+        new_hash = hashlib.sha256((prev + str(args[9])).encode()).hexdigest()
+        row = {"id": self._next_id, "prev_hash": prev, "row_hash": new_hash}
+        self.rows.append(row)
+        self._next_id += 1
+        return {"id": row["id"], "row_hash": new_hash}
+
+    async def fetchrow(self, sql: str, *args: Any) -> dict | None:
+        self.executed.append((sql, args))
+        if "INSERT INTO mcp_call_audit" in sql and "SELECT" in sql:
+            return self._chained_insert(args)
+        return None
 
     async def execute(self, sql: str, *args: Any) -> str:
         self.executed.append((sql, args))
         if "INSERT INTO mcp_call_audit" not in sql:
             return "INSERT 0 1"  # anchor upsert / DDL
-        if "SELECT" in sql:  # chained insert — prev comes from the coalesce
-            prev = self._race_prev if self._race_prev is not None else (self.rows[-1]["row_hash"] if self.rows else "")
-            self._race_prev = None
-            self.attempted_prevs.append(prev)
-            if prev and any(r["prev_hash"] == prev for r in self.rows):
-                self.index_violations += 1
-                raise RuntimeError(self.UNIQUE_VIOLATION)  # the partial unique index
-            new_hash = hashlib.sha256((prev + str(args[9])).encode()).hexdigest()
-            self.rows.append({"id": self._next_id, "prev_hash": prev, "row_hash": new_hash})
-            self._next_id += 1
+        if "SELECT" in sql:  # chained insert (execute-shaped fallback)
+            self._chained_insert(args)
             return "INSERT 0 1"
         # degraded insert: the tombstones are the last two args
         self.seed_degraded(str(args[-2]), str(args[-1]))

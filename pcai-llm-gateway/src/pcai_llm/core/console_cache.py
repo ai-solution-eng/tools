@@ -79,6 +79,19 @@ _UPSERT_SQL = (
 _prefetch_loaders: dict[str, Loader] = {}
 _task: asyncio.Task | None = None
 
+# Bounded fan-out for one prefetch pass (audit P3): the pass used to run every
+# registered key SEQUENTIALLY, so a 12-key registration paid 12 serial heavy
+# aggregates per cadence. The semaphore caps concurrent loaders at 3.
+_PREFETCH_CONCURRENCY = 3
+
+# Per-key in-process single-flight for get_or_compute: while one computation
+# for a key is in flight, concurrent viewers of the same key await the SAME
+# task instead of each running the heavy aggregate. Keyed by cache_key; the
+# entry is removed by a done callback whether the task succeeds, fails or is
+# cancelled (a failed leader propagates its exception to the followers, who
+# then retry on their next call).
+_inflight: dict[str, asyncio.Task[tuple[Any, dict[str, Any]]]] = {}
+
 
 def _raw_ttl() -> int:
     """settings.console_cache_refresh_s as an int (0 on a malformed value)."""
@@ -243,7 +256,47 @@ async def get_or_compute(
     refresh: bool = False,
     level: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Return (payload, cache_meta) for one cache key.
+    """Return (payload, cache_meta) for one cache key — single-flight per key.
+
+    Concurrent callers for the SAME key await one in-flight computation rather
+    than each running the heavy aggregate (audit P3); the followers receive the
+    leader's (payload, meta). A leader exception propagates to every follower
+    (loader errors are not swallowed — see _get_or_compute_uncached), and a
+    cancelled leader's task keeps running for any follower still awaiting it
+    (shield), then cleans itself up via the done callback.
+
+    Cache semantics are unchanged from _get_or_compute_uncached: disabled ->
+    live; refresh -> live + overwrite; fresh hit -> cached; miss/stale ->
+    compute + store.
+    """
+    existing = _inflight.get(key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+    task: asyncio.Task[tuple[Any, dict[str, Any]]] = asyncio.create_task(
+        _get_or_compute_uncached(key, loader, refresh=refresh, level=level)
+    )
+    _inflight[key] = task
+
+    def _done(done: asyncio.Task[tuple[Any, dict[str, Any]]]) -> None:
+        if _inflight.get(key) is done:
+            _inflight.pop(key, None)
+        if not done.cancelled():
+            # Retrieve so a cancelled leader cannot leave an unretrieved-exception
+            # warning behind; awaiters still receive the exception normally.
+            done.exception()
+
+    task.add_done_callback(_done)
+    return await asyncio.shield(task)
+
+
+async def _get_or_compute_uncached(
+    key: str,
+    loader: Loader,
+    *,
+    refresh: bool = False,
+    level: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """The cache read/compute/write body behind get_or_compute's single-flight.
 
     Flow:
     - disabled (ttl <= 0): compute live, never touch the cache table; meta says
@@ -329,38 +382,70 @@ async def _existing_age_s(key: str) -> float | None:
     return float(age_s) if age_s is not None else None
 
 
+async def _prefetch_one(key: str, loader: Loader, ttl: int) -> bool:
+    """One registered key's prefetch: skip if fresh, else load + upsert.
+
+    Per-key failures are swallowed (log.debug) so one bad view never starves
+    the others; CancelledError is re-raised for shutdown. True = stored.
+    """
+    try:
+        try:
+            age_s = await _existing_age_s(key)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("console_cache: prefetch age read failed for %s", key, exc_info=True)
+            age_s = None
+        if age_s is not None and age_s <= ttl * 0.5:
+            return False
+        payload = await loader()
+        return await _write(key, payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.debug("console_cache: prefetch skipped %s", key, exc_info=True)
+        return False
+
+
 async def _prefetch_pass() -> int:
     """Refresh every registered entry that is missing or older than half-TTL.
 
     The half-TTL skip is the cross-replica courtesy: when N pods share one
     table, the first pod to refresh pushes age_s to ~0 and the rest see a
     fresh row and skip, instead of every pod running the same N-hour aggregate
-    on the same cadence. Per-key failures are swallowed (log.debug) so one bad
-    view never starves the others; CancelledError is re-raised for shutdown.
+    on the same cadence. Keys run CONCURRENTLY under a bound of
+    _PREFETCH_CONCURRENCY (audit P3: the pass used to be strictly sequential,
+    so 12 registered keys meant 12 serial heavy aggregates per cadence).
+    Per-key failures are swallowed (log.debug) so one bad view never starves
+    the others; CancelledError is re-raised for shutdown.
     Returns the number of entries actually stored.
     """
     ttl = ttl_s()
     if ttl <= 0:
         return 0
+    items = list(_prefetch_loaders.items())
+    if not items:
+        return 0
+    semaphore = asyncio.Semaphore(_PREFETCH_CONCURRENCY)
+
+    async def _bounded(key: str, loader: Loader) -> bool:
+        async with semaphore:
+            return await _prefetch_one(key, loader, ttl)
+
+    results = await asyncio.gather(
+        *(_bounded(key, loader) for key, loader in items),
+        return_exceptions=True,
+    )
     refreshed = 0
-    for key, loader in list(_prefetch_loaders.items()):
-        try:
-            try:
-                age_s = await _existing_age_s(key)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.debug("console_cache: prefetch age read failed for %s", key, exc_info=True)
-                age_s = None
-            if age_s is not None and age_s <= ttl * 0.5:
-                continue
-            payload = await loader()
-            if await _write(key, payload):
-                refreshed += 1
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.debug("console_cache: prefetch skipped %s", key, exc_info=True)
+    for result in results:
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, BaseException):
+            # Defensive: _prefetch_one already swallows non-cancellation faults.
+            log.debug("console_cache: prefetch task failed", exc_info=result)
+            continue
+        if result:
+            refreshed += 1
     return refreshed
 
 
@@ -428,6 +513,10 @@ def reset() -> None:
     if _task is not None and not _task.done():
         _task.cancel()
     _task = None
+    # Single-flight entries are owned by their awaiting callers; the map is
+    # cleared here so an isolated test starts with no stale keys (a still-
+    # running task cleans itself up through its done callback).
+    _inflight.clear()
 
 
 __all__ = [

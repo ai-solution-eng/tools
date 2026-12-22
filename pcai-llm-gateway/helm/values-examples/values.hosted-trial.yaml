@@ -313,16 +313,33 @@ ezua:
 networkPolicy:
   enabled: true                    # default-deny ingress/egress with the chart's baseline allows
   ingressGatewayNamespace: istio-system
+  # The REAL ingress-gateway pod labels. app=ezaf-gateway matches NO pod on G2
+  # (verified 2026-11-02): the ezaf-gateway Gateway resource is served by the
+  # istio-ingressgateway pods. The chart FAILS the render on the known-empty
+  # default (HELM-1, AUDIT-2026-12-21) — the baseline would blackhole the public
+  # path. Discover yours with:
+  #   kubectl -n istio-system get pod -l istio=ingressgateway --show-labels
   ingressGatewayLabels:
-    app: ezaf-gateway              # verify with kubectl -n istio-system get pod -l 'app=ezaf-gateway'
+    # app: null REMOVES the chart's known-empty default ({app: ezaf-gateway} matches
+    # no G2 pod, verified 2026-11-02). Helm MAP-MERGES your labels INTO the chart
+    # default — without the null the rendered selector still requires app=ezaf-gateway
+    # (AND-match) and the render FAILS (HELM-1, AUDIT-2026-12-21).
+    app: null
+    istio: ingressgateway
 
   # kubelet probes/port-forward come from the NODE (ipBlock — no selector matches).
+  # PLACEHOLDERS — replace with your site's real worker-node IPs as /32s
+  # (kubectl get nodes -o wide). 0.0.0.0/0 FAILS the render even WITH excepts
+  # (HELM-3, AUDIT-2026-12-21): a default-route allowance is world-accessible
+  # on the app port — excepts only carve out the pod CIDR(s) you list.
   probeCidrs:
-    - 0.0.0.0/0
+    - 192.0.2.11/32                # PLACEHOLDER (TEST-NET-1, RFC 5737) — worker node 1 IP
+    - 192.0.2.12/32                # PLACEHOLDER (TEST-NET-1, RFC 5737) — worker node 2 IP
 
-  # REQUIRED with 0.0.0.0/0: your pod CIDR, so pod traffic stays governed by (i)/(ii).
+  # Pod CIDR(s) excluded from the probe allowance so pod traffic stays governed
+  # by (i)/(ii): kubectl cluster-info dump | grep -m1 cluster-cidr
   probeExceptCidrs:
-    - 10.0.0.0/8
+    - 10.0.0.0/8                   # your cluster pod CIDR
 
   inClusterEgressCidrs:
     - 10.0.0.0/8                   # your pod/service CIDR — mirror proxy.noProxy

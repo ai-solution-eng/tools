@@ -1187,7 +1187,10 @@ def test_plain_chat_capture_helper_exists() -> None:
     assert "_capture_chat_canonical" in src
     # headers ride along so the capture can recognize an auxiliary
     # session-title call (X-PCAI-Purpose) — 2026-10-17 title-exclusion fix.
-    assert "asyncio.create_task(_capture_chat_canonical(key, body, _hdr, request.headers))" in src
+    # _cap_body is the message-list SNAPSHOT of `body` taken at scheduling
+    # (audit 2026-12-22): the plain path later replaces body['messages'] with
+    # the screened list, and the canonical capture must stay on the raw list.
+    assert "asyncio.create_task(_capture_chat_canonical(key, _cap_body, _hdr, request.headers))" in src
 
 
 # ---------------------------------------------------------------------------

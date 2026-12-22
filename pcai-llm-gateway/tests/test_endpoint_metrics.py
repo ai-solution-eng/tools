@@ -728,17 +728,29 @@ def _load_rows_with(
     async def _target() -> tuple[str, dict[str, str]]:
         return "http://prom.test/mcp", {}
 
-    async def _call(url: str, headers: Any, tool: str, args: dict[str, Any], timeout: float) -> Any:
-        calls["n"] += 1
-        for name, q in rendered.items():
-            if q == args["query"]:
-                if name == fail_query:
-                    raise RuntimeError("hung MCP session")
-                return _Result(_json.dumps(per_query.get(name, _vector())))
-        return _Result(_json.dumps(_vector()))
+    async def _call_tools(
+        url: str, headers: Any, tool: str, argument_list: list[dict[str, Any]], timeout: float
+    ) -> list[Any]:
+        # Audit P2-11: load_rows batches its 3 queries onto ONE pooled MCP
+        # session through offpeak._call_tools (one result-or-Exception per slot).
+        out: list[Any] = []
+        for args in argument_list:
+            calls["n"] += 1
+            matched = False
+            for name, q in rendered.items():
+                if q == args["query"]:
+                    matched = True
+                    if name == fail_query:
+                        out.append(RuntimeError("hung MCP session"))
+                    else:
+                        out.append(_Result(_json.dumps(per_query.get(name, _vector()))))
+                    break
+            if not matched:
+                out.append(_Result(_json.dumps(_vector())))
+        return out
 
     monkeypatch.setattr(op, "prometheus_target", _target)
-    monkeypatch.setattr(op, "_call_tool", _call)
+    monkeypatch.setattr(op, "_call_tools", _call_tools)
     return asyncio.run(em.load_rows(pools=pools)), calls["n"]
 
 

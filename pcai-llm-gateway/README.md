@@ -2,11 +2,18 @@
 
 The multi-tenant LLM + MCP gateway for HPE Private Cloud AI (PCAI): one
 service — packaged as the `pcai-llm-gateway` Helm chart, current release
-**4.7.4** — that sits between PCAI-served models, in-cluster MCP servers and
+**4.11.1** — that sits between PCAI-served models, in-cluster MCP servers and
 the people and agents that use them, and accounts for every call. It deploys
 into a PCAI AI Essentials / Ezmeral unit as an EzAppConfig import and
 targets PCAI clusters running vLLM/SGLang model endpoints and fleet MCP
 servers.
+
+Release process (host shell): `./automation.sh <version>` bumps the version
+fields (`bump_version.sh`), stamps the five operator docs via
+`scripts/stamp_docs.py`, runs the four release gates on the interpreter it
+resolves — preferring the release venv (`.venv31410`, Python 3.14.10) and
+REFUSING to run on any Python below the image floor 3.14.10 (override with
+`PY` / `RELEASE_PY`) — then builds/pushes the image and packages the chart.
 
 ## What it is
 
@@ -228,7 +235,7 @@ Each line states the design decision and why; the link is the deep dive.
    the Postgres URL Secret in the default external-Postgres mode; the Fernet
    master key recommended) — table below and
    [DEPLOYMENT.md § Prerequisites](documentation/DEPLOYMENT.md#prerequisites).
-2. **Import the chart once** — `pcai-llm-gateway-4.7.4.tar.gz` into PCAI
+2. **Import the chart once** — `pcai-llm-gateway-4.11.1.tar.gz` into PCAI
    (AI Essentials / EzAppConfig import; PCAI uploads it to ChartMuseum and
    installs it).
 3. **Set values** — paste a values document into the Helm Values editor:

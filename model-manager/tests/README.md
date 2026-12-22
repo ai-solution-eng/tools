@@ -10,6 +10,11 @@ Run with the repo's app sources importable (no package install needed):
   the post-download completion gate accepts `config.json` OR the Mistral-native
   `params.json` + `tekken.json` layout (Mistral-Large-3 and the Mistral 5
   preview repos ship no `config.json`).
+  It also pins the `mlis.priorityClasses` render: the prefixed
+  `model-manager-gpu-*` ladder (7000/10000, `PreemptLowerPriority`,
+  `helm.sh/resource-policy: keep`), `create`/`mlis.enabled` gating,
+  `--set-json` class overrides, and the read-only
+  `scheduling.k8s.io/priorityclasses` RBAC rule.
 - `test_storage_markers.py` — the Downloaded-models inventory's S3 model-root
   markers: `config.json` and the Mistral-native `params.json` / `tekken.json` /
   `consolidated.safetensors.index.json` are recognized in the flat S3 layout;
@@ -103,6 +108,10 @@ Run with the repo's app sources importable (no package install needed):
   401/403 -> `MlisUnauthorized`, 5xx -> 502, MLIS's 4xx detail text, 204 ->
   `{}`, connect error -> 502 with a hint naming `mlis.apiUrl`, writes gate
   refused with no request made, empty token, unconfigured).
+  Priority class coverage: create omits a blank `priority_class_name`, update
+  sends `""` to clear it and echoes `priorityClassName`/`nodeSelectors`,
+  normalization exposes `priority_class_name`, and an explicit priority wins
+  over the current value.
 - `test_mlis_deploy_wiring.py` — the real FastAPI app with the REAL client over
   an `httpx.MockTransport` (so the writes gate and the error mapping stay in
   the path): `/api/mlis/status` reachable / unreachable / disabled / no-url /
@@ -114,6 +123,11 @@ Run with the repo's app sources importable (no package install needed):
   invalid id), 403 with writes off and no upstream request, 401 without a
   token, 503 unconfigured, 502 on an upstream failure, and the `/deployments`
   page hooks (nav link + the element ids its script binds to).
+  Priority coverage: `/api/mlis/priority-classes` returns the client-sorted
+  list and passes a Kubernetes 403 through with its detail; create/update
+  capture `priorityClassName` upstream (an update echoes the rest of the
+  document); and the page carries the deploy-priority select, the row Priority
+  modal, and the `priority` sort column.
 - `test_packaged_models.py` — the Packaged Models tab, same stubbing style as
   the deployments wiring test but with the AIOLI table faked at `md.aioli_db`
   and its `push_batch` running the REAL `versioning.plan_push`: the list shape

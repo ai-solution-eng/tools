@@ -56,6 +56,7 @@ from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 from ..config import settings
+from . import metrics
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +85,13 @@ _CLIENT: Any = None
 # reference to a task, so a fire-and-forget task can be garbage-collected
 # mid-flight ("Task was destroyed but it is pending") without this set.
 _PENDING: set[asyncio.Task[None]] = set()
+
+# Hard cap on in-flight export tasks (audit P2-14). At sampleRatio 1.0 a turn
+# emits 10-40 spans, each its own task + HTTP POST; if the collector is slow or
+# down every task hangs for up to _HTTP_TIMEOUT_S, so an uncapped _PENDING grew
+# without bound. At the cap a span is DROPPED and counted (no task, no POST) —
+# observability must never become an unbounded memory leak on the request path.
+_PENDING_MAX = 2048
 
 
 # ---------------------------------------------------------------------------
@@ -493,9 +501,17 @@ def _submit(payload: dict[str, Any]) -> None:
     RuntimeWarning whenever a span is closed outside a loop, e.g. at
     interpreter shutdown).
     """
+    if len(_PENDING) >= _PENDING_MAX:
+        # Backpressure (audit P2-14): drop the span and make it countable.
+        # Never blocks or awaits: a slow collector must not grow _PENDING or
+        # add latency to the request that produced the span.
+        metrics.observe_trace_span_dropped("pending_full")
+        log.debug("tracing: export backlog full (%d in flight); dropping span", _PENDING_MAX)
+        return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # no running loop (sync context, interpreter shutdown)
+        metrics.observe_trace_span_dropped("no_loop")
         log.debug("tracing: no running event loop; dropping span")
         return
     task = loop.create_task(_export(payload))

@@ -18,6 +18,7 @@ What is pinned here, per the contract:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -54,6 +55,10 @@ def _enrollment(**over: Any) -> Any:
         "budget_usd": 50.0,
         "budget_period": "month",
         "overflow_enabled": True,
+        # ADMIN-11: the leader key prefix rides the enrollment projection
+        # (core.teams._ENROLLMENT_COLS) — require_team_leader reads it from
+        # here instead of a separate SELECT.
+        "leader_key_prefix": "hllm-LD00",
     }
     base.update(over)
     return TeamEnrollment(**base)
@@ -141,8 +146,6 @@ class TeamFakeDB:
         self.fetchrows.append((sql, args))
         if "team_leader_key_prefix" in sql and "FROM enrollments" in sql:
             return {"team_leader_key_prefix": "hllm-LD00", "team_leader_key_created_at": datetime.now(UTC)}
-        if "SELECT team_leader_key_prefix FROM enrollments" in sql:
-            return {"team_leader_key_prefix": "hllm-LD00"}
         if "JOIN tenants t ON t.id = e.tenant_id" in sql:
             return {"tenant_name": "acme", "profile_name": "starter"}
         if "count(*) FILTER (WHERE revoked_at IS NULL)" in sql:
@@ -401,6 +404,62 @@ def test_overview_shape(env) -> None:
     # the numbers come from the gate's own math, for THIS enrollment + period
     assert fake.spend_args == (EID, "month")
     assert fake.alloc_args == (EID, "month")
+
+
+def test_overview_aggregates_run_concurrently(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADMIN-12 (audit 2026-12-21): the overview's independent aggregates
+    run CONCURRENTLY — the wrapped seams track in-flight calls and serial
+    awaits would never exceed 1. The payload VALUES are pinned by
+    test_overview_shape (same fake state); this pins the SCHEDULING."""
+
+    import pcai_llm.core.teams as teams_mod
+
+    fake: TeamFakeDB = env.fake  # type: ignore[attr-defined]
+    in_flight = {"now": 0, "max": 0}
+
+    def _wrap(fn: Any) -> Any:
+        async def wrapper(*a: Any, **kw: Any) -> Any:
+            in_flight["now"] += 1
+            in_flight["max"] = max(in_flight["max"], in_flight["now"])
+            try:
+                # model the round-trip: yield to the loop so gathered
+                # siblings actually interleave (serial code never does)
+                await asyncio.sleep(0)
+                return await fn(*a, **kw)
+            finally:
+                in_flight["now"] -= 1
+
+        return wrapper
+
+    monkeypatch.setattr(fake, "fetchrow", _wrap(fake.fetchrow))
+    monkeypatch.setattr(fake, "fetch", _wrap(fake.fetch))
+    for name in ("team_spend", "team_allocated", "team_allocation_state", "team_available"):
+        monkeypatch.setattr(teams_mod, name, _wrap(getattr(teams_mod, name)))
+
+    r = env.get("/team_leader/overview", headers=_h())
+    assert r.status_code == 200, r.text
+    # 3 db.fetchrow + 4 core helpers join ONE gather: they MUST overlap
+    assert in_flight["max"] >= 5, f"aggregates did not overlap (max in flight {in_flight['max']})"
+
+
+def test_leader_auth_needs_no_separate_prefix_select(env) -> None:
+    """ADMIN-11 (audit 2026-12-21): the enrollment projection carries
+    e.team_leader_key_prefix, so require_team_leader no longer re-fetches the
+    row it just read — auth is TWO round-trips (the auth SELECT + the
+    throttled last-used stamp), and the console's key_prefix still fills from
+    the enrollment (test_overview_shape pins the VALUE)."""
+
+    fake: TeamFakeDB = env.fake  # type: ignore[attr-defined]
+    r = env.get("/team_leader/help", headers=_h())
+    assert r.status_code == 200, r.text
+    standalone = [
+        sql
+        for (sql, _args) in fake.fetchrows
+        if "team_leader_key_prefix" in sql and "FROM enrollments" in sql and "created_at" not in sql
+    ]
+    assert standalone == [], f"the standalone prefix SELECT must be gone: {standalone}"
+    # the telemetry stamp still runs (throttled by its own SQL predicate)
+    assert env.stamps == [EID]  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

@@ -151,6 +151,7 @@ def _parse_md_chat_row(stripped: str, header: list[str] | None = None) -> dict |
 
     segs: dict[str, list[float] | None] = {}
     cache_hit_pct: float | None = None
+    achieved_rate: float | None = None
     if header:
         # Header-driven: locate each known metric group by its header names.
         # TWO layouts parse here: the legacy WIDE files (one column per
@@ -163,6 +164,7 @@ def _parse_md_chat_row(stripped: str, header: list[str] | None = None) -> dict |
         groups: dict[str, list[int]] = {}
         compact: dict[str, int] = {}
         cache_idx: int | None = None
+        rate_idx: int | None = None
         for i, h in enumerate(header):
             hl = h.strip().lower()
             if hl == "cache hit %":
@@ -170,6 +172,11 @@ def _parse_md_chat_row(stripped: str, header: list[str] | None = None) -> dict |
                 # tokens, as a percent; "-" cell = unmeasurable).  A scalar,
                 # not a percentile block, so it gets its own index.
                 cache_idx = i
+                continue
+            if hl == "req/s":
+                # Profile runs: achieved request rate over the level window
+                # (requests/s, measured wall clock; scalar like cache%).
+                rate_idx = i
                 continue
             # COMPACT headers FIRST: "TTFT turn1 P50/P95/P99/P100 (ms)" also
             # matches the wide "P<digit>" prefix, so the compact test has to
@@ -194,6 +201,10 @@ def _parse_md_chat_row(stripped: str, header: list[str] | None = None) -> dict |
                 compact.setdefault("tpot", i)
             elif re.match(r"^tpot p\d", hl):
                 groups.setdefault("tpot", []).append(i)
+            elif re.match(r"^e2e p50/p95/p99/p100", hl):
+                compact.setdefault("e2e", i)
+            elif re.match(r"^e2e p\d", hl):
+                groups.setdefault("e2e", []).append(i)
         if not groups and not compact:
             return None
         if "ttft" not in groups and "ttft" not in compact:
@@ -232,6 +243,14 @@ def _parse_md_chat_row(stripped: str, header: list[str] | None = None) -> dict |
                     return None  # header promised a number the cell lacks
             else:
                 cache_hit_pct = None
+        if rate_idx is not None:
+            raw = cells[rate_idx].strip() if rate_idx < len(cells) else ""
+            if raw not in ("-", "\u2014", ""):
+                try:
+                    achieved_rate = float(raw)
+                except ValueError:
+                    return None
+            # "-" => unmeasured (legacy/partial); leave None
     else:
         # No header context (fixed-width legacy rows feed this too): keep the
         # historical reading — every 4-column block after the leading keys is
@@ -284,6 +303,10 @@ def _parse_md_chat_row(stripped: str, header: list[str] | None = None) -> dict |
         "tokens": tokens,
         "itl": segs.get("itl"),
         "tpot": segs.get("tpot"),
+        # Profile runs emit an E2E group (TTFT + generation, server-side only)
+        # and a req/s scalar; legacy files read both back as None.
+        "e2e": segs.get("e2e"),
+        "achieved_rate": achieved_rate,
         # MB-CACHE: percent of prompt tokens served from the server cache
         # (None for legacy files without the column, or "-" cells).
         "cache_hit_pct": cache_hit_pct if header is not None else None,

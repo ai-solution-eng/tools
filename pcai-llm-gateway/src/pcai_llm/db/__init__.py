@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -20,9 +21,30 @@ from typing import Any
 import asyncpg
 
 from ..config import settings
-from .schema import SCHEMA_SQL
+from .schema import SCHEMA_FINGERPRINT, SCHEMA_SQL
 
 log = logging.getLogger(__name__)
+
+# Schema-replay gate (audit P2-9). The lock is SESSION-scoped on the one
+# connection that reads the fingerprint and (if needed) replays the schema, so
+# two starting pods serialize instead of stacking ACCESS EXCLUSIVE DDL on the
+# same hot tables. hashtext() maps the readable key to the bigint lock id; no
+# other advisory lock in this repo uses this namespace.
+_SCHEMA_LOCK_KEY = "pcai_llm_schema"
+# schema_meta row key holding the sha256 of the last SCHEMA_SQL applied here.
+_SCHEMA_META_KEY = "schema_sql_sha256"
+# Bound how long a replay waits for a table lock. A healthy HPA boot skips the
+# replay entirely; when a fingerprint change DOES need the replay, failing loud
+# after this bound beats wedging pod startup behind a long-lived lock holder.
+_SCHEMA_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '10s'"
+# Cross-validation F2 (2026-12-21): pg_advisory_lock() waits with no timeout. A
+# replica that hangs while HOLDING the schema lock would pin every other pod's
+# boot. Acquisition is therefore bounded: pg_try_advisory_lock() polled for at
+# most _SCHEMA_LOCK_WAIT_S; on timeout the boot falls back to a lock-free
+# fingerprint read (skip when current) and only fails loud if a replay is
+# actually needed while another replica holds the lock.
+_SCHEMA_LOCK_WAIT_S = 20.0
+_SCHEMA_LOCK_POLL_S = 0.25
 
 # Advisory threshold for the unpartitioned-ledger warning (rows). A ledger
 # under this size answers the budget gate's windowed SUMs comfortably off
@@ -48,8 +70,7 @@ class Database:
 
     async def connect(self) -> None:
         self.pool = await self._make_pool()
-        async with self.acquire() as conn:
-            await conn.execute(SCHEMA_SQL)
+        await self._ensure_schema()
         log.info("database connected and schema ensured")
         # Advisory, never fatal: a partitioning/size problem must not take the
         # gateway down (the ledger functions fine unpartitioned — it's a
@@ -58,6 +79,110 @@ class Database:
             await self._check_ledger_partitioning()
         except Exception:
             log.debug("ledger partitioning check skipped", exc_info=True)
+
+    async def _ensure_schema(self) -> None:
+        """Apply SCHEMA_SQL ONLY when this database's fingerprint is stale.
+
+        Audit P2-9: the full file (~260 DDL statements: 109 ALTERs, 61
+        CREATE INDEXes, 16 DROP/ADD-constraint pairs) used to replay on EVERY
+        pod boot inside one implicit transaction holding ACCESS EXCLUSIVE on
+        ~20 tables — every HPA scale-up piled that onto the pool the data plane
+        shares. The gate is:
+
+        1. take the session advisory lock via BOUNDED polling of
+           pg_try_advisory_lock(hashtext('pcai_llm_schema')) (_acquire_schema_lock,
+           at most _SCHEMA_LOCK_WAIT_S = 20 s — CV1-F2: a blocking
+           pg_advisory_lock() cannot be bounded by lock_timeout, so a hung
+           holder could pin every other pod's boot);
+        2. read schema_meta['schema_sql_sha256'] — schema_meta missing (first
+           boot) or a digest unequal to SCHEMA_FINGERPRINT means the replay
+           runs; a matching digest means every statement is already applied,
+           so the replay is SKIPPED (the common boot path) — this works even
+           when the lock could not be acquired (lock-free skip);
+        3. replay SCHEMA_SQL and upsert the fingerprint in ONE transaction with
+           a bounded lock_timeout (the schema is idempotent; editing
+           SCHEMA_SQL changes the digest and triggers exactly one replay). If
+           a replay is needed while ANOTHER replica holds the lock, raise
+           RuntimeError instead of replaying unserialized (the pod restarts);
+        4. release the advisory lock ONLY when this session acquired it (a
+           broken connection releases the session lock when the pool discards
+           it).
+
+        The whole sequence rides ONE explicitly acquired connection because a
+        session advisory lock only means something on the session that holds
+        it — a pooled execute() per statement could read/replay/unlock on
+        three different connections.
+        """
+        async with self.acquire() as conn:
+            locked = await self._acquire_schema_lock(conn)
+            if not locked:
+                log.warning(
+                    "schema advisory lock is held elsewhere after %.0fs — reading the fingerprint lock-free",
+                    _SCHEMA_LOCK_WAIT_S,
+                )
+            try:
+                try:
+                    stored = await conn.fetchval(
+                        "SELECT value FROM schema_meta WHERE key = $1",
+                        _SCHEMA_META_KEY,
+                    )
+                except asyncpg.UndefinedTableError:
+                    # First boot on a fresh database: schema_meta is created by
+                    # the replay below, so its absence means "never applied".
+                    stored = None
+                if stored == SCHEMA_FINGERPRINT:
+                    log.info(
+                        "schema fingerprint %s matches schema_meta — replay skipped",
+                        SCHEMA_FINGERPRINT[:12],
+                    )
+                    return
+                if not locked:
+                    # A replay is needed but another replica holds the lock: do
+                    # NOT replay unserialized. Failing loud here restarts this
+                    # pod; the holder finishes or its lock_timeout aborts it.
+                    raise RuntimeError(
+                        "schema replay needed while another replica holds the schema advisory lock — retry boot"
+                    )
+                async with conn.transaction():
+                    await conn.execute(_SCHEMA_LOCK_TIMEOUT_SQL)
+                    await conn.execute(SCHEMA_SQL)
+                    await conn.execute(
+                        "INSERT INTO schema_meta (key, value) VALUES ($1, $2) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        _SCHEMA_META_KEY,
+                        SCHEMA_FINGERPRINT,
+                    )
+                log.info(
+                    "schema applied (fingerprint %s; previous %s)",
+                    SCHEMA_FINGERPRINT[:12],
+                    str(stored)[:12] if stored else "none",
+                )
+            finally:
+                if locked:
+                    try:
+                        await conn.execute("SELECT pg_advisory_unlock(hashtext($1))", _SCHEMA_LOCK_KEY)
+                    except Exception:
+                        log.debug("schema advisory unlock failed (pool will release it)", exc_info=True)
+
+    async def _acquire_schema_lock(self, conn: Any) -> bool:
+        """Bounded try-acquire of the session-scoped schema advisory lock.
+
+        Polls pg_try_advisory_lock() for at most _SCHEMA_LOCK_WAIT_S seconds so a
+        stuck lock holder can never block this pod's boot indefinitely (a
+        blocking pg_advisory_lock() cannot be bounded by lock_timeout). Returns
+        True when THIS session holds the lock, False on timeout (caller decides:
+        a current fingerprint is still safe to skip lock-free; a needed replay
+        fails loud). Tests monkeypatch the two module constants to keep the
+        timeout path fast.
+        """
+        deadline = time.monotonic() + _SCHEMA_LOCK_WAIT_S
+        while True:
+            got = await conn.fetchval("SELECT pg_try_advisory_lock(hashtext($1))", _SCHEMA_LOCK_KEY)
+            if got:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(_SCHEMA_LOCK_POLL_S)
 
     @staticmethod
     async def _check_ledger_partitioning() -> None:

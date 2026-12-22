@@ -16,6 +16,17 @@ Pins the chart-observability slice of the round:
 4. PROMETHEUSRULE — the two embedded-Postgres PVC capacity alerts render with
    the right selectors, thresholds, durations and severities, and the release
    namespace is templated into the selector, metadata and annotations.
+
+2026-12-21 AUDIT (z7-chart-hygiene wave) UPDATES — the chart defaults moved
+from keep-forever to BOUNDED-BY-DEFAULT (agreed with Z6): traceDays 30,
+conversationDays 90, canonicalDays 30, canonicalUndistilledDays 14,
+agentEvalDays 30, embedding ttlS 604800. The three day knobs switched to
+hasKey guards so an explicit 0 (keep forever) still renders. New env pairs
+are pinned below; PCAI_LLM_METRICS_PUBLIC is NOT here (the default render has
+metrics off — its wiring lives in tests/test_audit_2026_12_21_chart.py).
+The g2 site file aligns to the fleet day/cache windows on 2026-12-21
+(conversationDays 90, canonicalUndistilledDays 14, embedding ttlS 604800;
+effectivePromptRetainDays stays 2 d) — its posture assertions pin that.
 """
 
 from __future__ import annotations
@@ -78,23 +89,57 @@ KNOBS: tuple[tuple[str, str, str, str, str], ...] = (
     (
         "PCAI_LLM_RETENTION_CANONICAL_UNDISTILLED_DAYS",
         "settings.retention.canonicalUndistilledDays",
-        "7",
-        "7",
         "14",
+        "14",
+        "21",
     ),
     (
         "PCAI_LLM_RETENTION_AGENT_EVAL_DAYS",
         "settings.retention.agentEvalDays",
-        "0",
+        "30",
         "30",
         "9",
     ),
     (
         "PCAI_LLM_EMBEDDING_CACHE_TTL_S",
         "settings.cache.embedding.ttlS",
-        "0",
-        "86400",
+        "604800",
+        "604800",
         "3600",
+    ),
+    # 2026-12-21 audit defaults coordination: the three day windows moved from
+    # 0 (keep forever) to bounded values; hasKey guards render them ALWAYS, and
+    # an explicit 0 remains a working opt-out (see ZERO_KNOBS below). G2 local
+    # carries 30 / 90 / 30 (aligned to the fleet defaults on 2026-12-21).
+    (
+        "PCAI_LLM_RETENTION_TRACE_DAYS",
+        "settings.retention.traceDays",
+        "30",
+        "30",
+        "45",
+    ),
+    (
+        "PCAI_LLM_RETENTION_CONVERSATION_DAYS",
+        "settings.retention.conversationDays",
+        "90",
+        "90",
+        "45",
+    ),
+    (
+        "PCAI_LLM_RETENTION_CANONICAL_DAYS",
+        "settings.retention.canonicalDays",
+        "30",
+        "30",
+        "45",
+    ),
+    # AUDIT-2026-12-21 P2-20: the chart never rendered the staleness floor the
+    # code carries (config.py playbook_stale_after_days = 90) — now hasKey-wired.
+    (
+        "PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS",
+        "settings.memory.playbookStaleAfterDays",
+        "90",
+        "90",
+        "45",
     ),
 )
 
@@ -105,6 +150,12 @@ ZERO_KNOBS: tuple[tuple[str, str], ...] = (
     ("PCAI_LLM_EFFECTIVE_PROMPT_TAIL_MESSAGES", "settings.retention.effectivePromptTailMessages"),
     ("PCAI_LLM_EFFECTIVE_PROMPT_TOTAL_CAP", "settings.retention.effectivePromptTotalCap"),
     ("PCAI_LLM_EMBEDDING_CACHE_TTL_S", "settings.cache.embedding.ttlS"),
+    # 2026-12-21: the three day windows switched from truthiness to hasKey so the
+    # new nonzero code default can be opted out of with an explicit 0.
+    ("PCAI_LLM_RETENTION_TRACE_DAYS", "settings.retention.traceDays"),
+    ("PCAI_LLM_RETENTION_CONVERSATION_DAYS", "settings.retention.conversationDays"),
+    ("PCAI_LLM_RETENTION_CANONICAL_DAYS", "settings.retention.canonicalDays"),
+    ("PCAI_LLM_PLAYBOOK_STALE_AFTER_DAYS", "settings.memory.playbookStaleAfterDays"),
 )
 
 PG_PVC_ALERTS: tuple[tuple[str, str, str, str], ...] = (
@@ -187,10 +238,11 @@ class TestChartWiring:
         env = _env(_render("-f", str(G2_YAML)))
         for name, path, _default, g2, _probe in KNOBS:
             assert env[name] == g2, f"{name} ({path}) rendered {env[name]!r}, expected {g2!r}"
-        # 2 days, not the 7-day chart default; the three existing day knobs are 30.
+        # 2026-12-21: G2 aligned to the fleet day windows (30/90/30); only the
+        # effective-prompt preview stays tighter than the 7-day chart default (2 d).
         assert env["PCAI_LLM_EFFECTIVE_PROMPT_RETAIN_S"] == "172800"
         assert env["PCAI_LLM_RETENTION_TRACE_DAYS"] == "30"
-        assert env["PCAI_LLM_RETENTION_CONVERSATION_DAYS"] == "30"
+        assert env["PCAI_LLM_RETENTION_CONVERSATION_DAYS"] == "90"
         assert env["PCAI_LLM_RETENTION_CANONICAL_DAYS"] == "30"
 
 
@@ -239,9 +291,14 @@ class TestRenderedEnvParsesIntoSettings:
         assert s.effective_prompt_tail_messages == 40
         assert s.effective_prompt_message_cap == 2000
         assert s.effective_prompt_total_cap == 65536
-        assert s.retention_canonical_undistilled_days == 7
-        assert s.retention_agent_eval_days == 0
-        assert s.embedding_cache_ttl_s == 0
+        # 2026-12-21 bounded-by-default chart defaults (were 7 / 0 / 0).
+        assert s.retention_canonical_undistilled_days == 14
+        assert s.retention_agent_eval_days == 30
+        assert s.embedding_cache_ttl_s == 604800
+        assert s.retention_trace_days == 30
+        assert s.retention_conversation_days == 90
+        assert s.retention_canonical_days == 30
+        assert s.playbook_stale_after_days == 90
 
     @g2_skip
     def test_g2_posture_parses(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,9 +306,11 @@ class TestRenderedEnvParsesIntoSettings:
         assert s.effective_prompt_tail_messages == 12
         assert s.effective_prompt_message_cap == 1000
         assert s.effective_prompt_total_cap == 16384
-        assert s.retention_canonical_undistilled_days == 7
+        assert s.retention_canonical_undistilled_days == 14
         assert s.retention_agent_eval_days == 30
-        assert s.embedding_cache_ttl_s == 86400
+        assert s.embedding_cache_ttl_s == 604800
+        # g2 local does not override the staleness floor -> chart default 90.
+        assert s.playbook_stale_after_days == 90
 
 
 # ---------------------------------------------------------------------------
@@ -261,15 +320,31 @@ class TestRenderedEnvParsesIntoSettings:
 
 class TestValuesParity:
     def test_tracked_values_carry_documented_defaults(self) -> None:
-        settings = yaml.safe_load(VALUES_YAML.read_text())["settings"]
+        data = yaml.safe_load(VALUES_YAML.read_text())
+        settings = data["settings"]
         retention = settings["retention"]
         assert retention["effectivePromptTailMessages"] == 40
         assert retention["effectivePromptMessageCap"] == 2000
         assert retention["effectivePromptTotalCap"] == 65536
-        assert retention["canonicalUndistilledDays"] == 7
-        assert retention["agentEvalDays"] == 0
+        # 2026-12-21 AUDIT defaults coordination (agreed with Z6): bounded by
+        # default; 0 stays a working opt-out (hasKey guards in deployment.yaml).
+        assert retention["traceDays"] == 30
+        assert retention["conversationDays"] == 90
+        assert retention["canonicalDays"] == 30
+        assert retention["canonicalUndistilledDays"] == 14
+        assert retention["agentEvalDays"] == 30
         assert "adminAuditDays" not in retention
-        assert settings["cache"]["embedding"]["ttlS"] == 0
+        assert settings["cache"]["embedding"]["ttlS"] == 604800
+        # AUDIT-2026-12-21 P2-20: the playbook staleness floor the code carries
+        # (config.py playbook_stale_after_days = 90) is now a chart key.
+        assert settings["memory"]["playbookStaleAfterDays"] == 90
+        # AUDIT-2026-12-21: metrics.public gates the /metrics mount (Z3/Z6).
+        assert data["metrics"]["public"] is True
+        assert data["metrics"]["labels"] == {}
+        # HELM-2 acknowledgement key (netpol + empty probeCidrs fail otherwise).
+        assert data["networkPolicy"]["allowNoProbeRule"] is False
+        # AUDIT P3: embedded-PG StatefulSet grace period key.
+        assert data["database"]["embedded"]["terminationGracePeriodSeconds"] == 120
 
 
 # ---------------------------------------------------------------------------

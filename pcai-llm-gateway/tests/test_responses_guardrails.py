@@ -246,9 +246,20 @@ def test_canonical_capture_stores_the_responses_turns(monkeypatch: pytest.Monkey
     async def _load_row(db_: Any, key_id: uuid.UUID, thread_id: str) -> tuple[list[dict], int]:
         return [], 0
 
-    async def _save(db_: Any, key_id: uuid.UUID, thread_id: str, messages: list[dict], iterations: int) -> None:
+    async def _save(
+        db_: Any,
+        key_id: uuid.UUID,
+        thread_id: str,
+        messages: list[dict],
+        iterations: int,
+        *,
+        append_from: int | None = None,
+    ) -> None:
+        # P1-3 append-only store: canonical.save now takes keyword-only
+        # append_from (None = replace). This capture test only reads `messages`.
         saved["thread"] = thread_id
         saved["messages"] = messages
+        saved["append_from"] = append_from
 
     monkeypatch.setattr(canonical, "load_row", _load_row)
     monkeypatch.setattr(canonical, "save", _save)

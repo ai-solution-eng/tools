@@ -1869,13 +1869,13 @@ def test_relay_stream_mid_loop_budget_failover(monkeypatch) -> None:
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         if model == "primary-model":
             return GateResult(False, "month budget exceeded")
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     def stream_once(msgs, tools, pool_for=None):
@@ -1953,11 +1953,11 @@ def test_relay_stream_transport_failure_fails_over(monkeypatch) -> None:
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     def stream_once(msgs, tools, pool_for=None):
@@ -2019,11 +2019,11 @@ def test_relay_stream_transport_failure_without_fallback_closes_cleanly(monkeypa
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     def stream_once(msgs, tools, pool_for=None):
@@ -3345,13 +3345,13 @@ def _sticky_env(monkeypatch, *, ttl: float = 900.0) -> dict:
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         from pcai_llm.core.budgets import GateResult
 
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     memory: dict[tuple[str, str], set[str]] = {}
@@ -3901,11 +3901,11 @@ def test_zc1_zero_completion_retry_transport_error_closes_cleanly(monkeypatch) -
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     calls = {"n": 0}
@@ -3966,11 +3966,11 @@ def _zc2_harness(monkeypatch, *, stream_thinking: bool):
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     fb_calls = {"n": 0}
@@ -4156,11 +4156,11 @@ def test_w6_wrapup_transport_failure_closes_cleanly_and_settles(monkeypatch) -> 
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     calls = {"n": 0}
@@ -4241,11 +4241,11 @@ def test_w6_wrapup_http_status_error_closes_cleanly_and_settles(monkeypatch) -> 
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     calls = {"n": 0}
@@ -4340,11 +4340,11 @@ def test_w6_wrapup_generic_exception_closes_cleanly_and_settles(monkeypatch) -> 
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     calls = {"n": 0}
@@ -4432,11 +4432,11 @@ def test_w6_wrapup_never_extends_the_wall_clock(monkeypatch) -> None:
     async def fake_trace(*a, **k):
         return None
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
 
     calls = {"n": 0}
@@ -4539,17 +4539,19 @@ def test_w6_f2_in_loop_acl_denial_settles_metrics_and_audits(monkeypatch) -> Non
     async def fake_settle(*a, **k):
         settled.append(a)
 
-    async def fake_trace(*a, **k):
-        traces_rows.append(k)
+    async def fake_trace_many(rows):
+        # P2-12: relay step traces are flushed as ONE record_many batch at turn
+        # end (the per-step traces.record await is gone); collect the rows.
+        traces_rows.extend(rows)
 
-    async def fake_budgets(key_id, model, est):
+    async def fake_budgets(key_id, model, est, memo=None):
         return GateResult(True)
 
     async def fake_audit(**k):
         audit_rows.append(k)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace_many)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
     monkeypatch.setattr(chain_audit, "write_mcp_call", fake_audit)
     # raising=False: pre-fix the module has no _metrics import at all — the

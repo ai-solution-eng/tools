@@ -664,11 +664,16 @@ class TestG2ExamplePdb:
 
 @helm_skip
 class TestTraceRetentionG2:
-    """W6 F4: agent_traces grows unbounded at the 0 default and no site
-    overlay set it — the CHART layer opts in explicitly (a chart value is an
-    operator decision at install time, not a silent prune on upgrade). The
-    g2 example ships 30; the base chart keeps the code default 0, which the
-    template renders as NO env at all (0 → omitted)."""
+    """W6 F4: agent_traces grew unbounded at the 0 default and no site overlay
+    set it. ORIGINAL contract: the chart layer opted in explicitly and the base
+    chart kept the code default 0 (env omitted).
+
+    SUPERSEDED by the AUDIT-2026-12-21 defaults coordination (agreed with Z6):
+    the chart now ships BOUNDED-BY-DEFAULT retention — traceDays 30, the base
+    chart renders PCAI_LLM_RETENTION_TRACE_DAYS="30" — and the day knobs are
+    hasKey-guarded so an explicit 0 still reaches the pod as the opt-out. The
+    g2 example still ships 30 explicitly; the test now pins the NEW contract
+    (assertion updated, not weakened: bounded-by-default + working 0 opt-out)."""
 
     def test_g2_example_renders_trace_retention_30(self) -> None:
         envs = _deployment_envs(_render_docs("-f", str(G2_EXAMPLE_YAML)))
@@ -676,10 +681,17 @@ class TestTraceRetentionG2:
             f"g2 example must opt in explicitly; got {envs.get('PCAI_LLM_RETENTION_TRACE_DAYS')!r}"
         )
 
-    def test_base_chart_stays_at_code_default(self) -> None:
+    def test_base_chart_ships_bounded_trace_retention(self) -> None:
+        """2026-12-21: the base chart now ships traceDays=30 (bounded by
+        default) — the env renders "30", and an explicit 0 opt-out renders "0"
+        (hasKey, never truthiness)."""
         envs = _deployment_envs(_render_docs())
-        assert "PCAI_LLM_RETENTION_TRACE_DAYS" not in envs, (
-            "base chart must keep the code default (0 → env omitted) — no silent prune for everyone"
+        assert envs.get("PCAI_LLM_RETENTION_TRACE_DAYS") == "30", (
+            "base chart must ship the bounded default (30) per the 2026-12-21 defaults coordination"
+        )
+        envs0 = _deployment_envs(_render_docs("--set settings.retention.traceDays=0"))
+        assert envs0.get("PCAI_LLM_RETENTION_TRACE_DAYS") == "0", (
+            "explicit 0 (keep forever) must render as 0 — the hasKey opt-out"
         )
 
 

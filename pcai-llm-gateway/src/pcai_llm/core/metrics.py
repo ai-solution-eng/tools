@@ -574,6 +574,11 @@ if _REAL:
         "Frozen relay prompt-prefix outcomes, one per relay turn. outcome: created (first turn rendered and persisted the prefix) | hit (the stored frozen prefix was reused byte-for-byte; a lost first-turn race counts here) | error (DB fault: failed open on a per-request render). The prefix bytes are never labelled or logged - only their sha256 in the relay access log.",
         ["outcome"],
     )
+    TRACE_SPANS_DROPPED = Counter(
+        "gateway_trace_spans_dropped_total",
+        "OTel spans dropped before export, labelled by reason: pending_full (the in-flight export queue reached its hard cap of 2048 — the collector is slow or down) | no_loop (a span closed outside a running event loop). A non-zero pending_full rate means spans are being lost to backpressure rather than exported.",
+        ["reason"],
+    )
     PLAYBOOK_RECALL = Histogram(
         "gateway_playbook_recall_seconds",
         "Pre-task playbook recall wall time per attempted recall, labelled by the same closed outcome vocabulary as gateway_playbook_injections_total. Runs before the first model call on a conversation's first (unfrozen) turn.",
@@ -630,6 +635,7 @@ else:
     RELAY_PROMPT_TOKENS: Any = _NoopMetric()  # type: ignore[no-redef]
     RELAY_CACHE_REUSE: Any = _NoopMetric()  # type: ignore[no-redef]
     PREFIX_FREEZE: Any = _NoopMetric()  # type: ignore[no-redef]
+    TRACE_SPANS_DROPPED: Any = _NoopMetric()  # type: ignore[no-redef]
     PLAYBOOK_RECALL: Any = _NoopMetric()  # type: ignore[no-redef]
 
 
@@ -901,6 +907,11 @@ def observe_relay_cache(model: str, prompt_tokens: int, cached_tokens: int) -> N
 def observe_prefix_freeze(outcome: str) -> None:
     """One frozen-prefix outcome (created | hit | error)."""
     PREFIX_FREEZE.labels(outcome=outcome).inc()
+
+
+def observe_trace_span_dropped(reason: str) -> None:
+    """One OTel span dropped before export (reason: pending_full | no_loop)."""
+    TRACE_SPANS_DROPPED.labels(reason=reason).inc()
 
 
 def observe_playbook_recall(outcome: str, seconds: float) -> None:

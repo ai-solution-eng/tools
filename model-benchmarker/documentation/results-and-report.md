@@ -21,6 +21,18 @@ Files must live in a per-model subdirectory — files placed directly in
 slug; add it to `MODEL_NAMES` in `results_to_html.py` for a pretty display
 name (otherwise it is title-cased).
 
+## Profile runs (`--profile`)
+
+A profile artifact is a normal chat artifact with these additions: the
+`PROFILE:` header bullet, an `E2E P50/P95/P99/P100 (ms)` table group (server-side
+request wall-clock, client tool gap excluded), a `req/s` scalar column (achieved
+request rate over the level window; the probe/ingress metric), and a `QA GATE:`
+summary line when `--slo-gate` is used. The table `task` column is the profile name. `results_to_html.py`
+parses the E2E group and ignores the extra header bullets; `atomize.py` carries
+`profile` + `metrics.e2e_ms` (only when present, so legacy atoms are unchanged).
+The model/profile/shape/gap/cache/seed fingerprint guards `--resume`. Details:
+[profiles.md](profiles.md).
+
 ## Anatomy of a result file
 
 Each `<SETUP>.md` is written by `write_results_file()` in `benchmark_chat.py`:
@@ -31,9 +43,12 @@ Each `<SETUP>.md` is written by `write_results_file()` in `benchmark_chat.py`:
    for open-loop), `context_lengths`, one MODE line per active mode
    (`arrival=closed|open`, `multiturn`, `no-nonce`, `prewarm`), the
    effective `extra_body` (thinking overrides), and — when `--goodput` is
-   given — the **`GOODPUT SLOs:`** stamp naming every threshold. This banner
-   is built once and embedded in every rewrite, so even a crashed run's
-   file records what produced it.
+   given — the **`GOODPUT SLOs:`** stamp naming every threshold. Profile runs
+   add a **`PROFILE:`** bullet (shape, turns, shared prefix/cache arm, tool-gap
+   distribution, chars/token, SLO table), a `PROFILE NOTE`, and — when used —
+   `BASELINE:`; every profile artifact also carries `URL:` + `Resume
+   fingerprint:`. This banner is built once and embedded in every rewrite, so
+   even a crashed run's file records what produced it.
 3. Two fixed explanation lines (percentile semantics; turn1 vs TTFT-post).
 4. A **`Status:` line** — derived from the *(ctx, users, task)* atoms the table
    actually holds, never from control flow:

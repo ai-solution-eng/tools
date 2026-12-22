@@ -91,6 +91,8 @@ def _add_package_to_path() -> None:
 
 _add_package_to_path()
 
+from model_benchmarker import workload_profiles as wp  # noqa: E402
+
 # The shared PCAI modules log model auto-discovery at WARNING during import;
 # keep a clean CLI and let per-request failures surface in our own output.
 logging.getLogger().setLevel(logging.ERROR)
@@ -389,6 +391,17 @@ class RequestResult:
     # count without the prompt total is unusable, so both ride the same usage
     # block and are either both present or both absent.
     cached_tokens: int | None = None
+    # Wall-clock request duration (ttft + generation), used for profile E2E
+    # SLOs; server-side clocks only — the client-side tool gap is excluded.
+    total_time_s: float = 0.0
+    # Engine finish reason when the stream exposed one ("stop"/"length"/...);
+    # a profile that forces OSL expects "length" (or the equivalent), not EOS.
+    finish_reason: str = ""
+    # Profile-only client-side identity: the per-user wait taken before this
+    # request (before_request profiles) and the configured user index.
+    gap_s: float = 0.0
+    gap_where: str = ""
+    user_id: int = -1
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -439,8 +452,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--requests_per_user",
         type=int,
-        default=1,
-        help="Sequential requests each concurrent user performs, cycling through tasks (default: 1).",
+        default=None,
+        help="Sequential requests each concurrent user performs, cycling through tasks "
+        "(default: 1; with --profile it defaults to the profile's turn count and is the turn count).",
     )
     parser.add_argument(
         "--no-nonce",
@@ -571,6 +585,116 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "approximation). 0 disables padding (default). E.g. "
         "8192,32768,65536 for a prefill sweep.",
     )
+    # ---- workload profiles (shapes / tool gaps / QA gate) -----------------
+    parser.add_argument(
+        "--profile",
+        default=None,
+        metavar="NAME",
+        help="Named use-case workload profile (see --list-profiles): chat, rag, coding, "
+        "agentic, batch, probe. A profile replaces --tasks/--context_length/--multiturn/"
+        "--no-nonce/--max_tokens with a fixed shape (ISL/OSL, turns, shared prefix, cache "
+        "state) and a per-user client-side tool gap. See documentation/profiles.md.",
+    )
+    parser.add_argument(
+        "--list-profiles",
+        action="store_true",
+        help="List built-in workload profiles (shape, gap, SLO) and exit.",
+    )
+    parser.add_argument(
+        "--isl",
+        type=int,
+        default=None,
+        help="Profile override: target input length in tokens (nominal; see --chars_per_token).",
+    )
+    parser.add_argument(
+        "--osl",
+        type=int,
+        default=None,
+        help="Profile override: fixed output length in tokens (sent as max_tokens plus min_tokens/ignore_eos).",
+    )
+    parser.add_argument(
+        "--shared_prefix_tokens",
+        type=int,
+        default=None,
+        help="Profile override: leading tokens shared across all requests (implies --cache on when set without --cache).",
+    )
+    parser.add_argument(
+        "--cache",
+        choices=("on", "off"),
+        default=None,
+        help="Profile override: prefix-cache arm. Default is profile-specific (agentic on; others off).",
+    )
+    parser.add_argument(
+        "--tool_gap_median_ms",
+        type=float,
+        default=None,
+        help="Profile override: median client-side wait between turns in ms (0 disables). "
+        "Default: profile-specific (agentic 1500, rag 300, others 0).",
+    )
+    parser.add_argument(
+        "--tool_gap_sigma",
+        type=float,
+        default=None,
+        help="Lognormal sigma for the tool gap (0 = fixed median). Default 0.9.",
+    )
+    parser.add_argument("--tool_gap_min_ms", type=float, default=None, help="Lower clamp for the drawn tool gap in ms.")
+    parser.add_argument("--tool_gap_max_ms", type=float, default=None, help="Upper clamp for the drawn tool gap in ms.")
+    parser.add_argument(
+        "--tool_gap_where",
+        choices=("after_response", "before_request"),
+        default=None,
+        help="Where the client-side gap sits: after a response (agentic/coding tool use) or "
+        "before a request (RAG retrieval). Default: profile-specific.",
+    )
+    parser.add_argument(
+        "--start_jitter_ms",
+        type=float,
+        default=None,
+        help="Per-user start jitter in ms (uniform 0..N) before the first request; default 0. "
+        "Useful for agentic session profiles so all users do not enter turn 1 together.",
+    )
+    parser.add_argument(
+        "--chars_per_token",
+        type=float,
+        default=None,
+        help="Profile ISL sizing factor (default 5.4, calibrated to the benchmark filler). "
+        "ISL remains nominal; server-reported prompt_tokens is authoritative.",
+    )
+    parser.add_argument(
+        "--no-force-output",
+        action="store_true",
+        help="Do not send ignore_eos/min_tokens for profile OSL enforcement (for endpoints that reject those fields).",
+    )
+    parser.add_argument(
+        "--min_tokens_field",
+        choices=("min_tokens", "min_new_tokens"),
+        default="min_tokens",
+        help="Request-body field used to force OSL (default min_tokens; some older SGLang builds want min_new_tokens).",
+    )
+    parser.add_argument(
+        "--slo-gate",
+        "--qa-gate",
+        dest="slo_gate",
+        action="store_true",
+        help="After the run, evaluate the profile's SLO table (p95/p99) and exit non-zero on any "
+        "SLO violation, failed request, or missing test. Requires --profile. The atom-derived "
+        "Status: line is unchanged; the gate result is printed and stamped in the artifact.",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        metavar="FILE",
+        help="QA regression baseline: a previous --profile artifact for the same profile. With "
+        "--slo-gate, matched rows must not regress beyond --regression-pct on the profile SLO "
+        "metrics or throughput (tokens/s P50). Missing baseline rows fail the gate.",
+    )
+    parser.add_argument(
+        "--regression-pct",
+        type=float,
+        default=10.0,
+        help="Allowed degradation versus --baseline in percent (default 10). A larger SLO metric "
+        "(TTFT/TPOT/E2E) or a smaller tokens/s P50 than baseline by more than this fails the gate.",
+    )
     parser.add_argument("--prompt", default=DEFAULT_PROMPT, help="Prompt used for the 'custom' task.")
     parser.add_argument(
         "--enable_thinking",
@@ -652,7 +776,84 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "completed levels and guardrail checks (model/url/run-shape) — "
         "re-run every level fresh.",
     )
-    return parser.parse_args(argv)
+    ns = parser.parse_args(argv)
+    if ns.list_profiles:
+        print("Built-in workload profiles (ISL/OSL in tokens; shapes follow the PCAI tokenomics note):")
+        for name, prof in wp.PROFILES.items():
+            gap = prof.gap.describe() if prof.gap else "none"
+            print(
+                f"  {name:<8s} ISL={prof.isl_tokens:>5} OSL={prof.osl_tokens:>4} turns={prof.turns:>2} "
+                f"shared={prof.shared_prefix_tokens:>5} cache={prof.cache:<3} gap={gap}"
+            )
+            print(f"           SLO: {wp.slo_summary(prof)}")
+            print(f"           {prof.description}")
+        if wp.ALIASES:
+            print("Aliases: " + ", ".join(f"{a}->{b}" for a, b in wp.ALIASES.items()))
+        raise SystemExit(0)
+
+    profile_only_set = [
+        ("--isl", ns.isl is not None),
+        ("--osl", ns.osl is not None),
+        ("--shared_prefix_tokens", ns.shared_prefix_tokens is not None),
+        ("--cache", ns.cache is not None),
+        ("--tool_gap_median_ms", ns.tool_gap_median_ms is not None),
+        ("--tool_gap_sigma", ns.tool_gap_sigma is not None),
+        ("--tool_gap_min_ms", ns.tool_gap_min_ms is not None),
+        ("--tool_gap_max_ms", ns.tool_gap_max_ms is not None),
+        ("--tool_gap_where", ns.tool_gap_where is not None),
+        ("--start_jitter_ms", ns.start_jitter_ms is not None),
+        ("--chars_per_token", ns.chars_per_token is not None),
+        ("--no-force-output", ns.no_force_output),
+        ("--min_tokens_field", ns.min_tokens_field != "min_tokens"),
+        ("--baseline", ns.baseline is not None),
+        ("--regression-pct", ns.regression_pct != 10.0),
+    ]
+    if ns.profile:
+        try:
+            resolved = wp.resolve_profile(
+                ns.profile,
+                isl=ns.isl,
+                osl=ns.osl,
+                turns=ns.requests_per_user,
+                shared_prefix_tokens=ns.shared_prefix_tokens,
+                cache=ns.cache,
+                gap_median_ms=ns.tool_gap_median_ms,
+                gap_sigma=ns.tool_gap_sigma,
+                gap_min_ms=ns.tool_gap_min_ms,
+                gap_max_ms=ns.tool_gap_max_ms,
+                gap_where=ns.tool_gap_where,
+                start_jitter_ms=ns.start_jitter_ms,
+                chars_per_token=ns.chars_per_token,
+                force_output=False if ns.no_force_output else None,
+            )
+        except (KeyError, ValueError) as exc:
+            raise SystemExit(f"--profile: {exc}") from None
+        ns.resolved_profile = resolved
+        if ns.requests_per_user is None:
+            ns.requests_per_user = resolved.turns
+        # The profile owns the conversation/cache shape; --multiturn/--no-nonce
+        # are implied so the header/MODE lines, cache note and resume
+        # fingerprint all describe what the profile actually sends.
+        ns.multiturn = resolved.turns > 1
+        ns.no_nonce = resolved.cache == "on"
+        if ns.max_tokens is not None:
+            raise SystemExit(
+                "--max_tokens is not used with --profile; use --osl to override the profile output length."
+            )
+        if ns.baseline and not ns.slo_gate:
+            raise SystemExit("--baseline requires --slo-gate (the regression check is part of the QA gate).")
+        if ns.regression_pct < 0:
+            raise SystemExit("--regression-pct must be >= 0.")
+    else:
+        ns.resolved_profile = None
+        if ns.requests_per_user is None:
+            ns.requests_per_user = 1
+        bad = [flag for flag, used in profile_only_set if used]
+        if bad:
+            raise SystemExit(f"{', '.join(bad)} requires --profile <name>.")
+        if ns.slo_gate:
+            raise SystemExit("--slo-gate requires --profile <name> (the profile defines the SLO table).")
+    return ns
 
 
 def resolve_api_key(args: argparse.Namespace) -> str:
@@ -712,6 +913,10 @@ def _parse_sweep_levels(args: argparse.Namespace) -> tuple[list[int], list[int]]
         raise SystemExit("--number_users must be a comma-separated list of ints (e.g. 1,2,4,8)") from None
     if not user_levels:
         raise SystemExit("--number_users must contain at least one integer")
+    profile = getattr(args, "resolved_profile", None)
+    if profile is not None:
+        # A profile fixes the shape: one ISL level (the profile's target).
+        return [profile.isl_tokens], user_levels
     try:
         ctx_levels = [int(x) for x in args.context_length.split(",") if x.strip()]
     except ValueError:
@@ -832,6 +1037,23 @@ def _resume_config_fingerprint(args: argparse.Namespace) -> str:
         parts.append(f"temperature={args.temperature}")
     if args.top_p is not None:
         parts.append(f"top_p={args.top_p}")
+    profile = getattr(args, "resolved_profile", None)
+    if profile is not None:
+        # Profile runs get shape/gap/cache/seed identity: two profiles (or the
+        # same profile with a different gap/cache arm) are different
+        # experiments and must never silently resume into one another.
+        parts += [
+            f"profile={profile.name}",
+            f"isl={profile.isl_tokens}",
+            f"osl={profile.osl_tokens}",
+            f"shared_prefix={profile.shared_prefix_tokens}",
+            f"cache={profile.cache}",
+            f"gap={profile.gap.describe() if profile.gap else 'none'}",
+            f"start_jitter={profile.start_jitter_ms:g}",
+            f"chars_per_token={profile.chars_per_token:g}",
+            f"force_output={profile.force_output}",
+            f"seed={getattr(args, 'seed', None)}",
+        ]
     return "|".join(parts)
 
 
@@ -855,6 +1077,13 @@ def _resume_header_values(text: str) -> dict:
         if s.startswith("- Status"):
             break
     return out
+
+
+def _num_or_none(value: Any) -> float | None:
+    """Numeric JSON value -> float; bools and everything else -> None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _resume_seed_rows(text: str) -> list[LevelRow]:
@@ -900,6 +1129,8 @@ def _resume_seed_rows(text: str) -> list[LevelRow]:
                 tps=tps,
                 itl=pct(m.get("itl_ms")),
                 tpot=pct(m.get("tpot_ms")),
+                e2e=pct(m.get("e2e_ms")),
+                achieved_rate=_num_or_none(m.get("achieved_rate_rps")),
                 arrival=str(a.get("arrival") or "closed"),
                 # MB-CACHE: percent -> fraction; absent/legacy atoms stay None.
                 cache_hit_rate=(cache_pct / 100.0)
@@ -981,6 +1212,19 @@ def _resume_check(args: argparse.Namespace, src_path: str | None = None) -> dict
 
 
 def resolve_tasks(args: argparse.Namespace) -> list[Task]:
+    profile = getattr(args, "resolved_profile", None)
+    if profile is not None:
+        # The profile is the task: one synthetic shape task; the prompt content
+        # is built per turn by build_profile_messages (not render_prompt).
+        return [
+            Task(
+                name=profile.name,
+                prompt="",
+                max_tokens=profile.osl_tokens,
+                temperature=args.temperature if args.temperature is not None else 1.0,
+                top_p=args.top_p if args.top_p is not None else 0.95,
+            )
+        ]
     names = [t.strip() for t in args.tasks.split(",") if t.strip()]
     if not names:
         raise SystemExit("--tasks must contain at least one task type")
@@ -1079,12 +1323,7 @@ THINKING_BUDGET_LEVELS: dict[str, int] = {
     "x-high": 32768,
 }
 
-FILLER_BLOCK = (
-    "This is auxiliary context text included solely to extend the input "
-    "length for benchmarking purposes; it is not part of the task and "
-    "should be ignored. The sentence is repeated many times until the "
-    "target context size is reached. "
-)
+FILLER_BLOCK = wp.FILLER_BLOCK
 
 
 def build_chat_template_kwargs(args: argparse.Namespace) -> dict | None:
@@ -1105,6 +1344,24 @@ def build_chat_template_kwargs(args: argparse.Namespace) -> dict | None:
         kwargs["thinking_token_budget"] = int(budget)
 
     return {"chat_template_kwargs": kwargs} if kwargs else None
+
+
+def build_extra_body(args: argparse.Namespace) -> dict | None:
+    """Per-request body fields: thinking overrides plus profile OSL enforcement.
+
+    Profiles send ignore_eos + min_tokens (or min_new_tokens) so the engine
+    generates exactly the profile OSL rather than stopping at EOS.
+    --no-force-output opts out for endpoints that reject those fields; the
+    shape is then only a max_tokens cap.
+    """
+    extra_body = build_chat_template_kwargs(args)
+    profile = getattr(args, "resolved_profile", None)
+    if profile is not None and profile.force_output:
+        merged = dict(extra_body or {})
+        merged["ignore_eos"] = True
+        merged[getattr(args, "min_tokens_field", "min_tokens")] = profile.osl_tokens
+        return merged
+    return extra_body
 
 
 def render_prompt(task: Task, context_length: int = 0, no_nonce: bool = False) -> str:
@@ -1213,6 +1470,7 @@ async def stream_once(
     content_parts: list[str] = []
     gaps = GapHistogram()  # MB-A: inter-token gaps of THIS request
     last_text_at: float | None = None  # timestamp of the last text-bearing delta
+    finish_reason = ""
     try:
         if messages is None:
             messages = [{"role": "user", "content": render_prompt(task, context_length, no_nonce)}]
@@ -1248,6 +1506,7 @@ async def stream_once(
                 # handles all of them without ever raising.
                 usage_cached_tokens = _extract_cached_tokens(getattr(chunk.usage, "prompt_tokens_details", None))
             if chunk.choices:
+                finish_reason = getattr(chunk.choices[0], "finish_reason", None) or finish_reason
                 delta = chunk.choices[0].delta
                 if delta is not None:
                     content = getattr(delta, "content", None)
@@ -1280,7 +1539,12 @@ async def stream_once(
                     elif reasoning:
                         reasoning_deltas += 1
     except Exception as exc:
-        return RequestResult(success=False, task=task.name, error=str(exc))
+        return RequestResult(
+            success=False,
+            task=task.name,
+            error=str(exc),
+            total_time_s=time.perf_counter() - t0,
+        )
 
     t_end = time.perf_counter()
     if first_token_at is None:
@@ -1327,6 +1591,8 @@ async def stream_once(
         burst_guarded=burst_guarded,
         prompt_tokens=usage_prompt_tokens,
         cached_tokens=usage_cached_tokens,
+        total_time_s=total_time,
+        finish_reason=finish_reason,
     )
 
 
@@ -1341,16 +1607,38 @@ async def run_concurrency(
     multiturn: bool = False,
     no_nonce: bool = False,
     quiet: bool = False,
+    profile: wp.Profile | None = None,
+    seed: int | None = None,
 ) -> list[RequestResult]:
-    """Closed-loop engine (unchanged semantics): ``n_users`` concurrent users,
-    each running ``requests_per_user`` sequential requests — the default and
-    --multiturn path. Open-loop runs use ``run_open_loop`` (MB-C) instead."""
+    """Closed-loop engine: ``n_users`` concurrent users, each running
+    ``requests_per_user`` sequential requests — the default, --multiturn and
+    --profile path. Open-loop runs use ``run_open_loop`` (MB-C) instead.
+
+    With ``profile`` set, each turn's message is built by
+    ``workload_profiles.build_profile_messages`` (fixed ISL/OSL shape, shared
+    prefix and cache arm, synthetic tool-result content), and the profile's
+    per-user/per-call tool gap is slept *outside* the request clocks and the
+    concurrency semaphore: it is client think time, not server latency.
+    ``seed`` drives the per-user gap/prompt RNG for reproducible profile runs.
+    """
     sem = asyncio.Semaphore(n_users)
+    gap_where = profile.gap.where if (profile is not None and profile.gap is not None) else ""
+    gap_enabled = bool(profile is not None and profile.gap is not None and profile.gap.enabled())
 
     async def _user(uid: int) -> list[RequestResult]:
         results: list[RequestResult] = []
-        rng = random.Random(uid)  # deterministic per-user seed; reproducible
+        # Non-profile: preserve the historical random.Random(uid) task order.
+        # Profile: base the per-user prompt/gap stream on --seed (or uid when
+        # absent); the gap uses a separate stream so task order cannot consume
+        # delay draws.
+        base_seed = uid if seed is None else seed * 1_000_003 + uid
+        rng = random.Random(base_seed)
+        gap_rng = random.Random(base_seed * 2 + 1)
         history: list[dict] = []
+        if profile is not None and profile.start_jitter_ms > 0:
+            # Stagger the first request so all users do not enter turn 1 in
+            # lockstep; this is also outside the request clocks.
+            await asyncio.sleep(gap_rng.uniform(0.0, profile.start_jitter_ms / 1000.0))
         for i in range(requests_per_user):
             # Each round (len(tasks) requests) uses a freshly shuffled
             # permutation, so every task appears exactly once per round but
@@ -1360,7 +1648,18 @@ async def run_concurrency(
                 round_order = list(tasks)
                 rng.shuffle(round_order)
             task = round_order[i % len(tasks)]
-            if multiturn:
+            gap_s = 0.0
+            gap_applied_where = ""
+            if gap_enabled and gap_where == "before_request":
+                gap_s = profile.gap.draw_s(gap_rng)  # type: ignore[union-attr]
+                if gap_s > 0:
+                    await asyncio.sleep(gap_s)
+                gap_applied_where = "before_request"
+            if profile is not None:
+                # One shape-faithful message per turn; the shared prefix is
+                # identical across users/turns in the cache-on arm.
+                messages: list[dict] | None = wp.build_profile_messages(profile, i, rng)
+            elif multiturn:
                 # Carry the whole conversation forward: all prior user +
                 # assistant turns are replayed, and only the newest user
                 # prompt gets a fresh nonce, so the shared prefix *is*
@@ -1370,9 +1669,7 @@ async def run_concurrency(
                 # "prefill" turn); later turns append just the new task
                 # prompt so the measured TTFT reflects reuse of that prefix.
                 pad = context_length if i == 0 else 0
-                messages: list[dict] | None = history + [
-                    {"role": "user", "content": render_prompt(task, pad, no_nonce)}
-                ]
+                messages = history + [{"role": "user", "content": render_prompt(task, pad, no_nonce)}]
             else:
                 messages = None
             async with sem:
@@ -1386,8 +1683,18 @@ async def run_concurrency(
                     no_nonce=no_nonce,
                 )
             res.turn = i + 1
+            res.user_id = uid
+            res.gap_s = gap_s
+            res.gap_where = gap_applied_where
             results.append(res)
-            if multiturn and messages is not None:
+            if profile is not None:
+                # Tool use happens after the model's response; no gap after
+                # the final turn (there is no next request to delay).
+                if gap_enabled and gap_where == "after_response" and i < requests_per_user - 1:
+                    gap = profile.gap.draw_s(gap_rng)  # type: ignore[union-attr]
+                    if gap > 0:
+                        await asyncio.sleep(gap)
+            elif multiturn and messages is not None:
                 if res.success:
                     history = messages + [{"role": "assistant", "content": res.response_text}]
                 else:
@@ -1802,6 +2109,10 @@ def build_level_rows(
                 tpots_ms.append(r.itl.tpot_ms)
     itl_pcts = merged.percentiles() if merged.n else None
     burst_frac = sum(1 for r in group if r.burst_guarded) / len(group)
+    # Profile E2E: full request wall-clock (TTFT + generation), excluding any
+    # client-side tool gap (never inside stream_once). Only rows with a real
+    # measured total contribute; old hand-built test fixtures leave it 0.
+    e2e_ms = [r.total_time_s * 1000.0 for r in group if r.total_time_s > 0]
 
     # MB-CACHE: only requests whose usage block actually carried
     # ``cached_tokens`` can contribute to the rate.  A request that reported
@@ -1845,6 +2156,7 @@ def build_level_rows(
             max_stall_ms=merged.max_gap_ms if merged.n else None,
             tpot=stats(tpots_ms) if tpots_ms else None,
             tpot_mean_ms=(sum(tpots_ms) / len(tpots_ms)) if tpots_ms else None,
+            e2e=stats(e2e_ms) if e2e_ms else None,
             burst_guarded_frac=burst_frac,
             arrival=arrival,
             request_rate=request_rate,
@@ -1867,17 +2179,24 @@ async def prewarm(
     context_length: int,
     extra_body: dict | None,
     debug_stream: bool,
+    profile: wp.Profile | None = None,
+    seed: int | None = None,
 ) -> None:
     """Populate the server's prefix cache ahead of a concurrency sweep.
 
     Sends one warm-up request per task using the *fixed* shared prefix (no
     random nonce), so the prefix graph is resident before the users fire.
     Only helps when the subsequent requests share that exact prefix — i.e.
-    when the run uses --no-nonce; otherwise the warm prefix is never matched.
+    when the run uses --no-nonce; for a profile with a shared prefix, the
+    warm request is the profile's turn-0 shape (same shared prefix bytes).
     """
     print(f"Prewarming ctx={context_length} cache (one shared-prefix request per task)...")
     for task in tasks:
-        messages = [{"role": "user", "content": render_prompt(task, context_length, no_nonce=True)}]
+        if profile is not None:
+            warm_rng = random.Random(0 if seed is None else seed)
+            messages = wp.build_profile_messages(profile, 0, warm_rng)
+        else:
+            messages = [{"role": "user", "content": render_prompt(task, context_length, no_nonce=True)}]
         res = await stream_once(
             model,
             task,
@@ -1926,6 +2245,9 @@ class LevelRow:
     max_stall_ms: float | None = None
     tpot: dict[str, float] | None = None
     tpot_mean_ms: float | None = None
+    # Wall-clock E2E (TTFT + generation), per successful request. Used by the
+    # profile SLO gate for per-turn E2E bounds; rendered only for profile runs.
+    e2e: dict[str, float] | None = None
     # share of the group's successful requests flagged by the burst guard —
     # their TPOT (and tokens/s) are approximations, excluded from goodput's
     # TPOT predicate
@@ -1971,6 +2293,8 @@ def print_table(
     file: TextIO | None = None,
     multiturn: bool = False,
     extended: bool = True,
+    show_e2e: bool = False,
+    show_rate: bool = False,
 ) -> None:
     """One row per (ctx, users, task): TTFT percentiles for turn 1 and for
     turns 2+ ('TTFT-post', the prefix-reuse turns) plus tokens/s percentiles,
@@ -1992,18 +2316,23 @@ def print_table(
     head_labels.append("tokens/s")
     if extended:
         head_labels += ["ITL (ms)", "TPOT (ms)"]
+        if show_e2e:
+            head_labels.append("E2E (ms)")
     # MB-CACHE: the cache column is a single number (not a percentile block),
     # appended after the last metric group so existing columns keep their
     # positions.
+    rate_tail = f"    |    {'req/s':>8}" if show_rate else ""
     title_row = (
         f"{'':>8} {'':>6} {'':>10} {'':>6}    |    "
         + "    |    ".join(f"{lab:^{len(_pct_header())}}" for lab in head_labels)
         + f"    |    {'cache%':>8}"
+        + rate_tail
     )
     pct_row = (
         f"{'ctx':>8} {'users':>6} {'task':>10} {'failed':>6}    |    "
         + "    |    ".join(_pct_header() for _ in head_labels)
         + f"    |    {'':>8}"
+        + (f"    |    {'':>8}" if show_rate else "")
     )
     print(title_row, file=file)
     print(pct_row, file=file)
@@ -2020,6 +2349,8 @@ def print_table(
         blocks_src.append(tps)
         if extended:
             blocks_src += [row.itl, row.tpot]
+            if show_e2e:
+                blocks_src.append(row.e2e)
         key = (ctx, n_users)
         if prev_key is not None and key != prev_key:
             print(sep, file=file)
@@ -2034,10 +2365,14 @@ def print_table(
             cache_cell = f"{'-':>8}"
         else:
             cache_cell = f"{row.cache_hit_rate * 100:.1f}%"
+        rate_cell = ""
+        if show_rate:
+            rate_cell = "    |    " + (f"{row.achieved_rate:>8.2f}" if row.achieved_rate else f"{'-':>8}")
         line = (
             f"{ctx:>8} {n_users:>6} {task:>10} {n_fail:>6}    |    "
             + "    |    ".join(blocks)
             + f"    |    {cache_cell:>8}"
+            + rate_cell
         )
         print(line, file=file)
 
@@ -2047,6 +2382,8 @@ def format_table_markdown(
     *,
     multiturn: bool = False,
     extended: bool = True,
+    show_e2e: bool = False,
+    show_rate: bool = False,
 ) -> str:
     """The same data as print_table, as a GitHub-flavored Markdown table.
 
@@ -2072,10 +2409,14 @@ def format_table_markdown(
     if extended:
         cols.append("ITL P50/P95/P99/P100 (ms)")
         cols.append("TPOT P50/P95/P99/P100 (ms)")
+        if show_e2e:
+            cols.append("E2E P50/P95/P99/P100 (ms)")
         # MB-PREFILL: single aggregate figure (n*S/max TTFT), not a percentile
         # group, so it reads as one cell rather than a slash-joined block.
         cols.append("prefill tok/s (agg)")
     cols.append("cache hit %")
+    if show_rate:
+        cols.append("req/s")
     out = [
         "| " + " | ".join(cols) + " |",
         "|" + "|".join([":---", ":---", ":---", ":---"] + ["---:"] * (len(cols) - 4)) + "|",
@@ -2091,6 +2432,8 @@ def format_table_markdown(
         blocks.append(tps)
         if extended:
             blocks += [row.itl, row.tpot]
+            if show_e2e:
+                blocks.append(row.e2e)
         cells = [str(row.ctx), str(row.users), str(row.task), str(row.failed)]
         for block in blocks:
             if block is None:
@@ -2113,6 +2456,8 @@ def format_table_markdown(
             cells.append("-")
         else:
             cells.append(f"{row.cache_hit_rate * 100:.1f}")
+        if show_rate:
+            cells.append(f"{row.achieved_rate:.2f}" if row.achieved_rate else "-")
         out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 
@@ -2126,6 +2471,9 @@ def _cache_reuse_possible(args) -> bool:
     multiturn sweep re-sends a growing conversation prefix, so both can
     legitimately produce hits.
     """
+    profile = getattr(args, "resolved_profile", None)
+    if profile is not None:
+        return profile.cache == "on"
     return bool(getattr(args, "no_nonce", False) or getattr(args, "multiturn", False))
 
 
@@ -2196,6 +2544,8 @@ def write_results_file(
     multiturn: bool = False,
     status: str,  # required: a completeness claim is never a default
     extended: bool = True,
+    show_e2e: bool = False,
+    show_rate: bool = False,
 ) -> None:
     """Atomically write the current results to ``path`` as a Markdown file.
 
@@ -2231,7 +2581,11 @@ def write_results_file(
                     fh.write(ln.strip() + "\n\n")
         fh.write(f"Status: {status} (last updated {time.strftime('%Y-%m-%d %H:%M:%S')})\n\n")
         if rows:
-            fh.write(format_table_markdown(rows, multiturn=multiturn, extended=extended))
+            fh.write(
+                format_table_markdown(
+                    rows, multiturn=multiturn, extended=extended, show_e2e=show_e2e, show_rate=show_rate
+                )
+            )
         else:
             fh.write("(no levels completed yet)\n")
         fh.flush()
@@ -2267,6 +2621,7 @@ async def _run_level(
     silent skip here is exactly how a sweep ends up claiming
     "Status: complete" without the atoms to back it.
     """
+    profile = getattr(args, "resolved_profile", None)
     mode_desc = (
         f"requests_per_user={args.requests_per_user}"
         if arrival == "closed"
@@ -2291,18 +2646,41 @@ async def _run_level(
             call_timeout_s=600.0,
         )
     else:
-        results = await run_concurrency(
-            model,
-            tasks,
-            n_users,
-            args.requests_per_user,
-            ctx,
-            args.extra_body,
-            args.debug_stream,
-            multiturn=args.multiturn,
-            no_nonce=args.no_nonce,
-            quiet=args.quiet,
-        )
+        # Preserve the historical call shape for non-profile runs (tests
+        # monkeypatch run_concurrency with that exact signature); profile runs
+        # add the profile/seed kwargs.
+        t_level = time.monotonic()
+        if profile is not None:
+            results = await run_concurrency(
+                model,
+                tasks,
+                n_users,
+                args.requests_per_user,
+                ctx,
+                args.extra_body,
+                args.debug_stream,
+                multiturn=args.multiturn,
+                no_nonce=args.no_nonce,
+                quiet=args.quiet,
+                profile=profile,
+                seed=args.seed,
+            )
+            elapsed = time.monotonic() - t_level
+            if elapsed > 0:
+                achieved_rate = len(results) / elapsed
+        else:
+            results = await run_concurrency(
+                model,
+                tasks,
+                n_users,
+                args.requests_per_user,
+                ctx,
+                args.extra_body,
+                args.debug_stream,
+                multiturn=args.multiturn,
+                no_nonce=args.no_nonce,
+                quiet=args.quiet,
+            )
     successes = [r for r in results if r.success]
     failures = len(results) - len(successes)
     if not successes:
@@ -2333,7 +2711,7 @@ async def _run_level(
         print(f"  {failures}/{len(results)} requests failed (excluded from stats)")
     if level_rows:
         print(f"\n--- preview ctx={ctx} users={n_users} ---")
-        print_table(level_rows, multiturn=args.multiturn)
+        print_table(level_rows, multiturn=args.multiturn, show_e2e=profile is not None, show_rate=profile is not None)
         if slo:
             for r in level_rows:
                 print(f"  goodput[{r.task}] = {goodput_cell(r)}")
@@ -2349,6 +2727,18 @@ def validate_args(args: argparse.Namespace) -> None:
     # are open-loop at burstiness=inf); the canonical value is 'open'.
     if args.arrival_mode == "poisson":
         args.arrival_mode = "open"
+    profile = getattr(args, "resolved_profile", None)
+    if profile is not None:
+        args.multiturn = profile.turns > 1
+        args.no_nonce = profile.cache == "on"
+        if args.arrival_mode == "open":
+            raise SystemExit(
+                "--profile is closed-loop only: a tool gap/turn needs one user's previous response "
+                "(open-loop arrivals are independent one-shot requests). Use --arrival_mode closed."
+            )
+        if args.separate_tasks:
+            # Harmless (one task per pass) but meaningless; keep it legal.
+            pass
     if args.requests_per_user < 1:
         raise SystemExit("--requests_per_user must be >= 1")
     open_loop = args.arrival_mode == "open"
@@ -2375,9 +2765,134 @@ def validate_args(args: argparse.Namespace) -> None:
             raise SystemExit("--burstiness applies only with --arrival_mode open.")
 
 
+_PROFILE_HEADER_RE = re.compile(r"^- PROFILE:\s+profile=(\S+)", re.MULTILINE)
+
+
+def load_baseline(path: str) -> tuple[str, list[LevelRow]]:
+    """Load a previous profile artifact for --baseline regression gating.
+
+    Refuses a non-profile artifact, an unreadable/empty file, and a profile
+    that does not match the current run's profile (different shapes are not
+    comparable).  A baseline row missing from the current run is ignored; a
+    current row missing from the baseline fails the gate.
+    """
+    p = Path(path).expanduser()
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"--baseline: cannot read {path!r}: {exc}") from None
+    m = _PROFILE_HEADER_RE.search(text)
+    if not m:
+        raise SystemExit(
+            f"--baseline: {path!r} is not a profile artifact (no '- PROFILE: profile=...' header); "
+            "record a baseline with the same --profile first."
+        )
+    rows = _resume_seed_rows(text)
+    if not rows:
+        raise SystemExit(f"--baseline: no measurement rows could be read from {path!r}.")
+    return m.group(1), rows
+
+
+def evaluate_regression(
+    rows: list[LevelRow],
+    baseline_rows: list[LevelRow],
+    profile: wp.Profile,
+    regression_pct: float,
+) -> list[str]:
+    """Compare matched (ctx, users, task) rows to a baseline.
+
+    SLO metrics are upper bounds (a higher value is worse); tokens/s P50 is a
+    lower bound (a lower value is worse).  Failures are monotonic: more failed
+    requests than baseline fails.  Unmeasurable metrics on either side fail:
+    a comparison that cannot be made is not a pass.
+    """
+    base_by = {(r.ctx, r.users, r.task): r for r in baseline_rows}
+    reasons: list[str] = []
+    limit_up = 1.0 + regression_pct / 100.0
+    limit_down = 1.0 - regression_pct / 100.0
+    for row in rows:
+        key = (row.ctx, row.users, row.task)
+        label = f"ctx={row.ctx} users={row.users} {row.task}"
+        base = base_by.get(key)
+        if base is None:
+            reasons.append(f"{label}: no baseline row (record the baseline for this roster)")
+            continue
+        if row.failed > base.failed:
+            reasons.append(f"{label}: failed requests {base.failed} -> {row.failed}")
+        if profile.name == "probe":
+            # The ingress probe's metric is achieved req/s (not tokens/s): the
+            # direct arm recorded as --baseline makes --regression-pct 10 the
+            # paper's "public URL >= 90% of direct req/s" gate.
+            cur_rate = row.achieved_rate
+            old_rate = base.achieved_rate
+            if cur_rate is None or old_rate is None:
+                reasons.append(f"{label}: req/s unmeasurable for regression check (current/baseline)")
+            elif old_rate > 0 and cur_rate < old_rate * limit_down:
+                reasons.append(
+                    f"{label}: req/s regressed {old_rate:.2f} -> {cur_rate:.2f} "
+                    f"({(cur_rate / old_rate - 1.0) * 100:.1f}%, > {regression_pct:g}%)"
+                )
+            continue
+        for rule in profile.slo:
+            cur = wp.level_row_metric(row, rule.metric)
+            old = wp.level_row_metric(base, rule.metric)
+            if cur is None or old is None:
+                reasons.append(f"{label}: {rule.metric} unmeasurable for regression check (current/baseline)")
+                continue
+            if old > 0 and cur > old * limit_up:
+                reasons.append(
+                    f"{label}: {rule.metric} regressed {old:.1f}ms -> {cur:.1f}ms "
+                    f"(+{(cur / old - 1.0) * 100:.1f}%, > {regression_pct:g}%)"
+                )
+        cur_tps = row.tps.get("P50") if isinstance(row.tps, dict) else None
+        old_tps = base.tps.get("P50") if isinstance(base.tps, dict) else None
+        if cur_tps is None or old_tps is None:
+            reasons.append(f"{label}: tokens/s P50 unmeasurable for regression check (current/baseline)")
+        elif old_tps > 0 and cur_tps < old_tps * limit_down:
+            reasons.append(
+                f"{label}: tokens/s P50 regressed {old_tps:.1f} -> {cur_tps:.1f} "
+                f"({(cur_tps / old_tps - 1.0) * 100:.1f}%, > {regression_pct:g}%)"
+            )
+    return reasons
+
+
+def evaluate_qa_gate(
+    rows: list[LevelRow],
+    expected: list[tuple[int, int, str]],
+    profile: wp.Profile,
+    *,
+    baseline_rows: list[LevelRow] | None = None,
+    regression_pct: float = 10.0,
+) -> tuple[bool, list[str]]:
+    """QA smoke gate: every expected test present, zero failed requests, every
+    profile SLO percentile met, and — when a baseline is given — no matched
+    row regressed beyond the tolerance.  The atom-derived Status line still
+    reports completeness only; the gate is a separate verdict."""
+    reasons: list[str] = []
+    missing = _missing_tests(expected, _rows_tests(rows))
+    if missing:
+        reasons.append(f"missing tests: {_tests_desc(missing)}")
+    _slo_ok, slo_failures = wp.evaluate_slo(rows, profile)
+    reasons.extend(slo_failures)
+    if baseline_rows is not None:
+        reasons.extend(evaluate_regression(rows, baseline_rows, profile, regression_pct))
+    return (not reasons, reasons)
+
+
 async def main() -> None:
     args = parse_args()
     validate_args(args)
+    profile = args.resolved_profile
+    baseline_rows: list[LevelRow] | None = None
+    baseline_name: str | None = None
+    if args.baseline:
+        baseline_name, baseline_rows = load_baseline(args.baseline)
+        if profile is None or baseline_name != profile.name:
+            raise SystemExit(
+                f"--baseline: {args.baseline!r} is a {baseline_name!r} profile artifact; "
+                f"the current run is {profile.name if profile else 'not a profile'!r}. "
+                "Baselines are only comparable within the same profile."
+            )
     open_loop = args.arrival_mode == "open"
     slo = parse_goodput_spec(args.goodput) if args.goodput else None
     ctx_levels, user_levels = _parse_sweep_levels(args)
@@ -2411,7 +2926,7 @@ async def main() -> None:
             )
     except ImportError:
         pass
-    extra_body = build_chat_template_kwargs(args)
+    extra_body = build_extra_body(args)
     args.extra_body = extra_body
     # The run banner is built once: printed to stdout AND embedded in every
     # --output rewrite, so an interrupted run's file still records which
@@ -2429,6 +2944,20 @@ async def main() -> None:
             + f"context_lengths={ctx_levels}"
         )
     ]
+    if profile is not None:
+        # The shape, cache arm, tool-gap distribution and SLO table are the
+        # experiment identity: stamp them before any numbers.
+        header_lines.append(f"PROFILE: {wp.shape_summary(profile)}")
+        header_lines.append(
+            "PROFILE NOTE: ISL is a nominal padding target (chars/token="
+            f"{profile.chars_per_token:g}); server-reported prompt_tokens remains authoritative. "
+            "The tool gap is a synthetic client-side wait, outside TTFT/ITL/TPOT/E2E; "
+            "synthetic tool-result text is filler, not a real tool/MCP/RAG call."
+        )
+    if args.baseline:
+        header_lines.append(
+            f"BASELINE: {args.baseline} (profile={baseline_name}; regression tolerance={args.regression_pct:g}%)"
+        )
     # MB-B: the arrival mode is stamped as its own MODE line (the filename
     # carries the matching _ol token for open-loop runs; closed-loop files
     # stay unmarked for backward compatibility).
@@ -2441,12 +2970,24 @@ async def main() -> None:
         )
     else:
         header_lines.append("MODE: arrival=closed")
-    if args.multiturn:
+    if args.multiturn and profile is not None:
+        header_lines.append(
+            f"MODE: multiturn — each user runs {args.requests_per_user} turns of the "
+            f"{profile.name} profile shape (shared prefix reused across turns; client-side tool gap "
+            "between turns; server prefix/KV cache engages)."
+        )
+    elif args.multiturn:
         header_lines.append(
             f"MODE: multiturn — each user runs {args.requests_per_user} turns of one "
             "conversation (shared prefix reused across turns; server prefix/KV cache engages)."
         )
-    if args.no_nonce:
+    if args.no_nonce and profile is not None:
+        header_lines.append(
+            f"MODE: no-nonce — profile cache arm is ON: the leading {profile.shared_prefix_tokens} "
+            "tokens are identical across users/turns (server prefix cache can reuse them); "
+            "the fresh suffix stays per-request unique."
+        )
+    elif args.no_nonce:
         header_lines.append(
             "MODE: no-nonce — every request uses a fixed shared prefix (server prefix cache reuse enabled)."
         )
@@ -2474,9 +3015,11 @@ async def main() -> None:
         "TPOT = (stream_end − first_token)/(tokens−1); burst-guarded requests "
         "(single-burst responses) are flagged, their TPOT is approximate."
     )
-    if (args.resume or args.resume_from) and not args.resume_force:
+    if profile is not None or ((args.resume or args.resume_from) and not args.resume_force):
         # stamp the run-shape fingerprint + url into every rewrite of the
-        # artifact so a LATER resume of THIS file re-validates the same way
+        # artifact so a LATER resume of THIS file re-validates the same way.
+        # Profile artifacts always carry it: shape/gap/cache/seed differences
+        # must never silently mix on resume.
         header_lines.append(f"URL: {args.url}")
         header_lines.append(f"Resume fingerprint: {_resume_config_fingerprint(args)}")
     header_lines.append("")
@@ -2485,7 +3028,13 @@ async def main() -> None:
     run_header = "\n".join(header_lines) + "\n"
 
     rows: list[LevelRow] = []
-    if open_loop:
+    if profile is not None:
+        summary_head = (
+            f"\nPer-level latency / throughput (workload profile {profile.name}: "
+            f"ISL={profile.isl_tokens} OSL={profile.osl_tokens} turns={profile.turns} "
+            f"cache={profile.cache} gap={profile.gap.describe() if profile.gap else 'none'}):"
+        )
+    elif open_loop:
         summary_head = (
             f"\nPer-level latency / throughput (open-loop arrivals at {args.request_rate} req/s, "
             f"{args.level_duration}s windows; TTFT includes server queueing by design):"
@@ -2510,6 +3059,11 @@ async def main() -> None:
         "mean token interval = (stream_end − first_token)/(tokens−1); burst-guarded "
         "requests' TPOT is approximate and excluded from the TPOT percentiles."
     )
+    if profile is not None:
+        summary_note += (
+            "\nE2E (ms) = full server-side request wall-clock (TTFT + generation), per request; "
+            "the client-side tool gap is excluded and is not part of any per-request SLO."
+        )
 
     def update_output(new_status: str) -> None:
         """Rewrite --output with every level completed so far (no-op without
@@ -2526,6 +3080,8 @@ async def main() -> None:
                 summary_head=summary_head,
                 summary_note=summary_note,
                 multiturn=args.multiturn,
+                show_e2e=profile is not None,
+                show_rate=profile is not None,
                 status=new_status,
             )
         except OSError as exc:
@@ -2553,10 +3109,23 @@ async def main() -> None:
     # Status line from the atoms actually in `rows`, so a claim can never
     # outrun a measurement (a level whose requests all failed appends nothing).
     status = ""
+    gate_failed = False
+    gate_line = ""
     try:
         for ctx in ctx_levels:
             if args.prewarm:
-                await prewarm(model, tasks, ctx, args.extra_body, args.debug_stream)
+                if profile is not None:
+                    await prewarm(
+                        model,
+                        tasks,
+                        ctx,
+                        args.extra_body,
+                        args.debug_stream,
+                        profile=profile,
+                        seed=args.seed,
+                    )
+                else:
+                    await prewarm(model, tasks, ctx, args.extra_body, args.debug_stream)
                 print()
             for n_users in user_levels:
                 if args.separate_tasks:
@@ -2654,7 +3223,7 @@ async def main() -> None:
 
         print(summary_head)
         print(summary_note)
-        print_table(rows, multiturn=args.multiturn)
+        print_table(rows, multiturn=args.multiturn, show_e2e=profile is not None, show_rate=profile is not None)
         # MB-CACHE: a measured zero hit rate is a config signal, not a perf
         # result — say so next to the table it belongs to.
         cache_note = _cache_note(rows, cache_possible=_cache_reuse_possible(args))
@@ -2670,6 +3239,19 @@ async def main() -> None:
                 )
             else:
                 print("Max goodput-satisfying load: no level reached goodput ≥ 90%.")
+        if args.slo_gate and profile is not None:
+            gate_ok, gate_reasons = evaluate_qa_gate(
+                rows,
+                expected,
+                profile,
+                baseline_rows=baseline_rows,
+                regression_pct=args.regression_pct,
+            )
+            gate_line = "QA GATE: " + ("PASS" if gate_ok else "FAIL")
+            if gate_reasons:
+                gate_line += " — " + "; ".join(gate_reasons)
+            print(gate_line)
+            gate_failed = not gate_ok
     except KeyboardInterrupt:
         present = _rows_tests(rows)
         status = (
@@ -2698,9 +3280,16 @@ async def main() -> None:
             note = _cache_note(rows, cache_possible=_cache_reuse_possible(args))
             if note and note not in summary_note:
                 summary_note += note
+            if gate_line and gate_line not in summary_note:
+                summary_note += "\n" + gate_line
             final_status = status or _completion_status(expected, _rows_tests(rows))
             update_output(final_status)
             print(f"Table written to {args.output} (status: {final_status})")
+    if gate_failed:
+        # Exit non-zero AFTER the artifact is written and the gate verdict is
+        # stamped; the Status: line stays an atom-completeness claim, not a
+        # gate verdict.
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

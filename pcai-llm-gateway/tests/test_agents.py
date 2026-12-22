@@ -14,6 +14,10 @@ WHAT THIS FILE PINS
    surface — the widening this feature exists to prevent); an unpinned agent
    rides the SAME cascade 'auto' does; and GET /v1/models advertises exactly the
    agents the request path would accept.
+4. The for_key short-TTL cache (wave 2026-12-22, audit 2026-12-21 P3): a hit
+   within the TTL skips the DB, expiry refetches, faults are never cached, the
+   dict is hard-capped with insertion-order eviction, every return is a
+   caller-owned copy, and entries never cross db handles.
 
 Mock-upstream discipline mirrors test_proxy.py: in-process Router + mock
 transport, no live Postgres.
@@ -21,6 +25,7 @@ transport, no live Postgres.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Any
@@ -173,6 +178,176 @@ async def test_for_key_raises_on_a_registry_fault(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(agents_mod, "db", _Boom())
     with pytest.raises(agents_mod.AgentRegistryUnavailable):
         await agents_mod.for_key(uuid.uuid4())
+
+
+# ---------------------------------------------------------------------------
+# for_key short-TTL cache (wave 2026-12-22; audit 2026-12-21 P3)
+# ---------------------------------------------------------------------------
+
+
+def _agent_row(**over: Any) -> dict[str, Any]:
+    """One agent_profiles row shape (dict fake; _row_to_agent tolerates it)."""
+    base: dict[str, Any] = {
+        "id": uuid.uuid4(),
+        "name": "Cache-Agent",
+        "description": "",
+        "servers": ["k8s-ops"],
+        "tools": {},
+        "model": "",
+        "system_prompt": "",
+        "enabled": True,
+        "offered": True,
+    }
+    base.update(over)
+    return base
+
+
+class _CountingAgentDB:
+    """for_key cache seam: counts registry fetches and which keys hit it."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self.rows = rows if rows is not None else []
+        self.fetches = 0
+        self.keys_fetched: list[Any] = []
+
+    async def fetch(self, sql: str, *a: Any) -> list[dict[str, Any]]:
+        self.fetches += 1
+        self.keys_fetched.append(a[0] if a else None)
+        return [dict(r) for r in self.rows]
+
+
+async def test_for_key_cache_hit_within_ttl_skips_the_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second call within the TTL issues ZERO DB fetches and returns the
+    same registry (the perf point: /v1/models + every routed-agent request
+    used to each pay the join)."""
+    fake = _CountingAgentDB([_agent_row()])
+    monkeypatch.setattr(agents_mod, "db", fake)
+    agents_mod.clear_for_key_cache()
+    key = uuid.uuid4()
+    first = await agents_mod.for_key(key)
+    second = await agents_mod.for_key(key)
+    assert fake.fetches == 1
+    assert [a.name for a in second] == [a.name for a in first] == ["Cache-Agent"]
+
+
+async def test_for_key_cache_expiry_refetches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past the TTL the entry is stale: the next call refetches (and the fresh
+    read is cached again)."""
+    monkeypatch.setattr(agents_mod, "_FOR_KEY_CACHE_TTL_S", 0.05)
+    fake = _CountingAgentDB([_agent_row()])
+    monkeypatch.setattr(agents_mod, "db", fake)
+    agents_mod.clear_for_key_cache()
+    key = uuid.uuid4()
+    await agents_mod.for_key(key)
+    await agents_mod.for_key(key)
+    assert fake.fetches == 1
+    await asyncio.sleep(0.08)
+    await agents_mod.for_key(key)
+    assert fake.fetches == 2
+
+
+async def test_for_key_cache_disabled_at_zero_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TTL 0 is the off switch: every call reads the DB (the escape hatch the
+    sibling caches share)."""
+    monkeypatch.setattr(agents_mod, "_FOR_KEY_CACHE_TTL_S", 0.0)
+    fake = _CountingAgentDB([_agent_row()])
+    monkeypatch.setattr(agents_mod, "db", fake)
+    agents_mod.clear_for_key_cache()
+    key = uuid.uuid4()
+    await agents_mod.for_key(key)
+    await agents_mod.for_key(key)
+    assert fake.fetches == 2
+
+
+async def test_for_key_db_fault_is_never_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A registry fault propagates exactly as before AND leaves nothing
+    cached: the next successful read is a fresh fetch (a fault must not pin
+    an empty/stale registry for a TTL), and the success after it is cached."""
+    state = {"fail": True}
+
+    class _FlakyDB:
+        def __init__(self) -> None:
+            self.fetches = 0
+
+        async def fetch(self, sql: str, *a: Any) -> list[dict[str, Any]]:
+            self.fetches += 1
+            if state["fail"]:
+                raise RuntimeError("db down")
+            return [_agent_row()]
+
+    fake = _FlakyDB()
+    monkeypatch.setattr(agents_mod, "db", fake)
+    agents_mod.clear_for_key_cache()
+    key = uuid.uuid4()
+    with pytest.raises(agents_mod.AgentRegistryUnavailable):
+        await agents_mod.for_key(key)
+    state["fail"] = False
+    agents = await agents_mod.for_key(key)
+    assert [a.name for a in agents] == ["Cache-Agent"]
+    assert fake.fetches == 2  # the fault (no cache write) + one fetch
+    await agents_mod.for_key(key)
+    assert fake.fetches == 2  # the success IS cached
+
+
+async def test_for_key_cache_is_bounded_with_fifo_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Insertion-order (FIFO) eviction keeps the dict at the cap: a burst of
+    distinct keys cannot grow it past the bound, the OLDEST entries are the
+    ones evicted, and the newest survivors still hit."""
+    monkeypatch.setattr(agents_mod, "_FOR_KEY_CACHE_MAX", 8)
+    fake = _CountingAgentDB([_agent_row()])
+    monkeypatch.setattr(agents_mod, "db", fake)
+    agents_mod.clear_for_key_cache()
+    keys = [uuid.uuid4() for _ in range(12)]
+    for k in keys:
+        await agents_mod.for_key(k)
+    assert len(agents_mod._for_key_cache) == 8
+    # the 4 oldest were evicted: re-reading them costs a fetch
+    for k in keys[:4]:
+        await agents_mod.for_key(k)
+    assert fake.fetches == 16
+    # the newest survivors are still cached (no fetch)
+    for k in keys[8:]:
+        await agents_mod.for_key(k)
+    assert fake.fetches == 16
+
+
+async def test_for_key_cache_returns_a_caller_owned_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutating a returned list or its tools dict cannot corrupt the cached
+    entry — every return is copied (list + tools dict)."""
+    fake = _CountingAgentDB([_agent_row(tools={"k8s-ops": ["pods"]})])
+    monkeypatch.setattr(agents_mod, "db", fake)
+    agents_mod.clear_for_key_cache()
+    key = uuid.uuid4()
+    first = await agents_mod.for_key(key)
+    first.append(_agent(name="Poison"))  # caller-owned list: safe to destroy
+    first[0].tools["evil"] = ()  # and the tools dict
+    second = await agents_mod.for_key(key)
+    assert fake.fetches == 1
+    assert [a.name for a in second] == ["Cache-Agent"]
+    assert "evil" not in second[0].tools
+
+
+async def test_for_key_cache_does_not_cross_db_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Entries never cross db HANDLE identity (the core.keys auth-cache
+    pattern): a seam that swaps agents_mod.db for another handle must not be
+    served the previous handle's entry."""
+    fake_a = _CountingAgentDB([_agent_row(name="Agent-A")])
+    fake_b = _CountingAgentDB([_agent_row(name="Agent-B")])
+    monkeypatch.setattr(agents_mod, "db", fake_a)
+    agents_mod.clear_for_key_cache()
+    key = uuid.uuid4()
+    assert [a.name for a in await agents_mod.for_key(key)] == ["Agent-A"]
+    monkeypatch.setattr(agents_mod, "db", fake_b)
+    assert [a.name for a in await agents_mod.for_key(key)] == ["Agent-B"]
+    assert fake_a.fetches == 1 and fake_b.fetches == 1
 
 
 # ---------------------------------------------------------------------------

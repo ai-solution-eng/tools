@@ -1,7 +1,6 @@
 # Keep the build context lean and secret-free (applygate convention):
 # venvs, caches, local helm overlays, and anything the image doesn't need.
-.venv/
-.venv312/
+.venv*/
 .uv-cache/
 .uv-python/
 __pycache__/
@@ -24,7 +23,11 @@ prune_charts.py
 formatter.sh
 .git/
 # Session artifacts + local config snapshots (audit P0: keep the build context secret-free)
-.scratch/
+# Globs, not exact names (AUDIT-2026-12-21 P3): the tree accumulates .venv31410 (222MB),
+# .scratch-perfsec / .scratch-verifier-ds and .memory-rca — exact names leak them into
+# every build context (240MB+ measured) and any future COPY . bakes them into the image.
+.scratch*/
+.memory-rca/
 dsh/
 PCAI_LLM.jpg
 # Historical patch kits (relay-visibility r1/r2/r4) now live under

@@ -126,15 +126,20 @@ class TableDB:
         if self.fail:
             raise RuntimeError("db down")
         compact = " ".join(sql.split())
+        # Audit P2-6: load() is one read-with-touch CTE — the UPDATE inside
+        # `touched` runs only when updated_at is older than the touch throttle,
+        # otherwise the plain SELECT branch returns the row (no write).
         if compact.startswith(
-            "UPDATE prefix_freezes SET updated_at = now() WHERE key_id = $1 AND thread = $2 RETURNING"
+            "WITH touched AS ( UPDATE prefix_freezes SET updated_at = now() "
+            "WHERE key_id = $1 AND thread = $2 AND updated_at < now() - make_interval(secs => $3) RETURNING"
         ):
-            key, thread = args
+            key, thread, touch_interval = args
             row = self.rows.get((key, thread))
             if row is None:
                 return None
-            self._clock += 1.0
-            row["updated_at"] = self._clock
+            if row["updated_at"] < self._clock - float(touch_interval):
+                self._clock += 1.0
+                row["updated_at"] = self._clock
             return dict(row)
         raise AssertionError(f"unexpected fetchrow SQL: {sql}")
 
@@ -272,19 +277,27 @@ async def test_concurrent_first_turns_converge_on_one_frozen_prefix(fake) -> Non
 
 
 @pytest.mark.asyncio
-async def test_load_refreshes_updated_at_on_hit(fake) -> None:
+async def test_load_refreshes_updated_at_only_when_stale(fake) -> None:
+    """Audit P2-6: the read is ONE CTE that UPDATEs only when the row is older
+    than the touch throttle (300 s) and otherwise plain-SELECTs it."""
     db = fake(TableDB())
     await store.save(KEY, THREAD, prefix_text=PREFIX, prefix_sha256=SHA, promoted=[], playbook_ids=[], meta={})
-    before = db.updated_at(KEY, THREAD)
+    fresh = db.updated_at(KEY, THREAD)
+    # Fresh hit: the CTE's UPDATE predicate is false -> no write, updated_at unchanged.
     assert await store.load(KEY, THREAD) is not None
-    assert db.updated_at(KEY, THREAD) > before, "load must refresh updated_at on a hit"
+    assert db.updated_at(KEY, THREAD) == fresh, "a fresh hit must NOT write updated_at"
     sql, args = db.calls[-1]
     compact = " ".join(sql.split())
-    assert compact.startswith(
-        "UPDATE prefix_freezes SET updated_at = now() WHERE key_id = $1 AND thread = $2 RETURNING"
-    ), compact
+    assert compact.startswith("WITH touched AS ( UPDATE prefix_freezes SET updated_at = now()"), compact
+    assert "updated_at < now() - make_interval(secs => $3)" in compact
+    assert "NOT EXISTS (SELECT 1 FROM touched)" in compact
     assert "prefix_text, prefix_sha256, promoted, playbook_ids, meta" in compact
-    assert args == (KEY, THREAD)
+    assert args == (KEY, THREAD, store.TOUCH_INTERVAL_S)
+    # Stale hit (older than the 300 s touch throttle): refreshed.
+    db.age(KEY, THREAD, store.TOUCH_INTERVAL_S + 100.0)
+    before = db.updated_at(KEY, THREAD)
+    assert await store.load(KEY, THREAD) is not None
+    assert db.updated_at(KEY, THREAD) > before, "a stale hit must refresh updated_at"
 
 
 @pytest.mark.asyncio
@@ -588,6 +601,9 @@ def _fake_settings(**overrides: Any) -> SimpleNamespace:
         "retention_conversation_days": 0,
         "retention_stickiness_days": 0,
         "retention_canonical_days": 0,
+        "retention_canonical_undistilled_days": 0,
+        "retention_agent_eval_days": 0,
+        "effective_prompt_retain_s": 0,
         "tool_prefix_freeze_ttl_s": 604_800.0,
     }
     base.update(overrides)

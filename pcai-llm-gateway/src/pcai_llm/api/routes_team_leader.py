@@ -40,6 +40,7 @@ closed on every miss.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
@@ -159,14 +160,15 @@ async def require_team_leader(request: Request) -> TeamContext:
         await teams.stamp_leader_used(enrollment.id)
     except Exception:
         log.warning("team leader usage stamp failed for %s", enrollment.id, exc_info=True)
-    # The display prefix is read directly (authenticate_leader returns the
-    # envelope, not the credential metadata): one PK-indexed SELECT.
-    row = await db.fetchrow(
-        "SELECT team_leader_key_prefix FROM enrollments WHERE id = $1",
-        enrollment.id,
+    # ADMIN-11 (audit 2026-12-21): the display prefix rides the auth
+    # projection — core.teams._ENROLLMENT_COLS carries
+    # e.team_leader_key_prefix — so the old standalone prefix SELECT (a third
+    # round-trip re-fetching the row the auth just read) is gone. Auth is now
+    # TWO round-trips: the enrollment SELECT + the throttled last-used stamp.
+    return TeamContext(
+        enrollment=enrollment,
+        key_prefix=str(enrollment.leader_key_prefix or ""),
     )
-    prefix = row.get("team_leader_key_prefix", "") if row is not None else ""
-    return TeamContext(enrollment=enrollment, key_prefix=str(prefix or ""))
 
 
 TeamDep = Annotated[TeamContext, Depends(require_team_leader)]
@@ -401,6 +403,13 @@ async def team_leader_index(_: TeamDep) -> dict[str, Any]:
     }
 
 
+async def _no_cap_spends() -> dict[tuple[str, str], tuple[int, float]]:
+    """Placeholder for the gathered cap-spend slot when the envelope is NOT
+    derived (no per-model caps to spend): keeps the gather at one round trip
+    without a conditional await."""
+    return {}
+
+
 @router.get("/overview")
 async def overview(ctx: TeamDep) -> dict[str, Any]:
     """The console's landing card: the enrollment, its envelope, the team's
@@ -408,26 +417,15 @@ async def overview(ctx: TeamDep) -> dict[str, Any]:
     allocations promised to keys, the unallocated remainder (the shared
     overflow pool), key counts, and the leader key's display metadata."""
     e = ctx.enrollment
-    names = await db.fetchrow(
-        "SELECT t.name AS tenant_name, p.name AS profile_name "
-        "FROM enrollments e "
-        "JOIN tenants t ON t.id = e.tenant_id "
-        "LEFT JOIN profiles p ON p.id = e.profile_id "
-        "WHERE e.id = $1",
-        e.id,
-    )
-    counts = await db.fetchrow(
-        "SELECT count(*) AS total, count(*) FILTER (WHERE revoked_at IS NULL) AS active "
-        "FROM api_keys WHERE enrollment_id = $1",
-        e.id,
-    )
-    leader = await db.fetchrow(
-        "SELECT team_leader_key_prefix, team_leader_key_created_at FROM enrollments WHERE id = $1",
-        e.id,
-    )
-    spend_tokens, spend_usd = await teams.team_spend(e.id, e.budget_period)
-    alloc_tokens, alloc_usd = await teams.team_allocated(e.id, e.budget_period)
-    # the wave-2 pool numbers: committed sums the per-key remainder
+    # ADMIN-12 (audit 2026-12-21): these aggregates are mutually INDEPENDENT,
+    # so the console landing pays ONE round of pool latency instead of 7-8
+    # serial ones. Each pooled fetch acquires its own connection (asyncpg
+    # pools never share one across fetches), so concurrency is safe; the
+    # response shape and values are unchanged. The conditional per-model cap
+    # spend joins the same gather through a placeholder when the envelope is
+    # not derived.
+    #
+    # The wave-2 pool numbers: committed sums the per-key remainder
     # (max(0, alloc - spent)) over the team's LIVE seats — a revoked or
     # expired seat promises nothing (audit 2026-11-10 P2-18); available is the
     # helper's own answer (None = no cap of that kind). DO NOT "optimize" the second
@@ -435,18 +433,54 @@ async def overview(ctx: TeamDep) -> dict[str, Any]:
     # the helper CLAMPS at 0, so the inversion reports a wrong committed
     # exactly when the pool is over-committed — the state an operator is
     # most likely staring at. See core.teams.team_available's docstring.
-    state = await teams.team_allocation_state(e.id, e.budget_period)
+    derived_caps = bool(e.budget_derived and e.model_caps)
+    cap_model_periods = [(c.model, c.period) for c in e.model_caps] if derived_caps else []
+    # Any-typed on purpose: the gather is deliberately heterogeneous (three
+    # fetchrows + four core helpers + a conditional cap-spend), and mypy's
+    # gather overloads cannot type a nested unpack of that mix.
+    gathered: Any = await asyncio.gather(
+        db.fetchrow(
+            "SELECT t.name AS tenant_name, p.name AS profile_name "
+            "FROM enrollments e "
+            "JOIN tenants t ON t.id = e.tenant_id "
+            "LEFT JOIN profiles p ON p.id = e.profile_id "
+            "WHERE e.id = $1",
+            e.id,
+        ),
+        db.fetchrow(
+            "SELECT count(*) AS total, count(*) FILTER (WHERE revoked_at IS NULL) AS active "
+            "FROM api_keys WHERE enrollment_id = $1",
+            e.id,
+        ),
+        db.fetchrow(
+            "SELECT team_leader_key_prefix, team_leader_key_created_at FROM enrollments WHERE id = $1",
+            e.id,
+        ),
+        teams.team_spend(e.id, e.budget_period),
+        teams.team_allocated(e.id, e.budget_period),
+        teams.team_allocation_state(e.id, e.budget_period),
+        teams.team_available(e.id, e.budget_period),
+        teams.team_cap_spend(e.id, cap_model_periods) if derived_caps else _no_cap_spends(),
+    )
+    (
+        names,
+        counts,
+        leader,
+        (spend_tokens, spend_usd),
+        (alloc_tokens, alloc_usd),
+        state,
+        (available_tokens, available_usd),
+        cap_spends,
+    ) = gathered
     committed_tokens = sum(int(a.committed_tokens) for a in state.values())
     committed_usd = sum(float(a.committed_usd) for a in state.values())
-    available_tokens, available_usd = await teams.team_available(e.id, e.budget_period)
     # PER-MODEL caps (2026-10-30): a derived envelope is not one pooled number
     # — every profile preset x max_uses is its own team pool, and the gate
     # enforces exactly these. Each cap carries its own spend so the console
     # can draw one filled bar per limit. '*' scopes pool across models (the
     # any-model preset); model scopes are that model's spend alone.
     caps_payload: list[dict[str, Any]] = []
-    if e.budget_derived and e.model_caps:
-        cap_spends = await teams.team_cap_spend(e.id, [(c.model, c.period) for c in e.model_caps])
+    if derived_caps:
         for c in e.model_caps:
             mtok, musd = cap_spends.get((c.model, c.period), (0, 0.0))
             caps_payload.append(

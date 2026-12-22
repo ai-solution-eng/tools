@@ -41,6 +41,7 @@ THE CONTRACT (non-negotiable):
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -362,7 +363,53 @@ def rows_affected(tag: Any) -> int:
 # Fire-and-forget write tasks. Strong references are REQUIRED: asyncio keeps
 # only weak ones, so an unreferenced task can be garbage-collected mid-flight
 # (the "Task was destroyed but it is pending" class of bug).
+# MUTATED ONLY ON THE OWNING LOOP THREAD (audit 2026-12-21 P2-3 enabler): the
+# loop-bound _write path adds/discards on the caller's loop, and the
+# worker-thread bridge adds inside its call_soon_threadsafe callback;
+# _write_done runs there too (it is the task's own done callback).
 _WRITE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+# The gateway's MAIN event loop, captured so a write issued from a WORKER
+# thread (audit 2026-12-21 P2-3 enabler: observe() behind asyncio.to_thread)
+# can still reach the pool, which is bound to that loop — a worker thread has
+# no loop of its own, so the pre-fix get_running_loop() dropped such writes.
+# Captured in awarm() (boot, on the gateway loop) and opportunistically on the
+# first loop-bound _write; None until one of those happens. Read/written
+# without a lock on purpose: a module-global reference assignment is atomic
+# under the GIL and every race here is benign (worst case a redundant capture,
+# or one dropped write — the documented in-memory fallback).
+_MAIN_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _capture_main_loop() -> None:
+    """Remember the CURRENT running loop as the gateway main loop (if live).
+
+    Called from awarm() (awaited on the gateway loop at boot) — the capture
+    point that makes worker-thread pin writes possible in production. A
+    RuntimeError (no running loop) or a closed loop leaves the previous
+    capture untouched.
+    """
+    global _MAIN_LOOP
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # not on a loop: nothing to capture
+    if not loop.is_closed():
+        _MAIN_LOOP = loop
+
+
+def _note_loop_bound_write(loop: asyncio.AbstractEventLoop) -> None:
+    """Opportunistic capture from a loop-bound _write (audit 2026-12-21).
+
+    Keeps the FIRST live loop seen and recaptures only once the captured one
+    has closed, so a secondary loop cannot steal the worker-thread fallback
+    from the gateway's main loop — while a test or restart sequence that runs
+    on fresh loops still gets a live capture target.
+    """
+    global _MAIN_LOOP
+    if _MAIN_LOOP is None or _MAIN_LOOP.is_closed():
+        _MAIN_LOOP = loop
 
 
 def _write_done(task: asyncio.Task[Any]) -> None:
@@ -386,10 +433,17 @@ class _DbPinBackend:
     asyncpg.connect() is loop-local and safe there. Cost: one connect plus one
     SELECT, ONCE per process (a handful of milliseconds in-cluster).
 
-    THE WRITES must never block the caller: they are scheduled as tasks on the
-    caller's loop and use the shared pool (no extra connection, no thread). A
-    write that cannot be scheduled (no running loop -- a synchronous test) is
-    dropped, which is the in-memory behaviour, not an error.
+    THE WRITES must never block the caller: on the event loop they are
+    scheduled as tasks on the CALLER's loop; from a WORKER thread (observe()
+    behind asyncio.to_thread — audit 2026-12-21 P2-3 enabler) they are
+    scheduled on the captured gateway MAIN loop via call_soon_threadsafe and
+    bridged with a concurrent.futures.Future, so _persist_save's confirmation
+    still reaches _confirm_save. Both paths use the shared pool (no extra
+    connection, no thread). A write that cannot be scheduled (no loop at all,
+    or a closed main loop) is dropped: this backend returns a resolved-FAILED
+    future (never None) so a dropped save leaves its FIRST_SEEN UNCONFIRMED and
+    is never mistaken for a durable save / operator clear (CV2 P2-1); touch and
+    clear ignore the return value and still never raise.
 
     A store whose load fails disables writes, so this class never has to guess
     whether it has read the approval it might otherwise overwrite.
@@ -445,24 +499,110 @@ class _DbPinBackend:
 
     @staticmethod
     def _write(sql: str, *args: Any) -> Any:
-        """Schedule ONE statement on the caller's loop; never block, never raise.
+        """Schedule ONE statement; never block, never raise.
 
-        Returns the task (None when no loop exists or scheduling failed) so a
-        caller that needs confirmation can attach to it.
+        Returns a task/future the caller can attach a done-callback to: an
+        asyncio.Task on the on-loop path, a bridged concurrent.futures.Future
+        on the worker-thread path, and a resolved-FAILED future when the write
+        is dropped (CV2 P2-1 — never None from this backend).
+
+        TWO CALLING CONTEXTS (audit 2026-12-21 P2-3 enabler):
+          * ON the event loop (the classic path): create_task on THIS loop,
+            byte-identical to the pre-fix behaviour. The live loop is also
+            opportunistically captured as _MAIN_LOOP (when none is captured
+            yet) so a later worker-thread write has somewhere to go.
+          * In a WORKER thread (observe() reached via asyncio.to_thread): the
+            pool is bound to the gateway's MAIN loop, so the statement is
+            scheduled there via call_soon_threadsafe and a
+            concurrent.futures.Future bridged to the created task is returned
+            — _persist_save's add_done_callback / _confirm_save confirms
+            FIRST_SEEN exactly as it does for a loop-bound asyncio.Task.
+
+        DROPPED when no loop is running AND no live main loop is captured, or
+        when scheduling on the captured loop fails: a dropped write returns a
+        resolved-FAILED concurrent future (never None), so _persist_save's
+        confirmation callback leaves the FIRST_SEEN UNCONFIRMED instead of
+        mistaking the drop for an applied save (CV2 P2-1). touch()/clear()
+        ignore the return value (best-effort, as before).
         """
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            loop = None
+        if loop is not None:
+            _note_loop_bound_write(loop)
+            try:
+                task = loop.create_task(db.execute(sql, *args))
+            except Exception as exc:  # pragma: no cover - a loop closed under us
+                _note_fault("write", exc)
+                return _failed_write_future(exc)
+            _WRITE_TASKS.add(task)
+            task.add_done_callback(_write_done)
+            return task
+        # No running loop in THIS thread: a worker thread. Bridge the write to
+        # the captured MAIN loop instead of dropping it.
+        main = _MAIN_LOOP
+        if main is None or main.is_closed():
             log.debug("tool_pin: pin write dropped - no running event loop (in-memory pinning)")
-            return None
+            # CV2 P2-1: a dropped write must NOT read as a confirmed save.
+            return _failed_write_future(RuntimeError("pin write dropped: no live event loop captured"))
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def _schedule() -> None:
+            # Runs ON the main loop (call_soon_threadsafe): every _WRITE_TASKS
+            # mutation stays on the loop thread, and db.execute is called
+            # there too (the coroutine is loop-local).
+            try:
+                task = main.create_task(db.execute(sql, *args))
+            except Exception as exc:  # pragma: no cover - a loop closed under us
+                _note_fault("write", exc)
+                if not fut.done():
+                    fut.set_exception(exc)
+                return
+            _WRITE_TASKS.add(task)
+            task.add_done_callback(_write_done)
+
+            def _bridge(done_task: asyncio.Task[Any]) -> None:
+                # Resolve the worker-thread future from the task's outcome so
+                # _persist_save's confirmation callback fires exactly as it
+                # does for a loop-bound task.
+                if done_task.cancelled():
+                    if not fut.done():
+                        fut.cancel()
+                    return
+                exc = done_task.exception()
+                if fut.done():
+                    return
+                if exc is not None:
+                    fut.set_exception(exc)
+                else:
+                    fut.set_result(done_task.result())
+
+            task.add_done_callback(_bridge)
+
         try:
-            task = loop.create_task(db.execute(sql, *args))
-        except Exception as exc:  # pragma: no cover - a loop closed under us
+            main.call_soon_threadsafe(_schedule)
+        except RuntimeError as exc:  # pragma: no cover - loop closed between check and call
             _note_fault("write", exc)
-            return None
-        _WRITE_TASKS.add(task)
-        task.add_done_callback(_write_done)
-        return task
+            return _failed_write_future(exc)
+        return fut
+
+
+def _failed_write_future(exc: BaseException) -> concurrent.futures.Future[Any]:
+    """A resolved-FAILED future for a DROPPED pin write (CV2 P2-1, 2026-12-21).
+
+    _persist_save treats a None return as 'a synchronous backend already applied
+    the write' and confirms the FIRST_SEEN durable. A dropped async write is the
+    OPPOSITE of applied: returning None let the confirmation fire, clearing
+    _unconfirmed so a later refresh that sees no row could treat it as an
+    operator CLEAR and let the rewritten definition self-approve as FIRST_SEEN.
+    The async backend therefore returns a future that reports failure — the
+    done-callback in _persist_save sees the exception and leaves the key
+    UNCONFIRMED (a pending/failed save is never mistaken for a clear).
+    """
+    fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    fut.set_exception(exc)
+    return fut
 
 
 _DB_BACKEND: PinBackend | None = None
@@ -689,7 +829,14 @@ class PinStore:
 
         Idempotent and best-effort: a fault degrades to in-memory exactly like
         the sync path, and an already-loaded store returns immediately.
+
+        SIDE EFFECT (audit 2026-12-21 P2-3 enabler): awarm is awaited on the
+        gateway's loop at boot, so it also captures that loop as _MAIN_LOOP —
+        the target worker-thread pin writes (asyncio.to_thread observe
+        callers) bridge to. Capture happens even on the already-loaded early
+        return: re-arming is idempotent and keeps the capture fresh.
         """
+        _capture_main_loop()
         if self._loaded:
             return
         if self._backend is not None:

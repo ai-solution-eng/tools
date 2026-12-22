@@ -506,7 +506,9 @@ def test_mcp_cold_and_warm_cache_gates_honour_a_sibling_clear(monkeypatch: pytes
     routes_mcp.listing_cache_clear()
 
     # Cold listing cache: the pinned-but-unverifiable tool is refused.
-    cold = routes_mcp._pin_gate_refusal(server, "search_logs")
+    # (_pin_gate_refusal is async since audit P2-3: it awaits the relay's async
+    # pin wrappers / worker thread so a pin-store DB load never blocks the loop.)
+    cold = asyncio.run(routes_mcp._pin_gate_refusal(server, "search_logs"))
     assert cold is not None and "no cached listing" in cold and APPROVED in cold
 
     # Warm cache carrying the rewritten definition: the changed-definition refusal.
@@ -521,7 +523,7 @@ def test_mcp_cold_and_warm_cache_gates_honour_a_sibling_clear(monkeypatch: pytes
         time.monotonic() + 60.0,
         rewritten_listing,
     )
-    warm = routes_mcp._pin_gate_refusal(server, "search_logs")
+    warm = asyncio.run(routes_mcp._pin_gate_refusal(server, "search_logs"))
     assert warm is not None
     assert "definition changed since this grant approved it" in warm
     assert APPROVED in warm and REWRITTEN in warm
@@ -529,12 +531,12 @@ def test_mcp_cold_and_warm_cache_gates_honour_a_sibling_clear(monkeypatch: pytes
     # The sibling replica clears the durable row.
     table.rows.clear()
     routes_mcp.listing_cache_clear()
-    assert routes_mcp._pin_gate_refusal(server, "search_logs") is None, "cold cache: a cleared pin dispatches"
+    assert asyncio.run(routes_mcp._pin_gate_refusal(server, "search_logs")) is None, "cold cache: a cleared pin dispatches"
     routes_mcp._tools_listing_cache[routes_mcp._listing_cache_key(server)] = (
         time.monotonic() + 60.0,
         rewritten_listing,
     )
-    assert routes_mcp._pin_gate_refusal(server, "search_logs") is None, "warm cache: the next observation is FIRST_SEEN"
+    assert asyncio.run(routes_mcp._pin_gate_refusal(server, "search_logs")) is None, "warm cache: the next observation is FIRST_SEEN"
     assert table.rows[("logsearch", "search_logs")]["fingerprint"] == REWRITTEN
 
 
@@ -558,7 +560,7 @@ def test_dispatch_and_cold_cache_fail_closed_when_the_refresh_read_faults(monkey
     assert toolrelay.pin_dispatch_refusal("logsearch", "search_logs", {}) is not None
 
     routes_mcp.listing_cache_clear()
-    cold = routes_mcp._pin_gate_refusal({"name": "logsearch", "url": "http://x/mcp"}, "search_logs")
+    cold = asyncio.run(routes_mcp._pin_gate_refusal({"name": "logsearch", "url": "http://x/mcp"}, "search_logs"))
     assert cold is not None and "no cached listing" in cold
 
     assert table.saves == []

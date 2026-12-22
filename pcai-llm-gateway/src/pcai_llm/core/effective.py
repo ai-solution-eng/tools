@@ -39,7 +39,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from typing import Any
 
 from ..config import settings
@@ -53,11 +52,13 @@ MSG_TRUNC_SUFFIX = "…[truncated {n} chars]"
 TOTAL_TRUNC_SUFFIX = " …[effective-prompt preview truncated, {n} chars total]"
 META_EARLIER = "…[{n} earlier messages omitted]"
 
-# Opportunistic prune piggyback: at most once per this interval process-wide
-# (module-level timestamp below). The capture write is the heartbeat — a
-# busy relay prunes every minute, an idle gateway never wakes for it.
-_PRUNE_EVERY_S = 60.0
-_last_prune = 0.0
+# Retention reclamation moved to HOUSEKEEPING (audit P2-7). It used to
+# piggyback record() with an UNBOUNDED DELETE awaited inline on the relay
+# settle path (and a 0.0-vs-monotonic sentinel that skipped the first prune on
+# a fresh host). record() is now capture-only; housekeeping calls prune() with
+# settings.effective_prompt_retain_s, and every statement is bounded.
+PRUNE_BATCH_SIZE = 2000
+PRUNE_MAX_BATCHES = 50
 
 
 def _canon(value: Any) -> str:
@@ -136,14 +137,42 @@ def preview_messages(
     return {"messages": messages_json, "tools": tools_json}
 
 
-def _prune_sql() -> str | None:
-    """The retention DELETE, or None when retention is off (0 = keep
-    forever). Separated so the caller's fake-DB tests can assert on the
-    exact SQL + interval."""
-    retain_s = settings.effective_prompt_retain_s
+async def prune(
+    retain_s: float,
+    *,
+    batch_size: int = PRUNE_BATCH_SIZE,
+    max_batches: int = PRUNE_MAX_BATCHES,
+) -> int:
+    """Housekeeping: delete captured prompts older than `retain_s` in bounded batches.
+
+    retain_s <= 0 is a no-op returning 0 WITHOUT touching the database (0 =
+    keep forever, the contract shared with every retention knob). Each DELETE
+    removes at most `batch_size` rows selected by ctid, and the loop stops on
+    a short batch or after `max_batches` statements — so a backlog (retention
+    cut / long outage) cannot become one unbounded DELETE inside the app loop
+    (audit P2-7). Runs from housekeeping; raises on a DB fault and is
+    error-swallowed there like every other sweep step.
+    """
     if retain_s <= 0:
-        return None
-    return "DELETE FROM effective_prompts WHERE created_at < now() - make_interval(secs => $1)"
+        return 0
+    total = 0
+    size = max(1, int(batch_size))
+    for _ in range(max(1, int(max_batches))):
+        tag = await db.execute(
+            "DELETE FROM effective_prompts WHERE ctid IN ("
+            "SELECT ctid FROM effective_prompts "
+            "WHERE created_at < now() - make_interval(secs => $1) LIMIT $2)",
+            float(retain_s),
+            size,
+        )
+        try:
+            reclaimed = int(str(tag).split()[-1])
+        except (ValueError, IndexError):
+            break
+        total += reclaimed
+        if reclaimed < size:
+            break
+    return total
 
 
 async def record(
@@ -170,7 +199,6 @@ async def record(
     and the wrap-up pass; aborted-never-started attempts have no caller and
     therefore no row.
     """
-    global _last_prune
     if not settings.effective_prompt_capture:
         return
     try:
@@ -198,21 +226,6 @@ async def record(
             exc_info=True,
         )
         return
-    # Retention prune: piggybacked on the successful capture write, at most
-    # once per _PRUNE_EVERY_S process-wide (monotonic clock, immune to wall
-    # clock jumps). Prune errors never surface beyond a warning — losing a
-    # prune cycle only delays the cleanup.
-    prune_sql = _prune_sql()
-    if prune_sql is None:
-        return
-    now = time.monotonic()
-    if now - _last_prune < _PRUNE_EVERY_S:
-        return
-    _last_prune = now
-    try:
-        await db.execute(prune_sql, settings.effective_prompt_retain_s)
-    except Exception:
-        log.warning("effective_prompts retention prune failed — continuing", exc_info=True)
 
 
 async def recent(

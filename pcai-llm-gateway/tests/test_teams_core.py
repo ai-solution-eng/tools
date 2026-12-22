@@ -527,6 +527,7 @@ def test_authenticate_leader_hit(monkeypatch: pytest.MonkeyPatch) -> None:
         budget_usd=12.5,
         budget_period="week",
         overflow_enabled=False,
+        team_leader_key_prefix="hllm-LD00",
     )
     team = asyncio.run(teams_mod.authenticate_leader(plaintext))
     assert isinstance(team, TeamEnrollment)
@@ -534,6 +535,8 @@ def test_authenticate_leader_hit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (team.budget_tokens, team.budget_usd) == (5_000, 12.5)
     assert team.budget_period == "week" and team.overflow_enabled is False
     assert team.has_budget is True
+    # ADMIN-11: the leader key display prefix rides the SAME projection
+    assert team.leader_key_prefix == "hllm-LD00"
     # the HASH is what is looked up — the plaintext never reaches the query
     assert fake.leader_calls == 1
     assert keys_mod.hash_key(plaintext) not in fake.fetchrow_sql[0]
@@ -586,6 +589,15 @@ def test_authenticate_leader_expired_enrollment(monkeypatch: pytest.MonkeyPatch)
     # blanket refusal for every row that carries the column
     row["expires_at"] = datetime.now(UTC) + timedelta(minutes=5)
     assert asyncio.run(teams_mod.authenticate_leader(plaintext)) is not None
+
+
+def test_authenticate_leader_sql_carries_the_leader_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADMIN-11 (audit 2026-12-21): the auth projection selects
+    e.team_leader_key_prefix, so the team-leader route needs NO second SELECT
+    for the display prefix — it rides TeamEnrollment.leader_key_prefix."""
+    fake, _ = _install_team(monkeypatch, team_leader_key_hash=keys_mod.hash_key("k"))
+    asyncio.run(teams_mod.authenticate_leader("k"))
+    assert "e.team_leader_key_prefix" in fake.fetchrow_sql[0]
 
 
 def test_authenticate_leader_sql_carries_every_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:

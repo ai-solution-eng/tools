@@ -54,6 +54,23 @@ Percentile semantics: for TTFT the percentiles are ascending (P100 = slowest req
 
 `--tasks` selects from a fixed registry (`coding` = production-grade Python LRU-cache module, `creative` = a 1,500–2,000-word literary story, `mixed` = both in one response) plus `custom` (your `--prompt` with `--max_tokens`/`--temperature`/`--top_p`). Output caps: coding 8192, creative 16384, mixed 24576 tokens. The fixed prompts are what make runs comparable across machines and time.
 
+### Workload profiles — use-case shapes, tool gaps and QA gate
+
+`--profile NAME` replaces `--tasks` / `--context_length` / `--multiturn` / `--no-nonce` / `--max_tokens` with a named shape from the PCAI tokenomics use-case table, and adds the per-user synthetic tool gap and the QA gate. Run `--list-profiles` for the live table.
+
+| profile | shape (ISL/OSL) | turns | cache / shared prefix | tool gap | SLO (p95/p99) |
+|---|---:|---:|---|---|---|
+| `chat` | 1024 / 256 | 1 | off | none | TTFT p95 ≤ 1 s; TPOT p99 ≤ 60 ms |
+| `rag` | 8192 / 256 | 1 | off | before request: lognormal median 300 ms | TTFT p95 ≤ 1 s / p99 ≤ 2 s; TPOT p99 ≤ 60 ms |
+| `coding` | 512 / 2048 | 1 | off | none | E2E p95 ≤ 60 s; TTFT p95 ≤ 2 s |
+| `agentic` | 32768 / 512 | 10 | on, 30,720 shared | after response: lognormal median 1500 ms | per-turn E2E p95 ≤ 5 s |
+| `batch` | 2048 / 512 | 1 | off | none | none |
+| `probe` | 10 / 1 | 1 | off | none | none (1-token ingress probe) |
+
+The gap is client-side think/tool time (lognormal, seeded per user/call, clamped), slept outside the request clocks and the concurrency semaphore; synthetic tool-result filler is used for the fresh suffix. It is not a real tool/MCP call, and per-turn E2E excludes it. Profiles are closed-loop only. `--slo-gate` evaluates the profile SLOs and exits non-zero on missing tests, failed requests or SLO violations; `--baseline FILE` (with `--slo-gate`) adds a regression check against a previous artifact for the same profile (default 10% tolerance, `--regression-pct`). Overrides: `--isl`, `--osl`, `--requests_per_user` (turns), `--shared_prefix_tokens`, `--cache on|off`, `--tool_gap_median_ms|sigma|min_ms|max_ms|where`, `--start_jitter_ms`, `--chars_per_token`, `--no-force-output`, `--min_tokens_field`.
+
+ISL is nominal (no tokenizer ships in the image; default 5.4 chars/token, `--chars_per_token` to calibrate); server-reported `prompt_tokens` remains authoritative. OSL is enforced with `ignore_eos` + `min_tokens` (or `min_new_tokens`). Profile artifacts add a `PROFILE:` header, an `E2E (ms)` table group, a `QA GATE:` line and a resume fingerprint; atoms carry `profile` and `e2e_ms`. Full reference, QA smoke matrix and limits: [profiles.md](profiles.md).
+
 ### Cache regimes — why the nonce matters
 
 By default every request gets a unique random nonce prepended, so no two requests share prefix tokens: prefix caches (RadixAttention, SGLang radix cache, HiCache tiers) never hit, and every measurement is a cold prefill — the deliberate worst case. Three flags explore the cache-friendly regimes:

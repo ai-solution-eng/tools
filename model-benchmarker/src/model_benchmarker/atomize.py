@@ -53,6 +53,8 @@ PCTS = ("p50", "p95", "p99", "p100")
 # "- Model: PcaitChat name='deepseek-...'" -- the run header bullet
 # write_results_file embeds in every artifact (benchmark_chat.py header_lines).
 _MODEL_RE = re.compile(r"- Model: \S+ name='([^']*)'")
+# "- PROFILE: profile=agentic isl=..." — the workload-profile header bullet.
+_PROFILE_RE = re.compile(r"^- PROFILE:\s+(.+)$", re.MULTILINE)
 
 
 def _pcts(values: list[float] | None) -> dict[str, float] | None:
@@ -113,6 +115,19 @@ def _extract_model(md_text: str, meta: dict, source: Path | None = None) -> str 
     return None
 
 
+def _extract_profile(md_text: str, meta: dict) -> str | None:
+    """Workload profile name: run_meta params.profile (webapp runs) first,
+    then the artifact's "- PROFILE: profile=..." header bullet (CLI runs)."""
+    prof = _meta_params(meta).get("profile")
+    if prof:
+        return str(prof).strip()
+    m = _PROFILE_RE.search(md_text)
+    if not m:
+        return None
+    pm = re.search(r"profile=(\S+)", m.group(1))
+    return pm.group(1) if pm else None
+
+
 def _looks_like_runs_dir(d: Path) -> bool:
     """True when a directory holds per-run subdirectories (run_meta.json
     pattern) rather than model-slug directories — their names are run ids,
@@ -142,7 +157,11 @@ def atomize_chat_report(md_text: str, source: str, meta: dict) -> list[dict]:
     _mode, rows, arrival = parse_chat_table_full(md_text)
     params = _meta_params(meta)
     model = _extract_model(md_text, meta, Path(source))
+    profile = _extract_profile(md_text, meta)
     mode = "multiturn" if _mode == "multiturn" else "single"
+    load = _chat_load(params)
+    if profile:
+        load["profile"] = profile
     atoms: list[dict] = []
     occurrence: dict[tuple, int] = {}
     for idx, r in enumerate(rows):
@@ -152,37 +171,45 @@ def atomize_chat_report(md_text: str, source: str, meta: dict) -> list[dict]:
         key = (r.get("ctx"), r.get("users"), str(r.get("task")))
         occurrence[key] = occurrence.get(key, -1) + 1
         test_id = f"ctx={key[0]}|users={key[1]}|{key[2]}|{arrival}"
-        atoms.append(
-            {
-                "kind": "chat",
-                "atom_id": f"{meta.get('run_id') or Path(source).stem}#{idx}",
-                "test_id": test_id,
-                "label": f"ctx={key[0]} users={key[1]} {key[2]}",
-                "model": model,
-                "run_id": meta.get("run_id"),
-                "source": source,
-                "status": meta.get("status"),
-                "started_utc": meta.get("started_utc"),
-                "target_url": meta.get("target_url"),
-                "arrival": arrival,
-                "mode": mode,
-                "load": _chat_load(params),
-                "row_index": idx,
-                "occurrence": occurrence[key],
-                "test": {"ctx": key[0], "users": key[1], "task": key[2]},
-                "metrics": {
-                    "failed": _num_or_none(r.get("failed")),
-                    "ttft_ms": _pcts(ttft),
-                    "ttft_post_ms": _pcts(r.get("ttft_post")),
-                    "tokens_per_s": _pcts(tokens),
-                    "itl_ms": _pcts(r.get("itl")),
-                    "tpot_ms": _pcts(r.get("tpot")),
-                    # MB-CACHE: percent of prompt tokens served from the
-                    # server cache (None for legacy files without the column).
-                    "cache_hit_pct": _num_or_none(r.get("cache_hit_pct")),
-                },
-            }
-        )
+        metrics = {
+            "failed": _num_or_none(r.get("failed")),
+            "ttft_ms": _pcts(ttft),
+            "ttft_post_ms": _pcts(r.get("ttft_post")),
+            "tokens_per_s": _pcts(tokens),
+            "itl_ms": _pcts(r.get("itl")),
+            "tpot_ms": _pcts(r.get("tpot")),
+            # MB-CACHE: percent of prompt tokens served from the server cache
+            # (None for legacy files without the column).
+            "cache_hit_pct": _num_or_none(r.get("cache_hit_pct")),
+        }
+        if r.get("e2e"):
+            # Profile runs only; legacy artifacts stay byte-compatible with
+            # the historical atom shape.
+            metrics["e2e_ms"] = _pcts(r.get("e2e"))
+        if r.get("achieved_rate") is not None:
+            metrics["achieved_rate_rps"] = _num_or_none(r.get("achieved_rate"))
+        atom = {
+            "kind": "chat",
+            "atom_id": f"{meta.get('run_id') or Path(source).stem}#{idx}",
+            "test_id": test_id,
+            "label": f"ctx={key[0]} users={key[1]} {key[2]}",
+            "model": model,
+            "run_id": meta.get("run_id"),
+            "source": source,
+            "status": meta.get("status"),
+            "started_utc": meta.get("started_utc"),
+            "target_url": meta.get("target_url"),
+            "arrival": arrival,
+            "mode": mode,
+            "load": load,
+            "row_index": idx,
+            "occurrence": occurrence[key],
+            "test": {"ctx": key[0], "users": key[1], "task": key[2]},
+            "metrics": metrics,
+        }
+        if profile:
+            atom["profile"] = profile
+        atoms.append(atom)
     return atoms
 
 
@@ -267,7 +294,7 @@ def atom_to_compare_metrics(atom: dict) -> dict:
         return num if math.isfinite(num) else None
 
     failed = m.get("failed")
-    return {
+    out = {
         "ttft_turn1_p50_ms": n(ttft, "p50"),
         "ttft_turn1_p95_ms": n(ttft, "p95"),
         "ttft_post_p50_ms": n(tpost, "p50"),
@@ -276,6 +303,12 @@ def atom_to_compare_metrics(atom: dict) -> dict:
         "tokens_p95": n(tps, "p95"),
         "failed": n(m, "failed") if failed is not None else None,
     }
+    rate = m.get("achieved_rate_rps")
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+        # Profile runs carry the achieved request rate; compare.py's DIRECTIONS
+        # already knows "rps" is higher-is-better. Legacy atoms stay unchanged.
+        out["rps"] = n({"rps": rate}, "rps")
+    return out
 
 
 _MD_ESC = re.compile(r"\|")

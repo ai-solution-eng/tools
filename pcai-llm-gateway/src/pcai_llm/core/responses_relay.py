@@ -41,7 +41,7 @@ from . import toolrelay
 
 log = logging.getLogger(__name__)
 
-__all__ = ["RelayExhausted", "run_tool_loop"]
+__all__ = ["RelayExhausted", "run_tool_loop", "screen_client_function_outputs"]
 
 # Prefix that marks a tool result as a FAILURE the model must read as one. A
 # `function_call_output` item has no is_error field (unlike MCP's
@@ -109,6 +109,112 @@ def _call_key(item: dict) -> tuple[str, str]:
         return key_name, str(raw)
 
 
+def _screen_wire(wire: str, *, server: str, tool: str, unwrapped: str = "") -> str:
+    """Run the shared tool-result injection screen on one Responses output.
+
+    Delegates to the chat relay's `_screen_tool_text` so the Responses loop and
+    the chat loop apply ONE policy: block -> refusal placeholder, annotate ->
+    provenance header + body, warn -> log and pass, off -> inert; clean text is
+    returned byte-identically. NEVER raises: a screening fault passes the wire
+    text through (the same fail-open contract as the chat relay).
+    """
+    try:
+        return toolrelay._screen_tool_text(wire, server=server, tool=tool, unwrapped=unwrapped)
+    except Exception:
+        log.exception("responses relay: tool-result screen failed (%s/%s) - passing through", server, tool)
+        return wire
+
+
+# Item types whose `output` is a client-supplied tool result the model reads
+# back on the next Responses turn (the Responses-API twin of a chat role=tool
+# message), and the call-item types that name the tool that produced it.
+_OUTPUT_ITEM_TYPES = ("function_call_output", "custom_tool_call_output")
+_CALL_ITEM_TYPES = ("function_call", "custom_tool_call")
+
+
+def _output_tool_identity(name: Any) -> tuple[str, str]:
+    """(server, tool) for one client tool-output item. PURE.
+
+    The preceding call item's `name` parses to the gateway pair; anything
+    else (a client-local tool, an unprefixed name, a missing call item) rides
+    under the generic client/tool identity.
+    """
+    if isinstance(name, str) and name:
+        parsed = toolrelay.parse_tool_name(name)
+        if parsed is not None:
+            return parsed
+    return "client", "tool"
+
+
+def screen_client_function_outputs(input_items: Any) -> Any:
+    """Screen client-supplied Responses tool outputs before the model sees them.
+
+    RESPONSES-API TWIN of toolrelay.screen_plain_chat_messages: the Responses
+    relay path screened only the tool outputs IT produced
+    (responses_relay._run_one); a client-supplied `function_call_output` /
+    `custom_tool_call_output` item in the request `input` reached the model
+    unscreened (open residual from AUDIT-2026-12-15, listed again in
+    AUDIT-2026-12-21). The proxy calls this helper on the request's `input`
+    value before driving the loop.
+
+    `input_items` is the Responses `input`: a list of item dicts or the
+    plain-string shorthand for one user turn. Only items whose `type` is
+    `function_call_output` or `custom_tool_call_output` and whose `output`
+    is a str or a list of content parts are screened; every other item (the
+    user/assistant messages, `function_call` items, `reasoning`, ...) passes
+    through untouched, and a bare string input is returned as-is.
+
+    Tool identity: the `name` of the PRECEDING `function_call` /
+    `custom_tool_call` item with the same `call_id`, parsed through
+    toolrelay.parse_tool_name; when there is no such name (or it is not a
+    gateway-shaped name) the identity is generic ("client", "tool").
+
+    Screening runs through toolrelay._screen_incoming_tool_content — the same
+    idempotent incoming-screen path as the chat relay's input boundary: block
+    -> withheld placeholder string, annotate -> provenance header + body,
+    warn -> log only, off -> inert; a clean body keeps its original output
+    object, and re-screening an already gateway-annotated output is
+    byte-identical (genuine-annotation verification via _gateway_annotation).
+
+    Returns a NEW input list and never mutates the caller's list or its item
+    dicts: an untouched item is the same object, a rewritten item is a SHALLOW
+    COPY with the screened `output`. FAIL-OPEN: an internal fault logs ONE
+    error and returns the caller's input unchanged — a screen defect must
+    never fail a Responses request.
+    """
+    if not isinstance(input_items, list):
+        return input_items
+    try:
+        call_names: dict[str, str] = {}
+        out: list[Any] = []
+        for item in input_items:
+            if not isinstance(item, dict):
+                out.append(item)
+                continue
+            item_type = item.get("type")
+            if item_type in _CALL_ITEM_TYPES:
+                call_id = item.get("call_id")
+                name = item.get("name")
+                if call_id and isinstance(name, str) and name:
+                    call_names[str(call_id)] = name
+                out.append(item)
+                continue
+            if item_type not in _OUTPUT_ITEM_TYPES:
+                out.append(item)
+                continue
+            output = item.get("output")
+            if not isinstance(output, (str, list)):
+                out.append(item)
+                continue
+            server, tool = _output_tool_identity(call_names.get(str(item.get("call_id") or ""), ""))
+            screened = toolrelay._screen_incoming_tool_content(output, server=server, tool=tool)
+            out.append(item if screened is output else {**item, "output": screened})
+        return out
+    except Exception:
+        log.exception("responses relay: client function-output screening failed — passing input through")
+        return input_items
+
+
 async def _run_one(
     item: dict,
     execute: Callable[[str, str, dict], Awaitable[tuple[bool, Any]]],
@@ -143,25 +249,34 @@ async def _run_one(
     try:
         ok, content = await execute(server, tool, args)
     except Exception as exc:  # a tool failure is DATA for the model, not a 500
-        return _ERROR_PREFIX + f"{server}{toolrelay.TOOLSEP}{tool} raised {type(exc).__name__}: {exc}"
+        # The exception text can echo upstream/attacker-controlled bytes, so
+        # it is screened on the SAME channel as an isError result (P1-2, audit
+        # 2026-12-21): under block the model gets the withheld placeholder, not
+        # the raw exception message; clean error text is unchanged.
+        detail = f"{server}{toolrelay.TOOLSEP}{tool} raised {type(exc).__name__}: {exc}"
+        return _ERROR_PREFIX + _screen_wire(detail, server=server, tool=tool, unwrapped=detail)
     wire = _serialize(content)
-    if ok:
-        # Tool-result injection screen, Responses parity (audit P1-7,
-        # cross-validation follow-up): the chat relay screens every
-        # model-facing tool result in _prepare_tool_content; this loop had NO
-        # screen, so a prompt-injected MCP result reached the model verbatim.
-        # Screen the wire text with the unwrapped candidate, same modes
-        # (block / annotate / warn / off) and same worst-wins combine.
-        try:
-            _, candidate = toolrelay._compressible_text(content)
-            wire = toolrelay._screen_tool_text(
-                wire,
-                server=server,
-                tool=tool,
-                unwrapped=candidate if candidate != wire else "",
-            )
-        except Exception:
-            log.exception("responses relay: tool-result screen failed (%s/%s) - passing through", server, tool)
+    # Tool-result injection screen, Responses parity (audit P1-7, cross-
+    # validation follow-up): the chat relay screens every model-facing tool
+    # result in _prepare_tool_content; this loop had NO screen, so a
+    # prompt-injected MCP result reached the model verbatim. Screen the wire
+    # text with the unwrapped candidate, same modes (block / annotate / warn /
+    # off) and same worst-wins combine.
+    #
+    # P1-2 (audit 2026-12-21): screen BOTH outcomes. The screen used to sit
+    # inside `if ok:`, so an MCP `CallToolResult(isError=True, ...)` carrying
+    # reflected/attacker text was returned as `ERROR: ` + the RAW wire and
+    # bypassed block/annotate entirely (the chat relay calls
+    # _prepare_tool_content unconditionally for both). An error result is the
+    # MOST likely place for reflected input to appear, so it gets the same
+    # screen; on block the withheld placeholder rides after `ERROR: ` and the
+    # raw text never reaches the model.
+    try:
+        _, candidate = toolrelay._compressible_text(content)
+    except Exception:
+        log.exception("responses relay: tool-result unwrap failed (%s/%s)", server, tool)
+        candidate = ""
+    wire = _screen_wire(wire, server=server, tool=tool, unwrapped=candidate if candidate != wire else "")
     return wire if ok else _ERROR_PREFIX + wire
 
 

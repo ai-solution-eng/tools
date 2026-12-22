@@ -2390,7 +2390,12 @@ window.reassignProfile = (btn, userId) => withBtn(btn, async () => {
     '<div class="row" style="margin-top:12px"><button class="btn" id="rp-save">Save profile</button></div>');
   $('rp-save').onclick = guarded('rp-save', async () => {
     const pid = $('rp-sel').value || null;
-    const j = await api('/users/' + userId + '/profile', { method: 'PUT', body: { profile_id: pid } });
+    // P2-22 (2026-12-21): the dialog's primary write must not reject into the
+    // global errstrip behind the modal backdrop — say it inline and keep the dialog open.
+    let j;
+    try {
+      j = await api('/users/' + userId + '/profile', { method: 'PUT', body: { profile_id: pid } });
+    } catch (e) { banner(e.message, 'error', 6000); return; }
     $('dlg').close();
     const nm = pid ? ((state.profiles || []).find(p => p.id === pid) || {}).name : 'none';
     banner('user <b>' + esc(j.name || cur.user_name) + '</b> now uses profile <b>' + esc(nm) + '</b>', '', 4000, true);
@@ -2563,7 +2568,12 @@ window.editKey = (btn, id) => withBtn(btn, async () => {
     body.allowed_models = $('ek-models').value.split(',').map(s => s.trim()).filter(Boolean);
     body.relay_default = $('ek-relay').checked;
     body.stream_pcai_events = $('ek-stream-events').checked;
-    const r = await api(`/keys/${id}`, { method: 'PATCH', body });
+    // P2-22 (2026-12-21): the dialog's primary write must not reject into the
+    // global errstrip behind the modal backdrop — say it inline and keep the dialog open.
+    let r;
+    try {
+      r = await api(`/keys/${id}`, { method: 'PATCH', body });
+    } catch (e) { banner(e.message, 'error', 6000); return; }
     // Profile apply (2026-11-09): the picker's one action. Assigning a profile
     // alone is not enough for an EXISTING key (budgets/grants are creation
     // presets), so the ticked box calls the one-key re-stamp endpoint. A
@@ -2586,8 +2596,16 @@ window.editKey = (btn, id) => withBtn(btn, async () => {
           return;
         }
       } else if (!chosen && changed) {
-        await api('/users/' + k.user_id + '/profile', { method: 'PUT', body: { profile_id: null } });
-        profNote = ' · profile cleared';
+        // Same no-catch class as the primary write (P2-22): this branch was an
+        // unguarded PUT in the same handler — a failure rendered nothing behind
+        // the modal backdrop. Mirrors the apply-profile failure branch above.
+        try {
+          await api('/users/' + k.user_id + '/profile', { method: 'PUT', body: { profile_id: null } });
+          profNote = ' · profile cleared';
+        } catch (e) {
+          banner(`key fields saved, but clearing the profile failed: ${e.message}`, 'error', 8000);
+          return;
+        }
       }
     }
     $('dlg').close();
@@ -4256,7 +4274,11 @@ window.viewTools = async el => {
       $('tl-save').onclick = guarded('tl-save', async () => {
         const allowed = [...document.querySelectorAll('#dlg-body input[data-tool]:checked')]
           .map(c => c.dataset.tool);
-        await api(`/mcp-servers/${encodeURIComponent(name)}`, { method: 'PATCH', body: { allowed_tools: allowed } });
+        // P2-22 (2026-12-21): the dialog's primary write must not reject into the
+        // global errstrip behind the modal backdrop — say it inline, keep the dialog open.
+        try {
+          await api(`/mcp-servers/${encodeURIComponent(name)}`, { method: 'PATCH', body: { allowed_tools: allowed } });
+        } catch (e) { banner(e.message, 'error', 6000); return; }
         $('dlg').close();
         banner(`allowlist saved (${allowed.length} tools)`, '', 3000);
         await loadMcpServers();
@@ -6216,6 +6238,11 @@ const AUDIT_ACTIONS = [
   'team.budget.set', 'team.settings.set', 'team.topup.request',
   'enroll.topup.approve', 'enroll.topup.deny',
   'profile.grants.propagate', 'mcp.acl.server.set', 'mcp.invoke',
+  // 'tool_pin.clear': server AUDIT_ACTIONS_DOC (routes_admin.py) carries it and the
+  // pin-clear route emits it — the filter must be able to select it. (The self-service
+  // trio — mcp.creds.self, mcp.creds.self.delete, mcp.grants.self — is deliberately NOT
+  // here: it never audits with an admin actor.)
+  'tool_pin.clear',
   'model.probe', 'model.detect', 'registry.refresh',
   'model_group.create', 'model_group.update', 'model_group.delete',
 ];
@@ -6507,7 +6534,12 @@ $('sso-prof-save').onclick = guarded('sso-prof-save', async () => {
   const body = { profile_id: $('sso-profile').value || null };
   body.admin_profile_id = $('sso-admin-profile').value || null;
   body.admin_groups = $('sso-admin-groups').value.trim() || null;
-  const t = await api(`/tenants/${tid}/sso-default-profile`, { method: 'PUT', body });
+  // P2-22 (2026-12-21): the dialog's primary write must not reject into the
+  // global errstrip behind the modal backdrop — say it inline and keep the dialog open.
+  let t;
+  try {
+    t = await api(`/tenants/${tid}/sso-default-profile`, { method: 'PUT', body });
+  } catch (e) { banner(e.message, 'error', 6000); return; }
   const local = state.tenants.find(x => x.id === tid) || {};
   local.sso_default_profile_id = t.sso_default_profile_id;
   local.sso_default_profile_name = ($('sso-profile').value ? (state.profiles.find(p => p.id === $('sso-profile').value) || {}).name : null);
@@ -6684,7 +6716,12 @@ window.approveTopup = (btn, id) => withBtn(btn, async () => {
     if ($('tu-tok').value) body.tokens = +$('tu-tok').value;
     if ($('tu-usd').value) body.usd = +$('tu-usd').value;
     if (!body.tokens && !body.usd) return banner('enter at least one amount to approve', 'error', 5000);
-    const j = await api('/topup-requests/' + id + '/approve', { method: 'POST', body });
+    // P2-22 (2026-12-21): the dialog's primary write must not reject into the
+    // global errstrip behind the modal backdrop — say it inline and keep the dialog open.
+    let j;
+    try {
+      j = await api('/topup-requests/' + id + '/approve', { method: 'POST', body });
+    } catch (e) { banner(e.message, 'error', 6000); return; }
     $('dlg').close();
     const caps = j.enrollment_caps || {};
     banner('approved — new cap: <b>' + esc(caps.budget_tokens == null ? 'no token cap' : fmtInt(caps.budget_tokens) + ' tok')
@@ -9076,6 +9113,10 @@ function activateTab(name) {
   // repeats that (never a banner): opening or restoring this tab must not
   // fail on a mixed-version fleet.
   if (name === 'mcp') loadToolPins(false).catch(e => tpPaintUnavailable(e));
+  // Memory distiller: same lazy pattern as every other panel — a fresh boot
+  // fetches keyless (pill renders 'unavailable'), so activation is what makes a
+  // restored tab / a post-Connect switch tell the truth.
+  if (name === 'distiller') loadDistiller().catch(e => reportError('distiller panel: ' + e.message));
   // Off-peak: the 30s auto-refresh lives ONLY while its tab is visible —
   // stopped on every switch-away, restarted (with an immediate load) on return.
   stopOffpeakAuto();
@@ -9297,10 +9338,23 @@ $('a-verify').addEventListener('click', guarded('a-verify', async () => {
     // bare ok:true came back — the anchor is what proves the tail is real.
     const bad = st === 'anchor-mismatch' || st === 'anchor-invalid' || st === 'trail-wiped';
     const ok = j && j.ok && !bad;
+    // P3 (2026-12-21): the per-trail diagnostics nest under admin_audit /
+    // mcp_call_audit — the top level carries only the worst-of verdict and the
+    // anchor roll-up. Read the trails for the row count, the first bad row id
+    // per trail and the details_unverified marker (admin_audit only — its
+    // details payload is digest-checked).
+    const trails = [['admin_audit', j && j.admin_audit], ['mcp_call_audit', j && j.mcp_call_audit]]
+      .filter(([, t]) => t && typeof t === 'object');
+    const checked = trails.reduce((sum, [, t]) => sum + (Number(t.checked) || 0), 0);
+    const badRows = trails.filter(([, t]) => t.first_bad_id != null)
+      .map(([n, t]) => n + ' #' + String(t.first_bad_id));
+    const detailsUnverified = trails.reduce((sum, [, t]) => sum + (Number(t.details_unverified) || 0), 0);
     el.innerHTML = (ok ? '✓ chains verified' : '✗ chain check FAILED')
       + ' — anchor: ' + esc(st)
-      + (j && j.checked !== undefined ? ' (' + esc(String(j.checked)) + ' rows walked)' : '')
-      + (j && j.first_bad_id ? ' — first bad row id ' + esc(String(j.first_bad_id)) : '');
+      + (trails.length ? ' (' + esc(String(checked)) + ' rows walked'
+          + (detailsUnverified ? ', ' + esc(String(detailsUnverified)) + ' details unverified' : '')
+          + ')' : '')
+      + (badRows.length ? ' — first bad row id ' + esc(badRows.join(', ')) : '');
     el.style.color = ok ? 'var(--ok, #3fb950)' : 'var(--err, #f85149)';
   } catch (e) {
     el.innerHTML = 'chain check unavailable: ' + esc(e.message);

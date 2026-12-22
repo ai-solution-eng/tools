@@ -454,3 +454,46 @@ def test_apply_target_usage_strips_trailing_slashes():
         R.apply_target_usage("https://m.serving.pcai.example.net/", {"target_usage": "local"})
         == "http://m.svc.cluster.local"
     )
+
+
+def test_chat_builder_profile_overrides_ui_shape_fields(tmp_path):
+    """A profile owns shape/turns/cache/tasks; stale UI fields must not leak into argv."""
+    params = {
+        "number_users": "2,4",
+        "requests_per_user": 5,
+        "context_length": "0,32768",
+        "tasks": "coding,creative",
+        "max_tokens": 123,
+        "multiturn": True,
+        "no_nonce": True,
+        "separate_tasks": True,
+        "prompt": "ignored",
+        "profile": "agentic",
+        "slo_gate": True,
+        "arrival_mode": "closed",
+        "api_key": "sk-test",
+    }
+    argv, env, meta = R.build_chat_argv(_url(), params, tmp_path)
+    joined = " ".join(argv)
+    assert "--profile agentic" in joined and "--slo-gate" in argv
+    assert "--number_users 2,4" in joined
+    for forbidden in (
+        "--tasks",
+        "--context_length",
+        "--requests_per_user",
+        "--max_tokens",
+        "--multiturn",
+        "--no-nonce",
+        "--separate_tasks",
+        "--prompt",
+    ):
+        assert forbidden not in argv
+    assert env["PCAI_API_KEY"] == "sk-test"
+    assert "api_key" not in json.dumps(meta)
+    # aliases canonicalize; open-loop profiles are refused before launch
+    alias_argv, _, _ = R.build_chat_argv(_url(), {"profile": "tool-loop"}, tmp_path)
+    assert "--profile agentic" in " ".join(alias_argv)
+    with pytest.raises(R.BenchError, match="closed-loop"):
+        R.build_chat_argv(_url(), {"profile": "agentic", "arrival_mode": "open"}, tmp_path)
+    with pytest.raises(R.BenchError):
+        R.build_chat_argv(_url(), {"profile": "nope"}, tmp_path)

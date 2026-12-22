@@ -23,6 +23,30 @@
 {{- end -}}
 {{- $hpaOver := and .Values.autoscaling.enabled (gt $hpaBudget 0) (gt $hpaDemand $hpaBudget) -}}
 {{- $hpaUnknown := and .Values.autoscaling.enabled (not $embedded) (le $hpaBudget 0) -}}
+{{- /* Bounded-by-default retention posture (AUDIT-2026-12-21 defaults coordination):
+     the chart ships NON-ZERO retention windows, so the housekeeping sweep DELETES
+     rows on schedule. Warn (never fail) with the effective windows; 0 = keep forever. */ -}}
+{{- $ret := .Values.settings.retention | default dict -}}
+{{- /* CV2 P3-5 (2026-12-21): the warning must name EVERY active prune or it
+     disappears while rows are still being deleted. Two more always run: the
+     embedding-cache TTL (chart key settings.cache.embedding.ttlS) and
+     model_stickiness (code default 14 d, env-only: PCAI_LLM_RETENTION_STICKINESS_DAYS). */ -}}
+{{- $embedTtl := int (dig "cache" "embedding" "ttlS" 0 .Values.settings) -}}
+{{- /* model_stickiness is pruned at the CODE default 14 d; the chart has no key
+     for it (env-only PCAI_LLM_RETENTION_STICKINESS_DAYS). The template cannot
+     see env, so it assumes the conservative default and keeps the warning up —
+     the note text states the knob is env-only; an operator zeroing it via env
+     also accepts that this chart-side reminder still renders. */ -}}
+{{- $stickDays := 14 -}}
+{{- $retBounded := or
+  (gt (int (dig "traceDays" 0 $ret)) 0)
+  (gt (int (dig "conversationDays" 0 $ret)) 0)
+  (gt (int (dig "canonicalDays" 0 $ret)) 0)
+  (gt (int (dig "canonicalUndistilledDays" 0 $ret)) 0)
+  (gt (int (dig "agentEvalDays" 0 $ret)) 0)
+  (gt (int (dig "effectivePromptRetainDays" 0 $ret)) 0)
+  (gt $embedTtl 0)
+  (gt $stickDays 0) -}}
 
 pcai-llm-gateway {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) deployed to namespace {{ $ns }}.
 {{- if .Values.settings.auth.trustProxyIdentity }}
@@ -88,6 +112,21 @@ pcai-llm-gateway {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) deployed to 
     FIX: set settings.memory.playbookInject.requireMatch: true, or disable
     settings.memory.playbookScore.enabled.
 {{ end }}
+{{- if $retBounded }}
+⚠️  BOUNDED-BY-DEFAULT RETENTION — the housekeeping sweep DELETES rows on these
+    windows: traceDays={{ dig "traceDays" 0 $ret }} conversationDays={{ dig "conversationDays" 0 $ret }}
+    canonicalDays={{ dig "canonicalDays" 0 $ret }} (distilled-only)
+    canonicalUndistilledDays={{ dig "canonicalUndistilledDays" 0 $ret }}
+    agentEvalDays={{ dig "agentEvalDays" 0 $ret }}
+    effectivePromptRetainDays={{ dig "effectivePromptRetainDays" 0 $ret }} days
+    embeddingCacheTtlS={{ $embedTtl }} seconds
+    model_stickiness=14 days (code default; env-only PCAI_LLM_RETENTION_STICKINESS_DAYS — 0 opts out)
+    0 = keep forever for that knob — set the knob to 0 to opt a table out
+    (stickiness is env-only; the chart has no key for it).
+    The usage LEDGER and the hash-chained audit trails are never pruned.
+    (2026-12-21 audit: the chart used to ship 0/keep-forever windows; it now ships
+    bounded ones — this note is the visible record of that posture change.)
+{{- end }}
 {{- if $hpaOver }}
 ⚠️  POSTGRES CONNECTION OVERSUBSCRIPTION — autoscaling scales to
     {{ .Values.autoscaling.maxReplicas }} replicas, each holding a pool of up to

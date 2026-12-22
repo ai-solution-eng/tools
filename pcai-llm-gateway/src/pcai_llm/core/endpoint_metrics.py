@@ -587,25 +587,31 @@ async def load_rows(pools: dict[str, list[str]] | None = None) -> list[dict[str,
         log.warning("endpoint metrics: load_rows has no prometheus target (%s)", type(exc).__name__)
         return []
 
-    async def one(name: str, promql: str) -> tuple[str, list[tuple[dict[str, Any], float]]]:
-        try:
-            result = await asyncio.wait_for(
-                offpeak._call_tool(url, headers, settings.offpeak_tool, {"query": promql}, _QUERY_TIMEOUT_S),
-                timeout=_QUERY_TIMEOUT_S,
-            )
-        except Exception as exc:
-            log.warning("endpoint metrics: %s query failed (%s)", name, type(exc).__name__)
-            return name, []
-        return name, prom_vector(result)
-
     field_of = {"running": "running", "waiting": "queue", "kv_cache_pct": "kv_pct"}
     rows: dict[str, dict[str, Any]] = {}
     try:
-        results = await asyncio.gather(
-            *(one(name, QUERIES[name]) for name in _LOAD_QUERY_NAMES),
-            return_exceptions=False,
+        # Audit P2-11: the three load queries ride ONE pooled MCP session per
+        # refresh (batch) instead of three fresh TLS/MCP sessions, while still
+        # running concurrently inside that session (offpeak._call_tools uses
+        # asyncio.gather over session.call_tool). Each slot is a result or the
+        # Exception its query raised, so one failed family leaves the others'
+        # rows intact (same isolation the per-query wrappers gave).
+        batch = await offpeak._call_tools(
+            url,
+            headers,
+            settings.offpeak_tool,
+            [{"query": QUERIES[name]} for name in _LOAD_QUERY_NAMES],
+            _QUERY_TIMEOUT_S,
         )
-        for query, series in results:
+        for query, result in zip(_LOAD_QUERY_NAMES, batch):
+            if isinstance(result, BaseException):
+                log.warning("endpoint metrics: %s query failed (%s)", query, type(result).__name__)
+                continue
+            try:
+                series = prom_vector(result)
+            except Exception as exc:  # pragma: no cover - prom_vector is total
+                log.warning("endpoint metrics: %s query failed (%s)", query, type(exc).__name__)
+                continue
             for metric, value in series:
                 key = _series_key(metric)
                 if key == "/":
@@ -629,8 +635,8 @@ async def load_rows(pools: dict[str, list[str]] | None = None) -> list[dict[str,
                     row["model_name"] = str(metric["model_name"])
                 row[field_of[query]] = value
     except Exception as exc:
-        # one() and prom_vector are total, so this is belt-and-braces: the
-        # router's fallback (member_score -> None -> random pick) must stay
+        # prom_vector and the per-slot loop are total, so this is belt-and-braces:
+        # the router's fallback (member_score -> None -> random pick) must stay
         # reachable no matter what this module trips over.
         log.warning("endpoint metrics: load_rows failed (%s)", type(exc).__name__)
         return []

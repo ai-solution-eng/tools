@@ -346,6 +346,20 @@ async def authenticate(plaintext: str) -> KeyRecord | None:
                 expiry = min(expiry, store_now + (rec.expires_at - now_utc).total_seconds())
             if len(_auth_cache) >= _AUTH_CACHE_MAX:
                 _prune_auth_cache(store_now)
+                # HARD-CAP ENFORCEMENT (audit 2026-12-21 P3): the prune above
+                # only drops EXPIRED entries, so a burst of fresh DISTINCT keys
+                # would otherwise grow the cache past _AUTH_CACHE_MAX. Evict
+                # the oldest-inserted survivor until the cap holds. FIFO by
+                # insertion, deliberately NOT 'earliest expiry': entries share
+                # the TTL but an entry near its expires_at can expire sooner
+                # than an older insertion (CV2 P3-9 — the hard bound still holds
+                # either way; a near-expiry survivor is rare and harmless). The
+                # TTL, the generation counter and the failures-never-cached rule
+                # are untouched.
+                while len(_auth_cache) >= _AUTH_CACHE_MAX:
+                    _oldest = next(iter(_auth_cache))
+                    _auth_cache.pop(_oldest, None)
+                    _auth_cache_db.pop(_oldest, None)
             _auth_cache[key_hash] = (expiry, _copy_record(rec))
             _auth_cache_db[key_hash] = handle
     return rec

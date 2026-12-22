@@ -25,11 +25,30 @@ metadata:
     "hpe-ezua/type": vendor-service
     "hpe-ezua/app": {{ .Chart.Name }}
 spec:
-  {{- if hasKey .Values.podDisruptionBudget "minAvailable" }}
-  # hasKey, NOT truthiness: an explicit minAvailable: 0 is a legal (if odd) PDB and is honored, not silently rewritten to maxUnavailable.
-  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- /* CV2 P3-6 (2026-12-21): hasKey alone treats an explicit "minAvailable: null"
+     (the idiom for switching to maxUnavailable, as used for ingressGatewayLabels)
+     as SET — it rendered an empty minAvailable: and silently dropped maxUnavailable
+     (bypassing the negative check). A nil value is treated as ABSENT for both keys. */}}
+  {{- $pdb := .Values.podDisruptionBudget | default dict }}
+  {{- $hasMin := and (hasKey $pdb "minAvailable") (not (kindIs "invalid" (index $pdb "minAvailable"))) }}
+  {{- $hasMax := and (hasKey $pdb "maxUnavailable") (not (kindIs "invalid" (index $pdb "maxUnavailable"))) }}
+  {{- if $hasMin }}
+  # hasKey + non-nil, NOT truthiness: an explicit minAvailable: 0 is a legal (if odd) PDB and is honored, not silently rewritten to maxUnavailable.
+  # Negative is nonsensical (a PDB cannot demand fewer than zero available) — fail (AUDIT-2026-12-21 P3).
+  {{- if lt (int $pdb.minAvailable) 0 }}
+  {{- fail (printf "podDisruptionBudget.minAvailable=%v is negative — nonsensical: a PDB cannot require fewer than 0 available replicas. Set >= 0 (0 honors ALL voluntary disruption) or omit minAvailable to use maxUnavailable." $pdb.minAvailable) }}
+  {{- end }}
+  minAvailable: {{ $pdb.minAvailable }}
+  {{- else if $hasMax }}
+  # hasKey + non-nil, NOT "| default 1" (AUDIT-2026-12-21 P3): an explicit maxUnavailable: 0
+  # ("freeze voluntary evictions") is honored — | default rewrites 0 to 1, silently
+  # LOOSENING the operator's intent. Negative is nonsensical — fail.
+  {{- if lt (int $pdb.maxUnavailable) 0 }}
+  {{- fail (printf "podDisruptionBudget.maxUnavailable=%v is negative — nonsensical: set >= 0 (0 freezes voluntary evictions) or omit the key to default to 1." $pdb.maxUnavailable) }}
+  {{- end }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
   {{- else }}
-  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable | default 1 }}
+  maxUnavailable: 1
   {{- end }}
   selector:
     matchLabels:

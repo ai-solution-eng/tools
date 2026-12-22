@@ -251,8 +251,11 @@ def test_save_strips_nul_escapes_poison_proof() -> None:
     ]
     fake = _StoreFakeDB()
     asyncio.run(canonical.save(fake, "k", "t", poisoned))
-    stored_text = fake.rows[("k", "t")]
-    assert "\\u0000" not in stored_text  # PG-safe
+    # every stored message row is PG-safe (no \\u0000 escape), and the head
+    # legacy column is cleared - the list lives in canonical_messages now
+    assert fake.rows[("k", "t")] is None
+    stored_texts = list(fake.message_rows[("k", "t")].values())
+    assert stored_texts and all("\\u0000" not in raw for raw in stored_texts)
 
     # Round-trips through load() with the NUL removed — the store stays a
     # usable canonical state, and a NUL-free follow-up still reconciles as
@@ -291,10 +294,11 @@ def test_save_never_postprocesses_the_serialized_text() -> None:
     for content in legal_cases:
         fake = _StoreFakeDB()
         asyncio.run(canonical.save(fake, "k", "t", [{"role": "user", "content": content}]))
-        stored = fake.rows[("k", "t")]
+        stored = fake.message_rows[("k", "t")][0]
         loaded = asyncio.run(canonical.load(fake, "k", "t"))
         # BYTE-identical round trip — the sanitizer never rewrites legal text
-        assert json.loads(stored)[0]["content"] == content
+        assert json.loads(stored)["content"] == content
+        assert loaded is not None
         assert loaded[0]["content"] == content
 
     # NUL still stripped, everywhere in the tree (nested dicts too)
@@ -311,7 +315,8 @@ def test_save_never_postprocesses_the_serialized_text() -> None:
         )
     )
     loaded = asyncio.run(canonical.load(fake, "k", "t"))
-    assert "\x00" not in fake.rows[("k", "t")]
+    assert all("\x00" not in raw and "\\u0000" not in raw for raw in fake.message_rows[("k", "t")].values())
+    assert loaded is not None
     assert loaded[0]["content"][0]["text"] == "xy"
     assert loaded[1]["content"] == "tail"
 
@@ -495,13 +500,20 @@ def test_detect_continuation_never_mutates_inputs() -> None:
 
 
 class _StoreFakeDB:
-    """Fake db that STORES canonical_conversations rows like Postgres would:
-    INSERT ... ON CONFLICT upserts keyed (key_id, thread_id), JSONB read
-    back as TEXT. Non-canonical SQL (profiles, rate windows) gets the
-    canned answers the gate chain expects."""
+    """Fake db that STORES the append-only canonical schema like Postgres would
+    (audit 2026-12-21 P1-3):
+      * `rows` is the canonical_conversations.messages HEAD column per
+        (key_id, thread_id): legacy JSONB TEXT for a pre-append row, None for
+        a new-style row (whose list lives in `message_rows`);
+      * `message_rows` is canonical_messages: (key, thread) -> {seq: JSON text};
+      * `pending_rows` / `iterations` are the Wave C columns the handback flush
+        UPDATEs without touching the list.
+    JSONB reads come back as TEXT (the asyncpg convention). Non-canonical SQL
+    (profiles, rate windows) gets the canned answers the gate chain expects."""
 
     def __init__(self) -> None:
-        self.rows: dict[tuple[Any, str], str] = {}
+        self.rows: dict[tuple[Any, str], Any] = {}
+        self.message_rows: dict[tuple[Any, str], dict[int, str]] = {}
         # Wave C row shape: pending tail + iterations ride SEPARATE columns —
         # the handback flush UPDATEs them without touching messages.
         self.pending_rows: dict[tuple[Any, str], str] = {}
@@ -511,8 +523,29 @@ class _StoreFakeDB:
         self.fail_load = False
         self.fail_save = False
 
+    def hydrated(self, key_id: Any, thread_id: str) -> list[dict] | None:
+        """What load_row must return: a non-NULL legacy head wins; else seq rows."""
+        k = (key_id, thread_id)
+        if k not in self.rows:
+            return None
+        raw = self.rows[k]
+        if raw is not None:
+            return json.loads(raw) if isinstance(raw, str) else raw
+        rws = self.message_rows.get(k)
+        if not rws:
+            return None
+        return [json.loads(rws[seq]) for seq in sorted(rws)]
+
     async def fetchrow(self, sql: str, *args: Any):
         self.queries.append(sql)
+        if "canonical_messages" in sql:
+            if self.fail_load:
+                raise RuntimeError("db down")
+            rws = self.message_rows.get((args[0], args[1])) or {}
+            if not rws:
+                return {"messages": None, "n": 0}
+            agg = [json.loads(rws[seq]) for seq in sorted(rws)]
+            return {"messages": json.dumps(agg), "n": len(agg)}
         if "canonical_conversations" in sql:
             if self.fail_load:
                 raise RuntimeError("db down")
@@ -520,10 +553,9 @@ class _StoreFakeDB:
             if "pending" in sql and "messages" not in sql:
                 raw = self.pending_rows.get(k)
                 return {"pending": raw} if raw is not None else None
-            raw = self.rows.get(k)
-            if raw is None:
+            if k not in self.rows:
                 return None
-            return {"messages": raw, "iterations": self.iterations.get(k, 0)}
+            return {"messages": self.rows[k], "iterations": self.iterations.get(k, 0)}
         if "profiles" in sql:
             return None
         if "rate_windows" in sql:
@@ -532,6 +564,44 @@ class _StoreFakeDB:
 
     async def execute(self, sql: str, *args: Any):
         self.queries.append(sql)
+        if "canonical_messages" in sql:
+            if self.fail_save:
+                raise RuntimeError("db down")
+            k = (args[0], args[1])
+            rws = self.message_rows.setdefault(k, {})
+            if "DELETE FROM canonical_messages" in sql:
+                if "seq >= $3" in sql and len(args) >= 3:
+                    # append-path tail clear: drop rows at/after the boundary
+                    boundary = int(args[2])
+                    for seq in [i for i in rws if i >= boundary]:
+                        rws.pop(seq, None)
+                else:
+                    rws.clear()
+                self.canonical_writes.append(args)
+                return "DELETE 0"
+            if "jsonb_array_elements(c.messages)" in sql:
+                # lazy legacy migration: copy the head list into seq rows
+                # (ON CONFLICT DO NOTHING)
+                raw = self.rows.get(k)
+                if raw is not None:
+                    for idx, msg in enumerate(json.loads(raw) if isinstance(raw, str) else raw):
+                        rws.setdefault(idx, json.dumps(msg))
+                self.canonical_writes.append(args)
+                return "INSERT 0 1"
+            # tail append (4 args: key, thread, offset, tail json) or full
+            # replace insert (3 args: key, thread, full json); DO UPDATE.
+            # Parent-first FK (real PG enforces it immediately): the head row
+            # must already exist or the insert is a foreign-key violation.
+            if k not in self.rows:
+                raise RuntimeError("foreign key violation: canonical_messages parent head missing")
+            if len(args) == 4:
+                base, arr = int(args[2]), json.loads(args[3])
+            else:
+                base, arr = 0, json.loads(args[2])
+            for offset, msg in enumerate(arr):
+                rws[base + offset] = json.dumps(msg)
+            self.canonical_writes.append(args)
+            return "INSERT 0 1"
         if "canonical_conversations" in sql:
             if self.fail_save:
                 raise RuntimeError("db down")
@@ -543,9 +613,24 @@ class _StoreFakeDB:
                 self.iterations[k] = args[3]
                 self.canonical_writes.append(args)
                 return "UPDATE 1"
-            self.rows[k] = args[2]
-            if len(args) > 3:
-                self.iterations[k] = args[3]
+            if "DO NOTHING" in sql:
+                # ensure-head: an existing (legacy or new-style) head is
+                # untouched; only a missing head is created (messages NULL).
+                if k not in self.rows:
+                    self.rows[k] = None
+                    self.iterations[k] = args[2] if len(args) > 2 else 0
+                self.canonical_writes.append(args)
+                return "INSERT 0 1"
+            if sql.lstrip().startswith("UPDATE"):
+                # append commit point: clear the legacy column + write iterations
+                self.rows[k] = None
+                self.iterations[k] = args[2]
+                self.canonical_writes.append(args)
+                return "UPDATE 1"
+            # replace upsert head: messages NULL + iterations (pending untouched)
+            if k not in self.rows:
+                self.rows[k] = None
+            self.iterations[k] = args[2]
             self.canonical_writes.append(args)
             return "INSERT 0 1"
         return "INSERT 0 1"
@@ -568,16 +653,23 @@ def test_save_then_load_roundtrips_as_jsonb_text() -> None:
     key_id = uuid.uuid4()
     msgs = _turn1()
     asyncio.run(canonical.save(fake, key_id, "t1", msgs))
-    # stored as TEXT (the JSONB wire convention), loaded back equal
-    assert isinstance(fake.rows[(key_id, "t1")], str)
+    # new-style row: the head messages column is NULL and each message lives
+    # in its own canonical_messages row as JSONB TEXT (the asyncpg wire
+    # convention); load hydrates the list in one aggregate query.
+    assert fake.rows[(key_id, "t1")] is None
+    rows = fake.message_rows[(key_id, "t1")]
+    assert [json.loads(rows[i]) for i in range(len(msgs))] == msgs
     assert asyncio.run(canonical.load(fake, key_id, "t1")) == msgs
-    # upsert: same PK, newest content wins — one row per conversation
+    # replace: same PK, newest content wins — one head row per conversation,
+    # old message rows deleted before the new ones are inserted
     msgs2 = msgs + [{"role": "tool", "tool_call_id": "c1", "content": "out"}]
     asyncio.run(canonical.save(fake, key_id, "t1", msgs2))
     assert len(fake.rows) == 1
+    assert len(fake.message_rows[(key_id, "t1")]) == len(msgs2)
     assert asyncio.run(canonical.load(fake, key_id, "t1")) == msgs2
-    # the idempotent-write clause is in the SQL (retries must not duplicate)
-    assert "ON CONFLICT (key_id, thread_id)" in fake.queries[-2]
+    # the idempotent-write clauses are in the SQL (retries must not duplicate)
+    assert any("ON CONFLICT (key_id, thread_id, seq) DO UPDATE" in q for q in fake.queries)
+    assert any("ON CONFLICT (key_id, thread_id)" in q for q in fake.queries)
 
 
 def test_load_tolerates_already_decoded_and_corrupt_rows() -> None:
@@ -585,9 +677,11 @@ def test_load_tolerates_already_decoded_and_corrupt_rows() -> None:
     corrupt row is treated as ABSENT (reconcile as 'new'), never a crash."""
     fake = _StoreFakeDB()
     fake.rows[("k", "decoded")] = json.dumps(_turn1())
+    fake.rows[("k", "decoded-list")] = _turn1()  # a future JSON codec returns a list
     fake.rows[("k", "corrupt")] = "{not json"
     fake.rows[("k", "wrongshape")] = json.dumps({"not": "a list"})
     assert asyncio.run(canonical.load(fake, "k", "decoded")) == _turn1()
+    assert asyncio.run(canonical.load(fake, "k", "decoded-list")) == _turn1()
     assert asyncio.run(canonical.load(fake, "k", "corrupt")) is None
     assert asyncio.run(canonical.load(fake, "k", "wrongshape")) is None
 
@@ -769,7 +863,10 @@ def test_wiring_first_turn_persists_canonical(caplog: pytest.LogCaptureFixture, 
     assert _bodies(fake)[0]["messages"] == msgs
     key_id, thread_id = _sole_row(fake, key.id)
     assert thread_id == canonical.thread_key(msgs, key.id)
-    assert json.loads(fake.rows[(key_id, thread_id)]) == msgs
+    # new-style storage: head messages NULL, one seq row per message
+    assert fake.rows[(key_id, thread_id)] is None
+    assert len(fake.message_rows[(key_id, thread_id)]) == len(msgs)
+    assert fake.hydrated(key_id, thread_id) == msgs
     assert "mode=new" in caplog.text
 
 
@@ -793,7 +890,10 @@ def test_wiring_handback_cycle_is_byte_stable_extend(caplog: pytest.LogCaptureFi
     assert json.dumps(seen[: len(first)], sort_keys=True) == json.dumps(first, sort_keys=True)
     assert "mode=extend" in caplog.text
     key_id, thread_id = _sole_row(fake, key.id)  # still ONE row — same conversation
-    assert json.loads(fake.rows[(key_id, thread_id)]) == second
+    assert fake.rows[(key_id, thread_id)] is None
+    assert fake.hydrated(key_id, thread_id) == second
+    # append-only: the growing step wrote ONLY the new tail row (seq 3)
+    assert len(fake.message_rows[(key_id, thread_id)]) == len(second)
 
 
 def test_wiring_divergence_resets_and_adopts_incoming(caplog: pytest.LogCaptureFixture, wiring_env) -> None:
@@ -817,7 +917,7 @@ def test_wiring_divergence_resets_and_adopts_incoming(caplog: pytest.LogCaptureF
     assert "mode=reset" in caplog.text
     key_id, thread_id = _sole_row(fake, key.id)
     assert thread_id == canonical.thread_key(first, key.id), "the thread (seed) must be unchanged"
-    assert json.loads(fake.rows[(key_id, thread_id)]) == divergent
+    assert fake.hydrated(key_id, thread_id) == divergent
 
 
 def test_wiring_trim_shrinks_upstream_projection_only(
@@ -840,7 +940,7 @@ def test_wiring_trim_shrinks_upstream_projection_only(
     # preamble + a contiguous oldest-first-dropped suffix of the original
     assert seen == [msgs[0]] + msgs[len(msgs) - (len(seen) - 1) :]
     key_id, thread_id = _sole_row(fake, key.id)
-    assert json.loads(fake.rows[(key_id, thread_id)]) == msgs, "the store must hold the FULL conversation"
+    assert fake.hydrated(key_id, thread_id) == msgs, "the store must hold the FULL conversation"
     assert "trimmed" in caplog.text
 
 
@@ -952,7 +1052,8 @@ def test_wiring_reasoning_is_bounded_not_stripped(wiring_env, monkeypatch: pytes
     # The STORE is bounded too: it can never become an unbounded
     # re-injection path (the storm's amplification surface).
     key_id, thread_id = _sole_row(fake, key.id)
-    stored = json.loads(fake.rows[(key_id, thread_id)])
+    stored = fake.hydrated(key_id, thread_id) or []
+    assert stored, "the store must hold the conversation"
     for m in stored:
         for rk in ("reasoning_content", "reasoning"):
             if m.get(rk):
@@ -999,8 +1100,8 @@ def test_wiring_non_relay_request_captures_but_never_rewrites(wiring_env, monkey
     assert any("canonical_conversations" in q for q in fake.queries)
     # ...and the row records what the client sent (bookkeeping, not a rewrite)
     tid = canonical.thread_key([{"role": "user", "content": "plain chat"}], key.id)
-    row = fake.rows.get((key.id, tid))
-    assert row is not None
+    assert (key.id, tid) in fake.rows, "the capture created the canonical head row"
+    assert fake.hydrated(key.id, tid) == [{"role": "user", "content": "plain chat"}]
 
 
 # ---------------------------------------------------------------------------
@@ -1307,7 +1408,7 @@ def test_wiring_handback_continuation_prefix_stability_and_persistence(
     # --- persistence after continuation -----------------------------------
     key_id, thread_id = _sole_row(fake, key.id)
     assert thread_id == canonical.thread_key(turn1, key.id), "one conversation = one thread/row"
-    assert json.loads(fake.rows[(key_id, thread_id)]) == conv3, (
+    assert fake.hydrated(key_id, thread_id) == conv3, (
         "the store must hold the FULL extended conversation — the tool-result "
         "tail lands in the store so the next continuation reconciles cleanly"
     )
@@ -1350,7 +1451,7 @@ def test_wiring_extend_with_new_user_turn_is_not_a_continuation(caplog: pytest.L
     assert "handback-continuation" not in caplog.text
     assert '"continuation"' not in r2.text
     key_id, thread_id = _sole_row(fake, key.id)
-    assert json.loads(fake.rows[(key_id, thread_id)]) == conv2
+    assert fake.hydrated(key_id, thread_id) == conv2
 
 
 # ---------------------------------------------------------------------------

@@ -18,8 +18,12 @@ turns — a harness retry, or two pods given the first step — must converge on
 ONE frozen prefix rather than race to overwrite each other. A frozen scope
 never re-renders: evidence counters, the surface hint, and the tool set cannot
 drift mid-conversation, because any drift would invalidate the upstream cache
-for the rest of the session. load() touches updated_at on every hit, so an
-ACTIVE conversation keeps its row while an abandoned scope ages out.
+for the rest of the session. load() refreshes updated_at on a hit — but only
+when the row is STALE (older than TOUCH_INTERVAL_S, 300 s), one CTE that
+updates-or-selects; a steady-state relay turn therefore issues NO write just to
+extend a 7-day TTL (audit P2-6: the unconditional UPDATE ... RETURNING was a
+non-HOT update + WAL write per relayed step). An ACTIVE conversation still
+keeps its row while an abandoned scope ages out.
 
 WHY POSTGRES AND NOT AN IN-PROCESS DICT: the gateway runs more than one
 replica and consecutive steps of one conversation land on different pods; an
@@ -49,6 +53,13 @@ from typing import Any
 from ..db import db
 
 log = logging.getLogger(__name__)
+
+# Read-with-touch throttle (audit P2-6): an active scope's updated_at is only
+# refreshed when it is older than this, mirroring core.tool_pin.TOUCH_INTERVAL_S.
+# The row's TTL (tool_prefix_freeze_ttl_s, default 7 days) is three orders of
+# magnitude larger, so a 5-minute touch granularity still means "idle for the
+# whole window" while removing the per-relayed-request UPDATE write.
+TOUCH_INTERVAL_S = 300.0
 
 
 def _thread(value: Any) -> str:
@@ -118,10 +129,13 @@ def _rows_affected(tag: Any) -> int:
 async def load(key_id: uuid.UUID | None, thread: Any) -> dict[str, Any] | None:
     """The frozen prefix for this scope, or None when nothing is frozen.
 
-    The read is an UPDATE ... RETURNING on purpose: it refreshes updated_at,
-    so the housekeeping TTL means "this conversation has been active
-    recently", not "the prefix was rendered recently". A long conversation
-    that keeps stepping keeps its row alive; an abandoned scope ages out.
+    ONE CTE does the read-with-touch (audit P2-6): the row's updated_at is
+    refreshed ONLY when it is older than TOUCH_INTERVAL_S, and otherwise the
+    statement is a plain key lookup. That still makes the housekeeping TTL mean
+    "this conversation has been active recently" — a long conversation that
+    keeps stepping keeps its row alive and an abandoned scope ages out — while
+    a steady-state turn issues no UPDATE (the old unconditional UPDATE ...
+    RETURNING was a non-HOT heap + index + WAL write per relayed step).
 
     Returns {"prefix_text", "prefix_sha256", "promoted", "playbook_ids",
     "meta"} — never raises — when the request is keyless, there is no row for
@@ -133,14 +147,26 @@ async def load(key_id: uuid.UUID | None, thread: Any) -> dict[str, Any] | None:
     try:
         row = await db.fetchrow(
             """
-            UPDATE prefix_freezes
-               SET updated_at = now()
+            WITH touched AS (
+                UPDATE prefix_freezes
+                   SET updated_at = now()
+                 WHERE key_id = $1
+                   AND thread = $2
+                   AND updated_at < now() - make_interval(secs => $3)
+                RETURNING prefix_text, prefix_sha256, promoted, playbook_ids, meta
+            )
+            SELECT prefix_text, prefix_sha256, promoted, playbook_ids, meta FROM touched
+            UNION ALL
+            SELECT prefix_text, prefix_sha256, promoted, playbook_ids, meta
+              FROM prefix_freezes
              WHERE key_id = $1
                AND thread = $2
-            RETURNING prefix_text, prefix_sha256, promoted, playbook_ids, meta
+               AND NOT EXISTS (SELECT 1 FROM touched)
+            LIMIT 1
             """,
             key_id,
             _thread(thread),
+            TOUCH_INTERVAL_S,
         )
     except Exception:
         log.warning("prefix_freeze_store: load failed — falling back to per-turn rendering", exc_info=True)

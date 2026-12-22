@@ -753,7 +753,12 @@ async def _parse_for_me_body(request: Request) -> ForMeMintRequest:
     the body is read manually: absent, blank, non-object, or unparseable
     → ForMeMintRequest() (rotate=False — the exact legacy semantics); an
     object body → pydantic (extra fields ignored, unknown types coerce
-    as pydantic always has)."""
+    as pydantic always has).
+
+    The GLOBAL ASGI body cap (app.py RequestBodyCapMiddleware, audit
+    2026-12-21 P2-1) bounds this read at settings.max_body_bytes — an
+    oversized body 413s BEFORE the parse — so the deliberately tolerant
+    read is not an unbounded-buffer door."""
     raw = await request.body()
     if not raw or not raw.strip():
         return ForMeMintRequest()
@@ -771,6 +776,110 @@ async def _parse_for_me_body(request: Request) -> ForMeMintRequest:
         # a JSON object whose fields don't validate (e.g. rotate: "yes")
         # is a junk body like any other — legacy semantics, rotate=False
         return ForMeMintRequest()
+
+
+def _origin_authority(origin: str) -> str | None:
+    """'scheme://host[:port][/path]' → 'host[:port]' lowercased, default ports
+    stripped (a browser omits :443/:80, a Host header may carry them). None
+    for anything unparseable — INCLUDING the 'null' origin a sandboxed
+    iframe/file: page sends — which callers must treat as NOT same-origin."""
+    scheme, sep, rest = origin.strip().lower().partition("://")
+    if not sep or not rest:
+        return None
+    authority = rest.split("/", 1)[0].lower()
+    if not authority:
+        return None
+    return _strip_default_port(authority, scheme)
+
+
+def _strip_default_port(authority: str, scheme: str = "") -> str:
+    """Drop a trailing :443 (https) / :80 (http) from one authority string.
+
+    CV2 P2-2 (2026-12-21): the first cut stripped default ports only from the
+    ORIGIN side; a Host / X-Forwarded-Host carrying :443 (nginx $host:$server_port,
+    TLS-terminating proxies) never matched the browser's portless Origin and
+    403'd a legitimate same-origin SSO mint. One normalizer is applied to BOTH
+    sides; with an empty scheme both default ports are stripped (a Host header
+    carries no scheme, and :443/:80 are exactly the two defaults a browser omits).
+    IPv6 literals like [::1]:443 keep their brackets — only the trailing port goes.
+    """
+    a = authority.strip().lower()
+    if not a:
+        return a
+    if scheme in ("https", "") and a.endswith(":443"):
+        return a[: -len(":443")]
+    if scheme in ("http", "") and a.endswith(":80"):
+        return a[: -len(":80")]
+    return a
+
+
+def _reject_cross_site_mint(request: Request) -> None:
+    """CSRF gate for POST /v1/keys/for-me — the ONE ambient-cookie POST
+    (audit 2026-12-21 P3).
+
+    WHY: every other write surface in the gateway rides a BEARER header,
+    which a cross-site form cannot forge. This endpoint authenticates on the
+    oauth2-proxy BROWSER COOKIES (ambient auth), so a cross-site <form> POST
+    from a victim's browser would mint (or, with a rotate body, replace) a
+    key bound to the VICTIM. The proxy + AuthorizationPolicy keep the path
+    edge-reachable by design; this is the app-side shape check the audit
+    asked for — the surface no longer leans ENTIRELY on the proxy.
+
+    The minimal, proxy-safe discipline (the audit's own suggestion):
+
+    * Sec-Fetch-Site: cross-site → refuse, when present (modern browsers
+      always send it; same-origin / same-site / none pass);
+    * Origin ABSENT → allowed (curl, legacy scripts, first-party clients
+      that predate the header — an attacker already holding the victim's
+      cookies is past this gate; the residual is exactly that shape);
+    * Origin PRESENT → must name the deployment's OWN origin: the request's
+      Host header or the LAST X-Forwarded-Host entry (proxies append: the
+      last entry is the one the edge added; a client-supplied first entry is
+      ignored — CV2 P2-2). Comparison is on the AUTHORITY (host[:port]) with
+      ONE normalizer on both sides stripping default ports (:443 for https,
+      :80 for http; a Host header carries no scheme so either default port is
+      stripped) since a browser omits the default port; schemes differ
+      legitimately behind a TLS-terminating edge. A cross-site
+      browser page CANNOT set either header: forms carry no custom headers,
+      and a fetch with one forces a CORS preflight this gateway (no CORS
+      surface) never answers — so the only clients that can shape these
+      headers are non-browser clients that lack the victim's cookies anyway.
+
+    Refusal is a bare 403 — no detail beyond the refusal itself.
+    """
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site == "cross-site":
+        raise HTTPException(403, "cross-site request rejected")
+    origin = request.headers.get("origin")
+    if origin is None:
+        return  # absent: allowed (curl/legacy); see the docstring's residual note
+    authority = _origin_authority(origin)
+    if authority is None:
+        # 'null' origin (sandboxed iframe / file: page) or garbage: not a
+        # browser shape this endpoint serves.
+        raise HTTPException(403, "cross-site request rejected")
+    allowed: set[str] = set()
+    # CV2 P2-2 + CV3 P3-1/P3-2: normalise BOTH sides with the same default-port
+    # stripper, add the RAW lowercased authority too (a Host/XFH can carry the
+    # OTHER scheme's default port — Host :443 with Origin http://gw:443 — which
+    # the scheme-less stripper would rewrite), and read ALL X-Forwarded-Host
+    # header lines + comma entries so a repeated header cannot hide the edge's
+    # appended value behind a client-supplied first line.
+    host_raw = (request.headers.get("host") or "").strip().lower()
+    if host_raw:
+        allowed.add(host_raw)
+        allowed.add(_strip_default_port(host_raw))
+    # LAST X-Forwarded-Host entry: proxies APPEND to the chain (header lines
+    # and/or comma entries), so the last non-empty entry is the one the edge
+    # itself added; a client-supplied first entry is ignored.
+    xfh_values = request.headers.getlist("x-forwarded-host") or []
+    forwarded_entries = [p.strip().lower() for v in xfh_values for p in v.split(",") if p.strip()]
+    if forwarded_entries:
+        forwarded_raw = forwarded_entries[-1]
+        allowed.add(forwarded_raw)
+        allowed.add(_strip_default_port(forwarded_raw))
+    if authority not in allowed:
+        raise HTTPException(403, "cross-site request rejected")
 
 
 # The owner-view / rotate-lookup query pair: UNIQUE (idp, subject) →
@@ -796,6 +905,13 @@ _FOR_ME_REVOKE_SQL = "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND r
 # transaction). A caller must not be able to tell which one refused it — the
 # SPA branches on one shape: 409 + this message -> offer the rotate prompt.
 _FOR_ME_ONE_KEY_MSG = 'key already exists for this identity — POST {"rotate": true} to replace it'
+
+# ENR-3 (audit 2026-12-21 P3): the GENERIC 503 the for-me mint/rotate returns
+# when the tenant's SSO default profile is unusable. ProfilePresetConfigError
+# carries the tenant's profile NAME and the preset-validation text — internal
+# detail that must not reach an SSO BROWSER caller; the full detail is logged
+# server-side (with the request path + subject) at each raise site instead.
+_FOR_ME_PROFILE_UNAVAILABLE_MSG = "SSO key creation is unavailable; ask an operator"
 
 
 async def _bind_user_profile(
@@ -1129,6 +1245,10 @@ async def create_key_for_me(request: Request) -> ForMeKeyCreated:
     commits. The plaintext rides the response exactly once, mint or
     rotate alike.
     """
+    # CSRF gate FIRST (audit 2026-12-21 P3): request-shape checks run before
+    # any deployment-state read — see the helper for the WHY (the only
+    # ambient-cookie POST in the gateway).
+    _reject_cross_site_mint(request)
     if not settings_trust_proxy_identity():
         raise HTTPException(403, "SSO key creation is not enabled on this deployment")
     # THE OTHER POSTURE SWITCH (audit w6 F1): sso_key_create_enabled is the
@@ -1304,11 +1424,21 @@ async def create_key_for_me(request: Request) -> ForMeKeyCreated:
                     await _stamp_profile_grants(conn, key_id, profile)
                 except ProfilePresetConfigError as exc:
                     # A tenant-default profile with a bad preset is a CONFIG
-                    # failure: 503 (retryable once the operator fixes it) that
-                    # NAMES the profile, instead of the opaque 500 a bare raise
-                    # produced. The transaction rolls back — no key is issued.
-                    log.error("keys/for-me rotate: tenant default profile unusable (%s)", exc)
-                    raise HTTPException(503, f"tenant default profile unusable: {exc}") from None
+                    # failure: 503 (retryable once the operator fixes it).
+                    # ENR-3 (audit 2026-12-21 P3): the browser-facing detail is
+                    # GENERIC — the exception carries the tenant's profile name
+                    # and the preset-validation text, which must not reach an
+                    # SSO browser caller; the full detail is logged SERVER-SIDE
+                    # with the request path + subject instead. The transaction
+                    # rolls back — no key is issued.
+                    log.error(
+                        "keys/for-me rotate: tenant default profile unusable "
+                        "(path=%s subject=%r): %s",
+                        request.url.path,
+                        subject,
+                        exc,
+                    )
+                    raise HTTPException(503, _FOR_ME_PROFILE_UNAVAILABLE_MSG) from None
             # Spend lineage (the budget-reset bypass fix): the fresh key
             # inherits the old key's spend_ancestors (+ the old id), so
             # in-window budget spend survives rotation — rotating mid-month can
@@ -1401,8 +1531,17 @@ async def create_key_for_me(request: Request) -> ForMeKeyCreated:
                 try:
                     await _stamp_profile_grants(conn, key_id, profile)
                 except ProfilePresetConfigError as exc:
-                    log.error("keys/for-me mint: tenant default profile unusable (%s)", exc)
-                    raise HTTPException(503, f"tenant default profile unusable: {exc}") from None
+                    # ENR-3 (audit 2026-12-21 P3): generic 503 to the browser
+                    # caller; profile name + preset-validation text stay
+                    # server-side (logged with the request path + subject).
+                    log.error(
+                        "keys/for-me mint: tenant default profile unusable "
+                        "(path=%s subject=%r): %s",
+                        request.url.path,
+                        subject,
+                        exc,
+                    )
+                    raise HTTPException(503, _FOR_ME_PROFILE_UNAVAILABLE_MSG) from None
         if bound is None:
             log.warning("keys/for-me: binding failed for subject %r — key issued unbound", subject)
     # A mint or rotate wrote a key row; a rotate also revoked the old key and

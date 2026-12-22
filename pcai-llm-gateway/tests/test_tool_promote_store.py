@@ -60,7 +60,8 @@ async def test_load_is_keyless_and_ttl_gated(fake) -> None:
 
 @pytest.mark.asyncio
 async def test_load_filters_by_age_and_refreshes_the_window(fake) -> None:
-    """The read is an UPDATE ... RETURNING: an ACTIVE scope keeps its memory.
+    """Audit P2-6: ONE read-with-touch CTE — an ACTIVE scope keeps its memory,
+    but only a STALE row is updated (a steady-state hit is a plain SELECT).
 
     The TTL must mean "this scope has been used recently", not "someone
     described a server recently" — a model that describes k8s-ops and then
@@ -71,11 +72,26 @@ async def test_load_filters_by_age_and_refreshes_the_window(fake) -> None:
     got = await store.load(key, "thread-1", 900.0)
     assert got == {"logsearch", "prometheus"}
     sql, args = db.calls[0]
-    assert sql.lstrip().startswith("UPDATE tool_promotions"), sql
+    compact = " ".join(sql.split())
+    assert compact.startswith("WITH touched AS ( UPDATE tool_promotions"), compact
     assert "SET updated_at = now()" in sql
     # expiry is still enforced by the LOOKUP, not left to housekeeping
     assert "make_interval" in sql and "updated_at >" in sql
-    assert args == (key, "thread-1", 900.0)
+    # touch threshold: min(300 s, ttl/2) = 300 s at ttl 900 s
+    assert args == (key, "thread-1", 900.0, store.TOUCH_INTERVAL_S)
+    # the fallback SELECT branch is what serves a fresh (non-stale) hit
+    assert "NOT EXISTS (SELECT 1 FROM touched)" in sql
+
+
+@pytest.mark.asyncio
+async def test_load_touch_throttle_never_exceeds_half_the_ttl(fake) -> None:
+    """A short operator TTL still sees activity before it expires: the touch
+    threshold is min(TOUCH_INTERVAL_S, ttl/2)."""
+    key = uuid.uuid4()
+    db = fake(row={"servers": []})
+    await store.load(key, "thread-1", 60.0)
+    _sql, args = db.calls[0]
+    assert args[2] == 60.0 and args[3] == 30.0
 
 
 @pytest.mark.asyncio

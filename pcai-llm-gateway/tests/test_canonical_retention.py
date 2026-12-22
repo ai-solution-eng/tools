@@ -79,7 +79,10 @@ def test_prune_is_distilled_only(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "c.updated_at < now() - make_interval(days => $1)" in stmt
 
     idx = fake.executed.index(stmt)
-    assert fake.args[idx] == (90,)
+    # Audit P2-8: bounded batch + transaction-scoped advisory lock in-statement.
+    assert fake.args[idx] == (90, 2000, "pcai_llm_canonical_prune")
+    assert "pg_try_advisory_xact_lock(hashtext($3))" in stmt
+    assert "LIMIT $2" in stmt
 
 
 def test_zero_days_keeps_forever(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -150,6 +153,7 @@ def test_prune_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(housekeeping._sweep_once())  # must NOT raise
 
 
-def test_knob_defaults_off() -> None:
-    """The shipped default is 0: an operator opts IN to deleting canonical rows."""
-    assert settings.retention_canonical_days == 0
+def test_knob_default_is_bounded_30_days() -> None:
+    """Bounded by default since 2026-12-21 (audit P1-5/P2-21): 30 days; 0 is
+    the operator's explicit keep-forever opt-out."""
+    assert settings.retention_canonical_days == 30

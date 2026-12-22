@@ -89,6 +89,17 @@ it is measured, not assumed.
 Python module), `creative` (a 1,500–2,000-word story), `mixed` — plus
 `custom`. Fixed prompts make runs comparable across machines and time.
 
+**Use-case workload profiles + QA gate (`--profile`):** the five shapes from
+the tokenomics note — `chat` 1024/256, `rag` 8192/256, `coding` 512/2048,
+`agentic` 32768/512 with a 30,720-token shared prefix, `batch` 2048/512 — plus
+a `probe` 10/1 ingress shape. Profiles add a seeded **client-side tool gap**
+(per user/call lognormal; `after_response` for agentic tool use, `before_request`
+for RAG retrieval), synthetic tool-result filler, a server-side `E2E` column,
+and `--slo-gate` / `--baseline` QA gates that exit non-zero on SLO violation,
+failed/missing tests, or regression beyond `--regression-pct`. The gap is
+excluded from TTFT/ITL/TPOT/E2E and no real tool/MCP/RAG call is made; profiles
+are closed-loop only. Full reference: [profiles.md](profiles.md).
+
 **Resume:** `--resume-from` continues an interrupted — or an *extended* —
 sweep; completed tests are skipped and the final file is the union, guarded
 against model/target/run-shape mismatch. What counts as done is the
@@ -97,8 +108,8 @@ against model/target/run-shape mismatch. What counts as done is the
 instead of refusing, and `Status: complete` is only ever written when every
 requested test is actually in the table.
 
-Full flag reference: [cli-reference.md](cli-reference.md); capacity-suite
-playbooks: runbook.md §1.
+Full flag reference: [cli-reference.md](cli-reference.md); profile/QA reference:
+[profiles.md](profiles.md); capacity-suite playbooks: runbook.md §1.
 
 ## memory-estimate — the deterministic deployment calculator
 
@@ -254,3 +265,10 @@ ones a reader of this package actually meets:
 2. *Next:* chat streaming as a target mode of the universal engine
    (TTFT/tokens-s per level alongside the REST/MCP path), unifying the
    two sweep loops.
+3. *In progress:* the chat engine now carries a native **profile layer**
+   (`--profile chat|rag|coding|agentic|batch|probe`): the five use-case shapes
+   from the tokenomics note, a seeded synthetic tool gap for agentic/RAG
+   sessions, an E2E column, and a QA SLO/regression gate (see
+   [profiles.md](profiles.md)). True tool execution and per-phase span-tree
+   attribution remain future work — a synthetic gap is a load shape, not an
+   agent harness.

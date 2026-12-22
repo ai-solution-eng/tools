@@ -151,6 +151,7 @@ class _EffectiveFakeDB:
             self.inserts.append(args)
         if "DELETE FROM effective_prompts" in sql:
             self.deletes.append((sql, args))
+            return "DELETE 3"
         return "INSERT 0 1"
 
     async def fetch(self, sql: str, *args: Any):
@@ -202,53 +203,82 @@ def test_record_master_switch_off_writes_nothing(eff_db: _EffectiveFakeDB, monke
     assert eff_db.deletes == []
 
 
-def test_record_prune_piggybacks_with_configured_interval(
+def test_record_never_prunes_on_the_request_path(
     eff_db: _EffectiveFakeDB, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Retention piggybacks the capture write with the knob's interval and
-    the documented SQL; at most once per 60s process-wide (the module-level
-    last-prune stamp), so this test resets that stamp first."""
+    """Audit P2-7: retention moved OUT of record() into housekeeping. Even with
+    a positive retention window, the relay-settle capture path issues INSERTs
+    only — no DELETE is ever awaited inline on a user request."""
     monkeypatch.setattr(settings, "effective_prompt_retain_s", 604800.0)
-    monkeypatch.setattr(effective, "_last_prune", 0.0)
-    asyncio.run(effective.record(uuid.uuid4(), "t", "req", 0, 1, MODEL, [{"role": "user", "content": "x"}], None))
-    assert len(eff_db.deletes) == 1
+    for _ in range(2):
+        asyncio.run(effective.record(uuid.uuid4(), "t", "req", 0, 1, MODEL, [{"role": "user", "content": "x"}], None))
+    assert len(eff_db.inserts) == 2
+    assert eff_db.deletes == [], "record() must be capture-only; the prune lives in housekeeping"
+    assert not hasattr(effective, "_last_prune"), "the 0.0-vs-monotonic sentinel is gone with the inline prune"
+
+
+def test_prune_is_batched_and_gated_on_retention(
+    eff_db: _EffectiveFakeDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The housekeeping prune: 0 = no I/O; positive = bounded ctid batches whose
+    loop stops on a short batch; args carry the window + batch size."""
+    assert asyncio.run(effective.prune(0.0)) == 0
+    assert asyncio.run(effective.prune(-5.0)) == 0
+    assert eff_db.deletes == [], "retention <= 0 must not even touch the database"
+
+    # Fake returns "DELETE 3" (< batch size) -> exactly one bounded batch.
+    assert asyncio.run(effective.prune(604800.0)) == 3
     sql, args = eff_db.deletes[0]
     assert "DELETE FROM effective_prompts" in sql
     assert "make_interval(secs => $1)" in sql
-    assert args == (604800.0,)
+    assert "LIMIT $2" in sql and "ctid IN" in sql
+    assert args == (604800.0, effective.PRUNE_BATCH_SIZE)
 
-    # second write inside the 60s window: no second prune
-    asyncio.run(effective.record(uuid.uuid4(), "t", "req", 0, 1, MODEL, [{"role": "user", "content": "x"}], None))
-    assert len(eff_db.deletes) == 1
+    # A full batch loops; the loop is bounded by max_batches.
+    eff_db.deletes.clear()
 
-
-def test_record_retention_zero_never_prunes(eff_db: _EffectiveFakeDB, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "effective_prompt_retain_s", 0.0)
-    monkeypatch.setattr(effective, "_last_prune", 0.0)
-    asyncio.run(effective.record(uuid.uuid4(), "t", "req", 0, 1, MODEL, [{"role": "user", "content": "x"}], None))
-    assert len(eff_db.inserts) == 1 and eff_db.deletes == []
-
-
-def test_record_prune_failure_never_surfaces(
-    eff_db: _EffectiveFakeDB, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The INSERT succeeds, the DELETE raises: capture still reports the row
-    written and only a warning escapes — prune loss delays cleanup, never
-    breaks anything."""
-    monkeypatch.setattr(settings, "effective_prompt_retain_s", 604800.0)
-    monkeypatch.setattr(effective, "_last_prune", 0.0)
-
-    async def failing_delete(sql: str, *args: Any):
+    async def full_batches(sql: str, *args: Any) -> str:
         if "DELETE FROM effective_prompts" in sql:
-            raise RuntimeError("prune boom")
-        eff_db.inserts.append(args)
+            eff_db.deletes.append((sql, args))
+            return f"DELETE {effective.PRUNE_BATCH_SIZE}"
         return "INSERT 0 1"
 
-    monkeypatch.setattr(eff_db, "execute", failing_delete)
-    with caplog.at_level(logging.WARNING, logger="pcai_llm.core.effective"):
-        asyncio.run(effective.record(uuid.uuid4(), "t", "req", 0, 1, MODEL, [{"role": "user", "content": "x"}], None))
-    assert len(eff_db.inserts) == 1, "the capture row was still written"
-    assert any("prune" in r.message.lower() for r in caplog.records)
+    monkeypatch.setattr(eff_db, "execute", full_batches)
+    n = asyncio.run(effective.prune(604800.0, max_batches=3))
+    assert n == effective.PRUNE_BATCH_SIZE * 3
+    assert len(eff_db.deletes) == 3, "a backlog loop must stop at max_batches, never run unbounded"
+
+
+def test_housekeeping_sweeps_effective_prompts_and_swallows_faults(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Audit P2-7 wiring: housekeeping calls effective.prune with the configured
+    window; a prune fault is swallowed and logged at DEBUG like every other step."""
+    from pcai_llm.core import housekeeping
+
+    class _SweepDB:
+        async def execute(self, sql: str, *args: Any) -> str:
+            return "DELETE 0"
+
+    monkeypatch.setattr(housekeeping, "db", _SweepDB())
+    monkeypatch.setattr(settings, "effective_prompt_retain_s", 1234.0)
+    seen: list[float] = []
+
+    async def spy(retain_s: float, **kw: Any) -> int:
+        seen.append(retain_s)
+        return 0
+
+    monkeypatch.setattr(housekeeping.effective, "prune", spy)
+    asyncio.run(housekeeping._sweep_once())
+    assert seen == [1234.0], "housekeeping must call effective.prune with the configured window"
+
+    async def boom(retain_s: float, **kw: Any) -> int:
+        raise RuntimeError("prune boom")
+
+    monkeypatch.setattr(housekeeping.effective, "prune", boom)
+    with caplog.at_level(logging.DEBUG, logger="pcai_llm.core.housekeeping"):
+        asyncio.run(housekeeping._sweep_once())  # must NOT raise
+    assert any("effective_prompts prune skipped" in r.getMessage() for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------

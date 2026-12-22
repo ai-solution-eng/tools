@@ -57,6 +57,7 @@ from ..core import (
     playbook_score,
     registry,
     response_cache,
+    responses_relay,
     title_requests,
     toolcompress,
     toolrelay,
@@ -957,7 +958,14 @@ def _decision_caller(
                 resp.status_code,
                 resp.content[:400].decode("utf-8", "replace"),
             )
-            await pool.report(ep, False, error=f"upstream status {resp.status_code}")
+            # BREAKER classification (audit 2026-12-21 RESP-11): same rule as
+            # every other upstream in this file — only failures the endpoint
+            # itself owns (5xx, 408/429, model-attributable 4xx) feed the
+            # shared breaker. A caller-shape 400/422 (a malformed decision
+            # payload) still raises into decision_routing's call-failed path
+            # below, but must not cool the decision endpoint for every tenant.
+            if _is_breaker_failure(resp.status_code, resp.content, decision_model):
+                await pool.report(ep, False, error=f"upstream status {resp.status_code}")
         resp.raise_for_status()
         await pool.report(ep, True)
         # P10 self-billing: the decision model's GPU time was previously
@@ -2111,7 +2119,14 @@ async def _proxy_audio_raw(
         endpoint_id=ep.id,
     )
     if not _is_2xx(resp.status_code):
-        await pool.report(ep, False, error=f"upstream status {resp.status_code}")
+        # BREAKER classification (audit 2026-12-21 RESP-11): same rule as the
+        # chat/responses paths — only failures the endpoint itself owns
+        # (5xx, 408/429, model-attributable 4xx) report to the shared pool. A
+        # caller-shape 400/422 (bad audio parameters) is relayed back
+        # untouched but must not cool the shared audio endpoint; the
+        # transport-failure branch above still reports unconditionally.
+        if _is_breaker_failure(resp.status_code, resp.content, model):
+            await pool.report(ep, False, error=f"upstream status {resp.status_code}")
         await settle(key.id, model, label, 0, 0, "error", latency, request_id)
         _log_request(key.key_prefix, model, ep, "error", latency, request_id)
         return Response(
@@ -2996,10 +3011,14 @@ async def _relay_executor(
     in-cluster call to the upstream MCP server.
 
     Gates mirror the /mcp call path (security audit): the per-server
-    tool-policy (`server_allows`) and the key's RPM/TPM window are enforced
-    here too — tightening a server to 'allowlist' or exhausting the key's
-    rate budget must cut off the RELAY path exactly as it cuts off /mcp,
-    otherwise the automated path is a policy bypass.
+    tool-policy (`server_allows`), ACL, argument policy, approval and
+    loop-guard gates are enforced here too — tightening a server to
+    'allowlist' or denying a pair must cut off the RELAY path exactly as it
+    cuts off /mcp, otherwise the automated path is a policy bypass. The
+    key's RPM window is NOT charged per tool call (audit 2026-12-21 P2-12):
+    the relay REQUEST already passed the admission rate gate, and a relayed
+    tool call is a sub-call of that admitted request; the flat /mcp surface
+    still gates every call through check_rate_limit.
 
     THIS IS THE MODEL-DRIVEN PATH. Every tool call a model makes during a
     relay turn lands in `execute` below, so the argument-level policy stage
@@ -3106,7 +3125,9 @@ async def _relay_executor(
         # MCP work. None = caller runs its own pin gate (the chat relay's
         # toolrelay.relay_stream does), so its behaviour is unchanged.
         if pin_verdicts is not None:
-            pin_refusal = toolrelay.pin_dispatch_refusal(server, tool, pin_verdicts)
+            # P2-3 (audit 2026-12-21): async boundary — the sync pin store can
+            # block on a thread+join DB load; the executor runs on the event loop.
+            pin_refusal = await toolrelay.pin_dispatch_refusal_async(server, tool, pin_verdicts)
             if pin_refusal is not None:
                 await record(server, tool, arguments, "denied", detail="tool_pin")
                 return False, pin_refusal
@@ -3125,13 +3146,15 @@ async def _relay_executor(
             await record(server, tool, arguments, "denied")
             return False, guard_reason
 
-        # rate gate FIRST (same order as /mcp: burst-guard before anything
-        # touches an upstream); tool calls consume 0 tokens, this is purely
-        # the RPM axis
-        rate = await check_rate_limit(key.id, key.rate_limit_rpm, key.rate_limit_tpm, 0)
-        if not rate.ok:
-            await record(server, tool, arguments, "denied")
-            return False, f"rate limited: {rate.reason}"
+        # NO per-tool RPM gate here (audit 2026-12-21 P2-12): a relayed tool
+        # call is a SUB-CALL of a request that already passed the key's RPM/TPM
+        # admission gate, so charging it again only upserted the key's
+        # rate_windows row per tool call (hot-row contention, WAL, latency) for
+        # no admission decision. The /mcp flat surface still gates every call
+        # through check_rate_limit, unchanged; admission of the relay REQUEST
+        # itself is untouched, and every other gate below (server policy, arg
+        # policy, approval, loop guard, ACL, pin, settle + mcp_call_audit) still
+        # runs in order.
 
         # per-server tool-policy gate (defense-in-depth over the key ACL,
         # which relay_stream already enforced before calling us)
@@ -4443,6 +4466,7 @@ async def _relay_catalog(
     key: KeyRecord,
     relay_grants: set[tuple[str, str]],
     requested_servers: set[str] | None = None,
+    denies: set[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], set[tuple[str, str]]]:
     """Build the relay/approval-passthrough tool catalog for a key.
 
@@ -4463,6 +4487,11 @@ async def _relay_catalog(
     rows fetched no catalogs and relayed with an empty toolset — silently
     contradicting the documented scope semantics. Scope mode now sweeps all
     enabled (or requested) servers.
+
+    `denies` (audit 2026-12-21 P3): callers that already loaded the key's
+    deny set pass it in so the scope-mode merge does not re-read the same
+    rows a second time in one request. None = load as before (standalone
+    callers/tests), so the keyword is purely additive.
     """
     from ..mcpf.federation import load_denies, server_allows
     from .routes_mcp import _fetch_tools, build_mcp_headers
@@ -4543,8 +4572,11 @@ async def _relay_catalog(
         # otherwise re-add pairs the operator explicitly denied, making
         # disable-all a silent no-op for mcp-scoped keys. Denied pairs are
         # therefore removed from the FINAL merged set, exactly the endorsed
-        # design (relay_grants | scope_pairs) - denies.
-        relay_grants = (relay_grants | {(t["server"], t["tool"]) for t in catalog}) - await load_denies(key.id)
+        # design (relay_grants | scope_pairs) - denies. Reuse the caller's
+        # already-loaded deny set when supplied (audit 2026-12-21 P3: one
+        # DB fetch per request, not two); standalone calls load it here.
+        _denies = denies if denies is not None else await load_denies(key.id)
+        relay_grants = (relay_grants | {(t["server"], t["tool"]) for t in catalog}) - _denies
     catalog = [t for t in catalog if (t["server"], t["tool"]) in relay_grants]
     if requested_servers and not catalog:
         raise fastapi.HTTPException(
@@ -4771,7 +4803,12 @@ async def _reconcile_relay_messages(
             # Consume: the pending tail is now part of the conversation of
             # record (canonical adopts merged — client-authoritative results
             # reconcile the same way a full-history resend would).
-            await canonical.save(db, key.id, cont_thread, merged, iterations_prior)
+            # APPEND-ONLY (audit 2026-12-21 P1-3): merged = [*stored, *pending,
+            # *incoming] and stored came from load_row just above, so the first
+            # len(stored) messages are ALREADY the stored list (hydrated) —
+            # save only the pending+results tail as new seq rows instead of
+            # re-writing the whole conversation JSONB.
+            await canonical.save(db, key.id, cont_thread, merged, iterations_prior, append_from=len(stored))
             budget = settings.conversation_context_budget_tokens
             relay_projection = merged
             if budget > 0:
@@ -4884,7 +4921,49 @@ async def _reconcile_relay_messages(
         # under (resumed for a continuation, 0 for a fresh turn): the
         # terminal flush below overwrites it with the count the loop
         # actually reached.
-        await canonical.save(db, key.id, thread_id, messages, iterations_for_guard)
+        # NO-OP EXTEND GUARD (audit 2026-12-21 P1-3 — mirrors the plain-chat
+        # twin in _capture_chat_canonical): a relayed agent turn is N HTTP
+        # requests (one per handback step), and every identical re-send used
+        # to UPSERT the whole conversation JSONB back onto the bytes already
+        # stored — a full TOAST rewrite + WAL write per step, on the
+        # pre-TTFT path, on the biggest table in the database. When the mode
+        # is extend at equal length, reconcile's prefix hash walk has ALREADY
+        # proved message-for-message equality; and detect_continuation needs
+        # a STRICTLY longer tail, so iterations_for_guard is the fresh-turn 0
+        # at equal length — the last condition keeps the guard CONTENT- and
+        # ITERATIONS-equivalent when the stored counter differs (the UPSERT
+        # would have reset it, so that write is not a no-op and must still
+        # happen). It is not byte-equivalent on updated_at: the skipped UPSERT
+        # does not refresh it, so a row's retention age runs from its last
+        # CONTENT change (identical re-sends do not extend retention —
+        # intended, and the same behaviour as the plain-chat twin).
+        # APPEND-ONLY STORE (audit 2026-12-21 P1-3 follow-up): a STRICTLY
+        # GROWING handback step (mode=extend) passes append_from=len(stored) —
+        # the prefix hash walk above proved messages[:len(stored)] IS the
+        # stored list, so canonical.save writes ONLY the new tail rows (seq
+        # len(stored)..) and never re-serialises/re-upserts the whole
+        # conversation JSONB. Any other verdict (new / reset /
+        # trimmed_incoming, or no stored row) passes append_from=None: the
+        # store is REPLACED (delete+insert rows, head messages stays NULL), so
+        # a reset or shrink still rewrites the full list (client authority on
+        # content). The terminal flush path is untouched.
+        _noop_extend = bool(
+            stored
+            and mode == canonical.MODE_EXTEND
+            and len(messages) == len(stored)
+            and iterations_for_guard == iterations_prior
+        )
+        if _noop_extend:
+            log.debug(
+                "canonical: relay no-op extend - skipping identical JSONB upsert (mode=%s messages=%d iterations=%d thread=%s)",
+                mode,
+                len(messages),
+                iterations_for_guard,
+                thread_id,
+            )
+        else:
+            _append_from = len(stored) if (stored is not None and mode == canonical.MODE_EXTEND) else None
+            await canonical.save(db, key.id, thread_id, messages, iterations_for_guard, append_from=_append_from)
         log.info(
             "canonical: reconciled relay conversation mode=%s messages=%d thread=%s%s",
             mode,
@@ -4953,11 +5032,18 @@ async def _capture_chat_canonical(key: KeyRecord, body: dict[str, Any], raw_head
         # message-for-message equality (extend + equal length means every hash
         # matched), so the UPSERT would re-serialise a whole conversation JSONB
         # to write back the bytes already there. The iteration column is the
-        # only other field and it is written from the value just READ, so
-        # skipping the write loses nothing.
+        # only other field and it is written from the value just READ, so the
+        # skip is content/iterations-equivalent; updated_at is NOT refreshed
+        # (same as the relay twin — retention age runs from the last content
+        # change, so identical re-sends do not extend retention).
         if stored and _mode == canonical.MODE_EXTEND and len(merged) == len(stored):
             return
-        await canonical.save(db, key.id, thread_id, merged, iterations_prior)
+        # APPEND-ONLY (audit 2026-12-21 P1-3): an extend is a strict prefix match
+        # proved by reconcile's hash walk, so only the new tail rows are
+        # written (append_from=len(stored)); new/reset/trimmed verdicts replace
+        # the stored list (append_from=None).
+        _append_from = len(stored) if (stored and _mode == canonical.MODE_EXTEND) else None
+        await canonical.save(db, key.id, thread_id, merged, iterations_prior, append_from=_append_from)
     except Exception:
         log.warning(
             "canonical: plain-chat capture failed (thread=%s) - continuing",
@@ -5791,7 +5877,9 @@ async def chat_completions(
         # function tools; the model's tool_calls stream back untouched and
         # the client decides what to execute. No relay, no server-side
         # execution, normal gates/settle on the model call itself.
-        catalog, catalog_grants = await _relay_catalog(key, relay_grants, requested_servers)
+        # denies was loaded above for the grant subtraction: pass it so the
+        # scope-mode merge reuses it instead of reading the same rows twice.
+        catalog, catalog_grants = await _relay_catalog(key, relay_grants, requested_servers, denies=denies)
         if not catalog:
             raise fastapi.HTTPException(400, "approval passthrough requested but no MCP tools are granted to this key")
         # An agent narrows the CLIENT-execution surface too: a model handed an
@@ -5805,7 +5893,10 @@ async def chat_completions(
         offered_grants = agents_mod.narrow_grants(
             catalog_grants, agent.servers if agent else None, agent.tools if agent else None
         )
-        catalog = toolrelay.pin_catalog_with_verdicts(catalog, offered_grants)[0]
+        # P2-3 (audit 2026-12-21): async boundary — the sync pin store can block
+        # on a thread+join DB load (memory miss / recheck); this handler runs on
+        # the event loop.
+        catalog = (await toolrelay.pin_catalog_with_verdicts_async(catalog, offered_grants))[0]
         fn_defs = [
             {
                 "type": "function",
@@ -6012,9 +6103,18 @@ async def chat_completions(
     # still paid a full SELECT plus an UPSERT that re-serialised the WHOLE
     # conversation JSONB, and the cache-hit path (which returns above) paid it
     # twice. Nothing about a rejected or cached turn belongs in the store.
-    # It also removes a race: the task closes over the LIVE body dict, so
-    # scheduling it before the guardrails meant the pre-call mask/reasoning
-    # strip could land underneath the capture mid-write.
+    # It also removes a race: the task closes over the message LIST it was
+    # scheduled with (snapshotted below), so scheduling it before the
+    # guardrails meant the pre-call mask/reasoning strip could land
+    # underneath the capture mid-write.
+    # THE SNAPSHOT: the plain path replaces body["messages"] with the
+    # screened list AFTER the relay/plain split (client tool-result
+    # screening, audit 2026-12-22), and the relay path never reaches that
+    # line; snapshotting the list here keeps the capture's INPUT equal to
+    # the client's raw payload either way - the same contract as the relay
+    # path, whose canonical reconcile hashes the raw incoming list while the
+    # model-facing boundary screens separately. The list copy is shallow:
+    # neither the screen helper nor the later steps mutate message dicts.
     try:
         if not relay_requested and len(_capture_tasks) < _CAPTURE_TASKS_MAX:
             # strong ref via the module set (a bare create_task can be GC'd
@@ -6023,7 +6123,10 @@ async def chat_completions(
             _hdr = request.headers.get("x-pcai-conversation") or ""
             # headers ride along so the capture can recognize an auxiliary
             # session-title call (X-PCAI-Purpose) without re-deriving it
-            _t = asyncio.create_task(_capture_chat_canonical(key, body, _hdr, request.headers))
+            _cap_body = body
+            if isinstance(body.get("messages"), list):
+                _cap_body = {**body, "messages": list(body["messages"])}
+            _t = asyncio.create_task(_capture_chat_canonical(key, _cap_body, _hdr, request.headers))
             _capture_tasks.add(_t)
             _t.add_done_callback(_capture_tasks.discard)
     except Exception:
@@ -6191,7 +6294,9 @@ async def chat_completions(
         render_deltas = settings.tool_relay_render_deltas and request.headers.get("x-pcai-relay-deltas", "0") == "1"
 
         if relay_requested:
-            catalog, relay_grants = await _relay_catalog(key, relay_grants, requested_servers)
+            # denies (loaded above for the grant subtraction) rides along: the
+            # scope-mode merge reuses it (audit 2026-12-21 P3 deny double-read).
+            catalog, relay_grants = await _relay_catalog(key, relay_grants, requested_servers, denies=denies)
             # --- AGENT SCOPE (three-set rule, core.agents) ------------------
             # The OFFERED surface and the DISPATCH gate narrow to the agent's
             # servers; the EXECUTOR keeps the key's FULL set, so the read+egress
@@ -6246,11 +6351,15 @@ async def chat_completions(
                         client_tool_execute = clientside.build_client_tool_executor(
                             key.id,
                             request_id,
-                            # the SAME gates _relay_executor chains: the key's
-                            # RPM window (0 tokens — RPM axis only) and the
-                            # cross-request loop guard; settle lands under
-                            # `local:<tool>` (never billed as an MCP call).
-                            rate_gate=check_rate_limit,
+                            # Same P2-12 rule as the MCP executor: client tools
+                            # are SUB-CALLS of a relay request already admitted
+                            # through the key's RPM/TPM gate, so no per-call
+                            # rate_windows upsert here (CV wave-1 P3: the
+                            # clientside executor still charged it). The
+                            # cross-request loop guard + settle stay; settle
+                            # lands under `local:<tool>` (never billed as an
+                            # MCP call).
+                            rate_gate=None,
                             settle_fn=settle,
                             loop_guard_fn=client_loop_guard,
                             # trace: None here DELIBERATELY — relay_stream's
@@ -6835,6 +6944,24 @@ async def chat_completions(
         # once-wrapper makes the overlap harmless.
         release_slot()
         raise
+
+    # --- client tool-result screening on the PLAIN path (audit 2026-12-22) ---
+    # Plain (non-relayed) chat is client-execution: its role=tool results come
+    # STRAIGHT FROM THE CLIENT and used to reach the model (and the plain-path
+    # guardrails) unscreened - the known-open residual from AUDIT-2026-12-15 /
+    # AUDIT-2026-12-21. Screen them HERE: strictly AFTER the relay branch
+    # returned above (the relay path must keep receiving the RAW client list -
+    # its canonical reconcile hashes it, and the relay has its own input-
+    # boundary screen for the model-facing copy; mutating body before that
+    # split would make every handback step hash-mismatch the store) and BEFORE
+    # both plain dispatches below (_stream_chat / _proxy_json) read the body.
+    # The helper returns a NEW list, never mutates caller dicts, is
+    # idempotent (genuine-annotation check), fail-open, and mode 'off' is
+    # inert for scanning; block -> withheld placeholder for role=tool, annotate
+    # -> provenance header + body, warn -> log only. The canonical capture was
+    # scheduled above with a snapshot of the raw list, so the store keeps the
+    # client payload (matching the relay path).
+    body["messages"] = toolrelay.screen_plain_chat_messages(body["messages"])
 
     # --- agent system prompt on the PLAIN path (no relay) -------------------
     # The relay path applies the prompt per CALL inside toolrelay (so it never
@@ -7589,6 +7716,53 @@ def _responses_usage(payload: Any) -> tuple[int, int, int]:
     return _nonneg(usage.get("input_tokens")), _nonneg(usage.get("output_tokens")), _nonneg(cached)
 
 
+def _parse_usage_capture(buf: bytes) -> tuple[int, int, int] | None:
+    """Extract a usage tuple from a bounded capture that starts at a
+    '"usage"' marker (RESP-15 oversize-line recovery).
+
+    String-aware brace matching from the first '{' after the marker; returns
+    None when the object is incomplete/corrupt or carries neither numeric
+    input_tokens nor output_tokens (a quoted '"usage"' inside output text
+    must not be mistaken for the real usage object). PURE, never raises.
+    """
+    start = buf.find(b"{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(buf)):
+        byte = buf[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # double quote
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte == 0x7B:  # {
+            depth += 1
+        elif byte == 0x7D:  # }
+            depth -= 1
+            if depth == 0:
+                try:
+                    usage = json.loads(buf[start : idx + 1])
+                except (TypeError, ValueError):
+                    return None
+                if not isinstance(usage, dict):
+                    return None
+                if not any(
+                    isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+                    for key in ("input_tokens", "output_tokens")
+                ):
+                    return None
+                return _responses_usage({"usage": usage})
+    return None
+
+
 class _ResponsesSseUsage:
     """Incremental usage reader for a relayed Responses SSE stream.
 
@@ -7596,9 +7770,33 @@ class _ResponsesSseUsage:
     terminal `response.completed` event, whose `response.usage` is the ledger
     truth (the streaming twin of _responses_usage). Never raises, never mutates
     the stream.
+
+    OVERSIZE TERMINAL EVENTS (audit 2026-12-21 RESP-15): an SSE line larger
+    than `_MAX_PARTIAL` (a `response.completed` carrying >1 MiB of output, e.g.
+    a base64 image) cannot be buffered/parsed as one JSON line, and the old
+    truncate-to-tail dropped the event entirely: usage fell back to the
+    estimate and the successful stream settled as an error. Such a line is now
+    handled in bounded windows: the first 64 KiB (head) is kept for event-TYPE
+    detection, the last 64 KiB (tail) stays as the pre-existing memory bound,
+    and everything dropped in between is scanned for a `"usage"` marker with a
+    bounded 16 KiB capture window + string-aware brace match (so the usage
+    object is recovered wherever it sits in the event). Detection is anchored
+    to an SSE event PREFIX (`data: {"type": "response.completed"...`) in the
+    head window, so output text - even within the head - cannot spoof a
+    terminal event; an event that does not lead with `type` keeps the old
+    estimate fallback. Retained memory stays bounded:
+    head 64 KiB + tail 64 KiB + one capture window (+ `_buf` <= the old cap).
+    The whole `response` object is NOT reconstructible from bounded windows,
+    so `self.response` stays None for an oversize terminal event and a
+    streamed `store: true` request does not persist its output items; status
+    and usage (the ledger truth) are still recovered.
     """
 
     _MAX_PARTIAL = 1 << 20  # a single SSE line larger than this is not a line
+    _TAIL_WINDOW = 64 << 10  # retained tail of an over-cap line (old memory bound)
+    _HEAD_WINDOW = 64 << 10  # retained head of an over-cap line (event-type detection)
+    _USAGE_WINDOW = 16 << 10  # bytes captured after a '"usage"' marker (object is tiny)
+    _TYPE_RE = re.compile(rb'^\s*data\s*:\s*\{\s*"type"\s*:\s*"(response\.(?:completed|incomplete|failed))"')
 
     def __init__(self) -> None:
         self._buf = b""
@@ -7607,7 +7805,21 @@ class _ResponsesSseUsage:
         self.usage: tuple[int, int, int] | None = None
         # The terminal event's whole `response` object, kept so the gateway-side
         # store can save what the stream produced (store: true on a stream).
+        # None for an over-cap terminal event (see class docstring).
         self.response: dict[str, Any] | None = None
+        # Oversize-line state; reset when the line ends.
+        self._overflow = False
+        self._head = b""
+        self._usage_capture = bytearray()
+        self._capture_left = 0
+        self._usage_parsed: tuple[int, int, int] | None = None
+
+    def _reset_oversize(self) -> None:
+        self._overflow = False
+        self._head = b""
+        self._usage_capture = bytearray()
+        self._capture_left = 0
+        self._usage_parsed = None
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -7627,9 +7839,86 @@ class _ResponsesSseUsage:
             line = self._buf[:index]
             skip = 2 if self._buf[index : index + 2] == b"\r\n" else 1
             self._buf = self._buf[index + skip :]
-            self._line(line)
+            if self._overflow:
+                # The retained tail + bytes since the last trim ends the line.
+                self._finish_oversize(line)
+            elif len(line) > self._MAX_PARTIAL:
+                # A whole over-cap line arrived inside one feed call.
+                self._head = bytes(line[: self._HEAD_WINDOW])
+                self._overflow = True
+                self._scan_region(line)
+                self._finish_oversize(b"")
+            else:
+                self._line(line)
         if len(self._buf) > self._MAX_PARTIAL:
-            self._buf = self._buf[-65536:]
+            # Unterminated over-cap line: keep a bounded head + tail and scan
+            # the bytes being dropped for the usage object (RESP-15).
+            if not self._overflow:
+                # `_buf` starts at this line's first byte (every complete line
+                # was consumed above): the head is the line's real prefix.
+                self._head = bytes(self._buf[: self._HEAD_WINDOW])
+                self._overflow = True
+                self._scan_region(self._buf)
+            else:
+                # Everything before the kept tail is contiguous with the bytes
+                # already scanned (the kept tail overlaps the last region).
+                self._scan_region(self._buf[: -self._TAIL_WINDOW])
+            self._buf = self._buf[-self._TAIL_WINDOW :]
+
+    def _scan_region(self, region: bytes) -> None:
+        """Scan a contiguous slice of an over-cap line, bounded: keep only
+        the bytes following the LAST '"usage"' marker (up to _USAGE_WINDOW) and
+        parse the first complete usage object seen in that capture. A marker
+        split across regions is caught because every region overlaps the
+        previous one by at least _TAIL_WINDOW bytes.
+        """
+        if not region:
+            return
+        i = 0
+        n = len(region)
+        while i < n:
+            if self._capture_left > 0:
+                take = region[i : i + self._capture_left]
+                self._usage_capture.extend(take)
+                self._capture_left -= len(take)
+                i += len(take)
+                if self._capture_left == 0:
+                    parsed = _parse_usage_capture(bytes(self._usage_capture))
+                    if parsed is not None:
+                        self._usage_parsed = parsed
+                continue
+            pos = region.find(b'"usage"', i)
+            if pos < 0:
+                return
+            # A later marker starts a fresh capture (last parseable wins).
+            self._usage_capture = bytearray()
+            self._capture_left = self._USAGE_WINDOW
+            i = pos
+
+    def _finish_oversize(self, tail_region: bytes | None = None) -> None:
+        if tail_region:
+            self._scan_region(tail_region)
+        if self._capture_left > 0:
+            parsed = _parse_usage_capture(bytes(self._usage_capture))
+            if parsed is not None:
+                self._usage_parsed = parsed
+        event_type: str | None = None
+        if self._head:
+            match = self._TYPE_RE.match(self._head)
+            if match is not None:
+                event_type = match.group(1).decode("ascii")
+        if event_type is not None:
+            if self._usage_parsed is not None:
+                self.usage = self._usage_parsed
+            if event_type == "response.failed":
+                self.failed = True
+            else:
+                # response.completed AND response.incomplete are both TERMINAL
+                # SUCCESS outcomes of a 200 stream (incomplete = max_output_tokens /
+                # content filter): the usage is real spend and the request must not
+                # be labelled an error.
+                self.completed = True
+        self._reset_oversize()
 
     def _line(self, line: bytes) -> None:
         line = line.strip()
@@ -7911,10 +8200,11 @@ async def _responses_relay_turn(
         # here rather than paid twice.
         relay_grants, catalog, effective = relay_pre
     else:
-        relay_grants = await load_grants(key.id) - await load_denies(key.id)
+        _denies = await load_denies(key.id)
+        relay_grants = await load_grants(key.id) - _denies
         if not relay_grants:
             raise fastapi.HTTPException(400, "tool execution requested but this key has no MCP grants")
-        catalog, effective = await _relay_catalog(key, relay_grants, None)
+        catalog, effective = await _relay_catalog(key, relay_grants, None, denies=_denies)
         if not catalog:
             raise fastapi.HTTPException(400, "tool execution requested but no MCP tools are available for this key")
 
@@ -7933,7 +8223,9 @@ async def _responses_relay_turn(
     # the model will be offered and keep the per-tool verdicts for the
     # dispatch-time re-check inside the executor. block mode withholds a
     # changed tool from the offer AND refuses a replay that names it.
-    catalog, pin_verdicts = toolrelay.pin_catalog_with_verdicts(catalog, offered_grants)
+    # P2-3 (audit 2026-12-21): async boundary — the sync pin store can block on
+    # a thread+join DB load (memory miss / recheck); this handler runs on the loop.
+    catalog, pin_verdicts = await toolrelay.pin_catalog_with_verdicts_async(catalog, offered_grants)
 
     # Offer the granted catalog as FLAT Responses function tools (the shape this
     # API uses), alongside whatever the client sent.
@@ -8641,6 +8933,20 @@ async def responses_passthrough(
         body = {**body, "input": [*_prior, *_new_items]}
         body.pop("previous_response_id", None)
 
+    # --- client tool-result screening (audit 2026-12-22; known-open residual
+    # from 2026-12-15 / 2026-12-21): client-supplied `function_call_output` /
+    # `custom_tool_call_output` items in `input` are the Responses twin of the
+    # plain-chat role=tool channel and used to reach the model unscreened.
+    # Screen them HERE - after the previous_response_id merge (so client items
+    # appended to the stored prior are covered) and BEFORE the token estimate,
+    # the routing view, guardrails, the relay turn and the cache key below:
+    # block -> withheld placeholder, annotate -> provenance header + body,
+    # warn -> log only, off -> inert (scanning only; oversized tool outputs are
+    # still bounded). The helper returns a new list, never mutates the caller's
+    # items, is idempotent (genuine-annotation check) and fails open. Both the
+    # plain Responses forward and the relay turn read this screened input.
+    body["input"] = responses_relay.screen_client_function_outputs(body.get("input"))
+
     est_prompt = _responses_prompt_tokens(body)
     est_tokens = _estimate_responses_tokens(body)
 
@@ -9100,10 +9406,11 @@ async def responses_passthrough(
         from ..mcpf.federation import load_denies as _pre_load_denies
         from ..mcpf.federation import load_grants as _pre_load_grants
 
-        _pre_grants = await _pre_load_grants(key.id) - await _pre_load_denies(key.id)
+        _pre_denies = await _pre_load_denies(key.id)
+        _pre_grants = await _pre_load_grants(key.id) - _pre_denies
         if not _pre_grants:
             raise fastapi.HTTPException(400, "tool execution requested but this key has no MCP grants")
-        _pre_catalog, _pre_effective = await _relay_catalog(key, _pre_grants, None)
+        _pre_catalog, _pre_effective = await _relay_catalog(key, _pre_grants, None, denies=_pre_denies)
         if not _pre_catalog:
             raise fastapi.HTTPException(400, "tool execution requested but no MCP tools are available for this key")
         _relay_pre = (_pre_grants, _pre_catalog, _pre_effective)

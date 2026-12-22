@@ -5,6 +5,237 @@ the audit reports and the tree (the repo's changelog was frozen at 0.1.16
 while three release waves shipped); where a cut boundary was uncertain the
 feature is listed under the LATER version.
 
+## 2026-12-22 — residual wave: append-only canonical store, screening coverage, anchor-at-tip, write cuts, live-PG tests, release hygiene
+
+Follow-up to [AUDIT-2026-12-21.md](Audits/AUDIT-2026-12-21.md) /
+[REMEDIATION-2026-12-21.md](Audits/REMEDIATION-2026-12-21.md); wave record:
+[REMEDIATION-2026-12-22.md](Audits/REMEDIATION-2026-12-22.md). Released as
+**4.11.1** on 2026-12-22 (the tree was 4.11.0 during the wave; the bump was
+the host `./automation.sh 4.11.1` run, and the released tree was re-verified
+green before and after the cut). Six zone
+implementers + Lead integration + two cross-validation waves.
+
+**Canonical store is append-only (AUDIT-2026-12-21 P1-3 follow-up).** The
+relay's handback steps are strictly growing transcripts; every step used to
+re-serialise and UPSERT the whole `canonical_conversations.messages` JSONB
+(0.4–1.6 MB on long sessions). New `canonical_messages` rows (`key_id`,
+`thread_id`, `seq` 0-based, `message` JSONB, FK cascade from the head row)
+hold the list; `canonical.save(..., append_from=N)`:
+- **append** (a proven extend): ensure head → lazily migrate a legacy head's
+  `messages` into rows (one SQL, `jsonb_array_elements`) → insert ONLY the new
+  tail rows `seq N..` → clear the legacy `messages` column. A growing handback
+  step now writes a few KB instead of the whole conversation.
+- **replace** (new / reset / trimmed_incoming): head upsert first → delete
+  rows → insert rows, so a fresh conversation never violates the FK (caught by
+  the new live-PG tests) and a reset still rewrites the full list.
+- Reads hydrate legacy heads first (authoritative) or `jsonb_agg(message ORDER
+  BY seq)` otherwise (one query); `distill_schedule.due_canonical_conversations`
+  hydrates the same way via `COALESCE`; housekeeping prunes cascade the rows.
+- The three relay/plain save sites pass the hint only after the prefix hash
+  walk proved the list extends the stored one; the identical-re-send no-op
+  guard is unchanged. Last-writer-wins reconciliation semantics are unchanged.
+- The append path clears any row at `seq >= append_from` before the tail
+  insert (`DELETE ... AND seq >= $3`; a 0-row no-op in the single-writer
+  steady state), so a slower concurrent append on the same thread can no
+  longer leave a mixed-branch tail past the winner's — last-writer-wins
+  holds when concurrent writers share the same base prefix length (the
+  deterministic race CV wave 1 found). Accepted residuals (CV wave 2, P3;
+  the `append_from` hint is trusted, not verified, and the seam is
+  per-statement autocommit): (1) writers starting from DIFFERENT snapshot
+  lengths can mix the shorter writer's prefix rows; (2) a stale hint longer
+  than the stored list (after a trim/replace) leaves a seq gap; (3) a true
+  statement-level interleave (both tail clears before either insert) can
+  still mix; (4) a reader between the clear and the insert sees the prefix
+  only. Closing (1)/(2) needs an optimistic-concurrency token on the head;
+  (3)/(4) need a head-row lock / transaction around clear+insert — both are
+  seam/round-trip follow-ups.
+
+**Tool-result screening now covers the client channels (AUDIT-2026-12-15/21
+known-open residuals + RELAY-3).**
+- Plain-chat: client-replayed `role=tool` messages are screened after the
+  relay/plain split (relay keeps the RAW list for canonical reconcile — the
+  plain path gets `toolrelay.screen_plain_chat_messages`; the canonical
+  capture snapshots the raw list before the screen).
+- Responses: client `function_call_output` / `custom_tool_call_output` items
+  are screened (`responses_relay.screen_client_function_outputs`) after the
+  `previous_response_id` merge and before estimates/guardrails/cache/relay.
+- Both helpers are idempotent (genuine gateway annotations are verified and
+  re-screened by body, not double-headed), never mutate caller data and
+  fail open on an internal fault.
+- **RELAY-3**: no raw copy of a flagged relay tool result/args leaves via the
+  reasoning-stream tombstone (`_trace_call`), the `pcai` `tool_call` /
+  `tool_error` events, or the effective-prompt capture (capture = the screened
+  list the model saw). Clean results are byte-identical to before; the audit
+  chain's args digest and trace-payload rows stay raw by design.
+
+**Audit-chain anchoring covers the chain tip (CORE-13 + CORE-4).** Every
+chained write — `mcp_call_audit` and `admin_audit`, own-pool and caller-`conn`
+shapes — now upserts `audit_chain_anchor` in the SAME transaction as the
+chained row (nested savepoint so an anchor fault never loses the chain row;
+fork-guard retry wraps the whole transaction; no master key → no anchor
+write). Deleting or editing any row, including the newest, fails verification
+as `anchor-mismatch`; only old-image rolling-deploy rows and degraded
+(unchained) rows sit outside the anchored tip (`stale` / `unchained`). A
+v2→bare-hex details-digest downgrade now requires rewriting the row_hash chain
+and is caught by the anchored tip; genuine legacy bare-hex rows stay
+`details_unverified` (chain + anchor still prove them). `refresh_anchor` is
+now an unthrottled operator/test helper; the 60 s amortisation is gone.
+
+**Write cuts (P2-12, P2-13, CV2 P3-8).**
+- Relay tool sub-calls no longer call `check_rate_limit` in the executor: the
+  relay request itself was admitted through the RPM/TPM gate, so the per-tool
+  `rate_windows` upsert was pure write amplification (the `/mcp` flat surface
+  still gates every call). Admission is unchanged.
+- A relay turn buffers its agent-trace steps and flushes them in ONE batched
+  `INSERT … unnest` at turn end (including abort/error exits) via
+  `traces.record_many`; non-relay callers keep `record()`.
+- Budget gate: per-turn `memo` (`check_budgets(..., *, memo=)`) caches the
+  fetched budget rows for the relay turn and re-evaluates the pure verdict for
+  each call's model/estimate — a cache hit skips the probe/lineage/SUM
+  round-trips only while EVERY row is far from its limit (token headroom >
+  max(2000, 10% of limit), USD > max($0.50, 10%)); near a limit (or after a
+  5 s TTL) the full DB path re-runs. Team-budgeted keys stay on the exact
+  team path; refusals/faults are never cached. `memo=None` is byte-identical
+  to before. Within a turn the memo is kept exact for the turn's OWN settled
+  spend: `settle(..., memo=)` folds each costed model call's billable
+  token/cost delta into the cached rows (cache-discounted and
+  billing-fraction-weighted exactly like the budget SUMs) right after the
+  ledger INSERT, and an all-clear entry is reused only for a 0-token gate (a
+  budget row created mid-turn must re-read) — any costed settle DROPS an
+  all-clear entry for the key, so that turn's own spend forces a full read
+  even at est=0; the full DB path drops the stale entry before re-reading.
+  Residual: OTHER concurrent same-key traffic and admin edits land on the
+  next full read (<= 5 s, or immediately near a limit).
+- Predicted-charge settle (`_reconcile_predicted_charge` /
+  `_refund_window_tokens`) targets the admission window recorded at
+  prediction time (BUD-10's sibling, CV2 P3-8): an admission at :59.9 settled
+  at :00.1 no longer applies its delta to the next minute's row.
+  Housekeeping prunes `rate_windows` older than 2 minutes, so for a >2-min
+  stream the admission row is gone by settle time: a POSITIVE delta then
+  falls back to the current window via an UPSERT (only a real `UPDATE 0`
+  command tag triggers it; the UPSERT creates the current-window row with
+  `requests=0` when this minute saw no admission, so the under-charge is not
+  dropped a second time) instead of being silently lost; a NEGATIVE delta
+  (refund) stays dropped on rollover by design.
+
+**Other closes.** RESP-15: a >1 MiB terminal SSE event no longer loses its
+usage/status (bounded head/tail scan recovers the terminal event's usage);
+scope-mode relay no longer reads the deny set twice per request
+(`_relay_catalog(..., denies=)`); `agents.for_key` gets a bounded 2 s TTL
+cache (failures never cached; caller-owned copies; `clear_for_key_cache()`
+seam); `/team_leader/overview` aggregates run via one `asyncio.gather`;
+team-leader auth drops one round-trip (`k.key_prefix` carried in the
+enrollment row). `gateway_trace_spans_dropped_total` is unchanged.
+
+**Real-PostgreSQL proof.** New `tests/pg_harness.py` (ephemeral PostgreSQL
+18.7 via `initdb`/`postgres`, skipped cleanly where binaries are absent) and
+`tests/test_live_postgres.py` prove on a real server: schema gate first-boot
+replay exactly once / second-boot skip / concurrent one-replay / lock-busy
+lock-free skip + stale-lock `RuntimeError`; `canonical_messages` roundtrip,
+append-only, replace, legacy migration + clear, FK cascade, due-query
+hydration; touch-throttle CTE; `responses_store` reaper batch bound; canonical
+prune windows + advisory lock + cascade + orphan-marker GC.
+
+**Release hygiene.** New `scripts/stamp_docs.py` stamps the five operator
+docs that `bump_version.sh` does not touch (README release + tarball name,
+ROADMAP, DEPLOYMENT chart stamp, headers verification date, LITELLM version)
+with `--check`; `automation.sh` runs it right after the bump and BEFORE the
+gates, and now resolves the release interpreter ONCE — env `PY` →
+`RELEASE_PY` → `.venv31410/bin/python` (3.14.10, the Dockerfile's floor) →
+`.venv` → `python3` — instead of running the gate on the 3.14.6 dev venv.
+The resolved interpreter is then ASSERTED to be Python >= 3.14.10 before the
+docs are stamped or any gate runs (it fails loud, naming the Dockerfile floor
+and the `PY`/`RELEASE_PY` override), so a host without `.venv31410` can no
+longer silently run the release gate below the image floor.
+`docker/requirements.lock` is trimmed to the runtime closure: pytest,
+pytest-asyncio, iniconfig, ruff, mypy, mypy_extensions, hatchling and their
+exclusive dependencies no longer ship in the production image (every direct
+runtime dependency and its floor still pinned). `LITELLM-COMPARISON.md`
+citations are re-anchored to section anchors/current line numbers.
+
+**Docs.** FEATURES: canonical store rows, anchor-at-tip, screening coverage
+notes, rate-limit semantics (relay sub-calls), batched traces. DEPLOYMENT:
+master-key rotation paragraph now says `anchor-invalid` + immediate
+re-anchor on the next chained write. Tests: 6158 passed.
+
+## 2026-12-21 — bounded-by-default retention, relay screening hardening (audit 2026-12-21)
+
+**Released as 4.11.0** (version bump 2026-12-21; the audit and remediation were
+written against the 4.10.3 tree). Audit: [AUDIT-2026-12-21.md](Audits/AUDIT-2026-12-21.md).
+Remediation detail: [REMEDIATION-2026-12-21.md](Audits/REMEDIATION-2026-12-21.md).
+This entry records the bounded-by-default retention change, the unlogged
+2026-12-19/20 in-tree wave, and the 2026-12-21 remediation in brief. It does NOT
+backfill the 4.2.0…4.10.3 version cuts or retire the `## Unreleased` block —
+that remains open (see P2-19).
+
+**Retention is bounded by default (P1-5, P2-21).** Conservative fleet-default
+prunes; G2's site values were aligned to them on 2026-12-21 (conversation 90 /
+undistilled 14 / embedding 7 d — G2 keeps only its 2-day effective-prompt
+preview window tighter, and pgdata sits at ~19% of 20 GiB). Every knob is
+`0 = keep forever` (the operator opt-out, inverting the old opt-in contract):
+
+- `retention_trace_days` 0 → **30** (`agent_traces`)
+- `retention_conversation_days` 0 → **90** (`conversations`)
+- `retention_canonical_days` 0 → **30** (`canonical_conversations`, DISTILLED-ONLY)
+- `retention_canonical_undistilled_days` 7 → **14** (never-distilled rows; the one prune that can discard un-distilled input)
+- `retention_agent_eval_days` 0 → **30** (`agent_eval_verdicts`)
+- `embedding_cache_ttl_s` 0 → **604800** (7 d; `settings.cache.embedding.ttlS`)
+- UNCHANGED: `effective_prompt_retain_s` 7 d, `retention_stickiness_days` 14,
+  `judge_verdict_retention_days` 90, `tool_approval_retention_days` 30,
+  `tool_compress_store_ttl_s` / `tool_prefix_freeze_ttl_s` / `tool_promote_ttl_s` as-is.
+- The usage LEDGER, the hash-chained audit trails (`admin_audit`,
+  `mcp_call_audit`, anchored at `GET /admin/audit/chain` / `audit_chain_anchor`)
+  are never pruned by these knobs. `responses_store` is a separate 1-day TTL
+  store that now has its own housekeeping reaper (audit P2-4) — not a knob.
+- New: `metrics_public` setting (default false) — `/metrics` is mounted only
+  when `metrics_enabled` AND `metrics_public`; the chart renders
+  `PCAI_LLM_METRICS_PUBLIC=true` when `metrics.enabled`.
+
+**The 2026-12-19/20 in-tree wave, never logged (P2-19):**
+
+- `settings.retention.canonicalUndistilledDays` (7) and
+  `settings.retention.agentEvalDays` chart wiring + housekeeping sweeps
+  (canonical undistilled age-out owner-approved 2026-12-20).
+- Upstream keepalive pool 20 → **64** (`upstream_pool_max_keepalive`) so a
+  64-stream wave reuses warm upstream connections instead of re-handshaking
+  per pod; bounded by `upstream_pool_max_connections`.
+- Embedded-PG PVC PrometheusRule alerts (`GatewayPostgresPVCAlmostFull` /
+  `GatewayPostgresPVCFull`) — added after the `pgdata-*` PVC hit 77% used.
+- HPA `scaleUpStabilizationSeconds` (default 60 s; tunable via
+  `autoscaling.scaleUpStabilizationSeconds`).
+- PDB `minReplicas >= 2` guard (render FAILS when `autoscaling.minReplicas < 2`
+  with PDBs enabled) + `hasKey`-guarded `minAvailable` render.
+- NOTES.txt warnings: trustProxyIdentity-without-policy (identity headers
+  unhedged), metrics-scrape-vs-AuthorizationPolicy, playbook housekeeping.
+- values-guard HELM-12 fail: four-knob port-wiring coherence check
+  (`upstream.timeoutS` / `relay.wallClockS` / VS timeout render gate).
+- Short-TTL in-process caches (2026-12-20): auth bearer-key check, profile
+  order; both bounded, `0` disables.
+
+**The 2026-12-21 remediation in brief (P1-2/3/4, P2-1…P2-22, docs P3s):**
+
+- Relay tool-screen hardening: the injection screen DoS on the scan input
+  (head 32k + tail 4k bounded scan), **incoming handback `role=tool` bodies are
+  now capped at 32k before screening** (so the bounded scan covers everything
+  the model sees; the CV1 middle-window bypass), the Responses `isError=true`
+  results now screen like chat, recalled-playbook and distiller-transcript
+  screening (P1-1, P1-2, P2-2), and the coarse `/mcp` result screen full-scans
+  up to 128 KiB (head+tail above — accepted residual, pinned by test).
+- Relay canonical store no-op guard on the tool path (P1-3).
+- Prune hygiene: `embedding_cache(created_at)` + `agent_eval_verdicts(ts)`
+  indexes, `responses_store` reaper, read-with-touch throttles, batched
+  canonical prunes (ctid/LIMIT, hourly throttle), `schema_meta` fingerprint
+  gate (`schema_sql_sha256` + 20 s bounded advisory-lock acquisition) on boot
+  replay (P1-4, P2-4…P2-9).
+- Global request-body byte cap before the routers (P2-1); MCP session pool
+  for the federation hot path (P2-10); console modal save error handling
+  (P2-22); chart deps / HELM-1/2/3 render guards (P2-17).
+- Docs/version alignment: README / ROADMAP / DEPLOYMENT / headers /
+  LITELLM-COMPARISON stamped at the release version (4.11.0); DEPLOYMENT knob table + retention
+  section rewritten to the bounded-by-default contract; FEATURES gains
+  § Housekeeping and retention; headers.md `/v1/responses` relay correction
+  (P1-5, P2-16, P2-20, P2-21).
+
 ## 2026-12-18 — playbook quality: full-ask recall, matched-only injection, tool-evidence-gated success, project provenance
 
 Playbook recall matched on any single shared token and the evidence loop credited a clean

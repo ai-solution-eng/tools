@@ -5,3 +5,9 @@ local/
 *.local.yaml
 .git/
 .venv/
+# Sync-tool conflict snapshots and editor backups must never ship in a
+# packaged chart (AUDIT-2026-12-21 P2-15: a stale 4.10.0 sync-conflict pair
+# was packaged into pcai-llm-gateway-4.10.3.tar.gz). `helm package`
+# sweeps the whole directory, so filter by pattern instead of chasing names.
+*.sync-conflict-*
+*.bak*

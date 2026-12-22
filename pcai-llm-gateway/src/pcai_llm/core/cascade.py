@@ -234,6 +234,17 @@ async def profile_order_for_key(key_id: uuid.UUID) -> list[str]:
         store_now = time.monotonic()
         if len(_order_cache) >= _ORDER_CACHE_MAX:
             _prune_order_cache(store_now)
+            # HARD-CAP ENFORCEMENT (audit 2026-12-21 P3): the prune above only
+            # drops EXPIRED entries, so a burst of fresh DISTINCT keys would
+            # otherwise grow the cache past _ORDER_CACHE_MAX. Evict the
+            # oldest-inserted survivor until the cap holds: dicts are
+            # insertion-ordered and every entry shares the same TTL, so
+            # insertion order IS expiry order. The TTL, the generation counter
+            # and the never-cache-a-fault rule are untouched.
+            while len(_order_cache) >= _ORDER_CACHE_MAX:
+                _oldest = next(iter(_order_cache))
+                _order_cache.pop(_oldest, None)
+                _order_cache_db.pop(_oldest, None)
         _order_cache[key_id] = (store_now + ttl, order)
         _order_cache_db[key_id] = handle
     return list(order)

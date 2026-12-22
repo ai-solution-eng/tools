@@ -375,9 +375,11 @@ def test_undistilled_prune_fault_is_swallowed_and_distilled_still_runs(
     assert any("undistilled prune skipped" in r.getMessage() for r in caplog.records)
 
 
-def test_undistilled_prune_defaults_seven_days() -> None:
-    assert housekeeping.DEFAULT_CANONICAL_UNDISTILLED_RETENTION_DAYS == 7
-    assert Settings().retention_canonical_undistilled_days == 7
+def test_undistilled_prune_defaults_fourteen_days() -> None:
+    # Raised 7 -> 14 on 2026-12-21 (audit P1-5/Z6): never-distilled rows get
+    # two weeks by default; 0 is the explicit keep-forever opt-out.
+    assert housekeeping.DEFAULT_CANONICAL_UNDISTILLED_RETENTION_DAYS == 14
+    assert Settings().retention_canonical_undistilled_days == 14
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +397,8 @@ def test_agent_eval_verdicts_are_pruned_by_ts(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_agent_eval_zero_days_keeps_forever(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert Settings().retention_agent_eval_days == 0
+    # Bounded by default since 2026-12-21 (30 days); explicit 0 is the opt-out.
+    assert Settings().retention_agent_eval_days == 30
     db = CanonicalFakeDB(verdicts=[{"id": "old", "ts": _ago(999)}])
     asyncio.run(_sweep(monkeypatch, db, retention_agent_eval_days=0, retention_canonical_undistilled_days=0))
     assert not any("agent_eval_verdicts" in s for s in db.sqls)

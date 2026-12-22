@@ -560,7 +560,7 @@ def _settle_env(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
     return settled
 
@@ -618,7 +618,7 @@ def test_relay_6_retry_cancellation_still_settles(monkeypatch) -> None:
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
     monkeypatch.setattr(settings, "zero_completion_retry", True)
     monkeypatch.setattr(settings, "tool_injection_screen", "off")
@@ -679,7 +679,7 @@ def test_relay_6_wrapup_cancellation_still_settles(monkeypatch) -> None:
         return GateResult(True)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
     monkeypatch.setattr(settings, "tool_injection_screen", "off")
 
@@ -820,8 +820,10 @@ def _audit_env(
     async def fake_settle(*a: Any, **_k: Any) -> None:
         settled.append(a)
 
-    async def fake_trace(*a: Any, **k: Any) -> None:
-        trace_rows.append(k)
+    async def fake_trace_many(rows: list[dict[str, Any]]) -> None:
+        # P2-12: relay step rows are flushed via one traces.record_many batch
+        # at turn end (the per-step traces.record await is gone).
+        trace_rows.extend(rows)
 
     async def fake_budgets(*_a: Any, **_k: Any) -> Any:
         return GateResult(True)
@@ -830,7 +832,7 @@ def _audit_env(
         audit_rows.append(k)
 
     monkeypatch.setattr(toolrelay, "settle", fake_settle)
-    monkeypatch.setattr(toolrelay.traces, "record", fake_trace)
+    monkeypatch.setattr(toolrelay.traces, "record_many", fake_trace_many)
     monkeypatch.setattr(toolrelay, "check_budgets", fake_budgets)
     monkeypatch.setattr(chain_audit, "write_mcp_call", fake_audit)
     monkeypatch.setattr(

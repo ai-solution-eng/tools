@@ -869,11 +869,11 @@ class Settings(BaseSettings):
     # untouched; with the feature off (or faulted away), nothing exists and
     # nothing is affected. Default ON because a transparency feature that is
     # off by default answers no debugging questions. NOTE (audit P2-4): this
-    # is INDEPENDENT of the retention_* knobs (those default OFF = keep
-    # forever for their own tables) — an operator reading the retention
-    # knobs must not conclude nothing is retained; this capture writes up to
-    # a 64 KB preview per REAL model call and prunes at
-    # effective_prompt_retain_s (7 days). Helm values expose both knobs.
+    # is INDEPENDENT of the retention_* knobs (those are bounded by default
+    # since 2026-12-21) — an operator reading the retention knobs must not
+    # conclude nothing is retained; this capture writes up to a 64 KB
+    # preview per REAL model call and prunes at effective_prompt_retain_s
+    # (7 days). Helm values expose both knobs.
     effective_prompt_capture: bool = True
     # Per-message preview cap (chars): the canonical-JSON serialization of one
     # message is hard-truncated here with an explicit marker. Bounded by
@@ -1007,15 +1007,16 @@ class Settings(BaseSettings):
     # Inputs larger than this (bytes) are never cached — giant payloads
     # buy nothing and bloat the table.
     embedding_cache_max_input_bytes: int = 64 * 1024
-    # Retention for stored vectors, in seconds. 0 = keep forever (the
-    # retention-knob convention: nothing is deleted until the operator opts
-    # in — audit P2-28 found embedding_cache as the one cache table with no
-    # TTL and no housekeeping prune). The cache is semantically immortal —
-    # the same (model, input) always yields the same vector — so the TTL is
-    # pure storage reclamation on RAG-heavy fleets, not a freshness policy;
-    # housekeeping prunes by created_at once a policy exists, and a row that
+    # Retention for stored vectors, in seconds. Bounded by default
+    # (2026-12-21, audit P1-5/P2-21: 604800 s = 7 days) — the audit found
+    # embedding_cache as the one cache table with no TTL and no housekeeping
+    # prune. 0 = keep forever (the operator's explicit opt-out, same
+    # semantics as the retention_* knobs). The cache is semantically
+    # immortal — the same (model, input) always yields the same vector — so
+    # the TTL is pure storage reclamation on RAG-heavy fleets, not a
+    # freshness policy; housekeeping prunes by created_at, and a row that
     # outlives its TTL is still correct to serve.
-    embedding_cache_ttl_s: int = 0
+    embedding_cache_ttl_s: int = 604800
 
     # --- retention (ROADMAP §5: operational tables are NOT the ledger) ---
     # The usage ledger is the audit artifact and is NEVER pruned (the budget
@@ -1023,43 +1024,53 @@ class Settings(BaseSettings):
     # headroom). The OPERATIONAL tables are different: agent_traces grows one
     # row per relay step and conversations/conversation_messages hold full
     # transcripts per key — on embedded-Postgres units that insert volume is
-    # also WAL volume, so the PVC feels it first. Prunes are OFF by default
-    # (nothing is deleted until the operator opts in — the roadmap's own
-    # contract), piggyback the registry-refresh housekeeping hook (error-
-    # swallowed, same as the rate_windows prune), and run at most once per
-    # refresh. 0 = disabled.
-    retention_trace_days: int = 0
-    retention_conversation_days: int = 0
+    # also WAL volume, so the PVC feels it first. Prunes are BOUNDED BY
+    # DEFAULT since 2026-12-21 (audit P1-5/P2-21): the conservative windows
+    # below are the fleet default, chosen slightly more conservative than
+    # G2's live retention, so a site that never touches the knobs still
+    # converges instead of growing forever. 0 = keep forever (the operator's
+    # explicit opt-out). Prunes run on the housekeeping loop's own 60 s sweep
+    # (started at boot; every step error-swallowed separately), batched; the
+    # canonical prunes are additionally throttled hourly and advisory-locked.
+    # The ledger and the hash-chained audit trails (admin_audit,
+    # mcp_call_audit, anchored at GET /admin/audit/chain) are never pruned by
+    # these knobs. responses_store is a 1-day TTL store with its OWN reaper
+    # (housekeeping step 1b-2), not a knob here.
+    retention_trace_days: int = 30
+    retention_conversation_days: int = 90
     # canonical_conversations (the distiller's INPUT store): full message
     # history as JSONB, and the biggest table on a busy gateway -- nothing
     # else prunes it, so without this it grows without bound. DISTILLED-ONLY
     # by design: a row is deletable only once a marker proves a memory was
     # written for it (see _prune_canonical_store). Rows awaiting distill are
     # never deleted BY THIS KNOB; the separate undistilled age-out below
-    # (default 7d) is the deliberate exception. 0 = disabled (same opt-in
-    # contract as the two knobs above).
-    retention_canonical_days: int = 0
+    # (default 14d) is the deliberate exception. Bounded by default since
+    # 2026-12-21 (30 days); 0 = keep forever (the operator's opt-out).
+    retention_canonical_days: int = 30
     # Age-out for canonical rows that were NEVER marked distilled (attachment-
     # gate skips, extraction-shape gaps, abandoned sessions). DISTINCT from the
     # distilled-only knob above: this one can discard input no memory was
-    # written for — owner-approved 2026-12-20 as the bound on the biggest table.
-    # Default 7 days; 0 = keep forever (old behavior). Distilled rows are pruned
-    # by retention_canonical_days only; the two prunes are independent.
-    retention_canonical_undistilled_days: int = 7
-    # agent_eval_verdicts (one row per relay turn, JSON evidence): no prune
-    # existed; 0 = keep forever (opt-in, like the knobs above).
-    retention_agent_eval_days: int = 0
+    # written for — owner-approved 2026-12-20 as the bound on the biggest
+    # table. Bounded by default since 2026-12-21 (14 days, raised from 7 —
+    # G2 runs 7; never-distilled rows get two weeks); 0 = keep forever.
+    # Distilled rows are pruned by retention_canonical_days only; the two
+    # prunes are independent. This is the ONE prune that can discard
+    # un-distilled input.
+    retention_canonical_undistilled_days: int = 14
+    # agent_eval_verdicts (one row per relay turn, JSON evidence): bounded by
+    # default since 2026-12-21 (30 days); 0 = keep forever (opt-out).
+    retention_agent_eval_days: int = 30
     # NOTE: admin_audit and mcp_call_audit are hash-chained (anchor-verified at
     # GET /admin/audit/chain); an age prune would break verification, so neither
     # is pruned here. A future anchor-preserving prune is required before they
     # can be bounded (both are small: admin actions / MCP calls).
     # model_stickiness (load-aware cascade): one row per (key, conversation
-    # thread) recording the head model the conversation started on. Unlike
-    # the two knobs above this one ships ON (default 14) — sticky rows are
-    # pure routing state (a row whose model left the profile ordering or the
-    # key's ACL is dropped on sight), so the table must not grow forever on
-    # a deployment that never opts in. 0 = keep forever (the operator's
-    # explicit choice, same semantics as the two above).
+    # thread) recording the head model the conversation started on. Ships ON
+    # (default 14) — sticky rows are pure routing state (a row whose model
+    # left the profile ordering or the key's ACL is dropped on sight), so
+    # the table must not grow forever on a deployment that never opts in.
+    # 0 = keep forever (the operator's explicit choice, same semantics as
+    # the knobs above). Unchanged 2026-12-21.
     retention_stickiness_days: int = 14
 
     # --- off-peak (demand-shaped) billing ---
@@ -1576,6 +1587,11 @@ class Settings(BaseSettings):
     distiller_min_doc_chars: int = 0
     # --- observability ---
     metrics_enabled: bool = True
+    # Whether /metrics is publicly mounted. /metrics is served only when
+    # metrics_enabled AND metrics_public (default False) — the chart sets
+    # PCAI_LLM_METRICS_PUBLIC=true when metrics.enabled, so scrapes keep
+    # working; without it, /metrics is not mounted at all.
+    metrics_public: bool = False
 
 
 # The two client-visible completion-cap spellings an OpenAI-compatible body

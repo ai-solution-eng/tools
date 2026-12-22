@@ -130,7 +130,7 @@ Exit codes: `0` fits (or scenario grid produced), `2` config error
 | `--hicache ratio\|size` | Enable the hierarchical KV cache (SGLang HiCache) L2 host tier: `ratio` sizes it from `--hicache-ratio` (× the device KV pool), `size` from `--hicache-size` (GiB per replica). |
 | `--hicache-ratio X` | L2 = X × the device KV pool, per replica (with `--hicache ratio`; the engines' `--hicache-ratio`). |
 | `--hicache-size GIB` | Explicit L2 host RAM per replica (with `--hicache size`). |
-| `--hicache-l3 GIB` | L3 backing-tier (NVMe / object store) budget per replica. Capped at the L2 pool — a backing tier larger than host RAM is never filled. |
+| `--hicache-l3 GIB` | L3 backing-tier budget per replica — NVMe/object store, e.g. an RDMA-NVMe appliance such as the PCAI X10K backing a Mooncake store. Capped at the L2 pool — a backing tier larger than host RAM is never filled. |
 | `--hicache-tp-replicated` / `--hicache-tp-sharded` | Force the L2 layout across TP ranks. The auto rule already matches every family in the estimator: MLA/MQA ranks hold the full stream per token (L2 dedupes to one copy per token), GQA/MHA ranks hold their 1/tp share. Only force this when benchmarking an engine that differs. |
 
 ### How the tier math works

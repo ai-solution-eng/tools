@@ -131,6 +131,11 @@ class TeamEnrollment:
     # enforces a derived dimension through its per-model caps and an
     # explicitly-set dimension through the pooled cap, never both.
     derived_dims: frozenset[str] = frozenset()
+    # The leader key's display prefix (the console's key identifier; the
+    # plaintext never round-trips). Rides the SAME projection (_ENROLLMENT_COLS)
+    # so require_team_leader needs no second SELECT for it (audit 2026-12-21
+    # ADMIN-11). "" = never minted, or a row/seam without the column.
+    leader_key_prefix: str = ""
 
     @property
     def has_budget(self) -> bool:
@@ -419,17 +424,20 @@ def team_enrollment_from_row(row: Any) -> TeamEnrollment | None:
         budget_derived=bool(derived_dims),
         model_caps=model_caps,
         derived_dims=derived_dims,
+        leader_key_prefix=str(getter("team_leader_key_prefix") or ""),
     )
 
 
 # The ONE projection every read path shares: the gate's lookup, the leader
 # authentication and (via team_enrollment_from_row) the console. Keeping a
 # single column list is what makes "what the console shows" and "what the gate
-# enforces" the same row.
+# enforces" the same row. It also carries the leader key's DISPLAY PREFIX so
+# the team-leader auth needs no second SELECT for it (audit 2026-12-21
+# ADMIN-11); the mapper defaults it to "" for seams/rows without the column.
 _ENROLLMENT_COLS = """
        e.id, e.label, e.tenant_id, e.profile_id,
        e.budget_tokens, e.budget_usd, e.budget_period, e.overflow_enabled,
-       e.max_uses, p.defaults_json
+       e.max_uses, p.defaults_json, e.team_leader_key_prefix
 """
 
 
