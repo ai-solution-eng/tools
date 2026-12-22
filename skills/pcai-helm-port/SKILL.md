@@ -1,6 +1,6 @@
 ---
 name: pcai-helm-port
-description: Use when the ask targets HPE Private Cloud AI (PCAI)/Ezmeral/ezaf — porting or scaffolding a Helm chart for PCAI: ezua block, VirtualService, optional AuthorizationPolicy, hpe-ezua labels, helm lint/template, PORTING.md. Triggers: "port this chart to PCAI", "make this run on HPE PCAI", "add the ezua virtual service". NOT for generic Kubernetes/Helm/Istio work without a PCAI target.
+description: 'Use when the ask targets HPE Private Cloud AI (PCAI)/Ezmeral/ezaf — porting or scaffolding a Helm chart for PCAI: ezua block, VirtualService, optional AuthorizationPolicy, hpe-ezua labels, helm lint/template, PORTING.md. Triggers: "port this chart to PCAI", "make this run on HPE PCAI", "add the ezua virtual service". NOT for generic Kubernetes/Helm/Istio work without a PCAI target.'
 ---
 
 # Port Helm Charts to HPE Private Cloud AI (PCAI)
