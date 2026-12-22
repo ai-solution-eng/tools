@@ -1,6 +1,6 @@
 ---
 name: pcai-app-import
-description: Use when the user wants a PCAI deployment artifact: packaging a PCAI-ported Helm chart into an EzAppConfig (logo, values, install options) and deploying it via ChartMuseum + ezapp-deploy. Triggers: PCAI artifact/package, EzAppConfig, importing an app into PCAI / AI Essentials, deploying to a PCAI unit. NOT for chart porting (pcai-helm-port) or generic Helm/K8s work.
+description: 'Use when the user wants a PCAI deployment artifact: packaging a PCAI-ported Helm chart into an EzAppConfig (logo, values, install options) and deploying it via ChartMuseum + ezapp-deploy. Triggers: PCAI artifact/package, EzAppConfig, importing an app into PCAI / AI Essentials, deploying to a PCAI unit. NOT for chart porting (pcai-helm-port) or generic Helm/K8s work.'
 ---
 
 # Create a PCAI Deployment Artifact (EzAppConfig)

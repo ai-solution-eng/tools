@@ -1,6 +1,6 @@
 ---
 name: guard-uncommitted-work
-description: 'Use when spawning an agent that can write files, integrating a stopped or partial agent\'s work, or when a cleanup step may run a git state operation. Protects uncommitted work from agent rollback, covers twin/mirror recovery when something was lost, and the scratch-directory contract (hidden, tracked, cleaned up). NOT for propagating shared changes across repos (shared-file-propagation).'
+description: 'Use when spawning an agent that can write files, integrating a stopped or partial agent''s work, or when a cleanup step may run a git state operation. Protects uncommitted work from agent rollback, covers twin/mirror recovery when something was lost, and the scratch-directory contract (hidden, tracked, cleaned up). NOT for propagating shared changes across repos (shared-file-propagation).'
 ---
 
 # guard-uncommitted-work
