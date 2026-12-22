@@ -349,6 +349,19 @@ def test_create_payload_carries_pipeline_parallel_size_above_one():
     assert _create(pipeline_parallel_size=4)["pipelineParallelSize"] == 4
 
 
+def test_create_payload_carries_the_priority_class_name():
+    assert _create(priority_class_name="model-manager-gpu-high-priority")["priorityClassName"] == (
+        "model-manager-gpu-high-priority"
+    )
+
+
+def test_create_payload_omits_a_blank_priority_class_name():
+    # Absent/blank means "MLIS default"; an empty priorityClassName is not a
+    # class name and would fail downstream.
+    assert "priorityClassName" not in _create()
+    assert "priorityClassName" not in _create(priority_class_name="  ")
+
+
 def test_create_payload_rejects_a_non_object_body():
     with pytest.raises(ValueError, match="JSON object"):
         m.build_create_payload([1, 2])
@@ -466,6 +479,15 @@ def test_normalize_deployment_reads_snake_case():
     assert item["authentication_required"] is False
 
 
+def test_normalize_deployment_exposes_the_priority_class_name():
+    # "" is the API's shape for "no override"; the picker treats it as Default.
+    assert m.normalize_deployment({"priorityClassName": "model-manager-gpu-high-priority"})["priority_class_name"] == (
+        "model-manager-gpu-high-priority"
+    )
+    assert m.normalize_deployment({"priorityClassName": ""})["priority_class_name"] == ""
+    assert m.normalize_deployment({})["priority_class_name"] == ""
+
+
 def test_normalize_deployment_accepts_a_bare_string_model():
     assert m.normalize_deployment({"model": "qwen3.8-27b.v16"})["model_name"] == "qwen3.8-27b"
 
@@ -501,6 +523,7 @@ def test_normalize_deployment_is_total_for_an_empty_object():
         "metric",
         "target",
         "pipeline_parallel_size",
+        "priority_class_name",
         "canary_traffic_percent",
         "environment",
         "arguments",
@@ -821,6 +844,35 @@ def test_update_payload_echoes_identity_and_untouched_fields():
     assert payload["environment"] == {"HF_HOME": "/mnt/hf"}
     assert payload["arguments"] == ["--max-model-len", "8192"]
     assert payload["pipelineParallelSize"] == 2
+
+
+def test_update_payload_sets_and_clears_the_priority_class_name():
+    # "" is a real value -- it clears the override back to MLIS's default -- so
+    # it must survive as a key rather than be treated as "not supplied".
+    assert m.build_update_payload({"priority_class_name": "model-manager-gpu-low-priority"}) == {
+        "priorityClassName": "model-manager-gpu-low-priority"
+    }
+    assert m.build_update_payload({"priority_class_name": ""}) == {"priorityClassName": ""}
+
+
+def test_update_payload_echoes_priority_and_node_selectors():
+    # MLIS reads an omitted key as empty. A pause/scale/edit that drops these
+    # would clear a priority set elsewhere (observed on the lab cluster), so
+    # every update carries them back unchanged.
+    current = {
+        **CURRENT_DEPLOYMENT,
+        "priorityClassName": "model-manager-gpu-high-priority",
+        "nodeSelectors": {"kubernetes.io/arch": "amd64"},
+    }
+    payload = m.build_update_payload({"goal_status": "Paused"}, current=current)
+    assert payload["priorityClassName"] == "model-manager-gpu-high-priority"
+    assert payload["nodeSelectors"] == {"kubernetes.io/arch": "amd64"}
+
+
+def test_update_payload_lets_an_explicit_priority_win_over_the_current_value():
+    current = {**CURRENT_DEPLOYMENT, "priorityClassName": "model-manager-gpu-high-priority"}
+    payload = m.build_update_payload({"priority_class_name": ""}, current=current)
+    assert payload["priorityClassName"] == ""
 
 
 def test_update_payload_lets_the_request_win_over_the_current_object():

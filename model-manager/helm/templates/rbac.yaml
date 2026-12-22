@@ -31,6 +31,12 @@ rules:
 - apiGroups: [""]
   resources: ["resourcequotas"]
   verbs: ["get", "list"]
+# Priority picker: the app lists the cluster's PriorityClasses to offer the
+# model-manager-gpu-* ladder (created by priorityclasses.yaml) with numeric
+# values. Read-only; creation is the chart's job, never the app's.
+- apiGroups: ["scheduling.k8s.io"]
+  resources: ["priorityclasses"]
+  verbs: ["get", "list"]
 {{- end }}
 {{- if .Values.endpointTokens.enabled }}
 # Per-endpoint API tokens: one ServiceAccount per token in the token

@@ -428,6 +428,7 @@ def normalize_deployment(raw: dict) -> dict:
         "metric": str(_pick(scaling, "metric", default="") or ""),
         "target": _as_float(_pick(scaling, "target")),
         "pipeline_parallel_size": _as_int(_pick(raw, "pipelineParallelSize", "pipeline_parallel_size")),
+        "priority_class_name": str(_pick(raw, "priorityClassName", "priority_class_name", default="") or ""),
         "canary_traffic_percent": _as_float(_pick(raw, "canaryTrafficPercent", "canary_traffic_percent")),
         "environment": {str(k): str(v) for k, v in environment.items()},
         "arguments": [str(item) for item in arguments],
@@ -665,6 +666,9 @@ def build_create_payload(spec: dict) -> dict:
     pipeline = _as_int(spec.get("pipeline_parallel_size"))
     if pipeline and pipeline > 1:
         payload["pipelineParallelSize"] = pipeline
+    priority = str(spec.get("priority_class_name") or "").strip()
+    if priority:
+        payload["priorityClassName"] = priority
     return payload
 
 
@@ -680,8 +684,10 @@ def build_update_payload(spec: dict, current: dict | None = None) -> dict:
     touch, whichever way the server interprets a missing key.
 
     ``current`` is the RAW deployment object from GET /api/v1/deployments -- not
-    the normalized shape -- so fields this module does not model (node selector,
-    priority) survive the round trip instead of being silently dropped."""
+    the normalized shape.  MLIS reads an omitted key as empty, so every update
+    echoes the fields the caller did not change, including the ones the dialogs
+    never send: ``priorityClassName`` (a pause or scale would otherwise clear
+    the class) and ``nodeSelectors``."""
     if not isinstance(spec, dict):
         raise ValueError("request body must be a JSON object")  # noqa: TRY004 - 400, not a bug
     payload: dict[str, Any] = {}
@@ -709,6 +715,10 @@ def build_update_payload(spec: dict, current: dict | None = None) -> dict:
     pipeline = _as_int(spec.get("pipeline_parallel_size"))
     if pipeline and pipeline > 1:
         payload["pipelineParallelSize"] = pipeline
+    if "priority_class_name" in spec:
+        # ``""`` is the API's value for "no override"; the key must be present so
+        # an explicit clear is sent, unlike an absent key which the echo fills.
+        payload["priorityClassName"] = str(spec.get("priority_class_name") or "").strip()
     if not payload:
         raise ValueError("no supported fields to update")
     if current:
@@ -729,6 +739,8 @@ def build_update_payload(spec: dict, current: dict | None = None) -> dict:
             "environment",
             "arguments",
             "pipelineParallelSize",
+            "priorityClassName",
+            "nodeSelectors",
         ):
             if key not in payload and current.get(key) is not None:
                 payload[key] = current[key]
