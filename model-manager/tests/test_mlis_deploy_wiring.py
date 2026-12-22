@@ -229,6 +229,71 @@ def test_status_without_a_token_says_so_and_never_calls_mlis(client, monkeypatch
 
 
 # ---------------------------------------------------------------------------
+# GET /api/mlis/priority-classes -- the picker's options
+# ---------------------------------------------------------------------------
+
+
+def test_priority_classes_are_returned_for_the_picker(client, monkeypatch):
+    async def classes():
+        # The client sorts; the route returns the list unchanged.
+        return [
+            {"name": "model-manager-gpu-low-priority", "value": 7000, "description": "low"},
+            {"name": "mlis-gpu", "value": 9000, "description": ""},
+            {"name": "model-manager-gpu-high-priority", "value": 10000, "description": "high"},
+        ]
+
+    monkeypatch.setattr(md.k8s_client, "list_priority_classes", classes)
+    response = client.get("/api/mlis/priority-classes")
+    assert response.status_code == 200
+    assert [c["name"] for c in response.json()["classes"]] == [
+        "model-manager-gpu-low-priority",
+        "mlis-gpu",
+        "model-manager-gpu-high-priority",
+    ]
+
+
+def test_priority_classes_k8s_client_sorts_by_value():
+    # The route passes the client's order through; the client is what sorts.
+    import asyncio
+    from types import SimpleNamespace
+
+    from model_manager.app.k8s import K8sClient
+
+    def item(name, value, description=""):
+        return SimpleNamespace(metadata=SimpleNamespace(name=name), value=value, description=description)
+
+    k8s = K8sClient("", "")
+    k8s._scheduling = SimpleNamespace(
+        list_priority_class=lambda: SimpleNamespace(
+            items=[
+                item("model-manager-gpu-high-priority", 10000),
+                item("model-manager-gpu-low-priority", 7000),
+                item("mlis-gpu", 9000),
+            ]
+        )
+    )
+    classes = asyncio.run(k8s.list_priority_classes())
+    assert [c["name"] for c in classes] == [
+        "model-manager-gpu-low-priority",
+        "mlis-gpu",
+        "model-manager-gpu-high-priority",
+    ]
+    assert classes[0] == {"name": "model-manager-gpu-low-priority", "value": 7000, "description": ""}
+
+
+def test_priority_classes_reports_a_denied_list(client, monkeypatch):
+    from kubernetes.client.rest import ApiException
+
+    async def denied():
+        raise ApiException(status=403, reason="Forbidden")
+
+    monkeypatch.setattr(md.k8s_client, "list_priority_classes", denied)
+    response = client.get("/api/mlis/priority-classes")
+    assert response.status_code == 403
+    assert "Forbidden" in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
 # GET /api/mlis/deployments -- inventory + catalog join
 # ---------------------------------------------------------------------------
 
@@ -455,6 +520,15 @@ def test_create_sends_the_camel_case_body_upstream(client, monkeypatch, upstream
     assert "goal_status" not in sent
 
 
+def test_create_passes_the_priority_class_name_upstream(client, monkeypatch, upstream):
+    upstream.handler = _json({"id": "dep-9", "name": "qwen-38-27b", "model": "model-uuid"}, status=201)
+    _wire(monkeypatch, upstream)
+    body = {**CREATE_BODY, "priority_class_name": "model-manager-gpu-high-priority"}
+    response = client.post("/api/mlis/deployments", json=body, headers=AUTH)
+    assert response.status_code == 201
+    assert upstream.bodies[0]["priorityClassName"] == "model-manager-gpu-high-priority"
+
+
 def test_create_rejects_a_missing_name(client, monkeypatch, upstream):
     _wire(monkeypatch, upstream)
     response = client.post("/api/mlis/deployments", json={"model_id": "m1", "namespace": "ns"}, headers=AUTH)
@@ -639,6 +713,23 @@ def test_update_keeps_a_zero_canary(client, monkeypatch, upstream):
     assert body["namespace"] == "project-user-x"
 
 
+def test_update_sets_priority_and_echoes_the_rest_of_the_document(client, monkeypatch, upstream):
+    current = {**DEPLOYMENTS[0], "priorityClassName": "", "nodeSelectors": {}}
+    _update_upstream(upstream, current=current, result={**current, "priorityClassName": "model-manager-gpu-low-priority"})
+    _wire(monkeypatch, upstream)
+    response = client.put(
+        "/api/mlis/deployments/dep-1",
+        json={"priority_class_name": "model-manager-gpu-low-priority"},
+        headers=AUTH,
+    )
+    assert response.status_code == 200
+    assert response.json()["deployment"]["priority_class_name"] == "model-manager-gpu-low-priority"
+    body = upstream.bodies[-1]
+    assert body["priorityClassName"] == "model-manager-gpu-low-priority"
+    assert body["namespace"] == "project-user-x"
+    assert body["autoScaling"] == {"minReplicas": 1, "maxReplicas": 2}
+
+
 def test_update_rejects_an_empty_body(client, monkeypatch, upstream):
     _wire(monkeypatch, upstream)
     response = client.put("/api/mlis/deployments/dep-1", json={}, headers=AUTH)
@@ -712,7 +803,15 @@ def test_deployments_page_renders_the_inventory_hooks(client, monkeypatch):
     assert response.status_code == 200, response.text
     body = response.text
     assert 'href="/deployments"' in body
-    for element_id in ("mlis-banner", "mlis-table", "mlis-readonly", "deploy-btn"):
+    for element_id in (
+        "mlis-banner",
+        "mlis-table",
+        "mlis-readonly",
+        "deploy-btn",
+        "deploy-priority",
+        "priority-modal",
+        "priority-class",
+    ):
         assert f'id="{element_id}"' in body, element_id
     assert "deployments.js" in body
 
@@ -758,7 +857,7 @@ def test_deploy_dialog_never_derives_the_project_from_the_namespace():
 
 
 def test_deployments_table_columns_are_sortable(client, monkeypatch):
-    """Eight sortable headers, and Actions deliberately is not one.
+    """Nine sortable headers, and Actions deliberately is not one.
 
     deployments.js binds on data-sort and writes aria-sort back onto the th, so
     renaming a key here silently disables that column: the click handler skips
@@ -776,11 +875,28 @@ def test_deployments_table_columns_are_sortable(client, monkeypatch):
         "endpoint",
         "replicas",
         "canary",
+        "priority",
     ]
     # aria-sort starts at "none" in the markup; deployments.js flips the active
     # column on load and on every click.
-    assert body.count('aria-sort="none"') == 8
+    assert body.count('aria-sort="none"') == 9
     assert "<th>Actions</th>" in body
+
+
+def test_priority_controls_are_wired_into_the_deploy_and_row_dialogs():
+    # Both entry points carry priority: the deploy form (initial class) and the
+    # per-row Priority dialog (change/clear); the server payload uses the
+    # snake_case spelling and only the client knows the input ids.
+    script = (md.BASE_DIR / "static" / "deployments.js").read_text(encoding="utf-8")
+    assert "PRIORITY_CLASSES_URL" in script
+    assert "MLIS_DEFAULT_PRIORITY_CLASS = 'mlis-gpu'" in script
+    assert "priority_class_name: deployPriority.value" in script
+    assert "priority_class_name: value" in script
+    assert "openPriority(dep)" in script
+    page = PAGE_TEMPLATE.read_text(encoding="utf-8")
+    assert 'id="deploy-priority"' in page
+    assert 'id="priority-class"' in page
+    assert 'id="priority-modal"' in page
 
 
 # ---------------------------------------------------------------------------

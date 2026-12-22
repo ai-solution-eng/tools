@@ -2448,6 +2448,21 @@ async def mlis_status(request: Request):
     return payload
 
 
+@app.get("/api/mlis/priority-classes")
+async def mlis_priority_classes():
+    """PriorityClass choices for the deploy and priority dialogs.
+
+    Cluster-scoped and admin-owned: the app only lists them. The chart grants
+    read-only scheduling.k8s.io/priorityclasses; a denial is shown with the
+    API's detail instead of an empty picker that looks like no classes exist.
+    """
+    try:
+        classes = await k8s_client.list_priority_classes()
+    except ApiException as exc:
+        raise HTTPException(exc.status or 500, _api_error_detail(exc)) from exc
+    return {"classes": classes}
+
+
 # ---- per-endpoint API tokens (PCAI's "Generate API Token", taken over) ----
 #
 # A token is not an opaque key: it is a Kubernetes ServiceAccount token for a
@@ -2583,7 +2598,8 @@ async def mlis_create_deployment(request: Request):
 @app.put("/api/mlis/deployments/{deployment_id}")
 async def mlis_update_deployment(deployment_id: str, request: Request):
     """Update a deployment: pause/resume (goalStatus), scale (autoScaling),
-    canary (canaryTrafficPercent), model switch (model_id), edit (the rest).
+    canary (canaryTrafficPercent), priority (priorityClassName), model switch
+    (model_id), edit (the rest).
 
     The body MLIS receives is the CURRENT object with the requested fields
     changed, not just the requested fields: this endpoint is a full-document
